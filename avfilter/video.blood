@@ -182,8 +182,19 @@ priv fn apply_crop(
     if cw_u32 > frame.width || ch_u32 > frame.height {
         fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "crop ${cw_u32}x${ch_u32} exceeds input ${frame.width}x${frame.height}" }
     }
-    let x0 = if rx < 0i32 { (frame.width - cw_u32) / 2u32 } else { rx.to_u32() }
-    let y0 = if ry < 0i32 { (frame.height - ch_u32) / 2u32 } else { ry.to_u32() }
+    let raw_x0 = if rx < 0i32 { (frame.width - cw_u32) / 2u32 } else { rx.to_u32() }
+    let raw_y0 = if ry < 0i32 { (frame.height - ch_u32) / 2u32 } else { ry.to_u32() }
+    // Align crop origin to chroma subsampling grid (matches FFmpeg vf_crop.c hsub/vsub alignment).
+    let x0 = if frame.fmt == bffmpeg.avutil.frame.PixFmt.Yuv420p || frame.fmt == bffmpeg.avutil.frame.PixFmt.Yuv422p {
+        raw_x0 & 0xfffffffeu32
+    } else {
+        raw_x0
+    }
+    let y0 = if frame.fmt == bffmpeg.avutil.frame.PixFmt.Yuv420p {
+        raw_y0 & 0xfffffffeu32
+    } else {
+        raw_y0
+    }
     if x0 + cw_u32 > frame.width || y0 + ch_u32 > frame.height {
         fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "crop region (${x0},${y0}) ${cw_u32}x${ch_u32} out of bounds" }
     }

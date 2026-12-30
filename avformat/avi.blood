@@ -39,30 +39,23 @@ pub fn is_avi(head: [u8]) -> bool {
         && fourcc_eq(head, 8u64, 'A', 'V', 'I', ' ')
 }
 
-// Write a complete standard RIFF/AVI file containing FFV1 frames + extradata + idx1 index.
-pub fn write_ffv1_avi(
-    out_fd: std.os.Fd
+// Build RIFF/AVI header (RIFF + hdrl + LIST movi header) for a given frame count / sizes.
+// Used both for placeholder write at start of streaming encode and final header patch at offset 0.
+pub fn build_ffv1_avi_header(
     width: u32
     height: u32
     fps_num: u32
     fps_den: u32
     extradata: [u8]
-    packets: Vec<Vec<u8>>
-) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let nb_frames = packets.len().to_u32()
+    nb_frames: u32
+    max_pkt: u32
+    movi_body_len: u64
+    idx1_body_len: u64
+) -> std.bytes.Bytes {
     let rate = if fps_num == 0u32 { 25u32 } else { fps_num }
     let scale = if fps_den == 0u32 { 1u32 } else { fps_den }
     let us_per_frame = ((scale.to_u64() * 1000000u64) / rate.to_u64()).to_u32()
 
-    let max_pkt: u32 = 0u32
-    let movi_body_len: u64 = 4u64 // "movi"
-    for p in packets {
-        let psz = p.len().to_u32()
-        if psz > max_pkt { max_pkt = psz }
-        movi_body_len += 8u64 + p.len() + (p.len() & 1u64)
-    }
-
-    // Build strf (BITMAPINFOHEADER 40 bytes + FFV1 v3 configuration record extradata)
     let strf = std.bytes.Bytes.with_capacity(48u64 + extradata.len())
     let bi_size = (40u64 + extradata.len()).to_u32()
     strf.push_bytes(b"strf")
@@ -83,7 +76,6 @@ pub fn write_ffv1_avi(
         strf.push_byte(0u8)
     }
 
-    // Build strh (56 bytes)
     let strh = std.bytes.Bytes.with_capacity(64u64)
     strh.push_bytes(b"strh")
     strh.push_u32_le(56u32)
@@ -105,7 +97,6 @@ pub fn write_ffv1_avi(
     strh.push_u16_le(width.to_u16())
     strh.push_u16_le(height.to_u16())
 
-    // Build LIST strl
     let strl = std.bytes.Bytes.with_capacity(16u64 + strh.len() + strf.len())
     strl.push_bytes(b"LIST")
     strl.push_u32_le((4u64 + strh.len() + strf.len()).to_u32())
@@ -113,14 +104,13 @@ pub fn write_ffv1_avi(
     strl.push_bytes(strh.view_of())
     strl.push_bytes(strf.view_of())
 
-    // Build avih (56 bytes)
     let avih = std.bytes.Bytes.with_capacity(64u64)
     avih.push_bytes(b"avih")
     avih.push_u32_le(56u32)
     avih.push_u32_le(us_per_frame)
     avih.push_u32_le(0u32)
     avih.push_u32_le(0u32)
-    avih.push_u32_le(0x10u32) // AVIF_HASINDEX
+    avih.push_u32_le(0x10u32)
     avih.push_u32_le(nb_frames)
     avih.push_u32_le(0u32)
     avih.push_u32_le(1u32)
@@ -132,7 +122,6 @@ pub fn write_ffv1_avi(
     avih.push_u32_le(0u32)
     avih.push_u32_le(0u32)
 
-    // Build LIST hdrl
     let hdrl = std.bytes.Bytes.with_capacity(16u64 + avih.len() + strl.len())
     hdrl.push_bytes(b"LIST")
     hdrl.push_u32_le((4u64 + avih.len() + strl.len()).to_u32())
@@ -140,7 +129,6 @@ pub fn write_ffv1_avi(
     hdrl.push_bytes(avih.view_of())
     hdrl.push_bytes(strl.view_of())
 
-    let idx1_body_len = packets.len() * 16u64
     let riff_size = (4u64 + hdrl.len() + 8u64 + movi_body_len + 8u64 + idx1_body_len).to_u32()
 
     let top = std.bytes.Bytes.with_capacity(32u64 + hdrl.len())
@@ -151,34 +139,89 @@ pub fn write_ffv1_avi(
     top.push_bytes(b"LIST")
     top.push_u32_le(movi_body_len.to_u32())
     top.push_bytes(b"movi")
-    std.sys.Fs.write_all(out_fd, top.view_of())?
+    top
+}
 
-    // Stream packets + build idx1
+// Write a single streaming `00dc` video packet chunk to `out_fd`, updating `rel_off` and `idx1` buffer.
+pub fn write_streaming_packet(
+    out_fd: std.os.Fd
+    pkt: [u8]
+    mut rel_off: u32
+    mut max_pkt: u32
+    mut idx1_entries: Vec<(u32, u32)>
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let psz = pkt.len().to_u32()
+    if psz > max_pkt { max_pkt = psz }
+    let chdr = std.bytes.Bytes.with_capacity(8u64)
+    chdr.push_bytes(b"00dc")
+    chdr.push_u32_le(psz)
+    std.sys.Fs.write_all(out_fd, chdr.view_of())?
+    std.sys.Fs.write_all(out_fd, pkt)?
+    if (pkt.len() & 1u64) == 1u64 {
+        let pad_byte: [u8; 1] = [0u8]
+        std.sys.Fs.write_all(out_fd, pad_byte)?
+    }
+    idx1_entries.push((rel_off, psz))
+    rel_off += 8u32 + psz + (psz & 1u32)
+}
+
+// Append `idx1` chunk and patch the RIFF/AVI header at offset 0 (O(1) memory streaming finalizer).
+pub fn finish_streaming_ffv1_avi(
+    out_fd: std.os.Fd
+    width: u32
+    height: u32
+    fps_num: u32
+    fps_den: u32
+    extradata: [u8]
+    max_pkt: u32
+    movi_body_len: u64
+    idx1_entries: Vec<(u32, u32)>
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let idx1_body_len = idx1_entries.len() * 16u64
     let idx1 = std.bytes.Bytes.with_capacity(8u64 + idx1_body_len)
     idx1.push_bytes(b"idx1")
     idx1.push_u32_le(idx1_body_len.to_u32())
-    let rel_off: u32 = 4u32 // offset relative to "movi"
-    let chdr = std.bytes.Bytes.with_capacity(8u64)
-    let pad_byte: [u8; 1] = [0u8]
-
-    for p in packets {
-        let psz = p.len().to_u32()
-        chdr.clear()
-        chdr.push_bytes(b"00dc")
-        chdr.push_u32_le(psz)
-        std.sys.Fs.write_all(out_fd, chdr.view_of())?
-        std.sys.Fs.write_all(out_fd, p.view_of())?
-        if (p.len() & 1u64) == 1u64 {
-            std.sys.Fs.write_all(out_fd, pad_byte)?
-        }
+    for entry in idx1_entries {
+        let (rel_off, psz) = entry
         idx1.push_bytes(b"00dc")
-        idx1.push_u32_le(0x10u32) // AVIIF_KEYFRAME
+        idx1.push_u32_le(0x10u32)
         idx1.push_u32_le(rel_off)
         idx1.push_u32_le(psz)
-        rel_off += 8u32 + psz + (psz & 1u32)
     }
-
     std.sys.Fs.write_all(out_fd, idx1.view_of())?
+    let final_hdr = build_ffv1_avi_header(
+        width
+        height
+        fps_num
+        fps_den
+        extradata
+        idx1_entries.len().to_u32()
+        max_pkt
+        movi_body_len
+        idx1_body_len
+    )
+    let _ = std.sys.Fs.write_at(out_fd, 0u64, final_hdr.view_of())?
+}
+
+// Write a complete standard RIFF/AVI file containing FFV1 frames + extradata + idx1 index.
+pub fn write_ffv1_avi(
+    out_fd: std.os.Fd
+    width: u32
+    height: u32
+    fps_num: u32
+    fps_den: u32
+    extradata: [u8]
+    packets: Vec<Vec<u8>>
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let top = build_ffv1_avi_header(width, height, fps_num, fps_den, extradata, 0u32, 0u32, 4u64, 0u64)
+    std.sys.Fs.write_all(out_fd, top.view_of())?
+    let rel_off: u32 = 4u32
+    let max_pkt: u32 = 0u32
+    let idx1_entries: Vec<(u32, u32)> = []
+    for p in packets {
+        write_streaming_packet(out_fd, p.view_of(), mut rel_off, mut max_pkt, mut idx1_entries)?
+    }
+    finish_streaming_ffv1_avi(out_fd, width, height, fps_num, fps_den, extradata, max_pkt, rel_off.to_u64(), idx1_entries)?
 }
 
 // Parse standard RIFF/AVI file from Fd (header + movi frame offsets, zero full-file video payload copy).

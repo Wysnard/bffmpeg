@@ -41,6 +41,8 @@ pub struct CliOptions {
     pub json_output: bool
     pub loglevel: str
     pub map_specs: Vec<str>
+    pub disable_audio: bool
+    pub disable_video: bool
 }
 
 pub fn default_options() -> CliOptions {
@@ -70,6 +72,8 @@ pub fn default_options() -> CliOptions {
         json_output: false
         loglevel: "info"
         map_specs: []
+        disable_audio: false
+        disable_video: false
     }
 }
 
@@ -199,6 +203,12 @@ pub fn parse(args: Vec<str>) -> CliOptions fails { bffmpeg.avutil.error.AvError 
             let f = parse_pos_u32(need_val(args, i, a)?, a)?
             opts.max_frames = f.to_i64()
             i += 2u64
+        } else if a == "-an" {
+            opts.disable_audio = true
+            i += 1u64
+        } else if a == "-vn" {
+            opts.disable_video = true
+            i += 1u64
         } else if a == "-y" {
             opts.overwrite = true
             i += 1u64

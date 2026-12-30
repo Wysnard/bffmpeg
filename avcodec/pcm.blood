@@ -302,19 +302,22 @@ pub fn convert_direct(
     false
 }
 
-// Fast-path s16le volume scaling matching FFmpeg's default `volume` precision=float (round-to-nearest-even)
-// when exact float rounding is requested, and exact fixed-point ((s * volume_i + 128) >> 8) for precision=fixed.
+// Fast-path s16le volume scaling matching FFmpeg's default `volume` precision=float:
+// FFmpeg converts s16 -> float (f32), multiplies by (float)gain, and rounds ties to even (lrintf).
 @overflow(wrap)
 pub fn volume_s16le(src: [u8], gain: f64, mut out: std.bytes.Bytes) {
     out.clear()
+    let g32: f32 = gain.to_f32()
     let n = src.len() & 0xfffffffffffffffeu64
     let i: u64 = 0u64
     while i < n {
         let u = src[i].to_u32() | (src[i + 1u64].to_u32() << 8u32)
         let s = if u >= 32768u32 { u.to_i64() - 65536i64 } else { u.to_i64() }
-        // Match FFmpeg default af_volume (precision=float): s16 -> f32 * gain -> lrintf (round ties to even) -> clip_int16.
-        let v = s.to_f64() * gain
-        let rounded = round_ties_even(v)
+        // Exact IEEE f32 multiply matching FFmpeg's s16 -> flt -> volume -> s16 pipeline:
+        let sf: f32 = s.to_f32() / 32768.0f32
+        let scaled: f32 = sf * g32
+        let back: f64 = (scaled * 32768.0f32).to_f64()
+        let rounded = round_ties_even(back)
         let clamped = clamp_i32(rounded, -32768i64, 32767i64)
         out.push_u16_le((clamped & 0xffffi64).to_u16())
         i += 2u64

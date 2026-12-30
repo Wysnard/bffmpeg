@@ -6,7 +6,7 @@
 
 - **Zero C / `libav*` runtime dependencies:** `otool -L ./bffmpeg` links only `/usr/lib/libSystem.B.dylib`.
 - **Modular FFmpeg-mirrored architecture:** `avutil/`, `avcodec/`, `avformat/`, `avfilter/`, `swscale/`, `swresample/`, `cli/`.
-- **Verified parity (`45/45` passed):** `3/3` committed upstream FFmpeg `tests/ref/lavf/{wav,aiff,au}` exact hashes (`CRC=0x3a1da17e`), `37/37` live `/usr/local/bin/ffmpeg` bit-exact oracle cases (including standard RIFF/AVI+FFV1 decoded by upstream `ffmpeg`, `-map`, `volume=0.5`, `format=gray`, and streaming FLAC), and `5/5` CLI policy/error checks (including refusing to overwrite existing files without `-y`).
+- **Verified parity:** Upstream committed FFmpeg `tests/ref/lavf/{wav,aiff,au}` exact hashes (`CRC=0x3a1da17e`), live `/usr/local/bin/ffmpeg` & `ffprobe` bit-exact oracle cases, live decode interop checks, and CLI policy/safety checks (overwrite refusal without `-y`, same-file refusal even with `-y`). See live scoreboard below (auto-synced by `scripts/report.mjs`).
 
 ## Build & Run (One Command)
 
@@ -46,32 +46,38 @@ node scripts/bench.mjs && node scripts/report.mjs
 ./bffmpeg probe --json clip.mp4
 ```
 
+<!-- BEGIN AUTO-SYNC -->
 ## Measured 3-Way Comparison vs `ffmpeg`
 
-> **Architecture disclosure:** Measured on `darwin arm64` (Apple M3 Max). The installed `/usr/local/bin/ffmpeg` (FFmpeg 5.0) is `x86_64` running under Rosetta 2, while `./bffmpeg` is a native `arm64` Blood binary — this architecture gap inflates wall-clock speedup numbers. All runs use 10 interleaved iterations per workload (`scripts/bench.mjs`), `/usr/bin/time -l` for peak RSS, and real output verification on every workload.
+> **Architecture disclosure:** Installed /usr/local/bin/ffmpeg is x86_64 running under Rosetta 2 on this arm64 Mac, while ./bffmpeg is native arm64 — this architecture gap inflates wall-clock speedup numbers. All runs use 10 interleaved iterations per workload (`scripts/bench.mjs`), `/usr/bin/time -l` for peak RSS, and real output verification on every workload.
 
 - **Binary footprint:** `./bffmpeg` is **1.86 MB** standalone (`libSystem.B.dylib` only) vs `/usr/local/bin/ffmpeg` + core `libav*`/`libsw*` shared libraries **17.84 MB** (**9.57× smaller**; raw dynamically-linked `ffmpeg` stub is 320 KB, full Cellar install is 50 MB).
 
 | Workload | `ffmpeg` (ms) | `bffmpeg` (ms) | Speedup (arm64 vs x86) | `ffmpeg` RSS (MB) | `bffmpeg` RSS (MB) | Memory Cut | Verified Parity |
 |---|---:|---:|---:|---:|---:|---:|---|
-| 20 MB WAV -> CRC | 105.5 | **13.9** | **7.59×** | 16.71 | **2.17** | **7.70×** | bit-exact (`CRC=0x95bfdab1`) |
-| 20 MB WAV -> MD5 | 135.7 | **32.6** | **4.16×** | 16.73 | **2.16** | **7.75×** | bit-exact (`MD5=919a926f`) |
-| 20 MB WAV stream copy | 88.7 | **10.2** | **8.70×** | 16.34 | **2.09** | **7.82×** | bit-exact (`MD5=919a926f`) |
-| 20 MB WAV `-af volume=0.5` | 115.1 | **36.5** | **3.15×** | 17.30 | **2.23** | **7.76×** | bit-exact (`MD5=f4879350`) |
-| 5 MB WAV -> FLAC encode | 108.7 | **29.6** | **3.67×** | 23.67 | **2.38** | **9.95×** | bit-exact decode (`MD5=51dc86f6`) |
-| 60s 24-bit FLAC -> CRC | 86.2 | **38.3** | **2.25×** | 18.12 | **2.55** | **7.11×** | bit-exact (`CRC=0xeb86a487`) |
-| MP4 H.264+AAC `-c copy` | 75.5 | **7.3** | **10.34×** | 19.75 | **2.19** | **9.02×** | bit-exact V+A packets |
-| 720p Y4M (15f, 20 MB) -> CRC | 79.7 | **14.2** | **5.61×** | 26.43 | **4.73** | **5.59×** | bit-exact (`CRC=0x217efd8a`) |
-| 720p Y4M `-vf scale=640:360` | 97.4 | **26.6** | **3.66×** | 31.07 | **5.95** | **5.22×** | bilinear (differs from swscale bicubic) |
-| 1080p PNG decode -> CRC | 84.3 | **12.3** | **6.85×** | 34.79 | **16.25** | **2.14×** | bit-exact (`CRC=0xd57f8a89`) |
+| 20 MB WAV -> CRC | 101.4 | **13.2** | **7.68×** | 16.72 | **2.22** | **7.53×** | bit-exact (CRC=0x95bfdab1) |
+| 20 MB WAV -> MD5 | 131.7 | **32.1** | **4.10×** | 16.64 | **2.20** | **7.56×** | bit-exact (MD5=919a926f) |
+| 20 MB WAV stream copy | 91.0 | **14.8** | **6.15×** | 16.35 | **2.09** | **7.82×** | bit-exact (MD5=919a926f) |
+| 20 MB WAV -af volume=0.3 | 115.2 | **33.2** | **3.47×** | 17.29 | **2.23** | **7.75×** | bit-exact (MD5=95db336d) |
+| 20 MB WAV -ac 1 downmix | 107.8 | **36.5** | **2.95×** | 17.17 | **2.56** | **6.71×** | streaming O(1) downmix (verified playable) |
+| 5 MB WAV -> FLAC encode | 105.0 | **29.3** | **3.58×** | 23.65 | **2.50** | **9.46×** | bit-exact decode (MD5=51dc86f6) |
+| 60s 24-bit FLAC -> CRC | 85.7 | **37.2** | **2.30×** | 18.11 | **2.62** | **6.91×** | bit-exact (CRC=0xeb86a487) |
+| 60s 24-bit FLAC -> FLAC | 147.9 | **113.1** | **1.31×** | 24.85 | **2.80** | **8.88×** | bit-exact decode (MD5=f3b5194d) |
+| MP4 H.264+AAC -c copy | 72.9 | **7.0** | **10.41×** | 19.75 | **2.23** | **8.86×** | bit-exact V+A packets |
+| 720p Y4M (15f, 20MB) -> CRC | 76.1 | **13.4** | **5.68×** | 25.68 | **4.73** | **5.43×** | bit-exact (CRC=0x217efd8a) |
+| 720p Y4M -vf scale=640:360 | 88.9 | **25.1** | **3.54×** | 30.59 | **5.11** | **5.99×** | bilinear kernel (differs from swscale bicubic) |
+| 1080p PNG decode -> CRC | 82.6 | **12.9** | **6.40×** | 34.75 | **16.31** | **2.13×** | bit-exact (CRC=0xd57f8a89) |
 
 ## Conformance Scoreboard
 
-- **Total (`node scripts/fate.mjs`):** `45/45 passed (100%)`
+- **Total (`node scripts/fate.mjs`):** `50/50 passed (100%)`
   - **Upstream committed FFmpeg `tests/ref/lavf/*` exact hashes:** `3/3` (`fate-lavf-wav`, `fate-lavf-aiff`, `fate-lavf-au` -> `CRC=0x3a1da17e`)
-  - **Live `/usr/local/bin/ffmpeg` bit-exact oracle cases:** `37/37` (PCM codecs, streaming 16/24-bit FLAC including wrong-total STREAMINFO, Y4M + byte-identical `framecrc`/`framemd5`, PNG/PPM/PGM/BMP, standard RIFF/AVI+FFV1 decoded by upstream `ffmpeg`, MP4 remux/`-map`/trim/probe, `volume=0.5`, `format=gray`, `hflip`/`vflip`/`crop`)
-  - **CLI policy & malformed-input rejection cases:** `5/5` (overwrite refusal without `-y`, truncated WAV, unsupported `libx264`, unsupported `-r`, unknown flag)
+  - **Live `ffmpeg`/`ffprobe` bit-exact oracle cases:** `38/38` (PCM codecs, streaming 16/24-bit FLAC including wrong-total STREAMINFO, Y4M trim & byte-identical `framecrc`/`framemd5`, PNG/PPM/PGM/BMP, standard RIFF/AVI+FFV1 decoded by upstream `ffmpeg`, MP4 remux/B-frame `edts` sync/`-map`/`-frames:v`/`-an`/`probe`, multi-gain `volume` 0.3/0.5/0.7/±6dB, `atrim` named & positional, `format=gray`, `hflip`/`vflip`/odd-centered `crop`)
+  - **Live `ffmpeg` structural/decode interop checks:** `2/2` (MP4 `-ss`/`-t` keyframe trim decoded by `ffmpeg`, `scale` bilinear Y4M decoded by `ffmpeg`)
+  - **CLI policy & malformed-input rejection cases:** `7/7` (overwrite refusal without `-y`, same-file refusal even with `-y` & symlinks, MP4 filter/non-copy hash refusal, truncated WAV, unsupported `libx264`/`-r`/unknown flags)
 - **Upstream FFmpeg `tests/ref/` Denominator:** `6,954` total reference files (`4,947` in `tests/ref/fate/`).
+- **Known kernel differences:** `scale` uses fixed-point bilinear (vs FFmpeg `swscale` default bicubic), and `format=rgb24`/`yuv444p` use integer BT.601 matrices (differing slightly from `swscale`'s dithered range path; `format=gray` is 0-diff bit-exact).
+<!-- END AUTO-SYNC -->
 
 ## Honest Limits & Roadmap to Full FFmpeg Parity
 

@@ -103,6 +103,7 @@ pub fn parse_chain(spec: str) -> Vec<AudioFilter> fails { bffmpeg.avutil.error.A
             if item.starts_with("atrim=") {
                 let atrim_arg = item[6u64..item.len()].clone()
                 let kvs = atrim_arg.split(":")
+                let pos_idx: u64 = 0u64
                 for kv in kvs {
                     if kv.starts_with("start=") {
                         start_us = bffmpeg.avutil.rational.parse_time_us(kv[6u64..kv.len()])?
@@ -120,6 +121,18 @@ pub fn parse_chain(spec: str) -> Vec<AudioFilter> fails { bffmpeg.avutil.error.A
                             std.Malformed { .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "bad end_sample" }
                             std.Overflow { .. } => fail bffmpeg.avutil.error.AvError.Overflow { msg: "end_sample overflow" }
                         }
+                    } else if !kv.contains("=") {
+                        // Positional shorthand matching FFmpeg: atrim=start[:end]
+                        if pos_idx == 0u64 {
+                            start_us = bffmpeg.avutil.rational.parse_time_us(kv)?
+                        } else if pos_idx == 1u64 {
+                            end_us = bffmpeg.avutil.rational.parse_time_us(kv)?
+                        } else {
+                            fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "too many positional arguments in '$item'" }
+                        }
+                        pos_idx += 1u64
+                    } else {
+                        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "unsupported atrim option '$kv' (supported: start, end, duration, start_sample, end_sample)" }
                     }
                 }
             }

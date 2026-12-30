@@ -144,12 +144,23 @@ priv fn resolve_output_fmt(opts: bffmpeg.cli.args.CliOptions) -> str {
     ext_lower(opts.output_path)
 }
 
-priv fn check_overwrite_policy(opts: bffmpeg.cli.args.CliOptions) needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
-    if opts.output_path.is_empty() || opts.output_path == "-" || opts.output_path == "/dev/null" {
+priv fn check_overwrite_policy(in_fd: std.os.Fd, opts: bffmpeg.cli.args.CliOptions) needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    let out_fmt = resolve_output_fmt(opts)
+    if out_fmt == "null" || opts.output_path.is_empty() || opts.output_path == "-" || opts.output_path == "/dev/null" {
         return
     }
-    if opts.never_overwrite || !opts.overwrite {
-        if std.sys.Fs.exists(opts.output_path)? {
+    if opts.input_path == opts.output_path || std.path.normalize(opts.input_path) == std.path.normalize(opts.output_path) {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "output '${opts.output_path}' is the same file as input; in-place editing is not supported" }
+    }
+    if std.sys.Fs.exists(opts.output_path)? {
+        let in_st = std.sys.Fs.stat_fd(in_fd)?
+        let out_check = std.sys.Fs.open(opts.output_path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move out_check)
+        let out_st = std.sys.Fs.stat_fd(out_check)?
+        if in_st.file_id() is .Some(in_id) && out_st.file_id() is .Some(out_id) && in_id == out_id {
+            fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "output '${opts.output_path}' is the same file as input; in-place editing is not supported" }
+        }
+        if opts.never_overwrite || !opts.overwrite {
             fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "output file '${opts.output_path}' already exists; pass -y to overwrite" }
         }
     }
@@ -531,10 +542,9 @@ pub fn run_transcode(opts: bffmpeg.cli.args.CliOptions) needs { std.sys.Fs, std.
     if opts.output_path.is_empty() && opts.output_fmt != "null" && opts.output_fmt != "crc" && opts.output_fmt != "md5" && opts.output_fmt != "framecrc" && opts.output_fmt != "framemd5" {
         fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "missing output path" }
     }
-    check_overwrite_policy(opts)?
-
     let fd = std.sys.Fs.open(opts.input_path, std.sys.OpenHow.Read)?
     defer std.sys.Fs.close_quiet(move fd)
+    check_overwrite_policy(fd, opts)?
     let file_size = std.sys.Fs.size(fd)?
     let hdr_len = if file_size < 65536u64 { file_size } else { 65536u64 }
     let head = std.bytes.Bytes.with_capacity(hdr_len)
@@ -568,7 +578,534 @@ pub fn run_transcode(opts: bffmpeg.cli.args.CliOptions) needs { std.sys.Fs, std.
     }
 }
 
-// ---------- STREAMING PCM AUDIO PIPELINE (WAV / AIFF / AU / RAW PCM) ----------
+// ---------- UNIFIED CONSTANT-MEMORY STREAMING AUDIO PIPELINE (WAV / AIFF / AU / RAW PCM / FLAC) ----------
+
+priv struct AudioPlan {
+    pub in_fmt: bffmpeg.avutil.frame.SampleFmt
+    pub dst_fmt: bffmpeg.avutil.frame.SampleFmt
+    pub in_rate: u32
+    pub out_rate: u32
+    pub in_ch: u16
+    pub out_ch: u16
+    pub has_volume: bool
+    pub gain: f64
+    pub start_sample: u64
+    pub has_end: bool
+    pub end_sample: u64
+    pub out_fmt_str: str
+    pub req_codec: str
+    pub is_flac_out: bool
+}
+
+priv struct StreamResampler {
+    pub in_rate: u32
+    pub out_rate: u32
+    pub channels: u16
+    pub in_base_frame: u64
+    pub out_frame_idx: u64
+    pub prev_last: Vec<f64>
+}
+
+priv fn new_stream_resampler(in_rate: u32, out_rate: u32, channels: u16) -> StreamResampler {
+    StreamResampler {
+        in_rate
+        out_rate
+        channels
+        in_base_frame: 0u64
+        out_frame_idx: 0u64
+        prev_last: []
+    }
+}
+
+priv fn resample_feed(mut st: StreamResampler, src: [f64], mut dst: Vec<f64>) {
+    dst.clear()
+    let ch = st.channels.to_u64()
+    if ch == 0u64 || src.len() < ch {
+        return
+    }
+    let blk_frames = src.len() / ch
+    let max_avail = st.in_base_frame + blk_frames - 1u64
+    let ratio = st.in_rate.to_f64() / st.out_rate.to_f64()
+
+    while true {
+        let pos = st.out_frame_idx.to_f64() * ratio
+        let idx0 = pos.to_u64()
+        let idx1 = idx0 + 1u64
+        if idx1 > max_avail {
+            break
+        }
+        let frac = pos - idx0.to_f64()
+        for c in 0u64..ch {
+            let v0 = if idx0 < st.in_base_frame {
+                st.prev_last[c]
+            } else {
+                src[(idx0 - st.in_base_frame) * ch + c]
+            }
+            let v1 = src[(idx1 - st.in_base_frame) * ch + c]
+            dst.push(v0 + (v1 - v0) * frac)
+        }
+        st.out_frame_idx += 1u64
+    }
+
+    st.prev_last.clear()
+    let last_off = (blk_frames - 1u64) * ch
+    for c in 0u64..ch {
+        st.prev_last.push(src[last_off + c])
+    }
+    st.in_base_frame += blk_frames
+}
+
+priv fn resample_flush(mut st: StreamResampler, mut dst: Vec<f64>) {
+    dst.clear()
+    let ch = st.channels.to_u64()
+    if ch == 0u64 || st.in_base_frame == 0u64 || st.prev_last.len() < ch {
+        return
+    }
+    let total_out = (st.in_base_frame * st.out_rate.to_u64()) / st.in_rate.to_u64()
+    while st.out_frame_idx < total_out {
+        for c in 0u64..ch {
+            dst.push(st.prev_last[c])
+        }
+        st.out_frame_idx += 1u64
+    }
+}
+
+priv struct AudioBlockScratch {
+    pub f64_a: Vec<f64>
+    pub f64_b: Vec<f64>
+    pub f64_c: Vec<f64>
+    pub conv_buf: std.bytes.Bytes
+    pub resampler: StreamResampler
+}
+
+priv fn new_audio_scratch(plan: AudioPlan) -> AudioBlockScratch {
+    AudioBlockScratch {
+        f64_a: []
+        f64_b: []
+        f64_c: []
+        conv_buf: std.bytes.Bytes.with_capacity(65536u64)
+        resampler: new_stream_resampler(plan.in_rate, plan.out_rate, plan.out_ch)
+    }
+}
+
+priv fn process_audio_block(
+    plan: AudioPlan
+    in_pcm: [u8]
+    mut sc: AudioBlockScratch
+) fails { bffmpeg.avutil.error.AvError } {
+    sc.conv_buf.clear()
+    if in_pcm.len() == 0u64 {
+        return
+    }
+    if plan.out_rate == plan.in_rate && plan.out_ch == plan.in_ch {
+        if !plan.has_volume && plan.in_fmt == plan.dst_fmt {
+            sc.conv_buf.push_bytes(in_pcm)
+            return
+        }
+        transform_pcm_chunk(in_pcm, plan.in_fmt, plan.dst_fmt, plan.has_volume, plan.gain, mut sc.f64_a, mut sc.conv_buf)
+        return
+    }
+
+    bffmpeg.avcodec.pcm.decode_to_f64(in_pcm, plan.in_fmt, mut sc.f64_a)
+    if plan.has_volume {
+        for i in 0u64..sc.f64_a.len() {
+            sc.f64_a[i] = sc.f64_a[i] * plan.gain
+        }
+    }
+    if plan.out_ch != plan.in_ch {
+        bffmpeg.swresample.resample.remix_channels(sc.f64_a.view_of(), plan.in_ch, plan.out_ch, mut sc.f64_b)?
+        if plan.out_rate != plan.in_rate {
+            resample_feed(mut sc.resampler, sc.f64_b.view_of(), mut sc.f64_c)
+            bffmpeg.avcodec.pcm.encode_from_f64(sc.f64_c.view_of(), plan.dst_fmt, mut sc.conv_buf)
+        } else {
+            bffmpeg.avcodec.pcm.encode_from_f64(sc.f64_b.view_of(), plan.dst_fmt, mut sc.conv_buf)
+        }
+    } else {
+        resample_feed(mut sc.resampler, sc.f64_a.view_of(), mut sc.f64_c)
+        bffmpeg.avcodec.pcm.encode_from_f64(sc.f64_c.view_of(), plan.dst_fmt, mut sc.conv_buf)
+    }
+}
+
+priv fn flush_audio_processor(plan: AudioPlan, mut sc: AudioBlockScratch) {
+    sc.conv_buf.clear()
+    if plan.out_rate != plan.in_rate {
+        resample_flush(mut sc.resampler, mut sc.f64_c)
+        if sc.f64_c.len() > 0u64 {
+            bffmpeg.avcodec.pcm.encode_from_f64(sc.f64_c.view_of(), plan.dst_fmt, mut sc.conv_buf)
+        }
+    }
+}
+
+priv fn build_audio_plan(
+    in_fmt: bffmpeg.avutil.frame.SampleFmt
+    in_rate: u32
+    in_ch: u16
+    opts: bffmpeg.cli.args.CliOptions
+) -> AudioPlan fails { bffmpeg.avutil.error.AvError } {
+    if opts.disable_audio {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "output contains no streams (-an disabled the only audio stream)" }
+    }
+    let req_codec = if !opts.codec_audio.is_empty() { opts.codec_audio.clone() } else { opts.codec_all.clone() }
+    validate_requested_codec(req_codec, true)?
+
+    let out_fmt_str = resolve_output_fmt(opts)
+    let is_flac_out = out_fmt_str == "flac" || req_codec == "flac"
+    let filters = bffmpeg.avfilter.audio.parse_chain(opts.audio_filter)?
+
+    let out_rate = in_rate
+    let out_ch = in_ch
+    let has_volume = false
+    let gain: f64 = 1.0
+
+    let start_sample: u64 = if opts.ss_us > 0i64 {
+        (opts.ss_us.to_u64() * in_rate.to_u64()) / 1000000u64
+    } else {
+        0u64
+    }
+    let has_end = opts.duration_us >= 0i64
+    let end_sample: u64 = if has_end {
+        start_sample + (opts.duration_us.to_u64() * in_rate.to_u64()) / 1000000u64
+    } else {
+        0u64
+    }
+
+    for f in filters {
+        match f {
+            bffmpeg.avfilter.audio.AudioFilter.Anull => {}
+            bffmpeg.avfilter.audio.AudioFilter.Volume { gain: g } => {
+                gain = gain * g
+                has_volume = true
+            }
+            bffmpeg.avfilter.audio.AudioFilter.Aresample { rate } => {
+                out_rate = rate
+            }
+            bffmpeg.avfilter.audio.AudioFilter.Pan { channels } => {
+                out_ch = channels
+            }
+            bffmpeg.avfilter.audio.AudioFilter.Atrim { start_us, end_us, duration_us, start_sample: as0, end_sample: as1 } => {
+                let a0: u64 = if as0 >= 0i64 {
+                    as0.to_u64()
+                } else {
+                    (start_us.to_u64() * in_rate.to_u64()) / 1000000u64
+                }
+                let base0 = start_sample
+                start_sample = base0 + a0
+                if as1 >= 0i64 {
+                    let cand = base0 + as1.to_u64()
+                    if !has_end || cand < end_sample { end_sample = cand }
+                    has_end = true
+                } else if end_us >= 0i64 {
+                    let cand = base0 + (end_us.to_u64() * in_rate.to_u64()) / 1000000u64
+                    if !has_end || cand < end_sample { end_sample = cand }
+                    has_end = true
+                } else if duration_us >= 0i64 {
+                    let cand = start_sample + (duration_us.to_u64() * in_rate.to_u64()) / 1000000u64
+                    if !has_end || cand < end_sample { end_sample = cand }
+                    has_end = true
+                }
+                if has_end && end_sample < start_sample {
+                    end_sample = start_sample
+                }
+            }
+        }
+    }
+
+    if opts.sample_rate > 0u32 { out_rate = opts.sample_rate }
+    if opts.channels > 0u16 { out_ch = opts.channels }
+
+    let dst_fmt = if is_flac_out {
+        match in_fmt {
+            bffmpeg.avutil.frame.SampleFmt.S24le => bffmpeg.avutil.frame.SampleFmt.S24le
+            bffmpeg.avutil.frame.SampleFmt.S32le => bffmpeg.avutil.frame.SampleFmt.S32le
+            _ => bffmpeg.avutil.frame.SampleFmt.S16le
+        }
+    } else {
+        choose_audio_dst_fmt(req_codec, out_fmt_str, in_fmt)
+    }
+
+    let is_hash = out_fmt_str == "crc" || out_fmt_str == "md5" || out_fmt_str == "framecrc" || out_fmt_str == "framemd5" || out_fmt_str == "null"
+    let is_pcm = out_fmt_str == "wav" || out_fmt_str == "aiff" || out_fmt_str == "au"
+        || bffmpeg.avutil.frame.parse_pcm_codec(out_fmt_str).is_some() || out_fmt_str == "raw" || out_fmt_str == "pcm"
+    if !is_hash && !is_pcm && !is_flac_out {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "unsupported audio output format '$out_fmt_str'" }
+    }
+
+    AudioPlan {
+        in_fmt
+        dst_fmt
+        in_rate
+        out_rate
+        in_ch
+        out_ch
+        has_volume
+        gain
+        start_sample
+        has_end
+        end_sample
+        out_fmt_str
+        req_codec
+        is_flac_out
+    }
+}
+
+priv fn choose_audio_dst_fmt(
+    req_codec: str
+    out_fmt_str: str
+    in_fmt: bffmpeg.avutil.frame.SampleFmt
+) -> bffmpeg.avutil.frame.SampleFmt {
+    if req_codec == "copy" {
+        return in_fmt
+    }
+    if bffmpeg.avutil.frame.parse_pcm_codec(req_codec) is .Some(pf) {
+        return pf
+    }
+    if bffmpeg.avutil.frame.parse_pcm_codec(out_fmt_str) is .Some(pf) {
+        return pf
+    }
+    if out_fmt_str == "aiff" || out_fmt_str == "au" {
+        return bffmpeg.avutil.frame.SampleFmt.S16be
+    }
+    if out_fmt_str == "crc" || out_fmt_str == "md5" || out_fmt_str == "framecrc" || out_fmt_str == "framemd5" {
+        // FFmpeg's crc/md5/framecrc/framemd5 muxers default audio codec to pcm_s16le!
+        return bffmpeg.avutil.frame.SampleFmt.S16le
+    }
+    if out_fmt_str == "wav" {
+        return match in_fmt {
+            bffmpeg.avutil.frame.SampleFmt.S16be => bffmpeg.avutil.frame.SampleFmt.S16le
+            bffmpeg.avutil.frame.SampleFmt.S32be => bffmpeg.avutil.frame.SampleFmt.S32le
+            bffmpeg.avutil.frame.SampleFmt.F32be => bffmpeg.avutil.frame.SampleFmt.F32le
+            _ => in_fmt
+        }
+    }
+    in_fmt
+}
+
+priv fn transform_pcm_chunk(
+    src: [u8]
+    in_fmt: bffmpeg.avutil.frame.SampleFmt
+    dst_fmt: bffmpeg.avutil.frame.SampleFmt
+    has_volume: bool
+    gain: f64
+    mut scratch: Vec<f64>
+    mut out: std.bytes.Bytes
+) {
+    if !has_volume {
+        bffmpeg.swresample.resample.convert_pcm_bytes(src, in_fmt, dst_fmt, mut scratch, mut out)
+        return
+    }
+    if in_fmt == bffmpeg.avutil.frame.SampleFmt.S16le && dst_fmt == bffmpeg.avutil.frame.SampleFmt.S16le {
+        bffmpeg.avcodec.pcm.volume_s16le(src, gain, mut out)
+        return
+    }
+    bffmpeg.avcodec.pcm.decode_to_f64(src, in_fmt, mut scratch)
+    for i in 0u64..scratch.len() {
+        scratch[i] = scratch[i] * gain
+    }
+    bffmpeg.avcodec.pcm.encode_from_f64(scratch.view_of(), dst_fmt, mut out)
+}
+
+priv struct AudioHashSink {
+    pub out_fmt_str: str
+    pub out_stride: u64
+    pub pkt_bytes: u64
+    pub crc: u32
+    pub md5_st: bffmpeg.avutil.md5.Md5
+    pub framehash_fifo: std.bytes.Bytes
+    pub text_out: std.bytes.Bytes
+    pub pts: i64
+}
+
+priv fn new_audio_hash_sink(plan: AudioPlan, bitexact: bool) -> AudioHashSink {
+    let out_stride = plan.out_ch.to_u64() * bffmpeg.avutil.frame.sample_bytes(plan.dst_fmt)
+    let pkt_bytes = 1024u64 * out_stride
+    let text_out = std.bytes.Bytes.with_capacity(2048u64)
+    if plan.out_fmt_str == "framecrc" || plan.out_fmt_str == "framemd5" {
+        let hkind = if plan.out_fmt_str == "framemd5" {
+            bffmpeg.avformat.hash_muxer.FrameHashKind.FrameMd5
+        } else {
+            bffmpeg.avformat.hash_muxer.FrameHashKind.FrameCrc
+        }
+        let cname = bffmpeg.avutil.frame.sample_fmt_codec_name(plan.dst_fmt)
+        bffmpeg.avformat.hash_muxer.write_framehash_audio_header(
+            mut text_out
+            hkind
+            bitexact
+            1i64
+            plan.out_rate.to_i64()
+            cname
+            plan.out_rate
+            plan.out_ch
+        )
+    }
+    AudioHashSink {
+        out_fmt_str: plan.out_fmt_str.clone()
+        out_stride
+        pkt_bytes
+        crc: 1u32
+        md5_st: bffmpeg.avutil.md5.new()
+        framehash_fifo: std.bytes.Bytes.with_capacity(pkt_bytes * 2u64)
+        text_out
+        pts: 0i64
+    }
+}
+
+priv fn hash_sink_push(mut hs: AudioHashSink, pcm: [u8]) {
+    if pcm.len() == 0u64 || hs.out_fmt_str == "null" {
+        return
+    }
+    if hs.out_fmt_str == "crc" {
+        hs.crc = bffmpeg.avutil.adler32.update(hs.crc, pcm)
+    } else if hs.out_fmt_str == "md5" {
+        bffmpeg.avutil.md5.update(mut hs.md5_st, pcm)
+    } else if hs.out_fmt_str == "framecrc" || hs.out_fmt_str == "framemd5" {
+        let is_md5 = hs.out_fmt_str == "framemd5"
+        hs.framehash_fifo.push_bytes(pcm)
+        while hs.framehash_fifo.len() >= hs.pkt_bytes {
+            let pkt = hs.framehash_fifo.view_of()[0u64..hs.pkt_bytes]
+            let dur = (hs.pkt_bytes / hs.out_stride).to_i64()
+            if is_md5 {
+                bffmpeg.avformat.hash_muxer.write_framemd5_packet(mut hs.text_out, 0u64, hs.pts, hs.pts, dur, pkt)
+            } else {
+                bffmpeg.avformat.hash_muxer.write_framecrc_packet(mut hs.text_out, 0u64, hs.pts, hs.pts, dur, pkt)
+            }
+            hs.pts += dur
+            hs.framehash_fifo.consume(hs.pkt_bytes)
+        }
+    }
+}
+
+priv fn hash_sink_finish(mut hs: AudioHashSink, out_path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if hs.out_fmt_str == "null" {
+        return
+    }
+    if hs.out_fmt_str == "crc" {
+        let line = std.bytes.Bytes.with_capacity(16u64)
+        bffmpeg.avformat.hash_muxer.format_crc_line(mut line, hs.crc)
+        write_text_output(out_path, line.view_of())?
+    } else if hs.out_fmt_str == "md5" {
+        let digest = bffmpeg.avutil.md5.finish(mut hs.md5_st)
+        let line = std.bytes.Bytes.with_capacity(40u64)
+        bffmpeg.avformat.hash_muxer.format_md5_line(mut line, digest)
+        write_text_output(out_path, line.view_of())?
+    } else if hs.out_fmt_str == "framecrc" || hs.out_fmt_str == "framemd5" {
+        if hs.framehash_fifo.len() > 0u64 {
+            let dur = (hs.framehash_fifo.len() / hs.out_stride).to_i64()
+            if hs.out_fmt_str == "framemd5" {
+                bffmpeg.avformat.hash_muxer.write_framemd5_packet(mut hs.text_out, 0u64, hs.pts, hs.pts, dur, hs.framehash_fifo.view_of())
+            } else {
+                bffmpeg.avformat.hash_muxer.write_framecrc_packet(mut hs.text_out, 0u64, hs.pts, hs.pts, dur, hs.framehash_fifo.view_of())
+            }
+            hs.framehash_fifo.clear()
+        }
+        write_text_output(out_path, hs.text_out.view_of())?
+    }
+}
+
+priv struct FlacStreamSink {
+    pub enc: flac.Encoder
+    pub block_bytes: u64
+    pub fifo: std.bytes.Bytes
+    pub pkt_buf: Vec<u8>
+    pub md5_st: bffmpeg.avutil.md5.Md5
+    pub total_samples: u64
+    pub min_frame_sz: u64
+    pub max_frame_sz: u64
+}
+
+priv fn new_flac_stream_sink(plan: AudioPlan, out_fd: std.os.Fd) -> FlacStreamSink needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    let bps = bffmpeg.avutil.frame.sample_bits(plan.dst_fmt).to_u8()
+    let enc_fmt = flac.Format { sample_rate: plan.out_rate, channels: plan.out_ch.to_u8(), bits_per_sample: bps }
+    let enc = flac.Encoder.new(enc_fmt) catch {
+        e => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "FLAC encoder init: $e" }
+    }
+    let block_samples = enc.block_size()
+    let out_frame_bytes = plan.out_ch.to_u64() * bffmpeg.avutil.frame.sample_bytes(plan.dst_fmt)
+    let block_bytes = block_samples * out_frame_bytes
+    let hdr = enc.stream_header()
+    std.sys.Fs.write_all(out_fd, hdr)?
+    FlacStreamSink {
+        enc
+        block_bytes
+        fifo: std.bytes.Bytes.with_capacity(block_bytes * 2u64)
+        pkt_buf: []
+        md5_st: bffmpeg.avutil.md5.new()
+        total_samples: 0u64
+        min_frame_sz: 0xffffffu64
+        max_frame_sz: 0u64
+    }
+}
+
+priv fn flac_sink_encode_slice(mut fs: FlacStreamSink, out_fd: std.os.Fd, pcm_slice: [u8]) needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    if pcm_slice.len() == 0u64 {
+        return
+    }
+    bffmpeg.avutil.md5.update(mut fs.md5_st, pcm_slice)
+    fs.pkt_buf.clear()
+    let fi = fs.enc.encode_frame_into(pcm_slice, mut fs.pkt_buf) catch {
+        e => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "FLAC frame encode: $e" }
+    }
+    let plen = fs.pkt_buf.len()
+    if plen < fs.min_frame_sz { fs.min_frame_sz = plen }
+    if plen > fs.max_frame_sz { fs.max_frame_sz = plen }
+    fs.total_samples += fi.samples_per_channel
+    std.sys.Fs.write_all(out_fd, fs.pkt_buf.view_of())?
+}
+
+priv fn flac_sink_push(mut fs: FlacStreamSink, out_fd: std.os.Fd, pcm: [u8]) needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    if pcm.len() == 0u64 {
+        return
+    }
+    fs.fifo.push_bytes(pcm)
+    while fs.fifo.len() >= fs.block_bytes {
+        flac_sink_encode_slice(mut fs, out_fd, fs.fifo.view_of()[0u64..fs.block_bytes])?
+        fs.fifo.consume(fs.block_bytes)
+    }
+}
+
+priv fn flac_sink_finish(mut fs: FlacStreamSink, out_fd: std.os.Fd) needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    if fs.fifo.len() > 0u64 {
+        flac_sink_encode_slice(mut fs, out_fd, fs.fifo.view_of())?
+        fs.fifo.clear()
+    }
+    let patched = fs.enc.stream_header()
+    if fs.total_samples > 0u64 {
+        let min_f = if fs.min_frame_sz > 0xffffffu64 { 0u64 } else { fs.min_frame_sz }
+        let max_f = if fs.max_frame_sz > 0xffffffu64 { 0xffffffu64 } else { fs.max_frame_sz }
+        patched[12] = ((min_f >> 16u64) & 0xffu64).to_u8()
+        patched[13] = ((min_f >> 8u64) & 0xffu64).to_u8()
+        patched[14] = (min_f & 0xffu64).to_u8()
+        patched[15] = ((max_f >> 16u64) & 0xffu64).to_u8()
+        patched[16] = ((max_f >> 8u64) & 0xffu64).to_u8()
+        patched[17] = (max_f & 0xffu64).to_u8()
+    }
+    patched[21] = (patched[21] & 0xf0u8) | ((fs.total_samples >> 32u64) & 0x0fu64).to_u8()
+    patched[22] = ((fs.total_samples >> 24u64) & 0xffu64).to_u8()
+    patched[23] = ((fs.total_samples >> 16u64) & 0xffu64).to_u8()
+    patched[24] = ((fs.total_samples >> 8u64) & 0xffu64).to_u8()
+    patched[25] = (fs.total_samples & 0xffu64).to_u8()
+    let digest = bffmpeg.avutil.md5.finish(mut fs.md5_st)
+    for k in 0u64..16u64 {
+        patched[26u64 + k] = digest[k]
+    }
+    let _ = std.sys.Fs.write_at(out_fd, 0u64, patched)?
+}
+
+priv fn write_audio_container_header(plan: AudioPlan, data_bytes: u32, mut hdr: std.bytes.Bytes) {
+    hdr.clear()
+    if plan.out_fmt_str == "wav" {
+        let afmt: u16 = if plan.dst_fmt == bffmpeg.avutil.frame.SampleFmt.F32le { 3u16 } else { 1u16 }
+        bffmpeg.avformat.wav.write_header(mut hdr, afmt, plan.out_ch, plan.out_rate, bffmpeg.avutil.frame.sample_bits(plan.dst_fmt), data_bytes)
+    } else if plan.out_fmt_str == "aiff" {
+        bffmpeg.avformat.aiff.write_header(mut hdr, plan.out_ch, plan.out_rate, bffmpeg.avutil.frame.sample_bits(plan.dst_fmt), data_bytes)
+    } else if plan.out_fmt_str == "au" {
+        let enc: u32 = match plan.dst_fmt {
+            bffmpeg.avutil.frame.SampleFmt.S32be => 5u32
+            bffmpeg.avutil.frame.SampleFmt.F32be => 6u32
+            _ => 3u32
+        }
+        bffmpeg.avformat.au.write_header(mut hdr, enc, plan.out_rate, plan.out_ch.to_u32(), data_bytes)
+    }
+}
 
 priv fn run_audio_pcm_source(
     fd: std.os.Fd
@@ -577,9 +1114,6 @@ priv fn run_audio_pcm_source(
     kind: InputKind
     opts: bffmpeg.cli.args.CliOptions
 ) needs { std.sys.Fs, std.sys.Stdio } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
-    let req_codec = if !opts.codec_audio.is_empty() { opts.codec_audio.clone() } else { opts.codec_all.clone() }
-    validate_requested_codec(req_codec, true)?
-
     let in_fmt = bffmpeg.avutil.frame.SampleFmt.S16le
     let in_rate: u32 = 44100u32
     let in_ch: u16 = 2u16
@@ -624,394 +1158,156 @@ priv fn run_audio_pcm_source(
         }
     }
 
+    let plan = build_audio_plan(in_fmt, in_rate, in_ch, opts)?
     let in_stride = bffmpeg.avutil.frame.checked_audio_frame_stride(in_ch, in_fmt)?
     let total_samples = data_size / in_stride
-    let win = bffmpeg.avutil.rational.compute_sample_window(total_samples, in_rate, opts.ss_us, opts.duration_us)?
-    let slice_offset = data_offset + win.start * in_stride
-    let slice_bytes = (win.end - win.start) * in_stride
+    let base_win = bffmpeg.avutil.rational.compute_sample_window(total_samples, in_rate, opts.ss_us, opts.duration_us)?
+    let s0 = if plan.start_sample > base_win.end {
+        base_win.end
+    } else if plan.start_sample > base_win.start {
+        plan.start_sample
+    } else {
+        base_win.start
+    }
+    let s1 = if plan.has_end && plan.end_sample < base_win.end {
+        if plan.end_sample < s0 { s0 } else { plan.end_sample }
+    } else {
+        base_win.end
+    }
+    let slice_offset = data_offset + s0 * in_stride
+    let slice_bytes = (s1 - s0) * in_stride
 
-    let out_fmt_str = resolve_output_fmt(opts)
-    let filters = bffmpeg.avfilter.audio.parse_chain(opts.audio_filter)?
-
-    // Check if we can stay on the 64KB zero-full-buffer STREAMING FAST PATH!
-    let needs_full_filter = (opts.sample_rate > 0u32 && opts.sample_rate != in_rate)
-        || (opts.channels > 0u16 && opts.channels != in_ch)
-    let stream_gain: f64 = 1.0
-    let has_volume = false
-    for f in filters {
-        match f {
-            bffmpeg.avfilter.audio.AudioFilter.Anull => {}
-            bffmpeg.avfilter.audio.AudioFilter.Volume { gain } => {
-                stream_gain = stream_gain * gain
-                has_volume = true
-            }
-            _ => { needs_full_filter = true }
-        }
-    }
-
-    let dst_fmt = choose_audio_dst_fmt(req_codec, out_fmt_str, in_fmt)
-
-    // Streaming FLAC encode fast path (streams 4096-sample frames directly into output Fd, patches STREAMINFO MD5 at end!)
-    if !needs_full_filter && (out_fmt_str == "flac" || req_codec == "flac") {
-        stream_pcm_to_flac(fd, slice_offset, slice_bytes, in_fmt, in_rate, in_ch, has_volume, stream_gain, opts.output_path)?
-        return
-    }
-
-    // Streaming WAV / AIFF / AU / Raw PCM / CRC / MD5 / NULL fast path (~1.8 MB peak RSS even on 100 MB WAVs!)
-    if !needs_full_filter && out_fmt_str != "framecrc" && out_fmt_str != "framemd5" {
-        stream_pcm_fast(fd, slice_offset, slice_bytes, in_fmt, dst_fmt, in_rate, in_ch, has_volume, stream_gain, out_fmt_str, opts.output_path)?
-        return
-    }
-
-    // General audio filter/resample/framehash path
-    let raw_slice = std.bytes.Bytes.with_capacity(slice_bytes)
-    let p = slice_offset
-    let rem = slice_bytes
-    while rem > 0u64 {
-        let take = if rem > CHUNK_BYTES { CHUNK_BYTES } else { rem }
-        let n = std.sys.Fs.read_at(fd, p, take, mut raw_slice)?
-        if n == 0u64 { break }
-        p += n
-        rem -= n
-    }
-
-    let f64_buf: Vec<f64> = []
-    bffmpeg.avcodec.pcm.decode_to_f64(raw_slice.view_of(), in_fmt, mut f64_buf)
-    let cur_rate = in_rate
-    let cur_ch = in_ch
-    bffmpeg.avfilter.audio.apply_chain(filters, mut f64_buf, mut cur_rate, mut cur_ch)?
-    if opts.sample_rate > 0u32 && opts.sample_rate != cur_rate {
-        let res: Vec<f64> = []
-        bffmpeg.swresample.resample.resample_linear(f64_buf.view_of(), cur_ch, cur_rate, opts.sample_rate, mut res)?
-        f64_buf = res
-        cur_rate = opts.sample_rate
-    }
-    if opts.channels > 0u16 && opts.channels != cur_ch {
-        let remixed: Vec<f64> = []
-        bffmpeg.swresample.resample.remix_channels(f64_buf.view_of(), cur_ch, opts.channels, mut remixed)?
-        f64_buf = remixed
-        cur_ch = opts.channels
-    }
-
-    let encoded_pcm = std.bytes.Bytes.with_capacity(f64_buf.len() * bffmpeg.avutil.frame.sample_bytes(dst_fmt))
-    bffmpeg.avcodec.pcm.encode_from_f64(f64_buf.view_of(), dst_fmt, mut encoded_pcm)
-    emit_audio_buffer(encoded_pcm.view_of(), dst_fmt, cur_rate, cur_ch, out_fmt_str, req_codec, opts)?
-}
-
-priv fn choose_audio_dst_fmt(
-    req_codec: str
-    out_fmt_str: str
-    in_fmt: bffmpeg.avutil.frame.SampleFmt
-) -> bffmpeg.avutil.frame.SampleFmt {
-    if req_codec == "copy" {
-        return in_fmt
-    }
-    if bffmpeg.avutil.frame.parse_pcm_codec(req_codec) is .Some(pf) {
-        return pf
-    }
-    if bffmpeg.avutil.frame.parse_pcm_codec(out_fmt_str) is .Some(pf) {
-        return pf
-    }
-    if out_fmt_str == "aiff" || out_fmt_str == "au" {
-        return bffmpeg.avutil.frame.SampleFmt.S16be
-    }
-    if out_fmt_str == "crc" || out_fmt_str == "md5" || out_fmt_str == "framecrc" || out_fmt_str == "framemd5" {
-        // FFmpeg's crc/md5/framecrc/framemd5 muxers default audio codec to pcm_s16le!
-        return bffmpeg.avutil.frame.SampleFmt.S16le
-    }
-    if out_fmt_str == "wav" {
-        // WAV requires little-endian PCM
-        return match in_fmt {
-            bffmpeg.avutil.frame.SampleFmt.S16be => bffmpeg.avutil.frame.SampleFmt.S16le
-            bffmpeg.avutil.frame.SampleFmt.S32be => bffmpeg.avutil.frame.SampleFmt.S32le
-            bffmpeg.avutil.frame.SampleFmt.F32be => bffmpeg.avutil.frame.SampleFmt.F32le
-            _ => in_fmt
-        }
-    }
-    in_fmt
-}
-
-priv fn stream_pcm_fast(
-    fd: std.os.Fd
-    start_off: u64
-    total_bytes: u64
-    in_fmt: bffmpeg.avutil.frame.SampleFmt
-    dst_fmt: bffmpeg.avutil.frame.SampleFmt
-    sample_rate: u32
-    channels: u16
-    has_volume: bool
-    gain: f64
-    out_fmt_str: str
-    out_path: str
-) needs { std.sys.Fs, std.sys.Stdio } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
-    let in_sb = bffmpeg.avutil.frame.sample_bytes(in_fmt)
-    let dst_sb = bffmpeg.avutil.frame.sample_bytes(dst_fmt)
-    let in_frame_bytes = channels.to_u64() * in_sb
-    let aligned_chunk = (CHUNK_BYTES / in_frame_bytes) * in_frame_bytes
-    let chunk_sz = if aligned_chunk == 0u64 { in_frame_bytes } else { aligned_chunk }
-    let out_total_bytes = (total_bytes / in_sb) * dst_sb
-
+    let aligned_chunk = (CHUNK_BYTES / in_stride) * in_stride
+    let chunk_sz = if aligned_chunk == 0u64 { in_stride } else { aligned_chunk }
     let raw_buf = std.bytes.Bytes.with_capacity(chunk_sz)
-    let conv_buf = std.bytes.Bytes.with_capacity(chunk_sz * 2u64)
-    let scratch_f64: Vec<f64> = []
+    let sc = new_audio_scratch(plan)
 
-    if out_fmt_str == "null" {
-        let pos = start_off
-        let rem = total_bytes
+    let is_hash = plan.out_fmt_str == "crc" || plan.out_fmt_str == "md5"
+        || plan.out_fmt_str == "framecrc" || plan.out_fmt_str == "framemd5"
+        || plan.out_fmt_str == "null"
+
+    if is_hash {
+        let hs = new_audio_hash_sink(plan, opts.bitexact)
+        let pos = slice_offset
+        let rem = slice_bytes
         while rem > 0u64 {
             let take = if rem > chunk_sz { chunk_sz } else { rem }
             raw_buf.clear()
             let n = std.sys.Fs.read_at(fd, pos, take, mut raw_buf)?
             if n == 0u64 { break }
-            pos += n
-            rem -= n
-        }
-        return
-    }
-
-    if out_fmt_str == "crc" {
-        let crc: u32 = 1u32
-        let pos = start_off
-        let rem = total_bytes
-        while rem > 0u64 {
-            let take = if rem > chunk_sz { chunk_sz } else { rem }
-            raw_buf.clear()
-            let n = std.sys.Fs.read_at(fd, pos, take, mut raw_buf)?
-            if n == 0u64 { break }
-            if !has_volume && in_fmt == dst_fmt {
-                crc = bffmpeg.avutil.adler32.update(crc, raw_buf.view_of())
+            if !plan.has_volume && plan.in_fmt == plan.dst_fmt && plan.out_rate == plan.in_rate && plan.out_ch == plan.in_ch {
+                hash_sink_push(mut hs, raw_buf.view_of())
             } else {
-                transform_pcm_chunk(raw_buf.view_of(), in_fmt, dst_fmt, has_volume, gain, mut scratch_f64, mut conv_buf)
-                crc = bffmpeg.avutil.adler32.update(crc, conv_buf.view_of())
+                process_audio_block(plan, raw_buf.view_of(), mut sc)?
+                hash_sink_push(mut hs, sc.conv_buf.view_of())
             }
             pos += n
             rem -= n
         }
-        let line = std.bytes.Bytes.with_capacity(16u64)
-        bffmpeg.avformat.hash_muxer.format_crc_line(mut line, crc)
-        write_text_output(out_path, line.view_of())?
+        flush_audio_processor(plan, mut sc)
+        hash_sink_push(mut hs, sc.conv_buf.view_of())
+        hash_sink_finish(mut hs, opts.output_path)?
         return
     }
 
-    if out_fmt_str == "md5" {
-        let st = bffmpeg.avutil.md5.new()
-        let pos = start_off
-        let rem = total_bytes
+    if plan.is_flac_out {
+        let out_fd = std.sys.Fs.open(opts.output_path, std.sys.OpenHow.Truncate)?
+        defer std.sys.Fs.close_quiet(move out_fd)
+        let fs = new_flac_stream_sink(plan, out_fd)?
+        let pos = slice_offset
+        let rem = slice_bytes
         while rem > 0u64 {
             let take = if rem > chunk_sz { chunk_sz } else { rem }
             raw_buf.clear()
             let n = std.sys.Fs.read_at(fd, pos, take, mut raw_buf)?
             if n == 0u64 { break }
-            if !has_volume && in_fmt == dst_fmt {
-                bffmpeg.avutil.md5.update(mut st, raw_buf.view_of())
+            if !plan.has_volume && plan.in_fmt == plan.dst_fmt && plan.out_rate == plan.in_rate && plan.out_ch == plan.in_ch {
+                flac_sink_push(mut fs, out_fd, raw_buf.view_of())?
             } else {
-                transform_pcm_chunk(raw_buf.view_of(), in_fmt, dst_fmt, has_volume, gain, mut scratch_f64, mut conv_buf)
-                bffmpeg.avutil.md5.update(mut st, conv_buf.view_of())
+                process_audio_block(plan, raw_buf.view_of(), mut sc)?
+                flac_sink_push(mut fs, out_fd, sc.conv_buf.view_of())?
             }
             pos += n
             rem -= n
         }
-        let digest = bffmpeg.avutil.md5.finish(mut st)
-        let line = std.bytes.Bytes.with_capacity(40u64)
-        bffmpeg.avformat.hash_muxer.format_md5_line(mut line, digest)
-        write_text_output(out_path, line.view_of())?
+        flush_audio_processor(plan, mut sc)
+        flac_sink_push(mut fs, out_fd, sc.conv_buf.view_of())?
+        flac_sink_finish(mut fs, out_fd)?
         return
     }
 
-    // Write container header + stream PCM payloads
     let hdr = std.bytes.Bytes.with_capacity(64u64)
-    if out_fmt_str == "wav" {
-        let afmt: u16 = if dst_fmt == bffmpeg.avutil.frame.SampleFmt.F32le { 3u16 } else { 1u16 }
-        bffmpeg.avformat.wav.write_header(mut hdr, afmt, channels, sample_rate, bffmpeg.avutil.frame.sample_bits(dst_fmt), out_total_bytes.to_u32())
-    } else if out_fmt_str == "aiff" {
-        bffmpeg.avformat.aiff.write_header(mut hdr, channels, sample_rate, bffmpeg.avutil.frame.sample_bits(dst_fmt), out_total_bytes.to_u32())
-    } else if out_fmt_str == "au" {
-        let enc: u32 = match dst_fmt {
-            bffmpeg.avutil.frame.SampleFmt.S32be => 5u32
-            bffmpeg.avutil.frame.SampleFmt.F32be => 6u32
-            _ => 3u32
-        }
-        bffmpeg.avformat.au.write_header(mut hdr, enc, sample_rate, channels.to_u32(), out_total_bytes.to_u32())
-    } else if bffmpeg.avutil.frame.parse_pcm_codec(out_fmt_str).is_none() && out_fmt_str != "raw" && out_fmt_str != "pcm" {
-        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "unsupported audio output format '$out_fmt_str'" }
-    }
-
-    if out_path == "-" {
+    if opts.output_path == "-" {
+        let out_frames = ((s1 - s0) * plan.out_rate.to_u64()) / plan.in_rate.to_u64()
+        let est_bytes = (out_frames * plan.out_ch.to_u64() * bffmpeg.avutil.frame.sample_bytes(plan.dst_fmt)).to_u32()
+        write_audio_container_header(plan, est_bytes, mut hdr)
         if hdr.len() > 0u64 { std.sys.Stdio.write_out(hdr.view_of())? }
-        let pos = start_off
-        let rem = total_bytes
+        let pos = slice_offset
+        let rem = slice_bytes
         while rem > 0u64 {
             let take = if rem > chunk_sz { chunk_sz } else { rem }
             raw_buf.clear()
             let n = std.sys.Fs.read_at(fd, pos, take, mut raw_buf)?
             if n == 0u64 { break }
-            if !has_volume && in_fmt == dst_fmt {
+            if !plan.has_volume && plan.in_fmt == plan.dst_fmt && plan.out_rate == plan.in_rate && plan.out_ch == plan.in_ch {
                 std.sys.Stdio.write_out(raw_buf.view_of())?
             } else {
-                transform_pcm_chunk(raw_buf.view_of(), in_fmt, dst_fmt, has_volume, gain, mut scratch_f64, mut conv_buf)
-                std.sys.Stdio.write_out(conv_buf.view_of())?
+                process_audio_block(plan, raw_buf.view_of(), mut sc)?
+                std.sys.Stdio.write_out(sc.conv_buf.view_of())?
             }
             pos += n
             rem -= n
         }
-    } else {
-        let out_fd = std.sys.Fs.open(out_path, std.sys.OpenHow.Truncate)?
-        defer std.sys.Fs.close_quiet(move out_fd)
-        if hdr.len() > 0u64 { std.sys.Fs.write_all(out_fd, hdr.view_of())? }
-        let pos = start_off
-        let rem = total_bytes
-        while rem > 0u64 {
-            let take = if rem > chunk_sz { chunk_sz } else { rem }
-            raw_buf.clear()
-            let n = std.sys.Fs.read_at(fd, pos, take, mut raw_buf)?
-            if n == 0u64 { break }
-            if !has_volume && in_fmt == dst_fmt {
-                std.sys.Fs.write_all(out_fd, raw_buf.view_of())?
-            } else {
-                transform_pcm_chunk(raw_buf.view_of(), in_fmt, dst_fmt, has_volume, gain, mut scratch_f64, mut conv_buf)
-                std.sys.Fs.write_all(out_fd, conv_buf.view_of())?
-            }
-            pos += n
-            rem -= n
-        }
-        if out_fmt_str == "aiff" && (out_total_bytes & 1u64) == 1u64 {
-            let pad: [u8; 1] = [0u8]
-            std.sys.Fs.write_all(out_fd, pad)?
-        }
-    }
-}
-
-priv fn transform_pcm_chunk(
-    src: [u8]
-    in_fmt: bffmpeg.avutil.frame.SampleFmt
-    dst_fmt: bffmpeg.avutil.frame.SampleFmt
-    has_volume: bool
-    gain: f64
-    mut scratch: Vec<f64>
-    mut out: std.bytes.Bytes
-) {
-    if !has_volume {
-        bffmpeg.swresample.resample.convert_pcm_bytes(src, in_fmt, dst_fmt, mut scratch, mut out)
+        flush_audio_processor(plan, mut sc)
+        if sc.conv_buf.len() > 0u64 { std.sys.Stdio.write_out(sc.conv_buf.view_of())? }
         return
     }
-    if in_fmt == bffmpeg.avutil.frame.SampleFmt.S16le && dst_fmt == bffmpeg.avutil.frame.SampleFmt.S16le {
-        bffmpeg.avcodec.pcm.volume_s16le(src, gain, mut out)
-        return
-    }
-    bffmpeg.avcodec.pcm.decode_to_f64(src, in_fmt, mut scratch)
-    for i in 0u64..scratch.len() {
-        scratch[i] = scratch[i] * gain
-    }
-    bffmpeg.avcodec.pcm.encode_from_f64(scratch.view_of(), dst_fmt, mut out)
-}
 
-// Streaming RFC 9639 FLAC encoder: encodes 4096-sample blocks directly to output Fd, then patches
-// STREAMINFO total_samples & MD5 signature in-place -> ~2 MB peak RSS even on huge WAVs!
-priv fn stream_pcm_to_flac(
-    fd: std.os.Fd
-    start_off: u64
-    total_bytes: u64
-    in_fmt: bffmpeg.avutil.frame.SampleFmt
-    sample_rate: u32
-    channels: u16
-    has_volume: bool
-    gain: f64
-    out_path: str
-) needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
-    let flac_pcm_fmt = match in_fmt {
-        bffmpeg.avutil.frame.SampleFmt.S24le => bffmpeg.avutil.frame.SampleFmt.S24le
-        bffmpeg.avutil.frame.SampleFmt.S32le => bffmpeg.avutil.frame.SampleFmt.S32le
-        _ => bffmpeg.avutil.frame.SampleFmt.S16le
-    }
-    let bps = bffmpeg.avutil.frame.sample_bits(flac_pcm_fmt).to_u8()
-    let enc_fmt = flac.Format { sample_rate, channels: channels.to_u8(), bits_per_sample: bps }
-    let enc = flac.Encoder.new(enc_fmt) catch {
-        e => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "FLAC encoder init: $e" }
-    }
-    let block_samples = enc.block_size()
-    let in_frame_bytes = channels.to_u64() * bffmpeg.avutil.frame.sample_bytes(in_fmt)
-    let block_in_bytes = block_samples * in_frame_bytes
-
-    let raw_buf = std.bytes.Bytes.with_capacity(block_in_bytes)
-    let conv_buf = std.bytes.Bytes.with_capacity(block_samples * channels.to_u64() * bffmpeg.avutil.frame.sample_bytes(flac_pcm_fmt))
-    let scratch_f64: Vec<f64> = []
-    let pkt_buf: Vec<u8> = []
-    let md5_st = bffmpeg.avutil.md5.new()
-
-    let out_fd = std.sys.Fs.open(out_path, std.sys.OpenHow.Truncate)?
+    let out_fd = std.sys.Fs.open(opts.output_path, std.sys.OpenHow.Truncate)?
     defer std.sys.Fs.close_quiet(move out_fd)
-
-    // Write initial 42-byte fLaC + STREAMINFO placeholder
-    let hdr = enc.stream_header()
-    std.sys.Fs.write_all(out_fd, hdr)?
-
-    let total_samples: u64 = 0u64
-    let min_frame_sz: u64 = 0xffffffu64
-    let max_frame_sz: u64 = 0u64
-    let pos = start_off
-    let rem = total_bytes
-
+    write_audio_container_header(plan, 0u32, mut hdr)
+    if hdr.len() > 0u64 { std.sys.Fs.write_all(out_fd, hdr.view_of())? }
+    let written_bytes: u64 = 0u64
+    let pos = slice_offset
+    let rem = slice_bytes
     while rem > 0u64 {
-        let take = if rem > block_in_bytes { block_in_bytes } else { rem }
+        let take = if rem > chunk_sz { chunk_sz } else { rem }
         raw_buf.clear()
         let n = std.sys.Fs.read_at(fd, pos, take, mut raw_buf)?
         if n == 0u64 { break }
-        let pcm_slice = if !has_volume && in_fmt == flac_pcm_fmt {
-            raw_buf.view_of()
+        if !plan.has_volume && plan.in_fmt == plan.dst_fmt && plan.out_rate == plan.in_rate && plan.out_ch == plan.in_ch {
+            std.sys.Fs.write_all(out_fd, raw_buf.view_of())?
+            written_bytes += raw_buf.len()
         } else {
-            transform_pcm_chunk(raw_buf.view_of(), in_fmt, flac_pcm_fmt, has_volume, gain, mut scratch_f64, mut conv_buf)
-            conv_buf.view_of()
+            process_audio_block(plan, raw_buf.view_of(), mut sc)?
+            std.sys.Fs.write_all(out_fd, sc.conv_buf.view_of())?
+            written_bytes += sc.conv_buf.len()
         }
-        bffmpeg.avutil.md5.update(mut md5_st, pcm_slice)
-        pkt_buf.clear()
-        let fi = enc.encode_frame_into(pcm_slice, mut pkt_buf) catch {
-            e => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "FLAC frame encode: $e" }
-        }
-        let plen = pkt_buf.len()
-        if plen < min_frame_sz { min_frame_sz = plen }
-        if plen > max_frame_sz { max_frame_sz = plen }
-        total_samples += fi.samples_per_channel
-        std.sys.Fs.write_all(out_fd, pkt_buf.view_of())?
         pos += n
         rem -= n
     }
-
-    // Patch STREAMINFO (bytes 8..42): min/max frame size, total_samples (36 bits), MD5 (16 bytes)
-    let patched = enc.stream_header()
-    if total_samples > 0u64 {
-        let min_f = if min_frame_sz > 0xffffffu64 { 0u64 } else { min_frame_sz }
-        let max_f = if max_frame_sz > 0xffffffu64 { 0xffffffu64 } else { max_frame_sz }
-        patched[12] = ((min_f >> 16u64) & 0xffu64).to_u8()
-        patched[13] = ((min_f >> 8u64) & 0xffu64).to_u8()
-        patched[14] = (min_f & 0xffu64).to_u8()
-        patched[15] = ((max_f >> 16u64) & 0xffu64).to_u8()
-        patched[16] = ((max_f >> 8u64) & 0xffu64).to_u8()
-        patched[17] = (max_f & 0xffu64).to_u8()
+    flush_audio_processor(plan, mut sc)
+    if sc.conv_buf.len() > 0u64 {
+        std.sys.Fs.write_all(out_fd, sc.conv_buf.view_of())?
+        written_bytes += sc.conv_buf.len()
     }
-    // total_samples occupies low 4 bits of patched[21] and bytes 22..25
-    patched[21] = (patched[21] & 0xf0u8) | ((total_samples >> 32u64) & 0x0fu64).to_u8()
-    patched[22] = ((total_samples >> 24u64) & 0xffu64).to_u8()
-    patched[23] = ((total_samples >> 16u64) & 0xffu64).to_u8()
-    patched[24] = ((total_samples >> 8u64) & 0xffu64).to_u8()
-    patched[25] = (total_samples & 0xffu64).to_u8()
-    let digest = bffmpeg.avutil.md5.finish(mut md5_st)
-    for k in 0u64..16u64 {
-        patched[26u64 + k] = digest[k]
+    if plan.out_fmt_str == "aiff" && (written_bytes & 1u64) == 1u64 {
+        let pad: [u8; 1] = [0u8]
+        std.sys.Fs.write_all(out_fd, pad)?
     }
-    let _ = std.sys.Fs.write_at(out_fd, 0u64, patched)?
+    write_audio_container_header(plan, written_bytes.to_u32(), mut hdr)
+    if hdr.len() > 0u64 {
+        let _ = std.sys.Fs.write_at(out_fd, 0u64, hdr.view_of())?
+    }
 }
 
-// ---------- STREAMING O(1)-MEMORY FLAC INPUT PIPELINE ----------
-
+// Constant-memory (~2.5 MB RSS regardless of length!) streaming FLAC input pipeline:
+// handles WAV/AIFF/AU/PCM/hash/framehash AND FLAC->FLAC with -ar/-ac/-af volume/atrim/aresample/pan.
 priv fn run_audio_flac_source(
     fd: std.os.Fd
     file_size: u64
     opts: bffmpeg.cli.args.CliOptions
 ) needs { std.sys.Fs, std.sys.Stdio } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
-    let req_codec = if !opts.codec_audio.is_empty() { opts.codec_audio.clone() } else { opts.codec_all.clone() }
-    validate_requested_codec(req_codec, true)?
-    let out_fmt_str = resolve_output_fmt(opts)
-
     let sinfo = bffmpeg.avcodec.flac_codec.open_stream_from_fd(fd, file_size)?
     let in_fmt = match sinfo.bits_per_sample {
         8u8 => bffmpeg.avutil.frame.SampleFmt.U8
@@ -1020,133 +1316,24 @@ priv fn run_audio_flac_source(
         32u8 => bffmpeg.avutil.frame.SampleFmt.S32le
         _ => bffmpeg.avutil.frame.SampleFmt.S16le
     }
-    let cur_rate = sinfo.sample_rate
-    let cur_ch = sinfo.channels.to_u16()
-    let in_stride = bffmpeg.avutil.frame.checked_audio_frame_stride(cur_ch, in_fmt)?
-    let dst_fmt = choose_audio_dst_fmt(req_codec, out_fmt_str, in_fmt)
-    let filters = bffmpeg.avfilter.audio.parse_chain(opts.audio_filter)?
-
-    let needs_full = (opts.sample_rate > 0u32 && opts.sample_rate != cur_rate)
-        || (opts.channels > 0u16 && opts.channels != cur_ch)
-        || out_fmt_str == "framecrc" || out_fmt_str == "framemd5" || out_fmt_str == "flac" || req_codec == "flac"
-    let has_volume = false
-    let gain: f64 = 1.0
-    for f in filters {
-        match f {
-            bffmpeg.avfilter.audio.AudioFilter.Anull => {}
-            bffmpeg.avfilter.audio.AudioFilter.Volume { gain: g } => {
-                gain = gain * g
-                has_volume = true
-            }
-            _ => { needs_full = true }
-        }
-    }
-
-    if !needs_full {
-        stream_flac_decode(fd, file_size, sinfo, in_fmt, dst_fmt, cur_rate, cur_ch, in_stride, has_volume, gain, out_fmt_str, opts)?
-        return
-    }
-
-    // Full-buffer path only when aresample/pan/atrim/framehash is requested (still decoded frame-by-frame to tolerate bad STREAMINFO totals).
-    let pcm_vec: Vec<u8> = []
-    let dec = bffmpeg.avcodec.flac_codec.make_stream_decoder(sinfo)?
-    let win_buf = std.bytes.Bytes.with_capacity(262144u64)
-    let frame_pcm: Vec<u8> = []
-    let file_pos = sinfo.first_frame_offset
-    while true {
-        while win_buf.len() < 131072u64 && file_pos < file_size {
-            let take = if file_size - file_pos > 131072u64 { 131072u64 } else { file_size - file_pos }
-            let n = std.sys.Fs.read_at(fd, file_pos, take, mut win_buf)?
-            if n == 0u64 { break }
-            file_pos += n
-        }
-        if win_buf.len() == 0u64 { break }
-        let at_eof = file_pos >= file_size
-        let (consumed, _nsmp) = bffmpeg.avcodec.flac_codec.decode_next_frame_from_window(mut dec, win_buf.view_of(), at_eof, sinfo.min_frame_size, mut frame_pcm)?
-        if consumed == 0u64 {
-            if at_eof { break }
-            let take = if file_size - file_pos > 131072u64 { 131072u64 } else { file_size - file_pos }
-            let n = std.sys.Fs.read_at(fd, file_pos, take, mut win_buf)?
-            if n == 0u64 { break }
-            file_pos += n
-            continue
-        }
-        for i in 0u64..frame_pcm.len() {
-            pcm_vec.push(frame_pcm[i])
-        }
-        win_buf.consume(consumed)
-    }
-
-    let total_samples = pcm_vec.len() / in_stride
-    let win = bffmpeg.avutil.rational.compute_sample_window(total_samples, cur_rate, opts.ss_us, opts.duration_us)?
-    let slice_start = win.start * in_stride
-    let slice_end = win.end * in_stride
-
-    let f64_buf: Vec<f64> = []
-    bffmpeg.avcodec.pcm.decode_to_f64(pcm_vec.view_of()[slice_start..slice_end], in_fmt, mut f64_buf)
-    bffmpeg.avfilter.audio.apply_chain(filters, mut f64_buf, mut cur_rate, mut cur_ch)?
-    if opts.sample_rate > 0u32 && opts.sample_rate != cur_rate {
-        let res: Vec<f64> = []
-        bffmpeg.swresample.resample.resample_linear(f64_buf.view_of(), cur_ch, cur_rate, opts.sample_rate, mut res)?
-        f64_buf = res
-        cur_rate = opts.sample_rate
-    }
-    if opts.channels > 0u16 && opts.channels != cur_ch {
-        let remixed: Vec<f64> = []
-        bffmpeg.swresample.resample.remix_channels(f64_buf.view_of(), cur_ch, opts.channels, mut remixed)?
-        f64_buf = remixed
-        cur_ch = opts.channels
-    }
-    let out_bytes = std.bytes.Bytes.with_capacity(f64_buf.len() * bffmpeg.avutil.frame.sample_bytes(dst_fmt))
-    bffmpeg.avcodec.pcm.encode_from_f64(f64_buf.view_of(), dst_fmt, mut out_bytes)
-    emit_audio_buffer(out_bytes.view_of(), dst_fmt, cur_rate, cur_ch, out_fmt_str, req_codec, opts)?
-}
-
-// Constant-memory (~2.5 MB RSS regardless of track length!) streaming FLAC decoder.
-priv fn stream_flac_decode(
-    fd: std.os.Fd
-    file_size: u64
-    sinfo: bffmpeg.avcodec.flac_codec.FlacStreamInfo
-    in_fmt: bffmpeg.avutil.frame.SampleFmt
-    dst_fmt: bffmpeg.avutil.frame.SampleFmt
-    sample_rate: u32
-    channels: u16
-    in_stride: u64
-    has_volume: bool
-    gain: f64
-    out_fmt_str: str
-    opts: bffmpeg.cli.args.CliOptions
-) needs { std.sys.Fs, std.sys.Stdio } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
-    let is_hash = out_fmt_str == "crc" || out_fmt_str == "md5" || out_fmt_str == "null"
-    let is_file = out_fmt_str == "wav" || out_fmt_str == "aiff" || out_fmt_str == "au"
-        || bffmpeg.avutil.frame.parse_pcm_codec(out_fmt_str).is_some() || out_fmt_str == "raw" || out_fmt_str == "pcm"
-    if !is_hash && !is_file {
-        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "unsupported audio output format '$out_fmt_str'" }
-    }
-
-    let start_sample: u64 = if opts.ss_us > 0i64 {
-        (opts.ss_us.to_u64() * sample_rate.to_u64()) / 1000000u64
-    } else {
-        0u64
-    }
-    let has_end = opts.duration_us >= 0i64
-    let end_sample: u64 = if has_end {
-        start_sample + (opts.duration_us.to_u64() * sample_rate.to_u64()) / 1000000u64
-    } else {
-        0u64
-    }
+    let in_rate = sinfo.sample_rate
+    let in_ch = sinfo.channels.to_u16()
+    let in_stride = bffmpeg.avutil.frame.checked_audio_frame_stride(in_ch, in_fmt)?
+    let plan = build_audio_plan(in_fmt, in_rate, in_ch, opts)?
 
     let dec = bffmpeg.avcodec.flac_codec.make_stream_decoder(sinfo)?
     let win_buf = std.bytes.Bytes.with_capacity(262144u64)
     let frame_pcm: Vec<u8> = []
-    let conv_buf = std.bytes.Bytes.with_capacity(65536u64)
-    let scratch_f64: Vec<f64> = []
+    let sc = new_audio_scratch(plan)
     let file_pos = sinfo.first_frame_offset
     let cur_sample: u64 = 0u64
 
+    let is_hash = plan.out_fmt_str == "crc" || plan.out_fmt_str == "md5"
+        || plan.out_fmt_str == "framecrc" || plan.out_fmt_str == "framemd5"
+        || plan.out_fmt_str == "null"
+
     if is_hash {
-        let crc: u32 = 1u32
-        let md5_st = bffmpeg.avutil.md5.new()
+        let hs = new_audio_hash_sink(plan, opts.bitexact)
         while true {
             while win_buf.len() < 131072u64 && file_pos < file_size {
                 let take = if file_size - file_pos > 131072u64 { 131072u64 } else { file_size - file_pos }
@@ -1166,64 +1353,84 @@ priv fn stream_flac_decode(
                 continue
             }
             let f_end = cur_sample + nsmp
-            let s0 = if start_sample > cur_sample { start_sample - cur_sample } else { 0u64 }
-            let s1 = if has_end && end_sample < f_end {
-                if end_sample > cur_sample { end_sample - cur_sample } else { 0u64 }
+            let s0 = if plan.start_sample > cur_sample { plan.start_sample - cur_sample } else { 0u64 }
+            let s1 = if plan.has_end && plan.end_sample < f_end {
+                if plan.end_sample > cur_sample { plan.end_sample - cur_sample } else { 0u64 }
             } else {
                 nsmp
             }
             if s1 > s0 {
                 let slice = frame_pcm.view_of()[(s0 * in_stride)..(s1 * in_stride)]
-                let active = if !has_volume && in_fmt == dst_fmt {
-                    slice
+                if !plan.has_volume && plan.in_fmt == plan.dst_fmt && plan.out_rate == plan.in_rate && plan.out_ch == plan.in_ch {
+                    hash_sink_push(mut hs, slice)
                 } else {
-                    transform_pcm_chunk(slice, in_fmt, dst_fmt, has_volume, gain, mut scratch_f64, mut conv_buf)
-                    conv_buf.view_of()
-                }
-                if out_fmt_str == "crc" {
-                    crc = bffmpeg.avutil.adler32.update(crc, active)
-                } else if out_fmt_str == "md5" {
-                    bffmpeg.avutil.md5.update(mut md5_st, active)
+                    process_audio_block(plan, slice, mut sc)?
+                    hash_sink_push(mut hs, sc.conv_buf.view_of())
                 }
             }
             cur_sample = f_end
             win_buf.consume(consumed)
-            if has_end && cur_sample >= end_sample { break }
+            if plan.has_end && cur_sample >= plan.end_sample { break }
         }
-        if out_fmt_str == "crc" {
-            let line = std.bytes.Bytes.with_capacity(16u64)
-            bffmpeg.avformat.hash_muxer.format_crc_line(mut line, crc)
-            write_text_output(opts.output_path, line.view_of())?
-        } else if out_fmt_str == "md5" {
-            let digest = bffmpeg.avutil.md5.finish(mut md5_st)
-            let line = std.bytes.Bytes.with_capacity(40u64)
-            bffmpeg.avformat.hash_muxer.format_md5_line(mut line, digest)
-            write_text_output(opts.output_path, line.view_of())?
-        }
+        flush_audio_processor(plan, mut sc)
+        hash_sink_push(mut hs, sc.conv_buf.view_of())
+        hash_sink_finish(mut hs, opts.output_path)?
         return
     }
 
-    // Stream directly to output file Fd with placeholder header patched at end.
+    if plan.is_flac_out {
+        let out_fd = std.sys.Fs.open(opts.output_path, std.sys.OpenHow.Truncate)?
+        defer std.sys.Fs.close_quiet(move out_fd)
+        let fs = new_flac_stream_sink(plan, out_fd)?
+        while true {
+            while win_buf.len() < 131072u64 && file_pos < file_size {
+                let take = if file_size - file_pos > 131072u64 { 131072u64 } else { file_size - file_pos }
+                let n = std.sys.Fs.read_at(fd, file_pos, take, mut win_buf)?
+                if n == 0u64 { break }
+                file_pos += n
+            }
+            if win_buf.len() == 0u64 { break }
+            let at_eof = file_pos >= file_size
+            let (consumed, nsmp) = bffmpeg.avcodec.flac_codec.decode_next_frame_from_window(mut dec, win_buf.view_of(), at_eof, sinfo.min_frame_size, mut frame_pcm)?
+            if consumed == 0u64 {
+                if at_eof { break }
+                let take = if file_size - file_pos > 131072u64 { 131072u64 } else { file_size - file_pos }
+                let n = std.sys.Fs.read_at(fd, file_pos, take, mut win_buf)?
+                if n == 0u64 { break }
+                file_pos += n
+                continue
+            }
+            let f_end = cur_sample + nsmp
+            let s0 = if plan.start_sample > cur_sample { plan.start_sample - cur_sample } else { 0u64 }
+            let s1 = if plan.has_end && plan.end_sample < f_end {
+                if plan.end_sample > cur_sample { plan.end_sample - cur_sample } else { 0u64 }
+            } else {
+                nsmp
+            }
+            if s1 > s0 {
+                let slice = frame_pcm.view_of()[(s0 * in_stride)..(s1 * in_stride)]
+                if !plan.has_volume && plan.in_fmt == plan.dst_fmt && plan.out_rate == plan.in_rate && plan.out_ch == plan.in_ch {
+                    flac_sink_push(mut fs, out_fd, slice)?
+                } else {
+                    process_audio_block(plan, slice, mut sc)?
+                    flac_sink_push(mut fs, out_fd, sc.conv_buf.view_of())?
+                }
+            }
+            cur_sample = f_end
+            win_buf.consume(consumed)
+            if plan.has_end && cur_sample >= plan.end_sample { break }
+        }
+        flush_audio_processor(plan, mut sc)
+        flac_sink_push(mut fs, out_fd, sc.conv_buf.view_of())?
+        flac_sink_finish(mut fs, out_fd)?
+        return
+    }
+
     let out_fd = std.sys.Fs.open(opts.output_path, std.sys.OpenHow.Truncate)?
     defer std.sys.Fs.close_quiet(move out_fd)
     let hdr = std.bytes.Bytes.with_capacity(64u64)
-    if out_fmt_str == "wav" {
-        let afmt: u16 = if dst_fmt == bffmpeg.avutil.frame.SampleFmt.F32le { 3u16 } else { 1u16 }
-        bffmpeg.avformat.wav.write_header(mut hdr, afmt, channels, sample_rate, bffmpeg.avutil.frame.sample_bits(dst_fmt), 0u32)
-        std.sys.Fs.write_all(out_fd, hdr.view_of())?
-    } else if out_fmt_str == "aiff" {
-        bffmpeg.avformat.aiff.write_header(mut hdr, channels, sample_rate, bffmpeg.avutil.frame.sample_bits(dst_fmt), 0u32)
-        std.sys.Fs.write_all(out_fd, hdr.view_of())?
-    } else if out_fmt_str == "au" {
-        let enc: u32 = match dst_fmt {
-            bffmpeg.avutil.frame.SampleFmt.S32be => 5u32
-            bffmpeg.avutil.frame.SampleFmt.F32be => 6u32
-            _ => 3u32
-        }
-        bffmpeg.avformat.au.write_header(mut hdr, enc, sample_rate, channels.to_u32(), 0u32)
-        std.sys.Fs.write_all(out_fd, hdr.view_of())?
-    }
-
+    write_audio_container_header(plan, 0u32, mut hdr)
+    if hdr.len() > 0u64 { std.sys.Fs.write_all(out_fd, hdr.view_of())? }
     let written_bytes: u64 = 0u64
     while true {
         while win_buf.len() < 131072u64 && file_pos < file_size {
@@ -1244,194 +1451,107 @@ priv fn stream_flac_decode(
             continue
         }
         let f_end = cur_sample + nsmp
-        let s0 = if start_sample > cur_sample { start_sample - cur_sample } else { 0u64 }
-        let s1 = if has_end && end_sample < f_end {
-            if end_sample > cur_sample { end_sample - cur_sample } else { 0u64 }
+        let s0 = if plan.start_sample > cur_sample { plan.start_sample - cur_sample } else { 0u64 }
+        let s1 = if plan.has_end && plan.end_sample < f_end {
+            if plan.end_sample > cur_sample { plan.end_sample - cur_sample } else { 0u64 }
         } else {
             nsmp
         }
         if s1 > s0 {
             let slice = frame_pcm.view_of()[(s0 * in_stride)..(s1 * in_stride)]
-            if !has_volume && in_fmt == dst_fmt {
+            if !plan.has_volume && plan.in_fmt == plan.dst_fmt && plan.out_rate == plan.in_rate && plan.out_ch == plan.in_ch {
                 std.sys.Fs.write_all(out_fd, slice)?
                 written_bytes += slice.len()
             } else {
-                transform_pcm_chunk(slice, in_fmt, dst_fmt, has_volume, gain, mut scratch_f64, mut conv_buf)
-                std.sys.Fs.write_all(out_fd, conv_buf.view_of())?
-                written_bytes += conv_buf.len()
+                process_audio_block(plan, slice, mut sc)?
+                std.sys.Fs.write_all(out_fd, sc.conv_buf.view_of())?
+                written_bytes += sc.conv_buf.len()
             }
         }
         cur_sample = f_end
         win_buf.consume(consumed)
-        if has_end && cur_sample >= end_sample { break }
+        if plan.has_end && cur_sample >= plan.end_sample { break }
     }
-
-    if out_fmt_str == "aiff" && (written_bytes & 1u64) == 1u64 {
+    flush_audio_processor(plan, mut sc)
+    if sc.conv_buf.len() > 0u64 {
+        std.sys.Fs.write_all(out_fd, sc.conv_buf.view_of())?
+        written_bytes += sc.conv_buf.len()
+    }
+    if plan.out_fmt_str == "aiff" && (written_bytes & 1u64) == 1u64 {
         let pad: [u8; 1] = [0u8]
         std.sys.Fs.write_all(out_fd, pad)?
     }
-    hdr.clear()
-    if out_fmt_str == "wav" {
-        let afmt: u16 = if dst_fmt == bffmpeg.avutil.frame.SampleFmt.F32le { 3u16 } else { 1u16 }
-        bffmpeg.avformat.wav.write_header(mut hdr, afmt, channels, sample_rate, bffmpeg.avutil.frame.sample_bits(dst_fmt), written_bytes.to_u32())
-        let _ = std.sys.Fs.write_at(out_fd, 0u64, hdr.view_of())?
-    } else if out_fmt_str == "aiff" {
-        bffmpeg.avformat.aiff.write_header(mut hdr, channels, sample_rate, bffmpeg.avutil.frame.sample_bits(dst_fmt), written_bytes.to_u32())
-        let _ = std.sys.Fs.write_at(out_fd, 0u64, hdr.view_of())?
-    } else if out_fmt_str == "au" {
-        let enc: u32 = match dst_fmt {
-            bffmpeg.avutil.frame.SampleFmt.S32be => 5u32
-            bffmpeg.avutil.frame.SampleFmt.F32be => 6u32
-            _ => 3u32
-        }
-        bffmpeg.avformat.au.write_header(mut hdr, enc, sample_rate, channels.to_u32(), written_bytes.to_u32())
+    write_audio_container_header(plan, written_bytes.to_u32(), mut hdr)
+    if hdr.len() > 0u64 {
         let _ = std.sys.Fs.write_at(out_fd, 0u64, hdr.view_of())?
     }
-}
-
-priv fn emit_audio_buffer(
-    pcm: [u8]
-    fmt: bffmpeg.avutil.frame.SampleFmt
-    sample_rate: u32
-    channels: u16
-    out_fmt_str: str
-    req_codec: str
-    opts: bffmpeg.cli.args.CliOptions
-) needs { std.sys.Fs, std.sys.Stdio } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
-    if out_fmt_str == "null" {
-        return
-    }
-    if out_fmt_str == "crc" {
-        let crc = bffmpeg.avutil.adler32.update(1u32, pcm)
-        let out = std.bytes.Bytes.with_capacity(16u64)
-        bffmpeg.avformat.hash_muxer.format_crc_line(mut out, crc)
-        write_text_output(opts.output_path, out.view_of())?
-        return
-    }
-    if out_fmt_str == "md5" {
-        let st = bffmpeg.avutil.md5.new()
-        bffmpeg.avutil.md5.update(mut st, pcm)
-        let digest = bffmpeg.avutil.md5.finish(mut st)
-        let out = std.bytes.Bytes.with_capacity(40u64)
-        bffmpeg.avformat.hash_muxer.format_md5_line(mut out, digest)
-        write_text_output(opts.output_path, out.view_of())?
-        return
-    }
-    if out_fmt_str == "framecrc" || out_fmt_str == "framemd5" {
-        let is_md5 = out_fmt_str == "framemd5"
-        let hkind = if is_md5 { bffmpeg.avformat.hash_muxer.FrameHashKind.FrameMd5 } else { bffmpeg.avformat.hash_muxer.FrameHashKind.FrameCrc }
-        let out = std.bytes.Bytes.with_capacity(1024u64)
-        let cname = bffmpeg.avutil.frame.sample_fmt_codec_name(fmt)
-        bffmpeg.avformat.hash_muxer.write_framehash_audio_header(mut out, hkind, opts.bitexact, 1i64, sample_rate.to_i64(), cname, sample_rate, channels)
-        let stride = channels.to_u64() * bffmpeg.avutil.frame.sample_bytes(fmt)
-        let pkt_samples: u64 = 1024u64
-        let pkt_bytes = pkt_samples * stride
-        let off: u64 = 0u64
-        let pts: i64 = 0i64
-        while off < pcm.len() {
-            let end = if off + pkt_bytes > pcm.len() { pcm.len() } else { off + pkt_bytes }
-            let dur = ((end - off) / stride).to_i64()
-            if is_md5 {
-                bffmpeg.avformat.hash_muxer.write_framemd5_packet(mut out, 0u64, pts, pts, dur, pcm[off..end])
-            } else {
-                bffmpeg.avformat.hash_muxer.write_framecrc_packet(mut out, 0u64, pts, pts, dur, pcm[off..end])
-            }
-            pts += dur
-            off = end
-        }
-        write_text_output(opts.output_path, out.view_of())?
-        return
-    }
-    if out_fmt_str == "flac" || req_codec == "flac" {
-        let bps = bffmpeg.avutil.frame.sample_bits(fmt).to_u8()
-        let encoded = bffmpeg.avcodec.flac_codec.encode_all(sample_rate, channels.to_u8(), bps, pcm)?
-        write_text_output(opts.output_path, encoded.view_of())?
-        return
-    }
-    if out_fmt_str == "wav" {
-        let out = std.bytes.Bytes.with_capacity(44u64 + pcm.len())
-        let afmt: u16 = if fmt == bffmpeg.avutil.frame.SampleFmt.F32le { 3u16 } else { 1u16 }
-        bffmpeg.avformat.wav.write_header(mut out, afmt, channels, sample_rate, bffmpeg.avutil.frame.sample_bits(fmt), pcm.len().to_u32())
-        out.push_bytes(pcm)
-        write_text_output(opts.output_path, out.view_of())?
-        return
-    }
-    if out_fmt_str == "aiff" {
-        let out = std.bytes.Bytes.with_capacity(54u64 + pcm.len() + 1u64)
-        bffmpeg.avformat.aiff.write_header(mut out, channels, sample_rate, bffmpeg.avutil.frame.sample_bits(fmt), pcm.len().to_u32())
-        out.push_bytes(pcm)
-        if (pcm.len() & 1u64) == 1u64 { out.push_byte(0u8) }
-        write_text_output(opts.output_path, out.view_of())?
-        return
-    }
-    if out_fmt_str == "au" {
-        let out = std.bytes.Bytes.with_capacity(24u64 + pcm.len())
-        let enc: u32 = match fmt {
-            bffmpeg.avutil.frame.SampleFmt.S32be => 5u32
-            bffmpeg.avutil.frame.SampleFmt.F32be => 6u32
-            _ => 3u32
-        }
-        bffmpeg.avformat.au.write_header(mut out, enc, sample_rate, channels.to_u32(), pcm.len().to_u32())
-        out.push_bytes(pcm)
-        write_text_output(opts.output_path, out.view_of())?
-        return
-    }
-    if bffmpeg.avutil.frame.parse_pcm_codec(out_fmt_str).is_some() || out_fmt_str == "raw" || out_fmt_str == "pcm" {
-        write_text_output(opts.output_path, pcm)?
-        return
-    }
-    fail bffmpeg.avutil.error.AvError.Unsupported { msg: "unsupported audio output format '$out_fmt_str'" }
 }
 
 // ---------- MP4 STREAM-COPY REMUX & TRIM PIPELINE ----------
 
-priv fn resolve_mp4_map_tracks(mp4: bffmpeg.avformat.mp4.Mp4File, map_specs: Vec<str>) -> Vec<u64> fails { bffmpeg.avutil.error.AvError } {
-    let selected: Vec<u64> = []
+priv fn resolve_mp4_map_tracks(
+    mp4: bffmpeg.avformat.mp4.Mp4File
+    map_specs: Vec<str>
+    disable_audio: bool
+    disable_video: bool
+) -> Vec<u64> fails { bffmpeg.avutil.error.AvError } {
+    let raw_sel: Vec<u64> = []
     if map_specs.len() == 0u64 {
         for ti in 0u64..mp4.tracks.len() {
-            selected.push(ti)
+            raw_sel.push(ti)
         }
-        return selected
+    } else {
+        for spec in map_specs {
+            let matched = false
+            if spec == "0" {
+                for ti in 0u64..mp4.tracks.len() {
+                    raw_sel.push(ti)
+                    matched = true
+                }
+            } else if spec == "0:v" || spec == "0:v:0" {
+                for ti in 0u64..mp4.tracks.len() {
+                    if mp4.tracks[ti].handler_type == "vide" {
+                        raw_sel.push(ti)
+                        matched = true
+                        if spec == "0:v:0" { break }
+                    }
+                }
+            } else if spec == "0:a" || spec == "0:a:0" {
+                for ti in 0u64..mp4.tracks.len() {
+                    if mp4.tracks[ti].handler_type == "soun" {
+                        raw_sel.push(ti)
+                        matched = true
+                        if spec == "0:a:0" { break }
+                    }
+                }
+            } else if spec.starts_with("0:") {
+                let idx_str = spec[2u64..spec.len()].clone()
+                let idx = std.num.parse_u64(idx_str) catch {
+                    std.Malformed { .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "unsupported -map spec '$spec' (supported: 0, 0:v, 0:a, 0:v:0, 0:a:0, 0:<index>)" }
+                    std.Overflow { .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "invalid -map index '$spec'" }
+                }
+                if idx < mp4.tracks.len() {
+                    raw_sel.push(idx)
+                    matched = true
+                }
+            } else {
+                fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "unsupported -map spec '$spec' (supported: 0, 0:v, 0:a, 0:v:0, 0:a:0, 0:<index>)" }
+            }
+            if !matched {
+                fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "stream map '$spec' matches no track in MP4" }
+            }
+        }
     }
-    for spec in map_specs {
-        let matched = false
-        if spec == "0" {
-            for ti in 0u64..mp4.tracks.len() {
-                selected.push(ti)
-                matched = true
-            }
-        } else if spec == "0:v" || spec == "0:v:0" {
-            for ti in 0u64..mp4.tracks.len() {
-                if mp4.tracks[ti].handler_type == "vide" {
-                    selected.push(ti)
-                    matched = true
-                    if spec == "0:v:0" { break }
-                }
-            }
-        } else if spec == "0:a" || spec == "0:a:0" {
-            for ti in 0u64..mp4.tracks.len() {
-                if mp4.tracks[ti].handler_type == "soun" {
-                    selected.push(ti)
-                    matched = true
-                    if spec == "0:a:0" { break }
-                }
-            }
-        } else if spec.starts_with("0:") {
-            let idx_str = spec[2u64..spec.len()].clone()
-            let idx = std.num.parse_u64(idx_str) catch {
-                std.Malformed { .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "unsupported -map spec '$spec' (supported: 0, 0:v, 0:a, 0:v:0, 0:a:0, 0:<index>)" }
-                std.Overflow { .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "invalid -map index '$spec'" }
-            }
-            if idx < mp4.tracks.len() {
-                selected.push(idx)
-                matched = true
-            }
-        } else {
-            fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "unsupported -map spec '$spec' (supported: 0, 0:v, 0:a, 0:v:0, 0:a:0, 0:<index>)" }
-        }
-        if !matched {
-            fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "stream map '$spec' matches no track in MP4" }
-        }
+
+    let selected: Vec<u64> = []
+    for ti in raw_sel {
+        let ht = mp4.tracks[ti].handler_type
+        if disable_audio && ht == "soun" { continue }
+        if disable_video && ht == "vide" { continue }
+        selected.push(ti)
+    }
+    if selected.len() == 0u64 {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "no output streams remaining after -map/-an/-vn selection" }
     }
     selected
 }
@@ -1441,6 +1561,21 @@ priv fn run_mp4_source(
     file_size: u64
     opts: bffmpeg.cli.args.CliOptions
 ) needs { std.sys.Fs, std.sys.Stdio } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    if !opts.video_filter.is_empty() {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "video filters (-vf '${opts.video_filter}') cannot be applied to compressed MP4 streams in Milestone 1 (only lossless stream-copy `-c copy` is supported on MP4)" }
+    }
+    if !opts.audio_filter.is_empty() {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "audio filters (-af '${opts.audio_filter}') cannot be applied to compressed MP4 streams in Milestone 1 (only lossless stream-copy `-c copy` is supported on MP4)" }
+    }
+    if !opts.pix_fmt.is_empty() {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "-pix_fmt '${opts.pix_fmt}' cannot be applied to compressed MP4 streams in Milestone 1 (stream-copy only)" }
+    }
+    if opts.sample_rate > 0u32 || opts.channels > 0u16 {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "audio resampling/remix (-ar/-ac) cannot be applied to compressed MP4 streams in Milestone 1 (stream-copy only)" }
+    }
+    if !opts.codec_all.is_empty() && opts.codec_all != "copy" {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "MP4 transcoding with '-c ${opts.codec_all}' is not implemented in Milestone 1 (use `-c copy` for lossless MP4 remux/trim)" }
+    }
     if !opts.codec_video.is_empty() && opts.codec_video != "copy" {
         validate_requested_codec(opts.codec_video, false)?
         fail bffmpeg.avutil.error.AvError.Unsupported { msg: "MP4 video transcoding with '${opts.codec_video}' is not yet supported in Milestone 1 (use `-c copy` for lossless MP4 remux/trim)" }
@@ -1451,37 +1586,59 @@ priv fn run_mp4_source(
     }
 
     let mp4 = bffmpeg.avformat.mp4.parse_from_fd(fd, file_size)?
-    let selected = resolve_mp4_map_tracks(mp4, opts.map_specs)?
+    let selected = resolve_mp4_map_tracks(mp4, opts.map_specs, opts.disable_audio, opts.disable_video)?
     let out_fmt_str = resolve_output_fmt(opts)
 
     if out_fmt_str == "mp4" || out_fmt_str == "mov" || out_fmt_str == "m4a" {
         let out_fd = std.sys.Fs.open(opts.output_path, std.sys.OpenHow.Truncate)?
         defer std.sys.Fs.close_quiet(move out_fd)
-        bffmpeg.avformat.mp4.remux_stream_copy(fd, mp4, selected, opts.ss_us, opts.duration_us, out_fd)?
+        bffmpeg.avformat.mp4.remux_stream_copy(fd, mp4, selected, opts.ss_us, opts.duration_us, opts.max_frames, out_fd)?
         return
     }
 
     if out_fmt_str == "crc" || out_fmt_str == "md5" || out_fmt_str == "null" {
+        let is_explicit_copy = opts.codec_all == "copy" || opts.codec_video == "copy" || opts.codec_audio == "copy"
+        if (out_fmt_str == "crc" || out_fmt_str == "md5") && !is_explicit_copy {
+            fail bffmpeg.avutil.error.AvError.Unsupported { msg: "MP4 decoded-frame hashing (-f $out_fmt_str without -c copy) requires lossy codec decoders not implemented in Milestone 1; pass `-c copy` to hash compressed packets" }
+        }
         let crc: u32 = 1u32
         let md5_st = bffmpeg.avutil.md5.new()
         let buf = std.bytes.Bytes.with_capacity(CHUNK_BYTES)
+        let us_tb = bffmpeg.avutil.rational.make(1i64, 1000000i64)?
         for ti in selected {
-            for si in 0u64..mp4.tracks[ti].samples.len() {
-                let smp = mp4.tracks[ti].samples[si]
+            let tr = mp4.tracks[ti]
+            let tr_tb = bffmpeg.avutil.rational.make(1i64, tr.timescale.to_i64())?
+            let start_ts: i64 = if opts.ss_us > 0i64 { bffmpeg.avutil.rational.rescale_q(opts.ss_us, us_tb, tr_tb)? } else { 0i64 }
+            let has_end = opts.duration_us >= 0i64
+            let end_ts: i64 = if has_end { bffmpeg.avutil.rational.rescale_q(opts.ss_us + opts.duration_us, us_tb, tr_tb)? } else { 0i64 }
+            let n = tr.samples.len()
+            let s0: u64 = 0u64
+            while s0 < n && tr.samples[s0].dts < start_ts { s0 += 1u64 }
+            let s1 = n
+            if has_end {
+                s1 = s0
+                while s1 < n && tr.samples[s1].dts < end_ts { s1 += 1u64 }
+            }
+            if opts.max_frames >= 0i64 && tr.handler_type == "vide" {
+                let cap = s0 + opts.max_frames.to_u64()
+                if cap < s1 { s1 = cap }
+            }
+            for si in s0..s1 {
+                let smp = tr.samples[si]
                 let rem = smp.size.to_u64()
                 let off = smp.offset
                 while rem > 0u64 {
                     let take = if rem > CHUNK_BYTES { CHUNK_BYTES } else { rem }
                     buf.clear()
-                    let n = std.sys.Fs.read_at(fd, off, take, mut buf)?
-                    if n == 0u64 { break }
+                    let nr = std.sys.Fs.read_at(fd, off, take, mut buf)?
+                    if nr == 0u64 { break }
                     if out_fmt_str == "crc" {
                         crc = bffmpeg.avutil.adler32.update(crc, buf.view_of())
                     } else if out_fmt_str == "md5" {
                         bffmpeg.avutil.md5.update(mut md5_st, buf.view_of())
                     }
-                    off += n
-                    rem -= n
+                    off += nr
+                    rem -= nr
                 }
             }
         }
@@ -1498,10 +1655,36 @@ priv fn run_mp4_source(
         return
     }
 
-    fail bffmpeg.avutil.error.AvError.Unsupported { msg: "MP4 output format '$out_fmt_str' not supported in Milestone 1 (use .mp4/.mov or -f crc/md5/null)" }
+    fail bffmpeg.avutil.error.AvError.Unsupported { msg: "MP4 output format '$out_fmt_str' not supported in Milestone 1 (use .mp4/.mov or -c copy -f crc/md5/null)" }
 }
 
 // ---------- STREAMING Y4M VIDEO PIPELINE ----------
+
+priv fn compute_video_frame_window(
+    fps_num: i64
+    fps_den: i64
+    ss_us: i64
+    duration_us: i64
+    max_frames: i64
+) -> (i64, i64) {
+    let fnum = if fps_num > 0i64 { fps_num } else { 25i64 }
+    let fden = if fps_den > 0i64 { fps_den } else { 1i64 }
+    let start_frame: i64 = if ss_us > 0i64 {
+        (ss_us * fnum) / (1000000i64 * fden)
+    } else {
+        0i64
+    }
+    let emit_limit: i64 = -1i64
+    if duration_us >= 0i64 {
+        emit_limit = (duration_us * fnum) / (1000000i64 * fden)
+    }
+    if max_frames >= 0i64 {
+        if emit_limit < 0i64 || max_frames < emit_limit {
+            emit_limit = max_frames
+        }
+    }
+    (start_frame, emit_limit)
+}
 
 priv fn run_y4m_source(
     fd: std.os.Fd
@@ -1509,6 +1692,9 @@ priv fn run_y4m_source(
     head: [u8]
     opts: bffmpeg.cli.args.CliOptions
 ) needs { std.sys.Fs, std.sys.Stdio } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    if opts.disable_video {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "output contains no streams (-vn disabled the only video stream)" }
+    }
     let req_vcodec = if !opts.codec_video.is_empty() { opts.codec_video.clone() } else { opts.codec_all.clone() }
     validate_requested_codec(req_vcodec, false)?
 
@@ -1536,10 +1722,12 @@ priv fn run_y4m_source(
         fail bffmpeg.avutil.error.AvError.Unsupported { msg: "unsupported video output format '$out_fmt_str'" }
     }
 
+    let (start_frame, emit_limit) = compute_video_frame_window(hdr.fps_num, hdr.fps_den, opts.ss_us, opts.duration_us, opts.max_frames)
+
     if is_file_stream {
         let out_fd = std.sys.Fs.open(opts.output_path, std.sys.OpenHow.Truncate)?
         defer std.sys.Fs.close_quiet(move out_fd)
-        stream_y4m_to_fd(fd, file_size, hdr, filters, target_pix, out_fmt_str, req_vcodec, opts.max_frames, out_fd)?
+        stream_y4m_to_fd(fd, file_size, hdr, filters, target_pix, out_fmt_str, start_frame, emit_limit, out_fd)?
         return
     }
 
@@ -1549,14 +1737,15 @@ priv fn run_y4m_source(
     let wrote_hdr = false
 
     let pos = hdr.header_end
-    let frame_idx: i64 = 0i64
+    let in_frame_idx: i64 = 0i64
+    let emitted: i64 = 0i64
     let line_buf = std.bytes.Bytes.with_capacity(64u64)
     let frame_bytes_buf = std.bytes.Bytes.with_capacity(hdr.frame_bytes)
     let sar_num = if hdr.sar_num == 0i64 { 0i64 } else { hdr.sar_num }
     let sar_den = if hdr.sar_den == 0i64 { 1i64 } else { hdr.sar_den }
 
     while pos + 6u64 <= file_size {
-        if opts.max_frames >= 0i64 && frame_idx >= opts.max_frames {
+        if emit_limit >= 0i64 && emitted >= emit_limit {
             break
         }
         line_buf.clear()
@@ -1567,6 +1756,12 @@ priv fn run_y4m_source(
         if nl == nl_read { break }
         let payload_start = pos + nl + 1u64
         if payload_start + hdr.frame_bytes > file_size { break }
+
+        if in_frame_idx < start_frame {
+            in_frame_idx += 1i64
+            pos = payload_start + hdr.frame_bytes
+            continue
+        }
 
         frame_bytes_buf.clear()
         let f_off = payload_start
@@ -1584,7 +1779,7 @@ priv fn run_y4m_source(
             width: hdr.width
             height: hdr.height
             fmt: hdr.pix_fmt
-            pts: frame_idx
+            pts: emitted
             data: frame_bytes_buf.view_of().to_vec()
         }
         let filtered = if filters.len() > 0u64 {
@@ -1621,9 +1816,9 @@ priv fn run_y4m_source(
                 wrote_hdr = true
             }
             if is_md5 {
-                bffmpeg.avformat.hash_muxer.write_framemd5_packet(mut text_out, 0u64, frame_idx, frame_idx, 1i64, final_frame.data.view_of())
+                bffmpeg.avformat.hash_muxer.write_framemd5_packet(mut text_out, 0u64, emitted, emitted, 1i64, final_frame.data.view_of())
             } else {
-                bffmpeg.avformat.hash_muxer.write_framecrc_packet(mut text_out, 0u64, frame_idx, frame_idx, 1i64, final_frame.data.view_of())
+                bffmpeg.avformat.hash_muxer.write_framecrc_packet(mut text_out, 0u64, emitted, emitted, 1i64, final_frame.data.view_of())
             }
         } else if is_image_ext(out_fmt_str) {
             let img_frame = if out_fmt_str == "pgm" {
@@ -1636,7 +1831,8 @@ priv fn run_y4m_source(
             break
         }
 
-        frame_idx += 1i64
+        in_frame_idx += 1i64
+        emitted += 1i64
         pos = payload_start + hdr.frame_bytes
     }
 
@@ -1661,23 +1857,27 @@ priv fn stream_y4m_to_fd(
     filters: Vec<bffmpeg.avfilter.video.VideoFilter>
     target_pix: Option<bffmpeg.avutil.frame.PixFmt>
     out_fmt_str: str
-    req_vcodec: str
-    max_frames: i64
+    start_frame: i64
+    emit_limit: i64
     out_fd: std.os.Fd
 ) needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
     let wrote_hdr = false
     let ffv1_enc_opt: Option<ffv1.Encoder> = .None
     let avi_extradata: Vec<u8> = []
-    let avi_packets: Vec<Vec<u8>> = []
+    let avi_idx1: Vec<(u32, u32)> = []
+    let avi_rel_off: u32 = 4u32
+    let avi_max_pkt: u32 = 0u32
+    let avi_pkt_buf: Vec<u8> = []
     let avi_w: u32 = hdr.width
     let avi_h: u32 = hdr.height
     let pos = hdr.header_end
-    let frame_idx: i64 = 0i64
+    let in_frame_idx: i64 = 0i64
+    let emitted: i64 = 0i64
     let line_buf = std.bytes.Bytes.with_capacity(64u64)
     let frame_bytes_buf = std.bytes.Bytes.with_capacity(hdr.frame_bytes)
 
     while pos + 6u64 <= file_size {
-        if max_frames >= 0i64 && frame_idx >= max_frames {
+        if emit_limit >= 0i64 && emitted >= emit_limit {
             break
         }
         line_buf.clear()
@@ -1688,6 +1888,12 @@ priv fn stream_y4m_to_fd(
         if nl == nl_read { break }
         let payload_start = pos + nl + 1u64
         if payload_start + hdr.frame_bytes > file_size { break }
+
+        if in_frame_idx < start_frame {
+            in_frame_idx += 1i64
+            pos = payload_start + hdr.frame_bytes
+            continue
+        }
 
         frame_bytes_buf.clear()
         let f_off = payload_start
@@ -1705,7 +1911,7 @@ priv fn stream_y4m_to_fd(
             width: hdr.width
             height: hdr.height
             fmt: hdr.pix_fmt
-            pts: frame_idx
+            pts: emitted
             data: frame_bytes_buf.view_of().to_vec()
         }
         let filtered = if filters.len() > 0u64 {
@@ -1734,16 +1940,28 @@ priv fn stream_y4m_to_fd(
                 avi_extradata = enc.configuration()
                 avi_w = final_frame.width
                 avi_h = final_frame.height
+                let top = bffmpeg.avformat.avi.build_ffv1_avi_header(
+                    avi_w
+                    avi_h
+                    hdr.fps_num.to_u32()
+                    hdr.fps_den.to_u32()
+                    avi_extradata.view_of()
+                    0u32
+                    0u32
+                    4u64
+                    0u64
+                )
+                std.sys.Fs.write_all(out_fd, top.view_of())?
                 ffv1_enc_opt = .Some(move enc)
                 wrote_hdr = true
             }
             ffv1_enc_opt = match move ffv1_enc_opt {
                 .Some(enc) => {
-                    let pkt: Vec<u8> = []
-                    enc.encode_into(final_frame.data.view_of(), mut pkt) catch {
+                    avi_pkt_buf.clear()
+                    enc.encode_into(final_frame.data.view_of(), mut avi_pkt_buf) catch {
                         e => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "FFV1 encode frame: $e" }
                     }
-                    avi_packets.push(move pkt)
+                    bffmpeg.avformat.avi.write_streaming_packet(out_fd, avi_pkt_buf.view_of(), mut avi_rel_off, mut avi_max_pkt, mut avi_idx1)?
                     .Some(move enc)
                 }
                 .None => .None
@@ -1752,19 +1970,22 @@ priv fn stream_y4m_to_fd(
             std.sys.Fs.write_all(out_fd, final_frame.data.view_of())?
         }
 
-        frame_idx += 1i64
+        in_frame_idx += 1i64
+        emitted += 1i64
         pos = payload_start + hdr.frame_bytes
     }
 
     if out_fmt_str == "avi" && wrote_hdr {
-        bffmpeg.avformat.avi.write_ffv1_avi(
+        bffmpeg.avformat.avi.finish_streaming_ffv1_avi(
             out_fd
             avi_w
             avi_h
             hdr.fps_num.to_u32()
             hdr.fps_den.to_u32()
             avi_extradata.view_of()
-            avi_packets
+            avi_max_pkt
+            avi_rel_off.to_u64()
+            avi_idx1
         )?
     }
 }
@@ -1776,6 +1997,9 @@ priv fn run_avi_source(
     file_size: u64
     opts: bffmpeg.cli.args.CliOptions
 ) needs { std.sys.Fs, std.sys.Stdio } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    if opts.disable_video {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "output contains no streams (-vn disabled the only video stream)" }
+    }
     let info = bffmpeg.avformat.avi.parse_from_fd(fd, file_size)?
     if info.fourcc != "FFV1" {
         fail bffmpeg.avutil.error.AvError.Unsupported { msg: "AVI FourCC '${info.fourcc}' is not supported in Milestone 1 (supported: FFV1)" }
@@ -1846,6 +2070,9 @@ priv fn run_image_source(
     file_size: u64
     opts: bffmpeg.cli.args.CliOptions
 ) needs { std.sys.Fs, std.sys.Stdio } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    if opts.disable_video {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "output contains no streams (-vn disabled the only image stream)" }
+    }
     let req_vcodec = if !opts.codec_video.is_empty() { opts.codec_video.clone() } else { opts.codec_all.clone() }
     validate_requested_codec(req_vcodec, false)?
 

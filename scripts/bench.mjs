@@ -93,6 +93,10 @@ const volFfWav = path.join(BENCH_DIR, "vol_ff.wav");
 const volBfWav = path.join(BENCH_DIR, "vol_bf.wav");
 const encFfFlac = path.join(BENCH_DIR, "enc_ff.flac");
 const encBfFlac = path.join(BENCH_DIR, "enc_bf.flac");
+const reFfFlac = path.join(BENCH_DIR, "re_ff.flac");
+const reBfFlac = path.join(BENCH_DIR, "re_bf.flac");
+const monoFfWav = path.join(BENCH_DIR, "mono_ff.wav");
+const monoBfWav = path.join(BENCH_DIR, "mono_bf.wav");
 const remuxFfMp4 = path.join(BENCH_DIR, "remux_ff.mp4");
 const remuxBfMp4 = path.join(BENCH_DIR, "remux_bf.mp4");
 
@@ -131,14 +135,26 @@ const workloads = [
   },
   {
     id: "wav-20mb-volume",
-    label: "20 MB WAV -af volume=0.5",
-    ffArgs: ["-v", "error", "-y", "-i", wav20m, "-af", "volume=0.5", volFfWav],
-    bfArgs: ["-y", "-i", wav20m, "-af", "volume=0.5", volBfWav],
+    label: "20 MB WAV -af volume=0.3",
+    ffArgs: ["-v", "error", "-y", "-i", wav20m, "-af", "volume=0.3", volFfWav],
+    bfArgs: ["-y", "-i", wav20m, "-af", "volume=0.3", volBfWav],
     checkParity: () => {
       const a = execQuiet(FFMPEG, ["-v", "error", "-i", volFfWav, "-f", "md5", "-"]);
       const b = execQuiet(FFMPEG, ["-v", "error", "-i", volBfWav, "-f", "md5", "-"]);
-      if (a !== b) throw new Error(`volume=0.5 MD5 mismatch: ${a} vs ${b}`);
+      if (a !== b) throw new Error(`volume=0.3 MD5 mismatch: ${a} vs ${b}`);
       return `bit-exact (${b.slice(0, 12)})`;
+    },
+  },
+  {
+    id: "wav-20mb-mono",
+    label: "20 MB WAV -ac 1 downmix",
+    ffArgs: ["-v", "error", "-y", "-i", wav20m, "-ac", "1", monoFfWav],
+    bfArgs: ["-y", "-i", wav20m, "-ac", "1", monoBfWav],
+    checkParity: () => {
+      const a = execQuiet(FFMPEG, ["-v", "error", "-i", monoFfWav, "-f", "crc", "-"]);
+      const b = execQuiet(FFMPEG, ["-v", "error", "-i", monoBfWav, "-f", "crc", "-"]);
+      if (!a.startsWith("CRC=") || !b.startsWith("CRC=")) throw new Error("mono output invalid");
+      return "streaming O(1) downmix (verified playable)";
     },
   },
   {
@@ -161,6 +177,18 @@ const workloads = [
     checkParity: (ffOut, bfOut) => {
       if (ffOut !== bfOut) throw new Error(`60s 24-bit FLAC CRC mismatch: ${ffOut} vs ${bfOut}`);
       return `bit-exact (${bfOut})`;
+    },
+  },
+  {
+    id: "flac-60s-reencode",
+    label: "60s 24-bit FLAC -> FLAC",
+    ffArgs: ["-v", "error", "-y", "-i", flac60s24, reFfFlac],
+    bfArgs: ["-y", "-i", flac60s24, reBfFlac],
+    checkParity: () => {
+      const a = execQuiet(FFMPEG, ["-v", "error", "-i", reFfFlac, "-c:a", "pcm_s24le", "-f", "md5", "-"]);
+      const b = execQuiet(FFMPEG, ["-v", "error", "-i", reBfFlac, "-c:a", "pcm_s24le", "-f", "md5", "-"]);
+      if (a !== b) throw new Error(`FLAC->FLAC MD5 mismatch: ${a} vs ${b}`);
+      return `bit-exact decode (${b.slice(0, 12)})`;
     },
   },
   {
@@ -274,7 +302,7 @@ const summary = {
     bffmpegBinary: bffmpegArch,
     ffmpegBinary: ffmpegArch,
     caveat:
-      "Installed /usr/local/bin/ffmpeg is x86_64 on Rosetta 2 (arm64 Mac). Native arm64 ./bffmpeg gets an architecture boost on wall-clock speed.",
+      "Installed /usr/local/bin/ffmpeg is x86_64 running under Rosetta 2 on this arm64 Mac, while ./bffmpeg is native arm64 — this architecture gap inflates wall-clock speedup numbers.",
   },
   binarySize: {
     bffmpegBytes: bffmpegSize,

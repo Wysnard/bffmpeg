@@ -169,6 +169,53 @@ priv fn parse_stbl(
                             channels = ach
                             sample_rate = asr
                         }
+                        // ISO 14496-12 mp4a hardcodes channelcount=2; extract true channel count from esds AudioSpecificConfig.
+                        if codec_tag == "mp4a" {
+                            let child = entry_start + 36u64
+                            while child + 8u64 <= be {
+                                let .Some(cb) = next_box(d, child, be) else { break }
+                                if eq_fourcc(d, cb.kind_off, 'e', 's', 'd', 's') && cb.body_start + 4u64 < cb.box_end {
+                                    let ep = cb.body_start + 4u64
+                                    let eend = cb.box_end
+                                    while ep + 2u64 < eend {
+                                        let tag = d[ep]
+                                        ep += 1u64
+                                        let dlen: u64 = 0u64
+                                        let k: u64 = 0u64
+                                        while k < 4u64 && ep < eend {
+                                            let byte = d[ep]
+                                            ep += 1u64
+                                            dlen = (dlen << 7u64) | (byte & 0x7fu8).to_u64()
+                                            k += 1u64
+                                            if (byte & 0x80u8) == 0u8 { break }
+                                        }
+                                        if tag == 0x03u8 && ep + 3u64 <= eend {
+                                            let flags = d[ep + 2u64]
+                                            ep += 3u64
+                                            if (flags & 0x80u8) != 0u8 && ep + 2u64 <= eend { ep += 2u64 }
+                                            if (flags & 0x40u8) != 0u8 && ep < eend {
+                                                let ulen = d[ep].to_u64()
+                                                ep += 1u64 + ulen
+                                            }
+                                            if (flags & 0x20u8) != 0u8 && ep + 2u64 <= eend { ep += 2u64 }
+                                        } else if tag == 0x04u8 && ep + 13u64 <= eend {
+                                            ep += 13u64
+                                        } else if tag == 0x05u8 && dlen >= 2u64 && ep + 2u64 <= eend {
+                                            let ch_cfg = (d[ep + 1u64] >> 3u8) & 0x0fu8
+                                            if ch_cfg >= 1u8 && ch_cfg <= 6u8 {
+                                                channels = ch_cfg.to_u16()
+                                            } else if ch_cfg == 7u8 {
+                                                channels = 8u16
+                                            }
+                                            break
+                                        } else {
+                                            ep += dlen
+                                        }
+                                    }
+                                }
+                                child = cb.box_end
+                            }
+                        }
                     }
                 }
             }
@@ -668,6 +715,22 @@ priv fn build_moov(
         out.push_u32_be(tracks[ti].height << 16u32)
         end_box(mut out, tkhd_at)
 
+        // Emit ISO 14496-12 edts/elst when initial sample has positive composition delay (B-frames)
+        // so presentation starts at 0.000s matching ffmpeg -c copy (prevents 80ms A/V drift).
+        let first_cts = tracks[ti].samples[s0].cts_offset
+        if first_cts > 0i32 {
+            let edts_at = begin_box(mut out, b"edts")
+            let elst_at = begin_box(mut out, b"elst")
+            out.push_u32_be(0u32) // version 0, flags 0
+            out.push_u32_be(1u32) // entry_count = 1
+            out.push_u32_be(m_dur.to_u32()) // segment_duration in movie timescale
+            out.push_u32_be(first_cts.to_u32()) // media_time in track timescale
+            out.push_u16_be(1u16) // media_rate_integer = 1
+            out.push_u16_be(0u16) // media_rate_fraction = 0
+            end_box(mut out, elst_at)
+            end_box(mut out, edts_at)
+        }
+
         // mdia
         let mdia_at = begin_box(mut out, b"mdia")
         let mdhd_at = begin_box(mut out, b"mdhd")
@@ -841,6 +904,7 @@ pub fn remux_stream_copy(
     selected_tracks: Vec<u64>
     ss_us: i64
     duration_us: i64
+    max_video_frames: i64
     out_fd: std.os.Fd
 ) needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
     let active_tracks: Vec<Mp4Track> = []
@@ -899,6 +963,10 @@ pub fn remux_stream_copy(
             while s1 < n && active_tracks[ti].samples[s1].dts < end_ts {
                 s1 += 1u64
             }
+        }
+        if max_video_frames >= 0i64 && active_tracks[ti].handler_type == "vide" {
+            let cap = s0 + max_video_frames.to_u64()
+            if cap < s1 { s1 = cap }
         }
         ranges.push((s0, s1))
         let sz: u64 = 0u64

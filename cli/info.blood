@@ -38,6 +38,7 @@ CORE OPTIONS (FFmpeg-compatible)
   -vf <chain>        Video filters: scale, crop, hflip, vflip, format, null
   -pix_fmt <fmt>     Pixel format: rgb24, rgba, bgr24, gray, yuv420p, yuv422p, yuv444p
   -map <spec>        Select streams (e.g. 0:v, 0:a, 0:0, 0:1 for MP4 remux/hash)
+  -an / -vn          Disable audio / video stream in output
   -ss <time>         Seek / start trim (seconds, ms, MM:SS, HH:MM:SS.ms)
   -t / -to <time>    Duration or end trim timestamp
   -frames:v <n>      Limit output video frame count
@@ -137,7 +138,7 @@ Filters (Milestone 1 — pure Blood):
  ... pan               A->A       Remix channels (mono / stereo / 1c / 2c).
  ... volume            A->A       Change input volume (linear factor or dB).
  ... crop              V->V       Crop the input video (W:H[:X:Y]).
- ... format            V->V       Convert input video to specified pixel format.
+ ... format            V->V       Convert pixel format (gray matches swscale bit-exact; rgb24/yuv444p use integer BT.601).
  ... hflip             V->V       Horizontally flip the input video.
  ... null              V->V       Pass the video source unchanged to the output.
  ... scale             V->V       Scale the input video size (bilinear, supports -1/-2).

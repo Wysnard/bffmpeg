@@ -56,7 +56,7 @@ for (const r of fate.results) {
 const suiteBadgesHtml = [...suiteCounts.entries()]
   .map(
     ([suite, c]) =>
-      `<div class="suite-chip"><span class="mono">${esc(suite)}</span><span class="win mono">${c.pass}/${c.total}</span></div>`
+      `<span class="suite-stat"><span class="mono">${esc(suite)}</span> <strong class="win mono">${c.pass}/${c.total}</strong></span>`
   )
   .join("");
 
@@ -64,9 +64,9 @@ const fateHtml = fate.results
   .map(
     (r) => `<tr data-kind="${esc(r.kind)}">
       <td><span class="pill ${r.pass ? "pass" : "fail"}">${r.pass ? "PASS" : "FAIL"}</span></td>
-      <td class="mono nowrap muted">${esc(r.kind)}</td>
-      <td class="mono nowrap muted">${esc(r.suite)}</td>
-      <td class="mono nowrap">${esc(r.name)}</td>
+      <td class="mono nowrap muted hide-sm">${esc(r.kind)}</td>
+      <td class="mono nowrap muted hide-sm">${esc(r.suite)}</td>
+      <td class="mono test-name">${esc(r.name)}</td>
       <td class="num">${Number(r.ms).toFixed(1)} ms</td>
       <td class="mono evidence">${esc(r.detail)}</td>
     </tr>`
@@ -75,7 +75,12 @@ const fateHtml = fate.results
 
 const avgSpeedup = (bench.workloads.reduce((a, w) => a + w.speedup, 0) / bench.workloads.length).toFixed(2);
 const avgMem = (bench.workloads.reduce((a, w) => a + w.memFactor, 0) / bench.workloads.length).toFixed(2);
-const bd = fate.breakdown || { upstreamRef: { passed: 3, total: 3 }, ffmpegOracle: { passed: 0, total: 0 }, policyError: { passed: 0, total: 0 } };
+const bd = fate.breakdown || {
+  upstreamRef: { passed: 3, total: 3 },
+  ffmpegOracle: { passed: 0, total: 0 },
+  interopCheck: { passed: 0, total: 0 },
+  policyError: { passed: 0, total: 0 },
+};
 
 const html = `<!doctype html>
 <html lang="en">
@@ -161,6 +166,7 @@ const html = `<!doctype html>
   .bar-fill.mem { background: var(--cyan); }
   @media (max-width: 1080px) { .hide-lg { display: none; } }
   @media (max-width: 920px) { .hide-md { display: none; } }
+  @media (max-width: 640px) { .hide-sm { display: none; } #fate-table { min-width: 580px; } .test-name { white-space: nowrap; } }
   .toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--sp-2); margin-bottom: var(--sp-2); }
   .filters { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
   .fbtn {
@@ -172,12 +178,8 @@ const html = `<!doctype html>
   .fbtn:hover { background: var(--panel-hi); color: var(--ink); }
   .fbtn:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
   .fbtn[aria-pressed="true"] { background: rgba(56,189,248,0.16); border-color: var(--cyan); color: var(--ink); }
-  .suites { display: flex; flex-wrap: wrap; gap: var(--sp-2); margin-bottom: var(--sp-2); }
-  .suite-chip {
-    display: inline-flex; align-items: center; gap: var(--sp-2);
-    padding: var(--sp-1) var(--sp-3); border-radius: var(--rad);
-    background: var(--panel); border: 1px solid var(--line); font-size: var(--t-xs);
-  }
+  .suites { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 4px 0 var(--sp-3); color: var(--muted); font-size: var(--t-xs); }
+  .suite-stat { display: inline-flex; align-items: baseline; gap: 5px; }
   .pill {
     display: inline-block; padding: 2px 8px; border-radius: 4px;
     font: 700 var(--t-xs) ui-monospace, "SF Mono", Menlo, monospace;
@@ -233,7 +235,7 @@ const html = `<!doctype html>
     <div class="kpi">
       <div class="lbl">Conformance Suite</div>
       <div class="val win">${fate.coveredPassed}/${fate.coveredTotal}</div>
-      <div class="note">${bd.upstreamRef.passed} upstream ref · ${bd.ffmpegOracle.passed} live oracle · ${bd.policyError.passed} policy</div>
+      <div class="note">${bd.upstreamRef.passed} upstream · ${bd.ffmpegOracle.passed} bit-exact · ${bd.interopCheck.passed} interop · ${bd.policyError.passed} policy</div>
     </div>
   </section>
 
@@ -266,16 +268,17 @@ ${esc(probeOut)}</pre></div>
     <div class="filters" role="group" aria-label="Filter conformance cases">
       <button type="button" class="fbtn" data-filter="all" aria-pressed="true">All (${fate.coveredTotal})</button>
       <button type="button" class="fbtn" data-filter="upstream-ref" aria-pressed="false">Upstream Ref (${bd.upstreamRef.total})</button>
-      <button type="button" class="fbtn" data-filter="ffmpeg-oracle" aria-pressed="false">Live Oracle (${bd.ffmpegOracle.total})</button>
+      <button type="button" class="fbtn" data-filter="ffmpeg-oracle" aria-pressed="false">Bit-Exact Oracle (${bd.ffmpegOracle.total})</button>
+      <button type="button" class="fbtn" data-filter="interop-check" aria-pressed="false">Interop (${bd.interopCheck.total})</button>
       <button type="button" class="fbtn" data-filter="policy-error" aria-pressed="false">Policy (${bd.policyError.total})</button>
     </div>
   </div>
-  <div class="suites">${suiteBadgesHtml}</div>
-  <p class="scroll-hint">Swipe table horizontally to see full hashes.</p>
+  <div class="suites" aria-label="Suite pass counts">${suiteBadgesHtml}</div>
+  <p class="scroll-hint">Swipe table horizontally to see full details and hashes.</p>
   <div class="card">
     <table id="fate-table">
       <thead>
-        <tr><th>Status</th><th>Kind</th><th>Suite</th><th>Test</th><th class="num">Time</th><th>Verified Output</th></tr>
+        <tr><th>Status</th><th class="hide-sm">Kind</th><th class="hide-sm">Suite</th><th>Test</th><th class="num">Time</th><th>Verified Output</th></tr>
       </thead>
       <tbody>${fateHtml}</tbody>
     </table>
@@ -319,3 +322,44 @@ ${esc(probeOut)}</pre></div>
 
 writeFileSync(path.join(ROOT, "report.html"), html);
 console.log(`Wrote ${path.join(ROOT, "report.html")}`);
+
+// Auto-sync README.md benchmark table and conformance scoreboard from the exact same JSON data
+// so README.md and report.html can never drift out of sync.
+const readmePath = path.join(ROOT, "README.md");
+const readme = readFileSync(readmePath, "utf8");
+const startMarker = "<!-- BEGIN AUTO-SYNC -->";
+const endMarker = "<!-- END AUTO-SYNC -->";
+const si = readme.indexOf(startMarker);
+const ei = readme.indexOf(endMarker);
+if (si !== -1 && ei !== -1 && ei > si) {
+  const mdRows = bench.workloads
+    .map(
+      (w) =>
+        `| ${w.label} | ${w.ffmpegMs.toFixed(1)} | **${w.bffmpegMs.toFixed(1)}** | **${w.speedup.toFixed(2)}×** | ${w.ffmpegRssMb.toFixed(2)} | **${w.bffmpegRssMb.toFixed(2)}** | **${w.memFactor.toFixed(2)}×** | ${w.parity} |`
+    )
+    .join("\n");
+  const syncedBlock = `${startMarker}
+## Measured 3-Way Comparison vs \`ffmpeg\`
+
+> **Architecture disclosure:** ${bench.host.caveat} All runs use ${bench.runsPerWorkload} interleaved iterations per workload (\`scripts/bench.mjs\`), \`/usr/bin/time -l\` for peak RSS, and real output verification on every workload.
+
+- **Binary footprint:** \`./bffmpeg\` is **${bench.binarySize.bffmpegMb.toFixed(2)} MB** standalone (\`libSystem.B.dylib\` only) vs \`/usr/local/bin/ffmpeg\` + core \`libav*\`/\`libsw*\` shared libraries **${bench.binarySize.ffmpegCoreTotalMb.toFixed(2)} MB** (**${bench.binarySize.smallerFactor.toFixed(2)}× smaller**; raw dynamically-linked \`ffmpeg\` stub is ${(bench.binarySize.ffmpegRawBinBytes / 1024).toFixed(0)} KB, full Cellar install is 50 MB).
+
+| Workload | \`ffmpeg\` (ms) | \`bffmpeg\` (ms) | Speedup (arm64 vs x86) | \`ffmpeg\` RSS (MB) | \`bffmpeg\` RSS (MB) | Memory Cut | Verified Parity |
+|---|---:|---:|---:|---:|---:|---:|---|
+${mdRows}
+
+## Conformance Scoreboard
+
+- **Total (\`node scripts/fate.mjs\`):** \`${fate.coveredPassed}/${fate.coveredTotal} passed (${fate.coveredPassRate}%)\`
+  - **Upstream committed FFmpeg \`tests/ref/lavf/*\` exact hashes:** \`${bd.upstreamRef.passed}/${bd.upstreamRef.total}\` (\`fate-lavf-wav\`, \`fate-lavf-aiff\`, \`fate-lavf-au\` -> \`CRC=0x3a1da17e\`)
+  - **Live \`ffmpeg\`/\`ffprobe\` bit-exact oracle cases:** \`${bd.ffmpegOracle.passed}/${bd.ffmpegOracle.total}\` (PCM codecs, streaming 16/24-bit FLAC including wrong-total STREAMINFO, Y4M trim & byte-identical \`framecrc\`/\`framemd5\`, PNG/PPM/PGM/BMP, standard RIFF/AVI+FFV1 decoded by upstream \`ffmpeg\`, MP4 remux/B-frame \`edts\` sync/\`-map\`/\`-frames:v\`/\`-an\`/\`probe\`, multi-gain \`volume\` 0.3/0.5/0.7/±6dB, \`atrim\` named & positional, \`format=gray\`, \`hflip\`/\`vflip\`/odd-centered \`crop\`)
+  - **Live \`ffmpeg\` structural/decode interop checks:** \`${bd.interopCheck.passed}/${bd.interopCheck.total}\` (MP4 \`-ss\`/\`-t\` keyframe trim decoded by \`ffmpeg\`, \`scale\` bilinear Y4M decoded by \`ffmpeg\`)
+  - **CLI policy & malformed-input rejection cases:** \`${bd.policyError.passed}/${bd.policyError.total}\` (overwrite refusal without \`-y\`, same-file refusal even with \`-y\` & symlinks, MP4 filter/non-copy hash refusal, truncated WAV, unsupported \`libx264\`/\`-r\`/unknown flags)
+- **Upstream FFmpeg \`tests/ref/\` Denominator:** \`${fate.upstreamTotalRefs.toLocaleString()}\` total reference files (\`${fate.upstreamFateRefs.toLocaleString()}\` in \`tests/ref/fate/\`).
+- **Known kernel differences:** \`scale\` uses fixed-point bilinear (vs FFmpeg \`swscale\` default bicubic), and \`format=rgb24\`/\`yuv444p\` use integer BT.601 matrices (differing slightly from \`swscale\`'s dithered range path; \`format=gray\` is 0-diff bit-exact).
+${endMarker}`;
+  const updated = readme.slice(0, si) + syncedBlock + readme.slice(ei + endMarker.length);
+  writeFileSync(readmePath, updated);
+  console.log(`Synced ${readmePath}`);
+}

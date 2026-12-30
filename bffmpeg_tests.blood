@@ -181,6 +181,16 @@ test "volume_s16le uses IEEE round-ties-to-even matching ffmpeg default" {
     std.test.assert_eq("s3 hi", b[7], 0xffu8)
 }
 
+test "cli parser supports -an/-vn and atrim positional shorthand" {
+    let opts = bffmpeg.cli.args.parse(["-i", "in.mp4", "-c", "copy", "-an", "-frames:v", "5", "out.mp4"])?
+    std.test.assert_msg(opts.disable_audio, "-an set")
+    std.test.assert_msg(!opts.disable_video, "-vn clear")
+    std.test.assert_eq("max_frames", opts.max_frames, 5i64)
+
+    let chain = bffmpeg.avfilter.audio.parse_chain("atrim=1:2")?
+    std.test.assert_eq("atrim count", chain.len(), 1u64)
+}
+
 test "avi magic detection" {
     std.test.assert_msg(bffmpeg.avformat.avi.is_avi(b"RIFF\x24\x00\x00\x00AVI LIST"), "valid AVI magic")
     std.test.assert_msg(!bffmpeg.avformat.avi.is_avi(b"RIFF\x24\x00\x00\x00WAVEfmt "), "WAV is not AVI")
