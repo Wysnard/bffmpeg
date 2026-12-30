@@ -10,9 +10,11 @@ pub const MAX_SAMPLE_RATE: u32 = 768000u32
 @derive(Copy, Eq)
 pub enum SampleFmt {
     U8
+    S8
     S16le
     S16be
     S24le
+    S24be
     S32le
     S32be
     F32le
@@ -22,9 +24,11 @@ pub enum SampleFmt {
 pub fn sample_bytes(fmt: SampleFmt) -> u64 {
     match fmt {
         SampleFmt.U8 => 1u64
+        SampleFmt.S8 => 1u64
         SampleFmt.S16le => 2u64
         SampleFmt.S16be => 2u64
         SampleFmt.S24le => 3u64
+        SampleFmt.S24be => 3u64
         SampleFmt.S32le => 4u64
         SampleFmt.S32be => 4u64
         SampleFmt.F32le => 4u64
@@ -39,9 +43,11 @@ pub fn sample_bits(fmt: SampleFmt) -> u16 {
 pub fn sample_fmt_codec_name(fmt: SampleFmt) -> str {
     match fmt {
         SampleFmt.U8 => "pcm_u8"
+        SampleFmt.S8 => "pcm_s8"
         SampleFmt.S16le => "pcm_s16le"
         SampleFmt.S16be => "pcm_s16be"
         SampleFmt.S24le => "pcm_s24le"
+        SampleFmt.S24be => "pcm_s24be"
         SampleFmt.S32le => "pcm_s32le"
         SampleFmt.S32be => "pcm_s32be"
         SampleFmt.F32le => "pcm_f32le"
@@ -52,9 +58,11 @@ pub fn sample_fmt_codec_name(fmt: SampleFmt) -> str {
 pub fn parse_pcm_codec(name: str) -> Option<SampleFmt> {
     match name {
         "pcm_u8" | "u8" => .Some(SampleFmt.U8)
+        "pcm_s8" | "s8" => .Some(SampleFmt.S8)
         "pcm_s16le" | "s16le" => .Some(SampleFmt.S16le)
         "pcm_s16be" | "s16be" => .Some(SampleFmt.S16be)
         "pcm_s24le" | "s24le" => .Some(SampleFmt.S24le)
+        "pcm_s24be" | "s24be" => .Some(SampleFmt.S24be)
         "pcm_s32le" | "s32le" => .Some(SampleFmt.S32le)
         "pcm_s32be" | "s32be" => .Some(SampleFmt.S32be)
         "pcm_f32le" | "f32le" => .Some(SampleFmt.F32le)

@@ -1,0 +1,33 @@
+#!/usr/bin/env node
+// Host wrapper to build and run the reproducible native linux/arm64 Docker benchmark.
+// Writes fair native-vs-native results to .100x/bench-linux-arm64.json.
+
+import { execFileSync } from "node:child_process";
+import { mkdirSync } from "node:fs";
+import path from "node:path";
+
+const ROOT = process.cwd();
+const DOCKER = process.env.DOCKER_BIN || "/usr/local/bin/docker";
+const IMAGE = "bffmpeg-bench-arm64";
+const RUNS = process.env.BENCH_RUNS || "7";
+
+mkdirSync(path.join(ROOT, ".100x"), { recursive: true });
+
+console.log(`Building ${IMAGE} (--platform linux/arm64)...`);
+execFileSync(
+  DOCKER,
+  ["build", "--platform", "linux/arm64", "-f", "Dockerfile.bench", "-t", IMAGE, "."],
+  { cwd: ROOT, stdio: "inherit" }
+);
+
+console.log(`\nRunning fair native linux/arm64 benchmark (BENCH_RUNS=${RUNS})...`);
+execFileSync(
+  DOCKER,
+  [
+    "run", "--rm", "--platform", "linux/arm64",
+    "-e", `BENCH_RUNS=${RUNS}`,
+    "-v", `${path.join(ROOT, ".100x")}:/out`,
+    IMAGE,
+  ],
+  { cwd: ROOT, stdio: "inherit" }
+);

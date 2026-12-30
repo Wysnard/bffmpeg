@@ -8,7 +8,8 @@ priv fn clamp_u8(v: i64) -> u8 {
     if v <= 0i64 { 0u8 } else if v >= 255i64 { 255u8 } else { v.to_u8() }
 }
 
-// Bilinear scale a single 8-bit plane (e.g. Y, U, V, or Gray8) with 16.16 fixed-point coordinates.
+// Scale a single 8-bit plane: area-averaged box filter when downscaling (prevents aliasing on 2x-8x shrinks),
+// 16.16 fixed-point bilinear interpolation when upscaling.
 @overflow(wrap)
 priv fn scale_plane_u8(
     src: [u8]
@@ -23,6 +24,34 @@ priv fn scale_plane_u8(
         let len = sw * sh
         for i in 0u64..len {
             dst.push(src[src_off + i])
+        }
+        return
+    }
+    if sw >= dw && sh >= dh && (sw > dw || sh > dh) {
+        // Area-averaged box downscale (every source pixel contributes with exact overlap weight).
+        for dy in 0u64..dh {
+            let y0 = (dy * sh) / dh
+            let y1_raw = ((dy + 1u64) * sh + dh - 1u64) / dh
+            let y1 = if y1_raw > sh { sh } else if y1_raw <= y0 { y0 + 1u64 } else { y1_raw }
+            for dx in 0u64..dw {
+                let x0 = (dx * sw) / dw
+                let x1_raw = ((dx + 1u64) * sw + dw - 1u64) / dw
+                let x1 = if x1_raw > sw { sw } else if x1_raw <= x0 { x0 + 1u64 } else { x1_raw }
+                let sum: u64 = 0u64
+                let cnt: u64 = (y1 - y0) * (x1 - x0)
+                let sy = y0
+                while sy < y1 {
+                    let row = src_off + sy * sw
+                    let sx = x0
+                    while sx < x1 {
+                        sum += src[row + sx].to_u64()
+                        sx += 1u64
+                    }
+                    sy += 1u64
+                }
+                let val = (sum + (cnt >> 1u64)) / cnt
+                dst.push(if val > 255u64 { 255u8 } else { val.to_u8() })
+            }
         }
         return
     }

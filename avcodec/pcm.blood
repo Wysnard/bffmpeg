@@ -91,6 +91,14 @@ pub fn decode_to_f64(src: [u8], fmt: bffmpeg.avutil.frame.SampleFmt, mut out: Ve
                 i += 1u64
             }
         }
+        bffmpeg.avutil.frame.SampleFmt.S8 => {
+            while i < count {
+                let u = src[i].to_i64()
+                let s = if u >= 128i64 { u - 256i64 } else { u }
+                out.push(s.to_f64() / 128.0)
+                i += 1u64
+            }
+        }
         bffmpeg.avutil.frame.SampleFmt.S16le => {
             while i < count {
                 let off = i * 2u64
@@ -115,6 +123,17 @@ pub fn decode_to_f64(src: [u8], fmt: bffmpeg.avutil.frame.SampleFmt, mut out: Ve
                 let u = src[off].to_u32()
                     | (src[off + 1u64].to_u32() << 8u32)
                     | (src[off + 2u64].to_u32() << 16u32)
+                let s = if u >= 8388608u32 { u.to_i64() - 16777216i64 } else { u.to_i64() }
+                out.push(s.to_f64() / 8388608.0)
+                i += 1u64
+            }
+        }
+        bffmpeg.avutil.frame.SampleFmt.S24be => {
+            while i < count {
+                let off = i * 3u64
+                let u = (src[off].to_u32() << 16u32)
+                    | (src[off + 1u64].to_u32() << 8u32)
+                    | src[off + 2u64].to_u32()
                 let s = if u >= 8388608u32 { u.to_i64() - 16777216i64 } else { u.to_i64() }
                 out.push(s.to_f64() / 8388608.0)
                 i += 1u64
@@ -185,6 +204,15 @@ pub fn encode_from_f64(samples: [f64], fmt: bffmpeg.avutil.frame.SampleFmt, mut 
                 i += 1u64
             }
         }
+        bffmpeg.avutil.frame.SampleFmt.S8 => {
+            while i < n {
+                let scaled = samples[i] * 128.0
+                let rounded = if scaled >= 0.0 { (scaled + 0.5).to_i64() } else { (scaled - 0.5).to_i64() }
+                let v = clamp_i32(rounded, -128i64, 127i64)
+                out.push_byte((v & 0xffi64).to_u8())
+                i += 1u64
+            }
+        }
         bffmpeg.avutil.frame.SampleFmt.S16le => {
             while i < n {
                 let scaled = samples[i] * 32768.0
@@ -214,6 +242,18 @@ pub fn encode_from_f64(samples: [f64], fmt: bffmpeg.avutil.frame.SampleFmt, mut 
                 out.push_byte((u & 0xffu32).to_u8())
                 out.push_byte(((u >> 8u32) & 0xffu32).to_u8())
                 out.push_byte(((u >> 16u32) & 0xffu32).to_u8())
+                i += 1u64
+            }
+        }
+        bffmpeg.avutil.frame.SampleFmt.S24be => {
+            while i < n {
+                let scaled = samples[i] * 8388608.0
+                let rounded = if scaled >= 0.0 { (scaled + 0.5).to_i64() } else { (scaled - 0.5).to_i64() }
+                let v = clamp_i32(rounded, -8388608i64, 8388607i64)
+                let u = (v & 0xffffffi64).to_u32()
+                out.push_byte(((u >> 16u32) & 0xffu32).to_u8())
+                out.push_byte(((u >> 8u32) & 0xffu32).to_u8())
+                out.push_byte((u & 0xffu32).to_u8())
                 i += 1u64
             }
         }
@@ -275,6 +315,55 @@ pub fn convert_direct(
         }
         return true
     }
+    if src_fmt == bffmpeg.avutil.frame.SampleFmt.S16le && dst_fmt == bffmpeg.avutil.frame.SampleFmt.U8 {
+        // Matches FFmpeg libswresample/audioconvert.c: (*(const int16_t*)pi >> 8) + 0x80
+        out.clear()
+        let n = src.len() & 0xfffffffffffffffeu64
+        let i: u64 = 0u64
+        while i < n {
+            let hi = src[i + 1u64]
+            out.push_byte(hi ^ 0x80u8)
+            i += 2u64
+        }
+        return true
+    }
+    if src_fmt == bffmpeg.avutil.frame.SampleFmt.S8 && dst_fmt == bffmpeg.avutil.frame.SampleFmt.S16le {
+        // Matches FFmpeg audioconvert.c: s8 << 8
+        out.clear()
+        let i: u64 = 0u64
+        while i < src.len() {
+            out.push_byte(0u8)
+            out.push_byte(src[i])
+            i += 1u64
+        }
+        return true
+    }
+    if (src_fmt == bffmpeg.avutil.frame.SampleFmt.S24le && dst_fmt == bffmpeg.avutil.frame.SampleFmt.S24be)
+        || (src_fmt == bffmpeg.avutil.frame.SampleFmt.S24be && dst_fmt == bffmpeg.avutil.frame.SampleFmt.S24le)
+    {
+        out.clear()
+        let n = (src.len() / 3u64) * 3u64
+        let i: u64 = 0u64
+        while i < n {
+            out.push_byte(src[i + 2u64])
+            out.push_byte(src[i + 1u64])
+            out.push_byte(src[i])
+            i += 3u64
+        }
+        return true
+    }
+    if src_fmt == bffmpeg.avutil.frame.SampleFmt.S24be && dst_fmt == bffmpeg.avutil.frame.SampleFmt.S16le {
+        // Top 16 bits of 24-bit big-endian sample in little-endian order
+        out.clear()
+        let n = (src.len() / 3u64) * 3u64
+        let i: u64 = 0u64
+        while i < n {
+            out.push_byte(src[i + 1u64])
+            out.push_byte(src[i])
+            i += 3u64
+        }
+        return true
+    }
     if src_fmt == bffmpeg.avutil.frame.SampleFmt.S16le && dst_fmt == bffmpeg.avutil.frame.SampleFmt.S32le {
         out.clear()
         let n = src.len() & 0xfffffffffffffffeu64
@@ -304,20 +393,38 @@ pub fn convert_direct(
 
 // Fast-path s16le volume scaling matching FFmpeg's default `volume` precision=float:
 // FFmpeg converts s16 -> float (f32), multiplies by (float)gain, and rounds ties to even (lrintf).
+// Note: (s / 32768.0f32) * g32 * 32768.0f32 == s * g32 bit-for-bit for normal IEEE-754 floats,
+// avoiding two divisions/multiplies per sample. Clamped before integer conversion to avoid overflow traps.
 @overflow(wrap)
 pub fn volume_s16le(src: [u8], gain: f64, mut out: std.bytes.Bytes) {
     out.clear()
-    let g32: f32 = gain.to_f32()
     let n = src.len() & 0xfffffffffffffffeu64
+    if gain == 1.0 {
+        out.push_bytes(src[0u64..n])
+        return
+    }
+    if gain == 0.0 {
+        let i: u64 = 0u64
+        while i < n {
+            out.push_byte(0u8)
+            i += 1u64
+        }
+        return
+    }
+    let g32: f32 = gain.to_f32()
     let i: u64 = 0u64
     while i < n {
         let u = src[i].to_u32() | (src[i + 1u64].to_u32() << 8u32)
         let s = if u >= 32768u32 { u.to_i64() - 65536i64 } else { u.to_i64() }
-        // Exact IEEE f32 multiply matching FFmpeg's s16 -> flt -> volume -> s16 pipeline:
-        let sf: f32 = s.to_f32() / 32768.0f32
-        let scaled: f32 = sf * g32
-        let back: f64 = (scaled * 32768.0f32).to_f64()
-        let rounded = round_ties_even(back)
+        let prod: f32 = s.to_f32() * g32
+        let clamped_f: f64 = if prod >= 32767.0f32 {
+            32767.0
+        } else if prod <= -32768.0f32 {
+            -32768.0
+        } else {
+            prod.to_f64()
+        }
+        let rounded = round_ties_even(clamped_f)
         let clamped = clamp_i32(rounded, -32768i64, 32767i64)
         out.push_u16_le((clamped & 0xffffi64).to_u16())
         i += 2u64

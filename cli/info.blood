@@ -102,14 +102,16 @@ Codecs (Milestone 1 — pure Blood):
  -------
  DEAI.S flac                 FLAC (Free Lossless Audio Codec, RFC 9639)
  DEAI.S pcm_u8               PCM unsigned 8-bit
+ DEAI.S pcm_s8               PCM signed 8-bit
  DEAI.S pcm_s16le            PCM signed 16-bit little-endian
  DEAI.S pcm_s16be            PCM signed 16-bit big-endian
  DEAI.S pcm_s24le            PCM signed 24-bit little-endian
+ DEAI.S pcm_s24be            PCM signed 24-bit big-endian
  DEAI.S pcm_s32le            PCM signed 32-bit little-endian
  DEAI.S pcm_s32be            PCM signed 32-bit big-endian
  DEAI.S pcm_f32le            PCM 32-bit floating-point little-endian
  DEAI.S pcm_f32be            PCM 32-bit floating-point big-endian
- DEV..S ffv1                 FFmpeg video codec #1 (lossless, RFC 9043)
+ DEV..S ffv1                 FFmpeg video codec #1 (v3 / -level 3 lossless, RFC 9043)
  DEVI.S rawvideo             raw video (rgb24, rgba, bgr24, gray, yuv420p/422p/444p)
  DEVI.S png                  PNG (Portable Network Graphics)
  DEVI.S bmp                  BMP (Windows and OS/2 bitmap)
@@ -119,7 +121,7 @@ Codecs (Milestone 1 — pure Blood):
  DEVI.S targa                Truevision Targa image
  DEVI.S tiff                 TIFF image
  DEVI.L mjpeg                Motion JPEG / JPEG
- DEVI.L gif                  CompuServe GIF
+ D.VI.L gif                  CompuServe GIF (decode only in Milestone 1)
  DEVI.L webp                 WebP image
 
 Roadmap (not yet implemented in Milestone 1):
@@ -133,15 +135,15 @@ pub fn print_filters() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let s = """
 Filters (Milestone 1 — pure Blood):
  ... anull             A->A       Pass the audio source unchanged to the output.
- ... aresample         A->A       Resample audio data to target sample rate.
- ... atrim             A->A       Pick one continuous section from the audio input.
- ... pan               A->A       Remix channels (mono / stereo / 1c / 2c).
- ... volume            A->A       Change input volume (linear factor or dB).
- ... crop              V->V       Crop the input video (W:H[:X:Y]).
+ ... aresample         A->A       Resample audio (windowed-sinc anti-aliased; differs from libswresample Kaiser).
+ ... atrim             A->A       Pick one continuous section from the audio input (named or start[:end]).
+ ... pan               A->A       Remix or map channels (mono|stereo|1c|2c[|c0=cM|c1=cN]).
+ ... volume            A->A       Change input volume (linear factor or dB, matches ffmpeg float precision).
+ ... crop              V->V       Crop the input video (W:H[:X:Y], chroma-grid aligned).
  ... format            V->V       Convert pixel format (gray matches swscale bit-exact; rgb24/yuv444p use integer BT.601).
  ... hflip             V->V       Horizontally flip the input video.
  ... null              V->V       Pass the video source unchanged to the output.
- ... scale             V->V       Scale the input video size (bilinear, supports -1/-2).
+ ... scale             V->V       Scale video (area-box downscale / bilinear upscale; differs from swscale bicubic).
  ... vflip             V->V       Vertically flip the input video.
 """
     std.sys.Stdio.write_out(s)?

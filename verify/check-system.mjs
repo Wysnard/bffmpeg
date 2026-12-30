@@ -1,4 +1,4 @@
-// Formal explicit-state system model for bffmpeg (channels, overwrite/same-file safety, WAV framing, Adler-32/MD5 determinism).
+// Bounded explicit-state system model for bffmpeg (channels, overwrite/same-file safety, WAV framing, Adler-32/MD5 determinism).
 // Every transition invokes the real compiled pure-Blood bffmpeg binary built from the working tree.
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
@@ -110,8 +110,8 @@ function verifyHash(state) {
 const model = {
   name: "bffmpeg system pipeline (channels, overwrite/same-file safety, WAV framing, hash determinism)",
   assumptions: [
-    "single 256-sample 44100Hz 16-bit stereo WAV fixture processed sequentially with no concurrent writers",
-    "channel counts tested across [-1, 0, 0.5, 1, 2, 33] covering zero, negative, fraction, valid, and >32 limit",
+    "bounded test over a single 256-sample 44100Hz 16-bit stereo WAV fixture processed sequentially",
+    "CLI allows channels in [1,32]; bounded model probes [-1, 0, 0.5, 1, 2, 33] covering invalid bounds and stereo/mono output",
     "strong fairness: every enabled pipeline step is eventually taken",
   ],
   refuses: "throw",

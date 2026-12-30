@@ -104,6 +104,104 @@ pub fn parse_with_file_size(data: [u8], file_size: u64) -> WavInfo fails { WavEr
     fail WavError.BadHeader { msg: "missing WAV fmt or data chunk" }
 }
 
+priv fn u32_le_buf(d: [u8], off: u64) -> u32 {
+    d[off].to_u32()
+        | (d[off + 1u64].to_u32() << 8u32)
+        | (d[off + 2u64].to_u32() << 16u32)
+        | (d[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn u16_le_buf(d: [u8], off: u64) -> u16 {
+    (d[off].to_u32() | (d[off + 1u64].to_u32() << 8u32)).to_u16()
+}
+
+// Streaming FD-based WAV parser: walks arbitrarily large metadata chunks (>64 KB LIST/ID3) in O(1) RAM.
+pub fn parse_from_fd(fd: std.os.Fd, file_size: u64) -> WavInfo needs { std.sys.Fs } fails { WavError, std.sys.IoError } {
+    if file_size < 12u64 {
+        fail WavError.Truncated { msg: "WAV file shorter than 12-byte RIFF header" }
+    }
+    if file_size <= 65536u64 {
+        let all = std.bytes.Bytes.with_capacity(file_size)
+        let _ = std.sys.Fs.read_at(fd, 0u64, file_size, mut all)?
+        return parse_with_file_size(all.view_of(), file_size)?
+    }
+    let head = std.bytes.Bytes.with_capacity(12u64)
+    let hn = std.sys.Fs.read_at(fd, 0u64, 12u64, mut head)?
+    if hn < 12u64 { fail WavError.Truncated { msg: "truncated WAV RIFF header" } }
+    let hb = head.view_of()
+    if hb[0] != 'R' || hb[1] != 'I' || hb[2] != 'F' || hb[3] != 'F' {
+        fail WavError.BadHeader { msg: "missing RIFF magic" }
+    }
+    if hb[8] != 'W' || hb[9] != 'A' || hb[10] != 'V' || hb[11] != 'E' {
+        fail WavError.BadHeader { msg: "missing WAVE magic" }
+    }
+
+    let got_fmt = false
+    let audio_format: u16 = 0u16
+    let channels: u16 = 0u16
+    let sample_rate: u32 = 0u32
+    let byte_rate: u32 = 0u32
+    let block_align: u16 = 0u16
+    let bits_per_sample: u16 = 0u16
+
+    let chdr = std.bytes.Bytes.with_capacity(8u64)
+    let fbuf = std.bytes.Bytes.with_capacity(40u64)
+    let pos: u64 = 12u64
+    while pos + 8u64 <= file_size {
+        chdr.clear()
+        let n = std.sys.Fs.read_at(fd, pos, 8u64, mut chdr)?
+        if n < 8u64 { break }
+        let cb = chdr.view_of()
+        let sz = u32_le_buf(cb, 4u64).to_u64()
+        let body = pos + 8u64
+
+        if cb[0] == 'f' && cb[1] == 'm' && cb[2] == 't' && cb[3] == ' ' {
+            if sz < 16u64 || body + 16u64 > file_size {
+                fail WavError.BadHeader { msg: "truncated WAV fmt chunk" }
+            }
+            let take = if sz > 40u64 { 40u64 } else { sz }
+            fbuf.clear()
+            let fn_read = std.sys.Fs.read_at(fd, body, take, mut fbuf)?
+            if fn_read < 16u64 { fail WavError.Truncated { msg: "truncated fmt chunk" } }
+            let fb = fbuf.view_of()
+            audio_format = u16_le_buf(fb, 0u64)
+            channels = u16_le_buf(fb, 2u64)
+            sample_rate = u32_le_buf(fb, 4u64)
+            byte_rate = u32_le_buf(fb, 8u64)
+            block_align = u16_le_buf(fb, 12u64)
+            bits_per_sample = u16_le_buf(fb, 14u64)
+            if audio_format == 0xfffeu16 && fn_read >= 40u64 {
+                audio_format = u16_le_buf(fb, 24u64)
+            }
+            if channels == 0u16 || sample_rate == 0u32 || bits_per_sample == 0u16 {
+                fail WavError.BadHeader { msg: "zero channels, sample_rate, or bits_per_sample" }
+            }
+            got_fmt = true
+        } else if cb[0] == 'd' && cb[1] == 'a' && cb[2] == 't' && cb[3] == 'a' {
+            if !got_fmt {
+                fail WavError.BadHeader { msg: "WAV data chunk before fmt chunk" }
+            }
+            let avail = if file_size > body { file_size - body } else { 0u64 }
+            let actual = if sz == 0xffffffffu64 || sz > avail { avail } else { sz }
+            return WavInfo {
+                audio_format
+                channels
+                sample_rate
+                byte_rate
+                block_align
+                bits_per_sample
+                data_offset: body
+                data_size: actual
+            }
+        }
+        let step = sz + (sz & 1u64)
+        if step > file_size - body { break }
+        pos = body + step
+    }
+
+    fail WavError.BadHeader { msg: "missing WAV fmt or data chunk" }
+}
+
 pub fn write_header(
     mut out: std.bytes.Bytes
     audio_format: u16

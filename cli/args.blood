@@ -103,6 +103,12 @@ pub fn parse(args: Vec<str>) -> CliOptions fails { bffmpeg.avutil.error.AvError 
     }
 
     let seen_input = false
+    let in_ss_us: i64 = 0i64
+    let in_dur_us: i64 = -1i64
+    let in_to_us: i64 = -1i64
+    let out_ss_us: i64 = 0i64
+    let out_dur_us: i64 = -1i64
+    let out_to_us: i64 = -1i64
     let i: u64 = 0u64
     let n = args.len()
 
@@ -129,6 +135,9 @@ pub fn parse(args: Vec<str>) -> CliOptions fails { bffmpeg.avutil.error.AvError 
             opts.mode = CliMode.ListFilters
             return opts
         } else if a == "-i" {
+            if !opts.input_path.is_empty() {
+                fail bffmpeg.avutil.error.AvError.Unsupported { msg: "multiple inputs (-i) are not supported in Milestone 1" }
+            }
             opts.input_path = need_val(args, i, a)?
             seen_input = true
             i += 2u64
@@ -187,17 +196,16 @@ pub fn parse(args: Vec<str>) -> CliOptions fails { bffmpeg.avutil.error.AvError 
             }
             i += 2u64
         } else if a == "-ss" {
-            opts.ss_us = bffmpeg.avutil.rational.parse_time_us(need_val(args, i, a)?)?
+            let v = bffmpeg.avutil.rational.parse_time_us(need_val(args, i, a)?)?
+            if !seen_input { in_ss_us = v } else { out_ss_us = v }
             i += 2u64
         } else if a == "-t" {
-            opts.duration_us = bffmpeg.avutil.rational.parse_time_us(need_val(args, i, a)?)?
+            let v = bffmpeg.avutil.rational.parse_time_us(need_val(args, i, a)?)?
+            if !seen_input { in_dur_us = v } else { out_dur_us = v }
             i += 2u64
         } else if a == "-to" {
-            let to_us = bffmpeg.avutil.rational.parse_time_us(need_val(args, i, a)?)?
-            if to_us < opts.ss_us {
-                fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "-to timestamp is before -ss" }
-            }
-            opts.duration_us = to_us - opts.ss_us
+            let v = bffmpeg.avutil.rational.parse_time_us(need_val(args, i, a)?)?
+            if !seen_input { in_to_us = v } else { out_to_us = v }
             i += 2u64
         } else if a == "-frames:v" || a == "-vframes" {
             let f = parse_pos_u32(need_val(args, i, a)?, a)?
@@ -228,7 +236,15 @@ pub fn parse(args: Vec<str>) -> CliOptions fails { bffmpeg.avutil.error.AvError 
             }
             i += 2u64
         } else if a == "-loglevel" || a == "-v" {
-            opts.loglevel = need_val(args, i, a)?
+            let lvl = need_val(args, i, a)?
+            let clean = std.text.ascii_lower_str(lvl)
+            if clean != "quiet" && clean != "panic" && clean != "fatal" && clean != "error"
+                && clean != "warning" && clean != "info" && clean != "verbose" && clean != "debug" && clean != "trace"
+                && clean != "-8" && clean != "0" && clean != "8" && clean != "16" && clean != "24" && clean != "32" && clean != "40" && clean != "48" && clean != "56"
+            {
+                fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "invalid -loglevel '$lvl' (expected quiet|panic|fatal|error|warning|info|verbose|debug|trace)" }
+            }
+            opts.loglevel = clean
             i += 2u64
         } else if a == "-map" {
             opts.map_specs.push(need_val(args, i, a)?)
@@ -255,10 +271,40 @@ pub fn parse(args: Vec<str>) -> CliOptions fails { bffmpeg.avutil.error.AvError 
                 opts.input_path = a.clone()
                 seen_input = true
             } else {
+                if !opts.output_path.is_empty() {
+                    fail bffmpeg.avutil.error.AvError.Unsupported { msg: "multiple output files ('${opts.output_path}' and '$a') are not supported in Milestone 1" }
+                }
                 opts.output_path = a.clone()
             }
             i += 1u64
         }
+    }
+
+    // Resolve input vs output trim window after parsing all flags (order-independent, matching FFmpeg!).
+    // Input -to is measured in input timeline (relative to 0, so effective input duration = in_to - in_ss).
+    // Output -to is measured in output timeline (starting at 0 after input -ss, so output duration = out_to - out_ss).
+    let eff_in_dur: i64 = in_dur_us
+    if in_to_us >= 0i64 {
+        if in_to_us < in_ss_us {
+            fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "input -to timestamp is before -ss" }
+        }
+        let d = in_to_us - in_ss_us
+        if eff_in_dur < 0i64 || d < eff_in_dur { eff_in_dur = d }
+    }
+    let eff_out_dur: i64 = out_dur_us
+    if out_to_us >= 0i64 {
+        if out_to_us < out_ss_us {
+            fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "output -to timestamp is before -ss" }
+        }
+        let d = out_to_us - out_ss_us
+        if eff_out_dur < 0i64 || d < eff_out_dur { eff_out_dur = d }
+    }
+    opts.ss_us = in_ss_us + out_ss_us
+    if eff_in_dur >= 0i64 {
+        let rem_after_out_ss = if eff_in_dur > out_ss_us { eff_in_dur - out_ss_us } else { 0i64 }
+        opts.duration_us = if eff_out_dur >= 0i64 && eff_out_dur < rem_after_out_ss { eff_out_dur } else { rem_after_out_ss }
+    } else {
+        opts.duration_us = eff_out_dur
     }
 
     opts

@@ -1,7 +1,8 @@
 namespace bffmpeg.avfilter.audio
 
-// Pure-Blood audio filter graph parser & executor:
-// Supports: volume=<gain|dB>, atrim=<start|end|duration|start_sample|end_sample>, anull, aresample=<rate>, pan=<mono|stereo|1c|2c>.
+// Pure-Blood audio filter graph parser:
+// Supports: volume=<gain|dB>, atrim=<start|end|duration|start_sample|end_sample|start[:end]>,
+// anull, aresample=<rate>, pan=<mono|stereo|1c|2c>[|c0=...|c1=...].
 
 @derive(Copy)
 pub enum AudioFilter {
@@ -9,17 +10,17 @@ pub enum AudioFilter {
     Volume { gain: f64 }
     Atrim { start_us: i64, end_us: i64, duration_us: i64, start_sample: i64, end_sample: i64 }
     Aresample { rate: u32 }
-    Pan { channels: u16 }
+    // Pan with explicit per-output-channel source index & gain (supports layout-only default or c0=c1|c1=c0 / c0=c1).
+    // When has_map is false, standard average/duplicate remix is used.
+    Pan { channels: u16, has_map: bool, map_c0: u16, map_c1: u16 }
 }
 
 priv fn pow10_approx(x: f64) -> f64 {
-    // Compute 10^x = exp(x * ln(10)) using high-accuracy range-reduced Taylor series (pure Blood, zero FFI).
     let ln10 = 2.302585092994046
     let y = x * ln10
     let ln2 = 0.6931471805599453
     let k = (y / ln2).to_i64()
     let r = y - k.to_f64() * ln2
-    // exp(r) via 12-term Horner
     let term = 1.0
     let sum = 1.0
     for i in 1u64..14u64 {
@@ -52,11 +53,71 @@ priv fn parse_volume_expr(expr: str) -> f64 fails { bffmpeg.avutil.error.AvError
         let db = std.num.parse_f64(num) catch {
             std.Malformed { .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "bad volume dB: $val_str" }
         }
+        if !(db >= -200.0 && db <= 200.0) {
+            fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "volume dB out of range [-200, 200]: $val_str" }
+        }
         return pow10_approx(db / 20.0)
     }
-    std.num.parse_f64(val_str) catch {
+    let g = std.num.parse_f64(val_str) catch {
         std.Malformed { .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "bad volume gain: $val_str" }
     }
+    if !(g >= 0.0 && g <= 1000000.0) {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "volume gain out of range [0, 1e6]: $val_str" }
+    }
+    g
+}
+
+priv fn parse_chan_ref(tok: str) -> u16 fails { bffmpeg.avutil.error.AvError } {
+    let t = tok.trim()
+    if t == "FL" { return 0u16 }
+    if t == "FR" { return 1u16 }
+    if t.starts_with("c") && t.len() >= 2u64 {
+        let idx = std.num.parse_u64(t[1u64..t.len()]) catch {
+            std.Malformed { .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "invalid pan channel '$t'" }
+            std.Overflow { .. } => fail bffmpeg.avutil.error.AvError.Overflow { msg: "pan channel overflow '$t'" }
+        }
+        if idx < 32u64 { return idx.to_u16() }
+    }
+    fail bffmpeg.avutil.error.AvError.Unsupported { msg: "unsupported pan channel expression '$t' (supported: c0, c1, ..., FL, FR)" }
+}
+
+priv fn parse_pan_filter(rest_in: str) -> AudioFilter fails { bffmpeg.avutil.error.AvError } {
+    let rest = rest_in.trim().clone()
+    let segs = rest.split("|")
+    if segs.len() == 0u64 {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "empty pan filter" }
+    }
+    let layout = segs[0].trim()
+    let channels: u16 = if layout == "mono" || layout == "1c" {
+        1u16
+    } else if layout == "stereo" || layout == "2c" {
+        2u16
+    } else {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "pan layout '$layout' (supported: mono, stereo, 1c, 2c)" }
+    }
+    if segs.len() == 1u64 {
+        return AudioFilter.Pan { channels, has_map: false, map_c0: 0u16, map_c1: 1u16 }
+    }
+    let map_c0: u16 = 0u16
+    let map_c1: u16 = if channels > 1u16 { 1u16 } else { 0u16 }
+    for si in 1u64..segs.len() {
+        let expr = segs[si].trim().clone()
+        if expr.is_empty() { continue }
+        let kv = expr.split("=")
+        if kv.len() != 2u64 {
+            fail bffmpeg.avutil.error.AvError.Unsupported { msg: "unsupported pan expression '$expr' (expected c0=cM or c1=cM)" }
+        }
+        let lhs = parse_chan_ref(kv[0])?
+        let rhs = parse_chan_ref(kv[1])?
+        if lhs == 0u16 {
+            map_c0 = rhs
+        } else if lhs == 1u16 && channels >= 2u16 {
+            map_c1 = rhs
+        } else {
+            fail bffmpeg.avutil.error.AvError.Unsupported { msg: "pan target channel '${kv[0]}' exceeds output layout '$layout'" }
+        }
+    }
+    AudioFilter.Pan { channels, has_map: true, map_c0, map_c1 }
 }
 
 pub fn parse_chain(spec: str) -> Vec<AudioFilter> fails { bffmpeg.avutil.error.AvError } {
@@ -86,14 +147,7 @@ pub fn parse_chain(spec: str) -> Vec<AudioFilter> fails { bffmpeg.avutil.error.A
             }
             out.push(AudioFilter.Aresample { rate: rate.to_u32() })
         } else if item.starts_with("pan=") {
-            let rest = item[4u64..item.len()]
-            if rest.starts_with("mono") || rest.starts_with("1c") {
-                out.push(AudioFilter.Pan { channels: 1u16 })
-            } else if rest.starts_with("stereo") || rest.starts_with("2c") {
-                out.push(AudioFilter.Pan { channels: 2u16 })
-            } else {
-                fail bffmpeg.avutil.error.AvError.Unsupported { msg: "pan layout '$rest' (supported: mono, stereo, 1c, 2c)" }
-            }
+            out.push(parse_pan_filter(item[4u64..item.len()])?)
         } else if item == "atrim" || item.starts_with("atrim=") {
             let start_us: i64 = 0i64
             let end_us: i64 = -1i64
@@ -122,7 +176,6 @@ pub fn parse_chain(spec: str) -> Vec<AudioFilter> fails { bffmpeg.avutil.error.A
                             std.Overflow { .. } => fail bffmpeg.avutil.error.AvError.Overflow { msg: "end_sample overflow" }
                         }
                     } else if !kv.contains("=") {
-                        // Positional shorthand matching FFmpeg: atrim=start[:end]
                         if pos_idx == 0u64 {
                             start_us = bffmpeg.avutil.rational.parse_time_us(kv)?
                         } else if pos_idx == 1u64 {
@@ -142,75 +195,4 @@ pub fn parse_chain(spec: str) -> Vec<AudioFilter> fails { bffmpeg.avutil.error.A
         }
     }
     out
-}
-
-// Apply filter chain to interleaved f64 samples, updating `sample_rate` and `channels`.
-pub fn apply_chain(
-    filters: Vec<AudioFilter>
-    mut samples: Vec<f64>
-    mut sample_rate: u32
-    mut channels: u16
-) fails { bffmpeg.avutil.error.AvError } {
-    let tmp: Vec<f64> = []
-    for f in filters {
-        match f {
-            AudioFilter.Anull => {}
-            AudioFilter.Volume { gain } => {
-                let n = samples.len()
-                for i in 0u64..n {
-                    samples[i] = samples[i] * gain
-                }
-            }
-            AudioFilter.Aresample { rate } => {
-                if rate != sample_rate {
-                    bffmpeg.swresample.resample.resample_linear(samples.view_of(), channels, sample_rate, rate, mut tmp)?
-                    samples.clear()
-                    for i in 0u64..tmp.len() {
-                        samples.push(tmp[i])
-                    }
-                    sample_rate = rate
-                }
-            }
-            AudioFilter.Pan { channels: out_ch } => {
-                if out_ch != channels {
-                    bffmpeg.swresample.resample.remix_channels(samples.view_of(), channels, out_ch, mut tmp)?
-                    samples.clear()
-                    for i in 0u64..tmp.len() {
-                        samples.push(tmp[i])
-                    }
-                    channels = out_ch
-                }
-            }
-            AudioFilter.Atrim { start_us, end_us, duration_us, start_sample, end_sample } => {
-                let ch = channels.to_u64()
-                let total_frames = samples.len() / ch
-                let s0: u64 = if start_sample >= 0i64 {
-                    start_sample.to_u64()
-                } else {
-                    (start_us.to_u64() * sample_rate.to_u64()) / 1000000u64
-                }
-                let s1: u64 = if end_sample >= 0i64 {
-                    end_sample.to_u64()
-                } else if end_us >= 0i64 {
-                    (end_us.to_u64() * sample_rate.to_u64()) / 1000000u64
-                } else if duration_us >= 0i64 {
-                    s0 + (duration_us.to_u64() * sample_rate.to_u64()) / 1000000u64
-                } else {
-                    total_frames
-                }
-                let cs0 = if s0 > total_frames { total_frames } else { s0 }
-                let cs1 = if s1 > total_frames { total_frames } else if s1 < cs0 { cs0 } else { s1 }
-                tmp.clear()
-                let b0 = cs0 * ch
-                let b1 = cs1 * ch
-                for i in b0..b1 {
-                    tmp.push(samples[i])
-                }
-                samples.clear()
-                for i in 0u64..tmp.len() {
-                    samples.push(tmp[i])
-                }
-            }
-        }
-    }
 }

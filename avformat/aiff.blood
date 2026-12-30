@@ -11,6 +11,50 @@ pub struct AiffInfo {
     pub sample_rate: u32
     pub data_offset: u64
     pub data_size: u64
+    pub is_little_endian: bool
+    pub is_float: bool
+}
+
+priv fn u32_be_buf(d: [u8], off: u64) -> u32 {
+    (d[off].to_u32() << 24u32)
+        | (d[off + 1u64].to_u32() << 16u32)
+        | (d[off + 2u64].to_u32() << 8u32)
+        | d[off + 3u64].to_u32()
+}
+
+priv fn u16_be_buf(d: [u8], off: u64) -> u16 {
+    ((d[off].to_u32() << 8u32) | d[off + 1u64].to_u32()).to_u16()
+}
+
+priv fn parse_aifc_compression(
+    c0: u8
+    c1: u8
+    c2: u8
+    c3: u8
+    mut is_le: bool
+    mut is_float: bool
+) fails { bffmpeg.avutil.error.AvError } {
+    if c0 == 'N' && c1 == 'O' && c2 == 'N' && c3 == 'E' {
+        is_le = false
+        is_float = false
+        return
+    }
+    if c0 == 's' && c1 == 'o' && c2 == 'w' && c3 == 't' {
+        is_le = true
+        is_float = false
+        return
+    }
+    if c0 == 't' && c1 == 'w' && c2 == 'o' && c3 == 's' {
+        is_le = false
+        is_float = false
+        return
+    }
+    if (c0 == 'f' && c1 == 'l' && c2 == '3' && c3 == '2') || (c0 == 'F' && c1 == 'L' && c2 == '3' && c3 == '2') {
+        is_le = false
+        is_float = true
+        return
+    }
+    fail bffmpeg.avutil.error.AvError.Unsupported { msg: "unsupported AIFC compression type (supported: NONE, sowt, twos, fl32)" }
 }
 
 // Decode 80-bit IEEE-754 big-endian extended float (used in AIFF COMM chunk) to u32 Hz.
@@ -70,11 +114,14 @@ pub fn parse_with_file_size(data: [u8], file_size: u64) -> AiffInfo fails { bffm
         fail bffmpeg.avutil.error.AvError.BadHeader { msg: "not AIFF/AIFC" }
     }
 
+    let is_aifc = kind[3] == 'C'
     let got_comm = false
     let channels: u16 = 0u16
     let num_frames: u32 = 0u32
     let bits_per_sample: u16 = 0u16
     let sample_rate: u32 = 0u32
+    let is_little_endian = false
+    let is_float = false
 
     while r.remaining() >= 8u64 {
         let id = r.take(4u64) ?? break
@@ -92,6 +139,10 @@ pub fn parse_with_file_size(data: [u8], file_size: u64) -> AiffInfo fails { bffm
             sample_rate = read_extended_u32(sr_bytes)
             if channels == 0u16 || sample_rate == 0u32 {
                 fail bffmpeg.avutil.error.AvError.BadHeader { msg: "zero channels or sample_rate in AIFF COMM" }
+            }
+            if is_aifc && sz >= 22u64 && r.remaining() >= 4u64 {
+                let comp = r.take(4u64) ?? fail bffmpeg.avutil.error.AvError.Truncated { msg: "AIFC comp" }
+                parse_aifc_compression(comp[0], comp[1], comp[2], comp[3], mut is_little_endian, mut is_float)?
             }
             got_comm = true
             let consumed = r.pos() - start
@@ -120,12 +171,109 @@ pub fn parse_with_file_size(data: [u8], file_size: u64) -> AiffInfo fails { bffm
                 sample_rate
                 data_offset: data_off
                 data_size: actual_sz
+                is_little_endian
+                is_float
             }
         } else {
             let total = sz + (sz & 1u64)
             if total > r.remaining() { break }
             let _ = r.skip(total)
         }
+    }
+
+    fail bffmpeg.avutil.error.AvError.BadHeader { msg: "missing AIFF COMM or SSND chunk" }
+}
+
+// Streaming FD-based AIFF/AIFC parser: handles >64 KB metadata chunks before SSND in O(1) RAM.
+pub fn parse_from_fd(fd: std.os.Fd, file_size: u64) -> AiffInfo needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    if file_size < 12u64 {
+        fail bffmpeg.avutil.error.AvError.Truncated { msg: "AIFF file shorter than 12 bytes" }
+    }
+    if file_size <= 65536u64 {
+        let all = std.bytes.Bytes.with_capacity(file_size)
+        let _ = std.sys.Fs.read_at(fd, 0u64, file_size, mut all)?
+        return parse_with_file_size(all.view_of(), file_size)?
+    }
+    let head = std.bytes.Bytes.with_capacity(12u64)
+    let hn = std.sys.Fs.read_at(fd, 0u64, 12u64, mut head)?
+    if hn < 12u64 { fail bffmpeg.avutil.error.AvError.Truncated { msg: "truncated AIFF header" } }
+    let hb = head.view_of()
+    if hb[0] != 'F' || hb[1] != 'O' || hb[2] != 'R' || hb[3] != 'M' {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "missing FORM magic" }
+    }
+    if hb[8] != 'A' || hb[9] != 'I' || hb[10] != 'F' || (hb[11] != 'F' && hb[11] != 'C') {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "not AIFF/AIFC" }
+    }
+    let is_aifc = hb[11] == 'C'
+
+    let got_comm = false
+    let channels: u16 = 0u16
+    let num_frames: u32 = 0u32
+    let bits_per_sample: u16 = 0u16
+    let sample_rate: u32 = 0u32
+    let is_little_endian = false
+    let is_float = false
+
+    let chdr = std.bytes.Bytes.with_capacity(8u64)
+    let cbuf = std.bytes.Bytes.with_capacity(32u64)
+    let pos: u64 = 12u64
+    while pos + 8u64 <= file_size {
+        chdr.clear()
+        let n = std.sys.Fs.read_at(fd, pos, 8u64, mut chdr)?
+        if n < 8u64 { break }
+        let cb = chdr.view_of()
+        let sz = u32_be_buf(cb, 4u64).to_u64()
+        let body = pos + 8u64
+
+        if cb[0] == 'C' && cb[1] == 'O' && cb[2] == 'M' && cb[3] == 'M' {
+            if sz < 18u64 || body + 18u64 > file_size {
+                fail bffmpeg.avutil.error.AvError.BadHeader { msg: "truncated AIFF COMM chunk" }
+            }
+            let take = if sz > 26u64 { 26u64 } else { sz }
+            cbuf.clear()
+            let cn = std.sys.Fs.read_at(fd, body, take, mut cbuf)?
+            if cn < 18u64 { fail bffmpeg.avutil.error.AvError.Truncated { msg: "truncated COMM" } }
+            let cm = cbuf.view_of()
+            channels = u16_be_buf(cm, 0u64)
+            num_frames = u32_be_buf(cm, 2u64)
+            bits_per_sample = u16_be_buf(cm, 6u64)
+            sample_rate = read_extended_u32(cm[8u64..18u64])
+            if channels == 0u16 || sample_rate == 0u32 {
+                fail bffmpeg.avutil.error.AvError.BadHeader { msg: "zero channels or sample_rate in AIFF COMM" }
+            }
+            if is_aifc && cn >= 22u64 {
+                parse_aifc_compression(cm[18u64], cm[19u64], cm[20u64], cm[21u64], mut is_little_endian, mut is_float)?
+            }
+            got_comm = true
+        } else if cb[0] == 'S' && cb[1] == 'S' && cb[2] == 'N' && cb[3] == 'D' {
+            if !got_comm {
+                fail bffmpeg.avutil.error.AvError.BadHeader { msg: "AIFF SSND before COMM" }
+            }
+            if sz < 8u64 || body + 8u64 > file_size {
+                fail bffmpeg.avutil.error.AvError.BadHeader { msg: "truncated AIFF SSND chunk" }
+            }
+            cbuf.clear()
+            let sn = std.sys.Fs.read_at(fd, body, 8u64, mut cbuf)?
+            if sn < 8u64 { fail bffmpeg.avutil.error.AvError.Truncated { msg: "truncated SSND" } }
+            let ssnd_off = u32_be_buf(cbuf.view_of(), 0u64).to_u64()
+            let data_off = body + 8u64 + ssnd_off
+            let avail = if file_size > data_off { file_size - data_off } else { 0u64 }
+            let raw_sz = if sz > 8u64 + ssnd_off { sz - 8u64 - ssnd_off } else { 0u64 }
+            let actual_sz = if raw_sz > avail { avail } else { raw_sz }
+            return AiffInfo {
+                channels
+                num_frames
+                bits_per_sample
+                sample_rate
+                data_offset: data_off
+                data_size: actual_sz
+                is_little_endian
+                is_float
+            }
+        }
+        let step = sz + (sz & 1u64)
+        if step > file_size - body { break }
+        pos = body + step
     }
 
     fail bffmpeg.avutil.error.AvError.BadHeader { msg: "missing AIFF COMM or SSND chunk" }

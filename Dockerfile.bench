@@ -1,0 +1,57 @@
+# Reproducible native linux/arm64 apples-to-apples benchmark container.
+# Builds bffmpeg natively with Blood 0.0.28 for linux/arm64 and races it against
+# native aarch64 Debian/Ubuntu ffmpeg on the same Linux kernel, CPU, and local filesystem.
+#
+# Usage:
+#   node scripts/bench-docker.mjs
+#   (or manually: docker build --platform linux/arm64 -f Dockerfile.bench -t bffmpeg-bench-arm64 . &&
+#    docker run --rm --platform linux/arm64 -v "$PWD/.100x:/out" bffmpeg-bench-arm64)
+
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    git \
+    clang \
+    lld \
+    binutils \
+    file \
+    time \
+    ffmpeg \
+    nodejs \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Blood 0.0.28 linux-arm64 with SHA-256 verification against SHA256SUMS.txt
+RUN set -eu; \
+    ver=0.0.28; \
+    archive="blood-${ver}-linux-arm64.tar.gz"; \
+    base="https://github.com/anomalyco/blood/releases/download/v${ver}"; \
+    tmp=$(mktemp -d); \
+    curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"; \
+    curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"; \
+    (cd "${tmp}" && grep "  ${archive}$" SHA256SUMS.txt | sha256sum -c -); \
+    mkdir -p /opt/blood; \
+    tar -xzf "${tmp}/${archive}" -C /opt/blood; \
+    rm -rf "${tmp}"
+
+ENV PATH="/opt/blood:${PATH}"
+ENV BLOOD_CC="clang"
+
+WORKDIR /work
+COPY package.blood package.lock main.blood ./
+COPY avutil/ ./avutil/
+COPY avcodec/ ./avcodec/
+COPY avformat/ ./avformat/
+COPY avfilter/ ./avfilter/
+COPY swscale/ ./swscale/
+COPY swresample/ ./swresample/
+COPY cli/ ./cli/
+COPY scripts/bench-linux.mjs ./scripts/bench-linux.mjs
+
+# Fetch locked pure-Blood deps and build optimized native linux/arm64 binary
+RUN blood pkg fetch && BLOOD_CPU=native blood build --opt 3 --lto thin -o /work/bffmpeg && strip /work/bffmpeg
+
+CMD ["node", "/work/scripts/bench-linux.mjs"]

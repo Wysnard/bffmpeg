@@ -44,8 +44,11 @@ pub fn make_encoder(
 }
 
 pub fn make_decoder(width: u32, height: u32, config_record: [u8]) -> ffv1.Decoder fails { bffmpeg.avutil.error.AvError } {
+    if config_record.len() == 0u64 {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "FFV1 decoder requires FFV1 version 3 (-level 3) configuration record; FFV1 v0/v1 streams are not supported in Milestone 1" }
+    }
     let sz = ffv1.Size { width: width.to_u64(), height: height.to_u64() }
     ffv1.Decoder.new(sz, config_record) catch {
-        e => fail bffmpeg.avutil.error.AvError.BadHeader { msg: "FFV1 decoder init: $e" }
+        e => fail bffmpeg.avutil.error.AvError.Unsupported { msg: "FFV1 decoder init (requires FFV1 v3 / -level 3): $e" }
     }
 }

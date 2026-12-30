@@ -42,6 +42,8 @@ pub struct Mp4Track {
     pub height: u32
     pub sample_rate: u32
     pub channels: u16
+    pub tkhd_matrix: Vec<u8>
+    pub src_elst: Vec<u8>
     pub stsd_payload: Vec<u8>
     pub samples: Vec<Mp4Sample>
 }
@@ -50,8 +52,11 @@ pub struct Mp4File {
     pub major_brand: str
     pub timescale: u32
     pub duration: u64
+    pub udta_payload: Vec<u8>
     pub tracks: Vec<Mp4Track>
 }
+
+priv const MAX_MP4_SAMPLES: u64 = 2000000u64
 
 priv fn u32_be_at(d: [u8], off: u64) -> u32 {
     (d[off].to_u32() << 24u32)
@@ -121,6 +126,7 @@ priv fn parse_stbl(
     d: [u8]
     start: u64
     end: u64
+    file_size: u64
     mut stsd_out: Vec<u8>
     mut codec_tag: str
     mut width: u32
@@ -128,7 +134,7 @@ priv fn parse_stbl(
     mut sample_rate: u32
     mut channels: u16
     mut samples: Vec<Mp4Sample>
-) {
+) fails { bffmpeg.avutil.error.AvError } {
     let stts: Vec<SttsEntry> = []
     let stsc: Vec<StscEntry> = []
     let stsz: Vec<u32> = []
@@ -255,7 +261,11 @@ priv fn parse_stbl(
                 if fixed_sample_size == 0u32 {
                     let off = bs + 12u64
                     let k: u64 = 0u64
-                    let n = sample_count.to_u64()
+                    let max_entries = (be - off) / 4u64
+                    let n = if sample_count.to_u64() > max_entries { max_entries } else { sample_count.to_u64() }
+                    if n > MAX_MP4_SAMPLES {
+                        fail bffmpeg.avutil.error.AvError.Overflow { msg: "MP4 stsz sample_count $n exceeds $MAX_MP4_SAMPLES safety cap" }
+                    }
                     stsz.reserve(n)
                     while k < n && off + 4u64 <= be {
                         stsz.push(u32_be_at(d, off))
@@ -318,10 +328,20 @@ priv fn parse_stbl(
         pos = be
     }
 
-    // Reconstruct flat sample table.
+    // Reconstruct flat sample table with strict OOM / file-size bounds (prevents crafted 21 KB MP4 OOM).
     let total = sample_count.to_u64()
     if total == 0u64 {
         return
+    }
+    if total > MAX_MP4_SAMPLES {
+        fail bffmpeg.avutil.error.AvError.Overflow { msg: "MP4 sample count $total exceeds $MAX_MP4_SAMPLES safety cap" }
+    }
+    if fixed_sample_size > 0u32 {
+        if total > file_size / fixed_sample_size.to_u64() + 1u64 {
+            fail bffmpeg.avutil.error.AvError.BadHeader { msg: "MP4 stsz sample count ($total * $fixed_sample_size B) exceeds file size ($file_size B)" }
+        }
+    } else if total > stsz.len() {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "MP4 stsz sample count $total exceeds table entries (${stsz.len()})" }
     }
     samples.clear()
     samples.reserve(total)
@@ -395,6 +415,9 @@ priv fn parse_stbl(
                 }
             }
 
+            if file_off > file_size || sz.to_u64() > file_size - file_off {
+                fail bffmpeg.avutil.error.AvError.BadHeader { msg: "MP4 sample $sample_idx range ($file_off+$sz) exceeds file size $file_size" }
+            }
             samples.push(Mp4Sample {
                 offset: file_off
                 size: sz
@@ -410,7 +433,7 @@ priv fn parse_stbl(
     }
 }
 
-priv fn parse_trak(d: [u8], start: u64, end: u64) -> Mp4Track {
+priv fn parse_trak(d: [u8], start: u64, end: u64, file_size: u64) -> Mp4Track fails { bffmpeg.avutil.error.AvError } {
     let track_id: u32 = 1u32
     let handler_type = "unknown"
     let codec_tag = "????"
@@ -420,6 +443,8 @@ priv fn parse_trak(d: [u8], start: u64, end: u64) -> Mp4Track {
     let height: u32 = 0u32
     let sample_rate: u32 = 0u32
     let channels: u16 = 0u16
+    let tkhd_matrix: Vec<u8> = []
+    let src_elst: Vec<u8> = []
     let stsd_payload: Vec<u8> = []
     let samples: Vec<Mp4Sample> = []
 
@@ -434,13 +459,27 @@ priv fn parse_trak(d: [u8], start: u64, end: u64) -> Mp4Track {
                 let ver = d[bs]
                 if ver == 1u8 && be - bs >= 96u64 {
                     track_id = u32_be_at(d, bs + 20u64)
+                    tkhd_matrix.clear()
+                    for k in (bs + 52u64)..(bs + 88u64) { tkhd_matrix.push(d[k]) }
                     width = u32_be_at(d, bs + 88u64) >> 16u32
                     height = u32_be_at(d, bs + 92u64) >> 16u32
                 } else {
                     track_id = u32_be_at(d, bs + 12u64)
+                    tkhd_matrix.clear()
+                    for k in (bs + 40u64)..(bs + 76u64) { tkhd_matrix.push(d[k]) }
                     width = u32_be_at(d, bs + 76u64) >> 16u32
                     height = u32_be_at(d, bs + 80u64) >> 16u32
                 }
+            }
+        } else if eq_fourcc(d, b.kind_off, 'e', 'd', 't', 's') {
+            let ep = bs
+            while ep + 8u64 <= be {
+                let .Some(eb) = next_box(d, ep, be) else { break }
+                if eq_fourcc(d, eb.kind_off, 'e', 'l', 's', 't') {
+                    src_elst.clear()
+                    for k in eb.body_start..eb.box_end { src_elst.push(d[k]) }
+                }
+                ep = eb.box_end
             }
         } else if eq_fourcc(d, b.kind_off, 'm', 'd', 'i', 'a') {
             let mp = bs
@@ -468,6 +507,7 @@ priv fn parse_trak(d: [u8], start: u64, end: u64) -> Mp4Track {
                                 d
                                 ib.body_start
                                 ib.box_end
+                                file_size
                                 mut stsd_payload
                                 mut codec_tag
                                 mut width
@@ -475,7 +515,7 @@ priv fn parse_trak(d: [u8], start: u64, end: u64) -> Mp4Track {
                                 mut sample_rate
                                 mut channels
                                 mut samples
-                            )
+                            )?
                         }
                         ip = ib.box_end
                     }
@@ -504,6 +544,8 @@ priv fn parse_trak(d: [u8], start: u64, end: u64) -> Mp4Track {
         height
         sample_rate
         channels
+        tkhd_matrix
+        src_elst
         stsd_payload
         samples
     }
@@ -515,6 +557,7 @@ pub fn parse_from_fd(fd: std.os.Fd, file_size: u64) -> Mp4File needs { std.sys.F
     let major_brand = "isom"
     let timescale: u32 = 1000u32
     let duration: u64 = 0u64
+    let udta_payload: Vec<u8> = []
     let tracks: Vec<Mp4Track> = []
     let found_moov = false
     let hdr_buf = std.bytes.Bytes.with_capacity(16u64)
@@ -541,7 +584,9 @@ pub fn parse_from_fd(fd: std.os.Fd, file_size: u64) -> Mp4File needs { std.sys.F
             fail bffmpeg.avutil.error.AvError.BadHeader { msg: "invalid MP4 top-level box size at offset $pos" }
         }
 
-        if eq_fourcc(hb, 4u64, 'f', 't', 'y', 'p') {
+        if eq_fourcc(hb, 4u64, 'm', 'o', 'o', 'f') {
+            fail bffmpeg.avutil.error.AvError.Unsupported { msg: "fragmented MP4 (moof/mvex) is not supported in Milestone 1" }
+        } else if eq_fourcc(hb, 4u64, 'f', 't', 'y', 'p') {
             if sz >= 12u64 {
                 let fbuf = std.bytes.Bytes.with_capacity(16u64)
                 let _ = std.sys.Fs.read_at(fd, pos + hdr_len, 4u64, mut fbuf)?
@@ -560,7 +605,9 @@ pub fn parse_from_fd(fd: std.os.Fd, file_size: u64) -> Mp4File needs { std.sys.F
             let mp: u64 = 0u64
             while mp + 8u64 <= read_moov {
                 let .Some(mb) = next_box(md, mp, read_moov) else { break }
-                if eq_fourcc(md, mb.kind_off, 'm', 'v', 'h', 'd') {
+                if eq_fourcc(md, mb.kind_off, 'm', 'v', 'e', 'x') {
+                    fail bffmpeg.avutil.error.AvError.Unsupported { msg: "fragmented MP4 (moof/mvex) is not supported in Milestone 1" }
+                } else if eq_fourcc(md, mb.kind_off, 'm', 'v', 'h', 'd') {
                     let ver = md[mb.body_start]
                     if ver == 1u8 && mb.box_end - mb.body_start >= 32u64 {
                         timescale = u32_be_at(md, mb.body_start + 20u64)
@@ -569,8 +616,11 @@ pub fn parse_from_fd(fd: std.os.Fd, file_size: u64) -> Mp4File needs { std.sys.F
                         timescale = u32_be_at(md, mb.body_start + 12u64)
                         duration = u32_be_at(md, mb.body_start + 16u64).to_u64()
                     }
+                } else if eq_fourcc(md, mb.kind_off, 'u', 'd', 't', 'a') {
+                    udta_payload.clear()
+                    for k in mb.body_start..mb.box_end { udta_payload.push(md[k]) }
                 } else if eq_fourcc(md, mb.kind_off, 't', 'r', 'a', 'k') {
-                    let tr = parse_trak(md, mb.body_start, mb.box_end)
+                    let tr = parse_trak(md, mb.body_start, mb.box_end, file_size)?
                     tracks.push(move tr)
                 }
                 mp = mb.box_end
@@ -587,7 +637,7 @@ pub fn parse_from_fd(fd: std.os.Fd, file_size: u64) -> Mp4File needs { std.sys.F
     if timescale == 0u32 {
         timescale = 1000u32
     }
-    Mp4File { major_brand, timescale, duration, tracks }
+    Mp4File { major_brand, timescale, duration, udta_payload, tracks }
 }
 
 // Helper to write a size-prefixed MP4 box.
@@ -615,19 +665,24 @@ priv fn write_fourcc_str(mut out: std.bytes.Bytes, s: str) {
 }
 
 // Build `moov` box for filtered track sample slices using provided chunk offsets (one chunk per track).
+// `preroll_media` holds per-track pre-roll media time to skip via `edts`/`elst` when trimming snapped to an earlier keyframe.
 priv fn build_moov(
     movie_ts: u32
+    udta_payload: [u8]
     tracks: Vec<Mp4Track>
     ranges: Vec<(u64, u64)>
+    preroll_media: Vec<i64>
+    preserve_src_elst: bool
     mdat_track_offsets: Vec<u64>
     mut out: std.bytes.Bytes
 ) {
     out.clear()
     let moov_at = begin_box(mut out, b"moov")
 
-    // Compute max track duration in movie timescale.
+    // Compute per-track raw media duration and visible movie duration (accounting for keyframe pre-roll skip).
     let max_movie_dur: u64 = 0u64
     let track_durs: Vec<u64> = []
+    let track_movie_durs: Vec<u64> = []
     for ti in 0u64..tracks.len() {
         let (s0, s1) = ranges[ti]
         let td: u64 = 0u64
@@ -635,11 +690,14 @@ priv fn build_moov(
             td += tracks[ti].samples[si].duration.to_u64()
         }
         track_durs.push(td)
+        let pr = if preroll_media[ti] > 0i64 { preroll_media[ti].to_u64() } else { 0u64 }
+        let vis_td = if td > pr { td - pr } else { td }
         let md = if tracks[ti].timescale > 0u32 {
-            (td * movie_ts.to_u64()) / tracks[ti].timescale.to_u64()
+            (vis_td * movie_ts.to_u64()) / tracks[ti].timescale.to_u64()
         } else {
-            td
+            vis_td
         }
+        track_movie_durs.push(md)
         if md > max_movie_dur {
             max_movie_dur = md
         }
@@ -680,15 +738,11 @@ priv fn build_moov(
             continue
         }
         let td = track_durs[ti]
-        let m_dur = if tracks[ti].timescale > 0u32 {
-            (td * movie_ts.to_u64()) / tracks[ti].timescale.to_u64()
-        } else {
-            td
-        }
+        let m_dur = track_movie_durs[ti]
 
         let trak_at = begin_box(mut out, b"trak")
 
-        // tkhd (version 0, flags=3 enabled+in_movie)
+        // tkhd (version 0, flags=3 enabled+in_movie; preserves source rotation/transform matrix)
         let tkhd_at = begin_box(mut out, b"tkhd")
         out.push_u32_be(0x00000003u32)
         out.push_u32_be(0u32)
@@ -702,31 +756,43 @@ priv fn build_moov(
         out.push_u16_be(0u16)
         out.push_u16_be(if tracks[ti].handler_type == "soun" { 0x0100u16 } else { 0u16 })
         out.push_u16_be(0u16)
-        out.push_u32_be(0x00010000u32)
-        out.push_u32_be(0u32)
-        out.push_u32_be(0u32)
-        out.push_u32_be(0u32)
-        out.push_u32_be(0x00010000u32)
-        out.push_u32_be(0u32)
-        out.push_u32_be(0u32)
-        out.push_u32_be(0u32)
-        out.push_u32_be(0x40000000u32)
+        if tracks[ti].tkhd_matrix.len() == 36u64 {
+            out.push_bytes(tracks[ti].tkhd_matrix.view_of())
+        } else {
+            out.push_u32_be(0x00010000u32)
+            out.push_u32_be(0u32)
+            out.push_u32_be(0u32)
+            out.push_u32_be(0u32)
+            out.push_u32_be(0x00010000u32)
+            out.push_u32_be(0u32)
+            out.push_u32_be(0u32)
+            out.push_u32_be(0u32)
+            out.push_u32_be(0x40000000u32)
+        }
         out.push_u32_be(tracks[ti].width << 16u32)
         out.push_u32_be(tracks[ti].height << 16u32)
         end_box(mut out, tkhd_at)
 
-        // Emit ISO 14496-12 edts/elst when initial sample has positive composition delay (B-frames)
-        // so presentation starts at 0.000s matching ffmpeg -c copy (prevents 80ms A/V drift).
-        let first_cts = tracks[ti].samples[s0].cts_offset
-        if first_cts > 0i32 {
+        // Preserve source edts/elst verbatim on untrimmed remux (keeps audio delay & AAC priming trim),
+        // or emit a synthetic edts/elst for keyframe pre-roll skip / B-frame initial CTS offset.
+        let first_cts = tracks[ti].samples[s0].cts_offset.to_i64()
+        let pr = preroll_media[ti]
+        if preserve_src_elst && tracks[ti].src_elst.len() >= 8u64 {
             let edts_at = begin_box(mut out, b"edts")
             let elst_at = begin_box(mut out, b"elst")
-            out.push_u32_be(0u32) // version 0, flags 0
-            out.push_u32_be(1u32) // entry_count = 1
-            out.push_u32_be(m_dur.to_u32()) // segment_duration in movie timescale
-            out.push_u32_be(first_cts.to_u32()) // media_time in track timescale
-            out.push_u16_be(1u16) // media_rate_integer = 1
-            out.push_u16_be(0u16) // media_rate_fraction = 0
+            out.push_bytes(tracks[ti].src_elst.view_of())
+            end_box(mut out, elst_at)
+            end_box(mut out, edts_at)
+        } else if pr > 0i64 || first_cts > 0i64 {
+            let media_time = if pr > 0i64 { pr + first_cts } else { first_cts }
+            let edts_at = begin_box(mut out, b"edts")
+            let elst_at = begin_box(mut out, b"elst")
+            out.push_u32_be(0u32)
+            out.push_u32_be(1u32)
+            out.push_u32_be(m_dur.to_u32())
+            out.push_u32_be(media_time.to_u32())
+            out.push_u16_be(1u16)
+            out.push_u16_be(0u16)
             end_box(mut out, elst_at)
             end_box(mut out, edts_at)
         }
@@ -893,11 +959,17 @@ priv fn build_moov(
         end_box(mut out, trak_at)
     }
 
+    if udta_payload.len() > 0u64 {
+        let udta_at = begin_box(mut out, b"udta")
+        out.push_bytes(udta_payload)
+        end_box(mut out, udta_at)
+    }
+
     end_box(mut out, moov_at)
 }
 
 // Stream-copy MP4 remux + optional trim (`ss_us`, `duration_us` < 0 means to end) + optional `-map` track filter.
-// Streams `mdat` packets in 64 KB chunks directly from `in_fd` to `out_fd`.
+// Validates non-empty packet selection before opening `out_path` and streams `mdat` packets in 64 KB chunks.
 pub fn remux_stream_copy(
     in_fd: std.os.Fd
     mp4: Mp4File
@@ -905,7 +977,7 @@ pub fn remux_stream_copy(
     ss_us: i64
     duration_us: i64
     max_video_frames: i64
-    out_fd: std.os.Fd
+    out_path: str
 ) needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
     let active_tracks: Vec<Mp4Track> = []
     for idx in selected_tracks {
@@ -921,6 +993,8 @@ pub fn remux_stream_copy(
                 height: src.height
                 sample_rate: src.sample_rate
                 channels: src.channels
+                tkhd_matrix: src.tkhd_matrix.clone()
+                src_elst: src.src_elst.clone()
                 stsd_payload: src.stsd_payload.clone()
                 samples: src.samples.clone()
             })
@@ -930,9 +1004,12 @@ pub fn remux_stream_copy(
         fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "no matching tracks selected by -map" }
     }
 
+    let is_trimmed = ss_us > 0i64 || duration_us >= 0i64 || max_video_frames >= 0i64
     let ranges: Vec<(u64, u64)> = []
+    let preroll_media: Vec<i64> = []
     let track_payload_sizes: Vec<u64> = []
     let total_mdat_payload: u64 = 0u64
+    let total_selected_packets: u64 = 0u64
 
     let us_tb = bffmpeg.avutil.rational.make(1i64, 1000000i64)?
     for ti in 0u64..active_tracks.len() {
@@ -947,7 +1024,10 @@ pub fn remux_stream_copy(
         while s0 < n && active_tracks[ti].samples[s0].dts < start_ts {
             s0 += 1u64
         }
-        // For video tracks, snap start back to nearest preceding keyframe when trimming.
+        let target_s0 = s0
+        // For video tracks, snap start back to nearest preceding keyframe when trimming,
+        // and record exact pre-roll offset for the ISO 14496-12 edts/elst skip entry!
+        let pr: i64 = 0i64
         if s0 > 0u64 && s0 < n && active_tracks[ti].handler_type == "vide" {
             let k = s0
             while k > 0u64 && !active_tracks[ti].samples[k].is_sync {
@@ -955,20 +1035,26 @@ pub fn remux_stream_copy(
             }
             if active_tracks[ti].samples[k].is_sync {
                 s0 = k
+                if start_ts > active_tracks[ti].samples[s0].dts {
+                    pr = start_ts - active_tracks[ti].samples[s0].dts
+                }
             }
         }
         let s1 = n
         if has_end {
-            s1 = s0
+            s1 = target_s0
             while s1 < n && active_tracks[ti].samples[s1].dts < end_ts {
                 s1 += 1u64
             }
         }
         if max_video_frames >= 0i64 && active_tracks[ti].handler_type == "vide" {
-            let cap = s0 + max_video_frames.to_u64()
+            let cap = target_s0 + max_video_frames.to_u64()
             if cap < s1 { s1 = cap }
         }
+        if s1 < s0 { s1 = s0 }
         ranges.push((s0, s1))
+        preroll_media.push(pr)
+        total_selected_packets += s1 - s0
         let sz: u64 = 0u64
         for si in s0..s1 {
             sz += active_tracks[ti].samples[si].size.to_u64()
@@ -976,6 +1062,13 @@ pub fn remux_stream_copy(
         track_payload_sizes.push(sz)
         total_mdat_payload += sz
     }
+
+    if total_selected_packets == 0u64 {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "MP4 remux selected 0 packets (empty trim window or no samples in tracks)" }
+    }
+
+    let out_fd = std.sys.Fs.open(out_path, std.sys.OpenHow.Truncate)?
+    defer std.sys.Fs.close_quiet(move out_fd)
 
     // Build ftyp box (24 bytes)
     let ftyp = std.bytes.Bytes.with_capacity(24u64)
@@ -990,7 +1083,7 @@ pub fn remux_stream_copy(
     // Pass 1: compute exact moov size with dummy offsets
     let dummy_offs: Vec<u64> = Vec.filled(active_tracks.len(), 0u64)
     let moov = std.bytes.Bytes.with_capacity(4096u64)
-    build_moov(mp4.timescale, active_tracks, ranges, dummy_offs, mut moov)
+    build_moov(mp4.timescale, mp4.udta_payload.view_of(), active_tracks, ranges, preroll_media, !is_trimmed, dummy_offs, mut moov)
 
     // Pass 2: fill exact mdat offsets (ftyp + moov + 16-byte mdat64 header)
     let mdat_hdr_len: u64 = 16u64
@@ -1000,7 +1093,7 @@ pub fn remux_stream_copy(
         real_offs.push(cursor)
         cursor += track_payload_sizes[ti]
     }
-    build_moov(mp4.timescale, active_tracks, ranges, real_offs, mut moov)
+    build_moov(mp4.timescale, mp4.udta_payload.view_of(), active_tracks, ranges, preroll_media, !is_trimmed, real_offs, mut moov)
 
     // Write ftyp + moov + mdat header
     std.sys.Fs.write_all(out_fd, ftyp.view_of())?

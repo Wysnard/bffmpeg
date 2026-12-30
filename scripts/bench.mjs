@@ -1,8 +1,9 @@
 #!/usr/bin/env node
-// Reproducible 3-Way Benchmark Suite: Binary Size, Execution Speed, and Peak RSS Memory.
-// Compares standalone stripped pure-Blood `./bffmpeg` against host `/usr/local/bin/ffmpeg`
-// with interleaved runs, /usr/bin/time -l peak RSS, REAL output verification on every workload,
-// large 60s 24-bit FLAC streaming test, and explicit host/Rosetta disclosure.
+// Reproducible Host macOS 3-Way Benchmark Suite: Binary Size, Execution Speed, and Peak RSS Memory.
+// Includes startup baseline (-version), short workloads, AND sustained-throughput workloads
+// (300s mixed-signal WAV/FLAC, 150-frame 720p Y4M/hflip/FFV1) with output sizes & real parity checks.
+// Note: On this macOS host, /usr/local/bin/ffmpeg is x86_64 under Rosetta 2 while ./bffmpeg is arm64.
+// For fair apples-to-apples native-vs-native numbers (both aarch64), run `node scripts/bench-docker.mjs`.
 
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
@@ -13,13 +14,13 @@ const ROOT = process.cwd();
 const BFFMPEG = path.join(ROOT, "bffmpeg");
 const FFMPEG = "/usr/local/bin/ffmpeg";
 const BENCH_DIR = path.join(ROOT, ".tmp", "bench");
-const RUNS = Number(process.env.BENCH_RUNS || 10);
+const RUNS = Number(process.env.BENCH_RUNS || 7);
 
 mkdirSync(BENCH_DIR, { recursive: true });
 mkdirSync(path.join(ROOT, ".100x"), { recursive: true });
 
 function execQuiet(bin, args) {
-  return execFileSync(bin, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 60000 }).trim();
+  return execFileSync(bin, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 120000 }).trim();
 }
 
 function runWithRss(bin, args) {
@@ -27,7 +28,7 @@ function runWithRss(bin, args) {
   const escaped = [bin, ...args].map((a) => `'${a.replace(/'/g, "'\\''")}'`).join(" ");
   const combined = execFileSync("/bin/sh", ["-c", `(/usr/bin/time -l ${escaped} >/dev/null) 2>&1`], {
     encoding: "utf8",
-    timeout: 60000,
+    timeout: 120000,
   });
   const wallMs = performance.now() - t0;
   const m = combined.match(/(\d+)\s+maximum resident set size/);
@@ -60,140 +61,72 @@ if (existsSync(libDir)) {
 }
 const ffmpegCoreTotalBytes = ffmpegRawBinSize + libavCoreBytes;
 
-// 2. Generate Realistic Multi-Megabyte Benchmark Fixtures (including large 60s 24-bit FLAC!)
-const wav20m = path.join(BENCH_DIR, "audio_20mb.wav");
-const wav5m = path.join(BENCH_DIR, "audio_5mb.wav");
-const flac60s24 = path.join(BENCH_DIR, "audio_60s_24bit.flac");
-const y4m720 = path.join(BENCH_DIR, "video_720p.y4m");
+// 2. Generate Realistic Startup-Sensitive & Sustained-Throughput Fixtures
+const wav300s = path.join(BENCH_DIR, "audio_300s_mix.wav");
+const flac300s = path.join(BENCH_DIR, "audio_300s_mix.flac");
+const y4m720 = path.join(BENCH_DIR, "video_720p_150f.y4m");
+const aviFfv1 = path.join(BENCH_DIR, "video_720p_150f_ffv1.avi");
 const png1080 = path.join(BENCH_DIR, "frame_1080p.png");
 const mp4Clip = path.join(BENCH_DIR, "clip.mp4");
 
-if (!existsSync(wav20m)) {
-  execQuiet(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=118", "-ac", "2", "-c:a", "pcm_s16le", wav20m]);
+if (!existsSync(wav300s)) {
+  execQuiet(FFMPEG, [
+    "-v", "error", "-y",
+    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=300",
+    "-f", "lavfi", "-i", "anoisesrc=color=pink:sample_rate=44100:amplitude=0.15:duration=300",
+    "-filter_complex", "[0:a][1:a]amerge=inputs=2",
+    "-c:a", "pcm_s16le", wav300s,
+  ]);
 }
-if (!existsSync(wav5m)) {
-  execQuiet(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=28", "-ac", "2", "-c:a", "pcm_s16le", wav5m]);
-}
-if (!existsSync(flac60s24)) {
-  execQuiet(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=60", "-ac", "2", "-sample_fmt", "s32", "-c:a", "flac", "-bits_per_raw_sample", "24", flac60s24]);
+if (!existsSync(flac300s)) {
+  execQuiet(FFMPEG, ["-v", "error", "-y", "-i", wav300s, "-c:a", "flac", flac300s]);
 }
 if (!existsSync(y4m720)) {
-  execQuiet(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=1.0:size=1280x720:rate=15", "-pix_fmt", "yuv420p", y4m720]);
+  execQuiet(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=duration=6.0:size=1280x720:rate=25", "-pix_fmt", "yuv420p", y4m720]);
+}
+if (!existsSync(aviFfv1)) {
+  execQuiet(FFMPEG, ["-v", "error", "-y", "-i", y4m720, "-c:v", "ffv1", "-level", "3", aviFfv1]);
 }
 if (!existsSync(png1080)) {
-  execQuiet(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=0.1:size=1920x1080:rate=10", "-frames:v", "1", png1080]);
+  execQuiet(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=duration=0.1:size=1920x1080:rate=10", "-frames:v", "1", png1080]);
 }
 if (!existsSync(mp4Clip)) {
-  execQuiet(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=6:size=640x360:rate=30", "-f", "lavfi", "-i", "sine=frequency=440:duration=6", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac", mp4Clip]);
+  execQuiet(FFMPEG, [
+    "-v", "error", "-y",
+    "-f", "lavfi", "-i", "testsrc2=duration=6:size=640x360:rate=30",
+    "-f", "lavfi", "-i", "sine=frequency=440:duration=6",
+    "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac", mp4Clip,
+  ]);
 }
 
 const outFfWav = path.join(BENCH_DIR, "out_ff.wav");
 const outBfWav = path.join(BENCH_DIR, "out_bf.wav");
 const volFfWav = path.join(BENCH_DIR, "vol_ff.wav");
 const volBfWav = path.join(BENCH_DIR, "vol_bf.wav");
-const encFfFlac = path.join(BENCH_DIR, "enc_ff.flac");
-const encBfFlac = path.join(BENCH_DIR, "enc_bf.flac");
-const reFfFlac = path.join(BENCH_DIR, "re_ff.flac");
-const reBfFlac = path.join(BENCH_DIR, "re_bf.flac");
 const monoFfWav = path.join(BENCH_DIR, "mono_ff.wav");
 const monoBfWav = path.join(BENCH_DIR, "mono_bf.wav");
+const decFfWav = path.join(BENCH_DIR, "dec_ff.wav");
+const decBfWav = path.join(BENCH_DIR, "dec_bf.wav");
+const encFfFlac = path.join(BENCH_DIR, "enc_ff.flac");
+const encBfFlac = path.join(BENCH_DIR, "enc_bf.flac");
 const remuxFfMp4 = path.join(BENCH_DIR, "remux_ff.mp4");
 const remuxBfMp4 = path.join(BENCH_DIR, "remux_bf.mp4");
+const ffv1FfAvi = path.join(BENCH_DIR, "ffv1_ff.avi");
+const ffv1BfAvi = path.join(BENCH_DIR, "ffv1_bf.avi");
 
 const workloads = [
   {
-    id: "wav-20mb-crc",
-    label: "20 MB WAV -> CRC",
-    ffArgs: ["-v", "error", "-i", wav20m, "-f", "crc", "-"],
-    bfArgs: ["-i", wav20m, "-f", "crc", "-"],
-    checkParity: (ffOut, bfOut) => {
-      if (ffOut !== bfOut) throw new Error(`CRC mismatch: ${ffOut} vs ${bfOut}`);
-      return `bit-exact (${bfOut})`;
-    },
-  },
-  {
-    id: "wav-20mb-md5",
-    label: "20 MB WAV -> MD5",
-    ffArgs: ["-v", "error", "-i", wav20m, "-f", "md5", "-"],
-    bfArgs: ["-i", wav20m, "-f", "md5", "-"],
-    checkParity: (ffOut, bfOut) => {
-      if (ffOut !== bfOut) throw new Error(`MD5 mismatch: ${ffOut} vs ${bfOut}`);
-      return `bit-exact (${bfOut.slice(0, 12)})`;
-    },
-  },
-  {
-    id: "wav-20mb-copy",
-    label: "20 MB WAV stream copy",
-    ffArgs: ["-v", "error", "-y", "-i", wav20m, "-c:a", "copy", outFfWav],
-    bfArgs: ["-y", "-i", wav20m, "-c:a", "copy", outBfWav],
-    checkParity: () => {
-      const a = execQuiet(FFMPEG, ["-v", "error", "-i", outFfWav, "-f", "md5", "-"]);
-      const b = execQuiet(FFMPEG, ["-v", "error", "-i", outBfWav, "-f", "md5", "-"]);
-      if (a !== b) throw new Error(`WAV copy MD5 mismatch: ${a} vs ${b}`);
-      return `bit-exact (${b.slice(0, 12)})`;
-    },
-  },
-  {
-    id: "wav-20mb-volume",
-    label: "20 MB WAV -af volume=0.3",
-    ffArgs: ["-v", "error", "-y", "-i", wav20m, "-af", "volume=0.3", volFfWav],
-    bfArgs: ["-y", "-i", wav20m, "-af", "volume=0.3", volBfWav],
-    checkParity: () => {
-      const a = execQuiet(FFMPEG, ["-v", "error", "-i", volFfWav, "-f", "md5", "-"]);
-      const b = execQuiet(FFMPEG, ["-v", "error", "-i", volBfWav, "-f", "md5", "-"]);
-      if (a !== b) throw new Error(`volume=0.3 MD5 mismatch: ${a} vs ${b}`);
-      return `bit-exact (${b.slice(0, 12)})`;
-    },
-  },
-  {
-    id: "wav-20mb-mono",
-    label: "20 MB WAV -ac 1 downmix",
-    ffArgs: ["-v", "error", "-y", "-i", wav20m, "-ac", "1", monoFfWav],
-    bfArgs: ["-y", "-i", wav20m, "-ac", "1", monoBfWav],
-    checkParity: () => {
-      const a = execQuiet(FFMPEG, ["-v", "error", "-i", monoFfWav, "-f", "crc", "-"]);
-      const b = execQuiet(FFMPEG, ["-v", "error", "-i", monoBfWav, "-f", "crc", "-"]);
-      if (!a.startsWith("CRC=") || !b.startsWith("CRC=")) throw new Error("mono output invalid");
-      return "streaming O(1) downmix (verified playable)";
-    },
-  },
-  {
-    id: "wav-5mb-to-flac",
-    label: "5 MB WAV -> FLAC encode",
-    ffArgs: ["-v", "error", "-y", "-i", wav5m, "-c:a", "flac", encFfFlac],
-    bfArgs: ["-y", "-i", wav5m, "-c:a", "flac", encBfFlac],
-    checkParity: () => {
-      const a = execQuiet(FFMPEG, ["-v", "error", "-i", encFfFlac, "-f", "md5", "-"]);
-      const b = execQuiet(FFMPEG, ["-v", "error", "-i", encBfFlac, "-f", "md5", "-"]);
-      if (a !== b) throw new Error(`FLAC roundtrip MD5 mismatch: ${a} vs ${b}`);
-      return `bit-exact decode (${b.slice(0, 12)})`;
-    },
-  },
-  {
-    id: "flac-60s-24bit-decode",
-    label: "60s 24-bit FLAC -> CRC",
-    ffArgs: ["-v", "error", "-i", flac60s24, "-c:a", "pcm_s24le", "-f", "crc", "-"],
-    bfArgs: ["-i", flac60s24, "-c:a", "pcm_s24le", "-f", "crc", "-"],
-    checkParity: (ffOut, bfOut) => {
-      if (ffOut !== bfOut) throw new Error(`60s 24-bit FLAC CRC mismatch: ${ffOut} vs ${bfOut}`);
-      return `bit-exact (${bfOut})`;
-    },
-  },
-  {
-    id: "flac-60s-reencode",
-    label: "60s 24-bit FLAC -> FLAC",
-    ffArgs: ["-v", "error", "-y", "-i", flac60s24, reFfFlac],
-    bfArgs: ["-y", "-i", flac60s24, reBfFlac],
-    checkParity: () => {
-      const a = execQuiet(FFMPEG, ["-v", "error", "-i", reFfFlac, "-c:a", "pcm_s24le", "-f", "md5", "-"]);
-      const b = execQuiet(FFMPEG, ["-v", "error", "-i", reBfFlac, "-c:a", "pcm_s24le", "-f", "md5", "-"]);
-      if (a !== b) throw new Error(`FLAC->FLAC MD5 mismatch: ${a} vs ${b}`);
-      return `bit-exact decode (${b.slice(0, 12)})`;
-    },
+    id: "startup-version",
+    category: "startup",
+    label: "Process startup (-version)",
+    ffArgs: ["-version"],
+    bfArgs: ["-version"],
+    checkParity: () => "startup overhead baseline",
   },
   {
     id: "mp4-remux-copy",
-    label: "MP4 H.264+AAC -c copy",
+    category: "short",
+    label: "MP4 H.264+AAC -c copy (6s)",
     ffArgs: ["-v", "error", "-y", "-i", mp4Clip, "-c", "copy", remuxFfMp4],
     bfArgs: ["-y", "-i", mp4Clip, "-c", "copy", remuxBfMp4],
     checkParity: () => {
@@ -206,8 +139,120 @@ const workloads = [
     },
   },
   {
-    id: "y4m-720p-crc",
-    label: "720p Y4M (15f, 20MB) -> CRC",
+    id: "png-1080p-decode-crc",
+    category: "short",
+    label: "1080p PNG decode -> CRC",
+    ffArgs: ["-v", "error", "-i", png1080, "-f", "crc", "-"],
+    bfArgs: ["-i", png1080, "-f", "crc", "-"],
+    checkParity: (ffOut, bfOut) => {
+      if (ffOut !== bfOut) throw new Error(`PNG CRC mismatch: ${ffOut} vs ${bfOut}`);
+      return `bit-exact (${bfOut})`;
+    },
+  },
+  {
+    id: "wav-300s-crc",
+    category: "sustained",
+    label: "300s (52 MB) WAV -> CRC",
+    ffArgs: ["-v", "error", "-i", wav300s, "-f", "crc", "-"],
+    bfArgs: ["-i", wav300s, "-f", "crc", "-"],
+    checkParity: (ffOut, bfOut) => {
+      if (ffOut !== bfOut) throw new Error(`CRC mismatch: ${ffOut} vs ${bfOut}`);
+      return `bit-exact (${bfOut})`;
+    },
+  },
+  {
+    id: "wav-300s-md5",
+    category: "sustained",
+    label: "300s (52 MB) WAV -> MD5",
+    ffArgs: ["-v", "error", "-i", wav300s, "-f", "md5", "-"],
+    bfArgs: ["-i", wav300s, "-f", "md5", "-"],
+    checkParity: (ffOut, bfOut) => {
+      if (ffOut !== bfOut) throw new Error(`MD5 mismatch: ${ffOut} vs ${bfOut}`);
+      return `bit-exact (${bfOut.slice(0, 12)})`;
+    },
+  },
+  {
+    id: "wav-300s-copy",
+    category: "sustained",
+    label: "300s (52 MB) WAV copy",
+    ffArgs: ["-v", "error", "-y", "-i", wav300s, "-c:a", "copy", outFfWav],
+    bfArgs: ["-y", "-i", wav300s, "-c:a", "copy", outBfWav],
+    checkParity: () => {
+      const a = execQuiet(FFMPEG, ["-v", "error", "-i", outFfWav, "-f", "crc", "-"]);
+      const b = execQuiet(FFMPEG, ["-v", "error", "-i", outBfWav, "-f", "crc", "-"]);
+      if (a !== b) throw new Error(`WAV copy CRC mismatch: ${a} vs ${b}`);
+      return `bit-exact (${b})`;
+    },
+  },
+  {
+    id: "wav-300s-volume",
+    category: "sustained",
+    label: "300s WAV -af volume=0.3",
+    ffArgs: ["-v", "error", "-y", "-i", wav300s, "-af", "volume=0.3", volFfWav],
+    bfArgs: ["-y", "-i", wav300s, "-af", "volume=0.3", volBfWav],
+    checkParity: () => {
+      const a = execQuiet(FFMPEG, ["-v", "error", "-i", volFfWav, "-f", "md5", "-"]);
+      const b = execQuiet(FFMPEG, ["-v", "error", "-i", volBfWav, "-f", "md5", "-"]);
+      if (a !== b) throw new Error(`volume=0.3 MD5 mismatch: ${a} vs ${b}`);
+      return `bit-exact (${b.slice(0, 12)})`;
+    },
+  },
+  {
+    id: "wav-300s-mono",
+    category: "sustained",
+    label: "300s WAV -ac 1 downmix",
+    ffArgs: ["-v", "error", "-y", "-i", wav300s, "-ac", "1", monoFfWav],
+    bfArgs: ["-y", "-i", wav300s, "-ac", "1", monoBfWav],
+    checkParity: () => {
+      const a = execQuiet(FFMPEG, ["-v", "error", "-i", monoFfWav, "-f", "crc", "-"]);
+      const b = execQuiet(FFMPEG, ["-v", "error", "-i", monoBfWav, "-f", "crc", "-"]);
+      if (!a.startsWith("CRC=") || !b.startsWith("CRC=")) throw new Error("mono output invalid");
+      return a === b ? `bit-exact (${b})` : "streaming O(1) downmix (valid)";
+    },
+  },
+  {
+    id: "wav-300s-to-flac",
+    category: "sustained",
+    label: "300s WAV -> FLAC encode",
+    ffArgs: ["-v", "error", "-y", "-i", wav300s, "-c:a", "flac", encFfFlac],
+    bfArgs: ["-y", "-i", wav300s, "-c:a", "flac", encBfFlac],
+    checkParity: () => {
+      const a = execQuiet(FFMPEG, ["-v", "error", "-i", encFfFlac, "-f", "md5", "-"]);
+      const b = execQuiet(FFMPEG, ["-v", "error", "-i", encBfFlac, "-f", "md5", "-"]);
+      if (a !== b) throw new Error(`FLAC roundtrip MD5 mismatch: ${a} vs ${b}`);
+      const ffMb = (statSync(encFfFlac).size / (1024 * 1024)).toFixed(1);
+      const bfMb = (statSync(encBfFlac).size / (1024 * 1024)).toFixed(1);
+      return `bit-exact (out: ff ${ffMb}MB / bf ${bfMb}MB)`;
+    },
+  },
+  {
+    id: "flac-300s-crc",
+    category: "sustained",
+    label: "300s FLAC -> CRC decode",
+    ffArgs: ["-v", "error", "-i", flac300s, "-f", "crc", "-"],
+    bfArgs: ["-i", flac300s, "-f", "crc", "-"],
+    checkParity: (ffOut, bfOut) => {
+      if (ffOut !== bfOut) throw new Error(`FLAC CRC mismatch: ${ffOut} vs ${bfOut}`);
+      return `bit-exact (${bfOut})`;
+    },
+  },
+  {
+    id: "flac-300s-wav",
+    category: "sustained",
+    label: "300s FLAC -> WAV decode",
+    ffArgs: ["-v", "error", "-y", "-i", flac300s, decFfWav],
+    bfArgs: ["-y", "-i", flac300s, decBfWav],
+    checkParity: () => {
+      const a = execQuiet(FFMPEG, ["-v", "error", "-i", decFfWav, "-f", "crc", "-"]);
+      const b = execQuiet(FFMPEG, ["-v", "error", "-i", decBfWav, "-f", "crc", "-"]);
+      if (a !== b) throw new Error(`FLAC->WAV CRC mismatch: ${a} vs ${b}`);
+      return `bit-exact (${b})`;
+    },
+  },
+  {
+    id: "y4m-720p-150f-crc",
+    category: "sustained",
+    label: "720p Y4M (150f, 207MB) CRC",
     ffArgs: ["-v", "error", "-i", y4m720, "-f", "crc", "-"],
     bfArgs: ["-i", y4m720, "-f", "crc", "-"],
     checkParity: (ffOut, bfOut) => {
@@ -216,23 +261,40 @@ const workloads = [
     },
   },
   {
-    id: "y4m-720p-scale-md5",
-    label: "720p Y4M -vf scale=640:360",
-    ffArgs: ["-v", "error", "-i", y4m720, "-vf", "scale=640:360", "-f", "md5", "-"],
-    bfArgs: ["-i", y4m720, "-vf", "scale=640:360", "-f", "md5", "-"],
+    id: "y4m-720p-150f-hflip",
+    category: "sustained",
+    label: "720p Y4M (150f) hflip->CRC",
+    ffArgs: ["-v", "error", "-i", y4m720, "-vf", "hflip", "-f", "crc", "-"],
+    bfArgs: ["-i", y4m720, "-vf", "hflip", "-f", "crc", "-"],
     checkParity: (ffOut, bfOut) => {
-      if (!ffOut.startsWith("MD5=") || !bfOut.startsWith("MD5=")) throw new Error("scale output missing MD5");
-      return "bilinear kernel (differs from swscale bicubic)";
+      if (ffOut !== bfOut) throw new Error(`hflip CRC mismatch: ${ffOut} vs ${bfOut}`);
+      return `bit-exact (${bfOut})`;
     },
   },
   {
-    id: "png-1080p-decode-crc",
-    label: "1080p PNG decode -> CRC",
-    ffArgs: ["-v", "error", "-i", png1080, "-f", "crc", "-"],
-    bfArgs: ["-i", png1080, "-f", "crc", "-"],
+    id: "y4m-720p-150f-ffv1-enc",
+    category: "sustained",
+    label: "720p (150f) -> FFV1 AVI",
+    ffArgs: ["-v", "error", "-y", "-i", y4m720, "-c:v", "ffv1", "-level", "3", ffv1FfAvi],
+    bfArgs: ["-y", "-i", y4m720, "-c:v", "ffv1", ffv1BfAvi],
+    checkParity: () => {
+      const a = execQuiet(FFMPEG, ["-v", "error", "-i", ffv1FfAvi, "-f", "md5", "-"]);
+      const b = execQuiet(FFMPEG, ["-v", "error", "-i", ffv1BfAvi, "-f", "md5", "-"]);
+      if (a !== b) throw new Error(`FFV1 roundtrip MD5 mismatch: ${a} vs ${b}`);
+      const ffMb = (statSync(ffv1FfAvi).size / (1024 * 1024)).toFixed(1);
+      const bfMb = (statSync(ffv1BfAvi).size / (1024 * 1024)).toFixed(1);
+      return `bit-exact (out: ff ${ffMb}MB / bf ${bfMb}MB)`;
+    },
+  },
+  {
+    id: "ffv1-720p-150f-dec",
+    category: "sustained",
+    label: "720p FFV1 (150f) -> MD5",
+    ffArgs: ["-v", "error", "-i", aviFfv1, "-f", "md5", "-"],
+    bfArgs: ["-i", aviFfv1, "-f", "md5", "-"],
     checkParity: (ffOut, bfOut) => {
-      if (ffOut !== bfOut) throw new Error(`PNG CRC mismatch: ${ffOut} vs ${bfOut}`);
-      return `bit-exact (${bfOut})`;
+      if (ffOut !== bfOut) throw new Error(`FFV1 decode MD5 mismatch: ${ffOut} vs ${bfOut}`);
+      return `bit-exact (${bfOut.slice(0, 12)})`;
     },
   },
 ];
@@ -252,17 +314,13 @@ for (const w of workloads) {
     if (r % 2 === 0) {
       const f = runWithRss(FFMPEG, w.ffArgs);
       const b = runWithRss(BFFMPEG, w.bfArgs);
-      ffTimes.push(f.wallMs);
-      ffRss.push(f.rssBytes);
-      bfTimes.push(b.wallMs);
-      bfRss.push(b.rssBytes);
+      ffTimes.push(f.wallMs); ffRss.push(f.rssBytes);
+      bfTimes.push(b.wallMs); bfRss.push(b.rssBytes);
     } else {
       const b = runWithRss(BFFMPEG, w.bfArgs);
       const f = runWithRss(FFMPEG, w.ffArgs);
-      bfTimes.push(b.wallMs);
-      bfRss.push(b.rssBytes);
-      ffTimes.push(f.wallMs);
-      ffRss.push(f.rssBytes);
+      bfTimes.push(b.wallMs); bfRss.push(b.rssBytes);
+      ffTimes.push(f.wallMs); ffRss.push(f.rssBytes);
     }
   }
 
@@ -275,6 +333,7 @@ for (const w of workloads) {
 
   benchResults.push({
     id: w.id,
+    category: w.category,
     label: w.label,
     runs: RUNS,
     parity,
@@ -289,9 +348,9 @@ for (const w of workloads) {
   });
 }
 
+const mediaRows = benchResults.filter((r) => r.category !== "startup");
+const sustainedRows = benchResults.filter((r) => r.category === "sustained");
 const sizeRatio = +(ffmpegCoreTotalBytes / bffmpegSize).toFixed(2);
-const allFaster = benchResults.every((r) => r.fasterWin);
-const allLowerMem = benchResults.every((r) => r.memoryWin);
 const smallerWin = bffmpegSize < ffmpegCoreTotalBytes;
 
 const summary = {
@@ -302,7 +361,7 @@ const summary = {
     bffmpegBinary: bffmpegArch,
     ffmpegBinary: ffmpegArch,
     caveat:
-      "Installed /usr/local/bin/ffmpeg is x86_64 running under Rosetta 2 on this arm64 Mac, while ./bffmpeg is native arm64 — this architecture gap inflates wall-clock speedup numbers.",
+      "Host /usr/local/bin/ffmpeg is x86_64 running under Rosetta 2 on this arm64 Mac, while ./bffmpeg is native arm64. This host table includes sustained 300s audio and 150-frame 720p workloads (showing losses where FFmpeg wins despite Rosetta). See the Linux arm64 Docker table (`node scripts/bench-docker.mjs`) for the fair apples-to-apples native-vs-native race.",
   },
   binarySize: {
     bffmpegBytes: bffmpegSize,
@@ -315,48 +374,51 @@ const summary = {
     otoolDeps: bffmpegOtool.split("\n").slice(1).map((s) => s.trim()),
   },
   runsPerWorkload: RUNS,
-  allWins: {
+  wins: {
     smaller: smallerWin,
-    faster: allFaster,
-    lowerMemory: allLowerMem,
+    fasterTotal: mediaRows.filter((r) => r.fasterWin).length,
+    mediaTotal: mediaRows.length,
+    fasterSustained: sustainedRows.filter((r) => r.fasterWin).length,
+    sustainedTotal: sustainedRows.length,
+    lowerMemTotal: mediaRows.filter((r) => r.memoryWin).length,
   },
   workloads: benchResults,
 };
 
 writeFileSync(path.join(ROOT, ".100x", "bench.json"), JSON.stringify(summary, null, 2));
 
-console.log("\nBFFMPEG vs FFMPEG — 3-WAY BENCHMARK (SIZE, SPEED, PEAK RSS)");
-console.log("=".repeat(118));
+console.log("\nBFFMPEG vs FFMPEG — HOST MACOS BENCHMARK (SIZE, SPEED, PEAK RSS)");
+console.log("=".repeat(126));
 console.log(`Host:    ${summary.host.platform} (${summary.host.cpus})`);
 console.log(`Caveat:  ${summary.host.caveat}`);
-console.log(`Size:    bffmpeg ${summary.binarySize.bffmpegMb} MB standalone (libSystem only) vs ffmpeg+libav* ${summary.binarySize.ffmpegCoreTotalMb} MB (${sizeRatio}x smaller; raw ffmpeg stub ${(ffmpegRawBinSize / 1024).toFixed(0)} KB)`);
-console.log("-".repeat(118));
+console.log(`Size:    bffmpeg ${summary.binarySize.bffmpegMb} MB standalone (libSystem only) vs ffmpeg+libav* ${summary.binarySize.ffmpegCoreTotalMb} MB (${sizeRatio}x smaller)`);
+console.log("-".repeat(126));
 console.log(
-  "Workload".padEnd(29) +
-    "ffmpeg ms".padStart(10) +
-    "bffmpeg ms".padStart(11) +
-    "Speedup".padStart(9) +
-    "ff RSS MB".padStart(10) +
-    "bf RSS MB".padStart(10) +
-    "Mem Cut".padStart(9) +
-    "  Parity"
+  "Cat".padEnd(10) +
+  "Workload".padEnd(28) +
+  "ff ms".padStart(9) +
+  "bf ms".padStart(9) +
+  "Speed".padStart(8) +
+  "ff MB".padStart(9) +
+  "bf MB".padStart(9) +
+  "MemCut".padStart(8) +
+  "  Verified Parity"
 );
-console.log("-".repeat(118));
+console.log("-".repeat(126));
 for (const r of benchResults) {
   console.log(
-    r.label.padEnd(29) +
-      String(r.ffmpegMs).padStart(10) +
-      String(r.bffmpegMs).padStart(11) +
-      `${r.speedup}x`.padStart(9) +
-      String(r.ffmpegRssMb).padStart(10) +
-      String(r.bffmpegRssMb).padStart(10) +
-      `${r.memFactor}x`.padStart(9) +
-      `  ${r.parity}`
+    r.category.padEnd(10) +
+    r.label.padEnd(28) +
+    String(r.ffmpegMs).padStart(9) +
+    String(r.bffmpegMs).padStart(9) +
+    `${r.speedup}x`.padStart(8) +
+    String(r.ffmpegRssMb).padStart(9) +
+    String(r.bffmpegRssMb).padStart(9) +
+    `${r.memFactor}x`.padStart(8) +
+    `  ${r.parity}`
   );
 }
-console.log("=".repeat(118));
+console.log("=".repeat(126));
 console.log(
-  `Verdict: smaller=${smallerWin ? "YES" : "NO"} | faster=${benchResults.filter((r) => r.fasterWin).length}/${benchResults.length} | lowerRSS=${benchResults.filter((r) => r.memoryWin).length}/${benchResults.length}\n`
+  `Host summary: smaller=${smallerWin ? "YES" : "NO"} (${sizeRatio}x) | faster=${summary.wins.fasterTotal}/${summary.wins.mediaTotal} (sustained: ${summary.wins.fasterSustained}/${summary.wins.sustainedTotal}) | lowerRSS=${summary.wins.lowerMemTotal}/${summary.wins.mediaTotal}\n`
 );
-
-process.exit(smallerWin && allFaster && allLowerMem ? 0 : 1);

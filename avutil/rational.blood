@@ -105,8 +105,8 @@ pub fn parse_time_us(s: str) -> i64 fails { bffmpeg.avutil.error.AvError } {
     let secs = std.num.parse_f64(trimmed) catch {
         std.Malformed { .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "bad timestamp: $trimmed" }
     }
-    if secs < 0.0 {
-        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "negative timestamp: $trimmed" }
+    if !(secs >= 0.0 && secs <= 100000000.0) {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "timestamp out of supported range [0, 1e8]s: $trimmed" }
     }
     (secs * 1000000.0 + 0.5).to_i64()
 }
@@ -132,14 +132,14 @@ pub fn compute_sample_window(
         fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "start time cannot be negative" }
     }
     let sr = sample_rate.to_u64()
-    let raw_start = (ss_us.to_u64() * sr) / 1000000u64
+    let raw_start = (ss_us.to_u64() / 1000000u64) * sr + ((ss_us.to_u64() % 1000000u64) * sr) / 1000000u64
     let start = if raw_start > total_samples { total_samples } else { raw_start }
     let end = if duration_us < 0i64 {
         total_samples
     } else {
-        let count = (duration_us.to_u64() * sr) / 1000000u64
-        let cand = start + count
-        if cand > total_samples { total_samples } else { cand }
+        let du = duration_us.to_u64()
+        let count = (du / 1000000u64) * sr + ((du % 1000000u64) * sr) / 1000000u64
+        if count > total_samples - start { total_samples } else { start + count }
     }
     SampleWindow { start, end }
 }

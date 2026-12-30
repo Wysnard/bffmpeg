@@ -11,3 +11,13 @@ ts	id	event	commit	hash	note	result
 2026-12-30T18:20:39Z	trim-and-volume	run	0962dc7	18a808de46349452	exit 0, 0.1 s	holds
 2026-12-30T18:20:39Z	trim-and-volume	mutate	0962dc7	18a808de46349452	killed 2, survived 1, invalid 0. 3 planted. Report in verify/mutation/trim-and-volume.txt	killed 2 of 3
 2026-12-30T18:20:53Z	trim-and-volume	mutate	0962dc7	18a808de46349452	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/trim-and-volume.txt	killed 3 of 3
+2026-12-30T18:52:58Z	waived-scripts-bench-linux-mjs	waive	d8712a1		Docker native linux/arm64 benchmark wrapper and runner scripts (no media codec logic; verified by live ffmpeg oracle runs)	waived
+2026-12-30T18:52:58Z	waived-scripts-bench-docker-mjs	waive	d8712a1		Docker native linux/arm64 benchmark wrapper and runner scripts (no media codec logic; verified by live ffmpeg oracle runs)	waived
+2026-12-30T18:52:58Z	pipeline-safety	amend	d8712a1	71d7a10dd98eaa7a	was {"property":"Channel counts stay in [1,2], WAV byte stride equals SAMPLES*channels*2, and same-file or non--y overwrite attempts exit non-zero leaving files untouched","covers":"cli/args.blood,cli/pipeline.blood,avformat/wav.blood,avutil/adler32.blood","command":"node verify/check-system.mjs","level":"exhaustive"} evidence: Round 1 F23: clarify bounded fixture scope and CLI [1,32] channel range	unchecked
+2026-12-30T18:52:58Z	trim-and-volume	amend	d8712a1	6d2f954f64535c4f	was {"property":"Trim window (-ss/-to) rejects negative or inverted bounds, emits exact (to-ss)*SR samples, and volume=0.5 rounds ties to even matching FFmpeg","covers":"avutil/rational.blood,cli/args.blood,avcodec/pcm.blood","command":"node verify/check-trim.mjs","level":"exhaustive"} evidence: Round 1 F11/F12/F23: added -ss/-to flag order and 29.97fps 30-frame rounding checks	unchecked
+2026-12-30T18:52:59Z	pipeline-safety	run	d8712a1	71d7a10dd98eaa7a	exit 0, 0.2 s	holds
+2026-12-30T18:52:59Z	trim-and-volume	run	d8712a1	6d2f954f64535c4f	exit 0, 0.1 s	holds
+2026-12-30T18:52:59Z	pipeline-safety	sync	d8712a1	71d7a10dd98eaa7a	Round 1 fixes: container/codec validation, streaming WAV/AIFF metadata, stdout/pipe I/O, AVI/MP4 sync; 19/19 checks pass	holds
+2026-12-30T18:52:59Z	trim-and-volume	sync	d8712a1	6d2f954f64535c4f	Round 1 fixes: separated input/output -ss/-to, NTSC 29.97fps ceil rounding, optimized f32 volume; 9/9 checks pass	holds
+2026-12-30T18:53:56Z	pipeline-safety	mutate	d8712a1	71d7a10dd98eaa7a	killed 5, survived 0, invalid 0. 5 planted. Report in verify/mutation/pipeline-safety.txt	killed 5 of 5
+2026-12-30T18:54:00Z	trim-and-volume	mutate	d8712a1	6d2f954f64535c4f	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/trim-and-volume.txt	killed 3 of 3

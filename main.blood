@@ -5,8 +5,8 @@ namespace bffmpeg
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         run() catch {
-            std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("bffmpeg: I/O error (file not found or unreadable)")
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("bffmpeg: I/O error ($kind)")
                 1u8
             }
             e => {

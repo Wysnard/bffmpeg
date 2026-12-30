@@ -1,4 +1,4 @@
-// Formal explicit-state model for bffmpeg trim window (-ss/-to) bounds & IEEE ties-to-even volume fidelity.
+// Bounded explicit-state model for bffmpeg trim window (-ss/-to flag order, NTSC 29.97fps rounding) & IEEE ties-to-even volume fidelity.
 // Every transition invokes the real compiled pure-Blood bffmpeg binary built from the working tree.
 import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -21,6 +21,9 @@ const SECS = 4;
 const TOTAL = SR * SECS;
 const SRC = path.join(WORK, "trim_src.wav");
 const OUT = path.join(WORK, "trim_out.wav");
+const OUT_IN_OUT = path.join(WORK, "trim_in_out.wav");
+const NTSC_Y4M = path.join(WORK, "ntsc2997.y4m");
+const NTSC_OUT = path.join(WORK, "ntsc_trim.y4m");
 {
   const pcmLen = TOTAL * 2;
   const buf = Buffer.alloc(44 + pcmLen);
@@ -32,6 +35,15 @@ const OUT = path.join(WORK, "trim_out.wav");
   const pat = [1, 3, -1, -3];
   for (let i = 0; i < TOTAL; i++) buf.writeInt16LE(pat[i % 4], 44 + i * 2);
   writeFileSync(SRC, buf);
+}
+// 90-frame 29.97fps (30000/1001) 4x4 yuv420p Y4M (~3s) to check NTSC video trim rounding (-t 1 -> 30 frames).
+{
+  const hdr = Buffer.from("YUV4MPEG2 W4 H4 F30000:1001 Ip A1:1 C420jpeg\n");
+  const frameHdr = Buffer.from("FRAME\n");
+  const yuv = Buffer.alloc(16 + 4 + 4, 128);
+  const parts = [hdr];
+  for (let i = 0; i < 90; i++) { parts.push(frameHdr, yuv); }
+  writeFileSync(NTSC_Y4M, Buffer.concat(parts));
 }
 
 function runBffmpeg(args) {
@@ -46,9 +58,10 @@ function trimTo(state, toSec) {
   // When toSec < 0, exercise -ss directly so parse_time_us negative rejection is tested independently of -to < -ss.
   if (toSec < 0) {
     runBffmpeg(["-y", "-ss", String(toSec), "-i", SRC, OUT]);
-    return { ...state, done: true, toSec, samples: 0 };
+    return { ...state, done: true, toSec, samples: 0, ntscFrames: 0 };
   }
-  runBffmpeg(["-y", "-ss", "1", "-to", String(toSec), "-i", SRC, "-af", "volume=0.5", OUT]);
+  // 1. Input-position -to <toSec> -ss 1 -i SRC (flag order reversed -> still duration = toSec - 1).
+  runBffmpeg(["-y", "-to", String(toSec), "-ss", "1", "-i", SRC, "-af", "volume=0.5", OUT]);
   const raw = readFileSync(OUT);
   const dataBytes = raw.readUInt32LE(40);
   const samples = dataBytes / 2;
@@ -59,18 +72,29 @@ function trimTo(state, toSec) {
       throw new Error("volume=0.5 ties-to-even broke: got " + JSON.stringify(got));
     }
   }
-  return { ...state, done: true, toSec, samples };
+  // 2. Input -ss 1 + output -to <toSec>: output -to is an output duration (= toSec * SR, capped by remaining 3*SR).
+  runBffmpeg(["-y", "-ss", "1", "-i", SRC, "-to", String(toSec), OUT_IN_OUT]);
+  const outSamples = readFileSync(OUT_IN_OUT).readUInt32LE(40) / 2;
+  const wantOutSamples = Math.min(toSec * SR, (SECS - 1) * SR);
+  if (outSamples !== wantOutSamples) {
+    throw new Error(`-ss 1 -i SRC -to ${toSec} emitted ${outSamples} samples, want ${wantOutSamples}`);
+  }
+  // 3. NTSC 29.97fps -t 1 must round up to 30 frames (matching FFmpeg, not floor 29).
+  runBffmpeg(["-y", "-i", NTSC_Y4M, "-t", "1", NTSC_OUT]);
+  const ntscTxt = readFileSync(NTSC_OUT, "latin1");
+  const ntscFrames = (ntscTxt.match(/FRAME\n/g) || []).length;
+  return { ...state, done: true, toSec, samples, ntscFrames };
 }
 
 const model = {
-  name: "bffmpeg trim window (-ss/-to) and volume=0.5 ties-to-even fidelity",
+  name: "bffmpeg trim window (-ss/-to flag order, NTSC 29.97fps) and volume=0.5 ties-to-even fidelity",
   assumptions: [
-    "fixed 4-second 100 Hz mono s16le WAV with repeating [1, 3, -1, -3] pattern and fixed start -ss 1",
+    "bounded test over a 4s 100 Hz mono WAV ([1,3,-1,-3]) and 90-frame 29.97fps Y4M fixture",
     "toSec tried over [-1, 0, 0.5, 1, 2, 3, 4] covering negative, zero, fraction, boundary, valid, and >3 bound",
     "strong fairness: trim_to is eventually taken from initial state",
   ],
   refuses: "throw",
-  init: () => ({ done: false, startSec: 1, toSec: 1, samples: 0 }),
+  init: () => ({ done: false, startSec: 1, toSec: 1, samples: 0, ntscFrames: 0 }),
   terminal: (s) => s.done,
   actions: [
     {
@@ -82,6 +106,7 @@ const model = {
         (b, a) => a.done === true || "done must become true",
         (b, a, toSec) => a.toSec === toSec || "toSec must match parameter",
         (b, a, toSec) => a.samples === (toSec - b.startSec) * SR || "sample count must equal (toSec - startSec) * SR",
+        (b, a) => a.ntscFrames === 30 || "29.97fps -t 1 must emit 30 frames",
       ],
     },
   ],

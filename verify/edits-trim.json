@@ -7,14 +7,14 @@
   },
   {
     "file": "cli/args.blood",
-    "find": "            if to_us < opts.ss_us {\n                fail bffmpeg.avutil.error.AvError.InvalidArg { msg: \"-to timestamp is before -ss\" }\n            }",
-    "replace": "            if false {\n                fail bffmpeg.avutil.error.AvError.InvalidArg { msg: \"-to timestamp is before -ss\" }\n            }",
-    "why": "allow -to timestamp earlier than -ss"
+    "find": "        if in_to_us < in_ss_us {\n            fail bffmpeg.avutil.error.AvError.InvalidArg { msg: \"input -to timestamp is before -ss\" }\n        }",
+    "replace": "        if false {\n            fail bffmpeg.avutil.error.AvError.InvalidArg { msg: \"input -to timestamp is before -ss\" }\n        }",
+    "why": "allow input -to timestamp earlier than -ss"
   },
   {
     "file": "avcodec/pcm.blood",
-    "find": "        let rounded = round_ties_even(back)",
-    "replace": "        let rounded = back.to_i64()",
+    "find": "        let rounded = round_ties_even(clamped_f)",
+    "replace": "        let rounded = clamped_f.to_i64()",
     "why": "replace IEEE round-ties-to-even with truncation in volume_s16le"
   }
 ]

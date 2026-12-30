@@ -72,17 +72,40 @@ pub fn parse_chain(spec: str) -> Vec<VideoFilter> fails { bffmpeg.avutil.error.A
     out
 }
 
-priv fn flip_plane_h(src: [u8], off: u64, w: u64, h: u64, bpp: u64, mut dst: Vec<u8>) {
-    for y in 0u64..h {
-        let row = off + y * w * bpp
-        let x: u64 = 0u64
-        while x < w {
-            let sx = w - 1u64 - x
-            let p = row + sx * bpp
-            for c in 0u64..bpp {
-                dst.push(src[p + c])
+@overflow(wrap)
+priv fn flip_plane_h_inplace(mut data: [u8], off: u64, w: u64, h: u64, bpp: u64) {
+    if bpp == 1u64 {
+        let half = w >> 1u64
+        for y in 0u64..h {
+            let row = off + y * w
+            let l = row
+            let r = row + w - 1u64
+            let k: u64 = 0u64
+            while k < half {
+                let tmp = data[l]
+                data[l] = data[r]
+                data[r] = tmp
+                l += 1u64
+                r -= 1u64
+                k += 1u64
             }
-            x += 1u64
+        }
+        return
+    }
+    let half = w >> 1u64
+    let stride = w * bpp
+    for y in 0u64..h {
+        let row = off + y * stride
+        let k: u64 = 0u64
+        while k < half {
+            let l = row + k * bpp
+            let r = row + (w - 1u64 - k) * bpp
+            for c in 0u64..bpp {
+                let tmp = data[l + c]
+                data[l + c] = data[r + c]
+                data[r + c] = tmp
+            }
+            k += 1u64
         }
     }
 }
@@ -110,35 +133,34 @@ priv fn crop_plane(src: [u8], off: u64, sw: u64, x0: u64, y0: u64, cw: u64, ch: 
     }
 }
 
-priv fn apply_hflip(frame: bffmpeg.avutil.frame.VideoFrame) -> bffmpeg.avutil.frame.VideoFrame {
+priv fn apply_hflip(move frame: bffmpeg.avutil.frame.VideoFrame) -> bffmpeg.avutil.frame.VideoFrame {
     let w = frame.width.to_u64()
     let h = frame.height.to_u64()
-    let src = frame.data.view_of()
-    let dst = Vec.with_capacity<u8>(src.len())
+    let data = frame.data
     match frame.fmt {
-        bffmpeg.avutil.frame.PixFmt.Gray8 => flip_plane_h(src, 0u64, w, h, 1u64, mut dst)
-        bffmpeg.avutil.frame.PixFmt.Rgb24 | bffmpeg.avutil.frame.PixFmt.Bgr24 => flip_plane_h(src, 0u64, w, h, 3u64, mut dst)
-        bffmpeg.avutil.frame.PixFmt.Rgba => flip_plane_h(src, 0u64, w, h, 4u64, mut dst)
+        bffmpeg.avutil.frame.PixFmt.Gray8 => flip_plane_h_inplace(mut data.view_of_mut(), 0u64, w, h, 1u64)
+        bffmpeg.avutil.frame.PixFmt.Rgb24 | bffmpeg.avutil.frame.PixFmt.Bgr24 => flip_plane_h_inplace(mut data.view_of_mut(), 0u64, w, h, 3u64)
+        bffmpeg.avutil.frame.PixFmt.Rgba => flip_plane_h_inplace(mut data.view_of_mut(), 0u64, w, h, 4u64)
         bffmpeg.avutil.frame.PixFmt.Yuv420p => {
             let cw = (w + 1u64) / 2u64
             let ch = (h + 1u64) / 2u64
-            flip_plane_h(src, 0u64, w, h, 1u64, mut dst)
-            flip_plane_h(src, w * h, cw, ch, 1u64, mut dst)
-            flip_plane_h(src, w * h + cw * ch, cw, ch, 1u64, mut dst)
+            flip_plane_h_inplace(mut data.view_of_mut(), 0u64, w, h, 1u64)
+            flip_plane_h_inplace(mut data.view_of_mut(), w * h, cw, ch, 1u64)
+            flip_plane_h_inplace(mut data.view_of_mut(), w * h + cw * ch, cw, ch, 1u64)
         }
         bffmpeg.avutil.frame.PixFmt.Yuv422p => {
             let cw = (w + 1u64) / 2u64
-            flip_plane_h(src, 0u64, w, h, 1u64, mut dst)
-            flip_plane_h(src, w * h, cw, h, 1u64, mut dst)
-            flip_plane_h(src, w * h + cw * h, cw, h, 1u64, mut dst)
+            flip_plane_h_inplace(mut data.view_of_mut(), 0u64, w, h, 1u64)
+            flip_plane_h_inplace(mut data.view_of_mut(), w * h, cw, h, 1u64)
+            flip_plane_h_inplace(mut data.view_of_mut(), w * h + cw * h, cw, h, 1u64)
         }
         bffmpeg.avutil.frame.PixFmt.Yuv444p => {
-            flip_plane_h(src, 0u64, w, h, 1u64, mut dst)
-            flip_plane_h(src, w * h, w, h, 1u64, mut dst)
-            flip_plane_h(src, w * h * 2u64, w, h, 1u64, mut dst)
+            flip_plane_h_inplace(mut data.view_of_mut(), 0u64, w, h, 1u64)
+            flip_plane_h_inplace(mut data.view_of_mut(), w * h, w, h, 1u64)
+            flip_plane_h_inplace(mut data.view_of_mut(), w * h * 2u64, w, h, 1u64)
         }
     }
-    bffmpeg.avutil.frame.VideoFrame { width: frame.width, height: frame.height, fmt: frame.fmt, pts: frame.pts, data: dst }
+    bffmpeg.avutil.frame.VideoFrame { width: frame.width, height: frame.height, fmt: frame.fmt, pts: frame.pts, data }
 }
 
 priv fn apply_vflip(frame: bffmpeg.avutil.frame.VideoFrame) -> bffmpeg.avutil.frame.VideoFrame {
@@ -245,7 +267,7 @@ pub fn apply_chain(
     for f in filters {
         cur = match f {
             VideoFilter.Null => cur
-            VideoFilter.Hflip => apply_hflip(cur)
+            VideoFilter.Hflip => apply_hflip(move cur)
             VideoFilter.Vflip => apply_vflip(cur)
             VideoFilter.Format { fmt } => bffmpeg.swscale.scale.convert_pix_fmt(cur, fmt)?
             VideoFilter.Crop { w, h, x, y } => apply_crop(cur, w, h, x, y)?

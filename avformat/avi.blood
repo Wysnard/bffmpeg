@@ -9,6 +9,8 @@ pub struct AviVideoInfo {
     pub height: u32
     pub fps_num: u32
     pub fps_den: u32
+    pub sar_num: i64
+    pub sar_den: i64
     pub fourcc: str
     pub extradata: Vec<u8>
     pub frame_offsets: Vec<(u64, u32)>
@@ -239,6 +241,8 @@ pub fn parse_from_fd(fd: std.os.Fd, file_size: u64) -> AviVideoInfo needs { std.
     let height: u32 = 0u32
     let fps_num: u32 = 25u32
     let fps_den: u32 = 1u32
+    let sar_num: i64 = 0i64
+    let sar_den: i64 = 1i64
     let fourcc = "????"
     let extradata: Vec<u8> = []
     let frame_offsets: Vec<(u64, u32)> = []
@@ -253,18 +257,24 @@ pub fn parse_from_fd(fd: std.os.Fd, file_size: u64) -> AviVideoInfo needs { std.
         let hb = chdr.view_of()
         let sz = u32_le_at(hb, 4u64).to_u64()
         let body_start = pos + 8u64
-        let next_pos = body_start + sz + (sz & 1u64)
-        if next_pos > file_size { break }
 
         if fourcc_eq(hb, 0u64, 'L', 'I', 'S', 'T') && n >= 12u64 {
+            if sz < 4u64 {
+                fail bffmpeg.avutil.error.AvError.BadHeader { msg: "invalid AVI LIST chunk size < 4" }
+            }
             if fourcc_eq(hb, 8u64, 'h', 'd', 'r', 'l') {
-                let hdr_buf = std.bytes.Bytes.with_capacity(sz)
+                if body_start + sz > file_size {
+                    fail bffmpeg.avutil.error.AvError.Truncated { msg: "truncated AVI hdrl chunk" }
+                }
+                let hdr_buf = std.bytes.Bytes.with_capacity(sz - 4u64)
                 let _ = std.sys.Fs.read_at(fd, body_start + 4u64, sz - 4u64, mut hdr_buf)?
-                parse_hdrl(hdr_buf.view_of(), mut width, mut height, mut fps_num, mut fps_den, mut fourcc, mut extradata)
+                parse_hdrl(hdr_buf.view_of(), mut width, mut height, mut fps_num, mut fps_den, mut sar_num, mut sar_den, mut fourcc, mut extradata)
             } else if fourcc_eq(hb, 8u64, 'm', 'o', 'v', 'i') {
-                // Scan movi child chunks by reading only their 8-byte headers (O(1) RAM!)
+                // Scan movi child chunks by reading only their 8-byte headers (O(1) RAM),
+                // tolerating truncated files by recovering all complete frames before EOF.
                 let mp = body_start + 4u64
-                let mend = body_start + sz
+                let raw_end = body_start + sz
+                let mend = if raw_end > file_size { file_size } else { raw_end }
                 let mh = std.bytes.Bytes.with_capacity(8u64)
                 while mp + 8u64 <= mend {
                     mh.clear()
@@ -272,6 +282,7 @@ pub fn parse_from_fd(fd: std.os.Fd, file_size: u64) -> AviVideoInfo needs { std.
                     if mn < 8u64 { break }
                     let mhb = mh.view_of()
                     let msz = u32_le_at(mhb, 4u64)
+                    if mp + 8u64 + msz.to_u64() > mend { break }
                     if fourcc_eq(mhb, 0u64, '0', '0', 'd', 'c') || fourcc_eq(mhb, 0u64, '0', '0', 'd', 'b') {
                         frame_offsets.push((mp + 8u64, msz))
                     }
@@ -279,13 +290,18 @@ pub fn parse_from_fd(fd: std.os.Fd, file_size: u64) -> AviVideoInfo needs { std.
                 }
             }
         }
-        pos = next_pos
+        let padded = sz + (sz & 1u64)
+        if padded > file_size - body_start { break }
+        pos = body_start + padded
     }
 
     if width == 0u32 || height == 0u32 {
         fail bffmpeg.avutil.error.AvError.BadHeader { msg: "AVI missing video stream header" }
     }
-    AviVideoInfo { width, height, fps_num, fps_den, fourcc, extradata, frame_offsets }
+    if frame_offsets.len() == 0u64 {
+        fail bffmpeg.avutil.error.AvError.Truncated { msg: "AVI contains 0 complete video frames" }
+    }
+    AviVideoInfo { width, height, fps_num, fps_den, sar_num, sar_den, fourcc, extradata, frame_offsets }
 }
 
 priv fn parse_hdrl(
@@ -294,6 +310,8 @@ priv fn parse_hdrl(
     mut height: u32
     mut fps_num: u32
     mut fps_den: u32
+    mut sar_num: i64
+    mut sar_den: i64
     mut fourcc: str
     mut extradata: Vec<u8>
 ) {
@@ -332,6 +350,24 @@ priv fn parse_hdrl(
                         for k in (sbs + 40u64)..sbe {
                             extradata.push(d[k])
                         }
+                    }
+                } else if is_video && fourcc_eq(d, sp, 'v', 'p', 'r', 'p') && ssz >= 32u64 {
+                    let dar_den = (d[sbs + 20u64].to_u32() | (d[sbs + 21u64].to_u32() << 8u32)).to_i64()
+                    let dar_num = (d[sbs + 22u64].to_u32() | (d[sbs + 23u64].to_u32() << 8u32)).to_i64()
+                    let act_w = u32_le_at(d, sbs + 24u64).to_i64()
+                    let act_h = u32_le_at(d, sbs + 28u64).to_i64()
+                    if dar_num > 0i64 && dar_den > 0i64 && act_w > 0i64 && act_h > 0i64 {
+                        let sn = dar_num * act_h
+                        let sd = dar_den * act_w
+                        let a = sn
+                        let b = sd
+                        while b != 0i64 {
+                            let t = a % b
+                            a = b
+                            b = t
+                        }
+                        sar_num = sn / a
+                        sar_den = sd / a
                     }
                 }
                 sp = sbe + (ssz & 1u64)
