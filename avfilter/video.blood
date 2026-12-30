@@ -77,22 +77,27 @@ priv fn eval_dim_expr(e: DimExpr, iw: u32, ih: u32) -> i32 {
     e.val
 }
 
+priv fn rescale_divisible(other: u32, num: u32, den: u32, raw_neg: i32) -> u32 {
+    let f: u64 = if raw_neg < -1i32 { (0i64 - raw_neg.to_i64()).to_u64() } else { 1u64 }
+    let n = other.to_u64() * num.to_u64()
+    let d = den.to_u64() * f
+    let q = if d > 0u64 { (n + d / 2u64) / d } else { 1u64 }
+    let res = q * f
+    if res < f { f.to_u32() } else { res.to_u32() }
+}
+
 priv fn resolve_scale_dims(ew: DimExpr, eh: DimExpr, cur_w: u32, cur_h: u32) -> (u32, u32) {
     let w = eval_dim_expr(ew, cur_w, cur_h)
     let h = eval_dim_expr(eh, cur_w, cur_h)
-    let tw: u32 = if w <= 0i32 && h > 0i32 {
-        let computed = (cur_w.to_u64() * h.to_u64() + cur_h.to_u64() / 2u64) / cur_h.to_u64()
-        let aligned = if w == -2i32 { ((computed + 1u64) / 2u64) * 2u64 } else { computed }
-        if aligned < 2u64 { 2u32 } else { aligned.to_u32() }
+    let tw: u32 = if w < 0i32 && h > 0i32 {
+        rescale_divisible(h.to_u32(), cur_w, cur_h, w)
     } else if w > 0i32 {
         w.to_u32()
     } else {
         cur_w
     }
-    let th: u32 = if h <= 0i32 && w > 0i32 {
-        let computed = (cur_h.to_u64() * w.to_u64() + cur_w.to_u64() / 2u64) / cur_w.to_u64()
-        let aligned = if h == -2i32 { ((computed + 1u64) / 2u64) * 2u64 } else { computed }
-        if aligned < 2u64 { 2u32 } else { aligned.to_u32() }
+    let th: u32 = if h < 0i32 && w > 0i32 {
+        rescale_divisible(w.to_u32(), cur_h, cur_w, h)
     } else if h > 0i32 {
         h.to_u32()
     } else {

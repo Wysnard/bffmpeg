@@ -43,6 +43,7 @@ pub struct Mp4Track {
     pub sample_rate: u32
     pub channels: u16
     pub language: u16
+    pub fixed_sample_size: u32
     pub tkhd_matrix: Vec<u8>
     pub src_elst: Vec<u8>
     pub stsd_payload: Vec<u8>
@@ -123,17 +124,28 @@ priv fn next_box(d: [u8], pos: u64, limit: u64) -> Option<BoxSpan> {
     })
 }
 
+priv fn pcm_tag_bytes_per_sample(tag: str) -> u32 {
+    if tag == "raw " || tag == "alaw" || tag == "ulaw" { 1u32 }
+    else if tag == "sowt" || tag == "twos" { 2u32 }
+    else if tag == "in24" { 3u32 }
+    else if tag == "in32" || tag == "fl32" { 4u32 }
+    else if tag == "fl64" { 8u32 }
+    else { 0u32 }
+}
+
 priv fn parse_stbl(
     d: [u8]
     start: u64
     end: u64
     file_size: u64
+    handler_type: str
     mut stsd_out: Vec<u8>
     mut codec_tag: str
     mut width: u32
     mut height: u32
     mut sample_rate: u32
     mut channels: u16
+    mut out_fixed_sample_size: u32
     mut samples: Vec<Mp4Sample>
 ) fails { bffmpeg.avutil.error.AvError } {
     let stts: Vec<SttsEntry> = []
@@ -143,6 +155,7 @@ priv fn parse_stbl(
     let sync_samples: Vec<u32> = []
     let ctts: Vec<CttsEntry> = []
     let fixed_sample_size: u32 = 0u32
+    let stsd_bytes_per_frame: u32 = 0u32
     let sample_count: u32 = 0u32
 
     let pos = start
@@ -170,11 +183,23 @@ priv fn parse_stbl(
                         }
                     }
                     if entry_start + 36u64 <= be {
+                        let sound_ver = u16_be_at(d, entry_start + 16u64)
                         let ach = u16_be_at(d, entry_start + 24u64)
                         let asr = u16_be_at(d, entry_start + 32u64).to_u32()
                         if ach >= 1u16 && ach <= 16u16 && asr >= 4000u32 && asr <= 192000u32 {
                             channels = ach
                             sample_rate = asr
+                        }
+                        if handler_type == "soun" {
+                            if sound_ver == 1u16 && entry_start + 52u64 <= be {
+                                let bpf = u32_be_at(d, entry_start + 48u64)
+                                if bpf > 0u32 && bpf <= 256u32 { stsd_bytes_per_frame = bpf }
+                            } else if sound_ver == 2u16 && entry_start + 56u64 <= be {
+                                let v2ch = u32_be_at(d, entry_start + 40u64)
+                                if v2ch >= 1u32 && v2ch <= 16u32 { channels = v2ch.to_u16() }
+                                let bpf = u32_be_at(d, entry_start + 52u64)
+                                if bpf > 0u32 && bpf <= 256u32 { stsd_bytes_per_frame = bpf }
+                            }
                         }
                         // ISO 14496-12 mp4a hardcodes channelcount=2; extract true channel count from esds AudioSpecificConfig.
                         if codec_tag == "mp4a" {
@@ -329,21 +354,79 @@ priv fn parse_stbl(
         pos = be
     }
 
-    // Reconstruct flat sample table with strict OOM / file-size bounds (prevents crafted 21 KB MP4 OOM).
+    // Reconstruct sample table with strict OOM / file-size bounds (prevents crafted 21 KB MP4 OOM).
     let total = sample_count.to_u64()
     if total == 0u64 {
         return
     }
+    let eff_fixed = fixed_sample_size
+    if handler_type == "soun" && eff_fixed > 0u32 {
+        let tag_bpf = pcm_tag_bytes_per_sample(codec_tag) * channels.to_u32()
+        let ref_bpf = if stsd_bytes_per_frame > 0u32 { stsd_bytes_per_frame } else { tag_bpf }
+        if ref_bpf > eff_fixed {
+            eff_fixed = ref_bpf
+        }
+    }
+    let is_pcm_chunked = handler_type == "soun" && eff_fixed > 0u32
+        && stts.len() == 1u64 && stts[0].delta == 1u32
+        && ctts.len() == 0u64 && sync_samples.len() == 0u64
+
+    if is_pcm_chunked {
+        if total > file_size / eff_fixed.to_u64() + 1u64 {
+            fail bffmpeg.avutil.error.AvError.BadHeader { msg: "MP4 stsz sample count ($total * $eff_fixed B) exceeds file size ($file_size B)" }
+        }
+        out_fixed_sample_size = eff_fixed
+        samples.clear()
+        let cur_dts: i64 = 0i64
+        let sample_idx: u64 = 0u64
+        let stsc_idx: u64 = 0u64
+        for chunk_zero in 0u64..chunk_offsets.len() {
+            if sample_idx >= total { break }
+            let chunk_one = (chunk_zero + 1u64).to_u32()
+            while stsc_idx + 1u64 < stsc.len() && stsc[stsc_idx + 1u64].first_chunk <= chunk_one {
+                stsc_idx += 1u64
+            }
+            let spc = if stsc_idx < stsc.len() { stsc[stsc_idx].samples_per_chunk.to_u64() } else { 0u64 }
+            let rem_in_chunk = if spc > total - sample_idx { total - sample_idx } else { spc }
+            let file_off = chunk_offsets[chunk_zero]
+            // Match FFmpeg mov.c:5684: group uncompressed PCM audio into <=1024-sample packets per source chunk.
+            while rem_in_chunk > 0u64 {
+                if samples.len() >= MAX_MP4_SAMPLES {
+                    fail bffmpeg.avutil.error.AvError.Overflow { msg: "MP4 PCM packet count exceeds $MAX_MP4_SAMPLES safety cap" }
+                }
+                let take = if rem_in_chunk > 1024u64 { 1024u64 } else { rem_in_chunk }
+                let pkt_bytes = take * eff_fixed.to_u64()
+                if file_off > file_size || pkt_bytes > file_size - file_off {
+                    fail bffmpeg.avutil.error.AvError.BadHeader { msg: "MP4 PCM chunk range ($file_off+$pkt_bytes) exceeds file size $file_size" }
+                }
+                samples.push(Mp4Sample {
+                    offset: file_off
+                    size: pkt_bytes.to_u32()
+                    dts: cur_dts
+                    duration: take.to_u32()
+                    cts_offset: 0i32
+                    is_sync: true
+                })
+                file_off += pkt_bytes
+                cur_dts += take.to_i64()
+                sample_idx += take
+                rem_in_chunk -= take
+            }
+        }
+        return
+    }
+
     if total > MAX_MP4_SAMPLES {
         fail bffmpeg.avutil.error.AvError.Overflow { msg: "MP4 sample count $total exceeds $MAX_MP4_SAMPLES safety cap" }
     }
-    if fixed_sample_size > 0u32 {
-        if total > file_size / fixed_sample_size.to_u64() + 1u64 {
-            fail bffmpeg.avutil.error.AvError.BadHeader { msg: "MP4 stsz sample count ($total * $fixed_sample_size B) exceeds file size ($file_size B)" }
+    if eff_fixed > 0u32 {
+        if total > file_size / eff_fixed.to_u64() + 1u64 {
+            fail bffmpeg.avutil.error.AvError.BadHeader { msg: "MP4 stsz sample count ($total * $eff_fixed B) exceeds file size ($file_size B)" }
         }
     } else if total > stsz.len() {
         fail bffmpeg.avutil.error.AvError.BadHeader { msg: "MP4 stsz sample count $total exceeds table entries (${stsz.len()})" }
     }
+    out_fixed_sample_size = 0u32
     samples.clear()
     samples.reserve(total)
 
@@ -445,6 +528,7 @@ priv fn parse_trak(d: [u8], start: u64, end: u64, file_size: u64) -> Mp4Track fa
     let sample_rate: u32 = 0u32
     let channels: u16 = 0u16
     let language: u16 = 0x55c4u16
+    let fixed_sample_size: u32 = 0u32
     let tkhd_matrix: Vec<u8> = []
     let src_elst: Vec<u8> = []
     let stsd_payload: Vec<u8> = []
@@ -515,12 +599,14 @@ priv fn parse_trak(d: [u8], start: u64, end: u64, file_size: u64) -> Mp4Track fa
                                 ib.body_start
                                 ib.box_end
                                 file_size
+                                handler_type
                                 mut stsd_payload
                                 mut codec_tag
                                 mut width
                                 mut height
                                 mut sample_rate
                                 mut channels
+                                mut fixed_sample_size
                                 mut samples
                             )?
                         }
@@ -552,6 +638,7 @@ priv fn parse_trak(d: [u8], start: u64, end: u64, file_size: u64) -> Mp4Track fa
         sample_rate
         channels
         language
+        fixed_sample_size
         tkhd_matrix
         src_elst
         stsd_payload
@@ -672,25 +759,36 @@ priv fn write_fourcc_str(mut out: std.bytes.Bytes, s: str) {
     }
 }
 
-// Build `moov` box for filtered track sample slices using provided chunk offsets (one chunk per track).
-// `preroll_media` holds per-track pre-roll media time to skip via `edts`/`elst` when trimming snapped to an earlier keyframe.
-priv fn parse_elst_offsets(src_elst: [u8]) -> (i64, i64) {
-    if src_elst.len() < 8u64 { return (0i64, 0i64) }
+@derive(Copy)
+priv struct OutChunk {
+    pub track_idx: u64
+    pub s0: u64
+    pub s1: u64
+    pub byte_size: u64
+    pub sample_units: u32
+    pub sort_us: i64
+    pub mdat_offset: u64
+}
+
+// Parse source `elst` box: returns (leading empty_mov ticks, first media_time skip, count of real non-empty edit entries).
+priv fn parse_elst_offsets(src_elst: [u8]) -> (i64, i64, u64) {
+    if src_elst.len() < 8u64 { return (0i64, 0i64, 0u64) }
     let ver = src_elst[0]
     let cnt = u32_be_at(src_elst, 4u64).to_u64()
     let off: u64 = 8u64
     let empty_mov: i64 = 0i64
     let media_skip: i64 = 0i64
+    let real_edits: u64 = 0u64
     for _ in 0u64..cnt {
         if ver == 1u8 {
             if off + 20u64 > src_elst.len() { break }
             let seg = u64_be_at(src_elst, off).to_i64()
             let mt = u64_be_at(src_elst, off + 8u64).to_i64()
             if mt == -1i64 {
-                empty_mov += seg
+                if real_edits == 0u64 { empty_mov += seg }
             } else {
-                media_skip = if mt > 0i64 { mt } else { 0i64 }
-                break
+                if real_edits == 0u64 { media_skip = if mt > 0i64 { mt } else { 0i64 } }
+                real_edits += 1u64
             }
             off += 20u64
         } else {
@@ -699,15 +797,29 @@ priv fn parse_elst_offsets(src_elst: [u8]) -> (i64, i64) {
             let mt_u = u32_be_at(src_elst, off + 4u64)
             let mt = if mt_u >= 0x80000000u32 { mt_u.to_i64() - 4294967296i64 } else { mt_u.to_i64() }
             if mt == -1i64 {
-                empty_mov += seg
+                if real_edits == 0u64 { empty_mov += seg }
             } else {
-                media_skip = if mt > 0i64 { mt } else { 0i64 }
-                break
+                if real_edits == 0u64 { media_skip = if mt > 0i64 { mt } else { 0i64 } }
+                real_edits += 1u64
             }
             off += 12u64
         }
     }
-    (empty_mov, media_skip)
+    (empty_mov, media_skip, real_edits)
+}
+
+// Compute maximum presentation end (relative to samples[s0].dts) across the kept sample slice [s0, s1),
+// properly accounting for positive B-frame composition offsets at the tail of the slice.
+priv fn slice_max_pts_end(samples: Vec<Mp4Sample>, s0: u64, s1: u64) -> i64 {
+    if s1 <= s0 { return 0i64 }
+    let base_dts = samples[s0].dts
+    let scan_from = if s1 - s0 > 16u64 { s1 - 16u64 } else { s0 }
+    let best: i64 = 0i64
+    for k in scan_from..s1 {
+        let p_end = (samples[k].dts - base_dts) + samples[k].cts_offset.to_i64() + samples[k].duration.to_i64()
+        if p_end > best { best = p_end }
+    }
+    best
 }
 
 priv fn build_moov(
@@ -719,13 +831,14 @@ priv fn build_moov(
     out_media_skip: Vec<i64>
     out_play_dur_mov: Vec<i64>
     preserve_src_elst: bool
-    mdat_track_offsets: Vec<u64>
+    interleaved_chunks: Vec<OutChunk>
     mut out: std.bytes.Bytes
 ) {
     out.clear()
     let moov_at = begin_box(mut out, b"moov")
 
-    // Compute per-track raw media duration and visible movie duration (accounting for empty delay & media skip).
+    // Compute per-track raw media duration and visible movie duration (accounting for empty delay & media skip
+    // without subtracting B-frame CTS shift from visible picture length).
     let max_movie_dur: u64 = 0u64
     let track_durs: Vec<u64> = []
     let track_movie_durs: Vec<u64> = []
@@ -736,8 +849,9 @@ priv fn build_moov(
             td += tracks[ti].samples[si].duration.to_u64()
         }
         track_durs.push(td)
-        let pr = if out_media_skip[ti] > 0i64 { out_media_skip[ti].to_u64() } else { 0u64 }
-        let vis_td = if td > pr { td - pr } else { td }
+        let max_pts_end = slice_max_pts_end(tracks[ti].samples, s0, s1)
+        let mskip = if out_media_skip[ti] > 0i64 { out_media_skip[ti] } else { 0i64 }
+        let vis_td = if max_pts_end > mskip { (max_pts_end - mskip).to_u64() } else { td }
         let md_play = if out_play_dur_mov[ti] > 0i64 {
             out_play_dur_mov[ti].to_u64()
         } else if tracks[ti].timescale > 0u32 {
@@ -789,6 +903,7 @@ priv fn build_moov(
         }
         let td = track_durs[ti]
         let m_dur = track_movie_durs[ti]
+        let fixed_sz = tracks[ti].fixed_sample_size
 
         let trak_at = begin_box(mut out, b"trak")
 
@@ -913,101 +1028,138 @@ priv fn build_moov(
         out.push_bytes(tracks[ti].stsd_payload.view_of())
         end_box(mut out, stsd_at)
 
-        // stts (run-length encoded deltas)
-        let stts_entries: Vec<SttsEntry> = []
-        let si = s0
-        while si < s1 {
-            let delta = tracks[ti].samples[si].duration
-            let run: u32 = 1u32
-            while si + run.to_u64() < s1 && tracks[ti].samples[si + run.to_u64()].duration == delta {
-                run += 1u32
-            }
-            stts_entries.push(SttsEntry { count: run, delta })
-            si += run.to_u64()
-        }
+        // stts (compact single entry for fixed-size PCM audio; run-length encoded deltas otherwise)
         let stts_at = begin_box(mut out, b"stts")
-        out.push_u32_be(0u32)
-        out.push_u32_be(stts_entries.len().to_u32())
-        for e in stts_entries {
-            out.push_u32_be(e.count)
-            out.push_u32_be(e.delta)
+        if fixed_sz > 0u32 {
+            out.push_u32_be(0u32)
+            out.push_u32_be(1u32)
+            out.push_u32_be(td.to_u32())
+            out.push_u32_be(1u32)
+        } else {
+            let stts_entries: Vec<SttsEntry> = []
+            let si = s0
+            while si < s1 {
+                let delta = tracks[ti].samples[si].duration
+                let run: u32 = 1u32
+                while si + run.to_u64() < s1 && tracks[ti].samples[si + run.to_u64()].duration == delta {
+                    run += 1u32
+                }
+                stts_entries.push(SttsEntry { count: run, delta })
+                si += run.to_u64()
+            }
+            out.push_u32_be(0u32)
+            out.push_u32_be(stts_entries.len().to_u32())
+            for e in stts_entries {
+                out.push_u32_be(e.count)
+                out.push_u32_be(e.delta)
+            }
         }
         end_box(mut out, stts_at)
 
         // stss (only if video and not all samples are sync)
-        let all_sync = true
-        let syncs: Vec<u32> = []
-        for k in s0..s1 {
-            if tracks[ti].samples[k].is_sync {
-                syncs.push((k - s0 + 1u64).to_u32())
-            } else {
-                all_sync = false
+        if fixed_sz == 0u32 {
+            let all_sync = true
+            let syncs: Vec<u32> = []
+            for k in s0..s1 {
+                if tracks[ti].samples[k].is_sync {
+                    syncs.push((k - s0 + 1u64).to_u32())
+                } else {
+                    all_sync = false
+                }
             }
-        }
-        if !all_sync && syncs.len() > 0u64 {
-            let stss_at = begin_box(mut out, b"stss")
-            out.push_u32_be(0u32)
-            out.push_u32_be(syncs.len().to_u32())
-            for sn in syncs {
-                out.push_u32_be(sn)
+            if !all_sync && syncs.len() > 0u64 {
+                let stss_at = begin_box(mut out, b"stss")
+                out.push_u32_be(0u32)
+                out.push_u32_be(syncs.len().to_u32())
+                for sn in syncs {
+                    out.push_u32_be(sn)
+                }
+                end_box(mut out, stss_at)
             }
-            end_box(mut out, stss_at)
         }
 
         // ctts (only if any sample has non-zero composition offset)
-        let has_cts = for k in s0..s1 {
-            if tracks[ti].samples[k].cts_offset != 0i32 {
-                break true
-            }
-        } else {
-            false
-        }
-        if has_cts {
-            let ctts_at = begin_box(mut out, b"ctts")
-            out.push_u32_be(0x01000000u32)
-            let ctts_entries: Vec<CttsEntry> = []
-            let ci = s0
-            while ci < s1 {
-                let off = tracks[ti].samples[ci].cts_offset
-                let run: u32 = 1u32
-                while ci + run.to_u64() < s1 && tracks[ti].samples[ci + run.to_u64()].cts_offset == off {
-                    run += 1u32
+        if fixed_sz == 0u32 {
+            let has_cts = for k in s0..s1 {
+                if tracks[ti].samples[k].cts_offset != 0i32 {
+                    break true
                 }
-                ctts_entries.push(CttsEntry { count: run, offset: off })
-                ci += run.to_u64()
+            } else {
+                false
             }
-            out.push_u32_be(ctts_entries.len().to_u32())
-            for ce in ctts_entries {
-                out.push_u32_be(ce.count)
-                out.push_u32_be((ce.offset.to_i64() & 0xffffffffi64).to_u32())
+            if has_cts {
+                let ctts_at = begin_box(mut out, b"ctts")
+                out.push_u32_be(0x01000000u32)
+                let ctts_entries: Vec<CttsEntry> = []
+                let ci = s0
+                while ci < s1 {
+                    let off = tracks[ti].samples[ci].cts_offset
+                    let run: u32 = 1u32
+                    while ci + run.to_u64() < s1 && tracks[ti].samples[ci + run.to_u64()].cts_offset == off {
+                        run += 1u32
+                    }
+                    ctts_entries.push(CttsEntry { count: run, offset: off })
+                    ci += run.to_u64()
+                }
+                out.push_u32_be(ctts_entries.len().to_u32())
+                for ce in ctts_entries {
+                    out.push_u32_be(ce.count)
+                    out.push_u32_be((ce.offset.to_i64() & 0xffffffffi64).to_u32())
+                }
+                end_box(mut out, ctts_at)
             }
-            end_box(mut out, ctts_at)
         }
 
-        // stsc (1 contiguous chunk holding all `count` samples for this track)
+        // stsc & co64 (interleaved ~0.5s chunks for true +faststart streaming)
+        let stsc_entries: Vec<StscEntry> = []
+        let chunk_offs: Vec<u64> = []
+        let prev_units: u32 = 0u32
+        let chunk_ordinal: u32 = 0u32
+        for ck in interleaved_chunks {
+            if ck.track_idx != ti { continue }
+            chunk_ordinal += 1u32
+            if chunk_ordinal == 1u32 || ck.sample_units != prev_units {
+                stsc_entries.push(StscEntry {
+                    first_chunk: chunk_ordinal
+                    samples_per_chunk: ck.sample_units
+                    sdi: 1u32
+                })
+                prev_units = ck.sample_units
+            }
+            chunk_offs.push(ck.mdat_offset)
+        }
         let stsc_at = begin_box(mut out, b"stsc")
         out.push_u32_be(0u32)
-        out.push_u32_be(1u32)
-        out.push_u32_be(1u32)
-        out.push_u32_be(count.to_u32())
-        out.push_u32_be(1u32)
+        out.push_u32_be(stsc_entries.len().to_u32())
+        for se in stsc_entries {
+            out.push_u32_be(se.first_chunk)
+            out.push_u32_be(se.samples_per_chunk)
+            out.push_u32_be(se.sdi)
+        }
         end_box(mut out, stsc_at)
 
-        // stsz
+        // stsz (fixed-size 20-byte header for PCM audio — zero table bloat; per-sample table otherwise)
         let stsz_at = begin_box(mut out, b"stsz")
         out.push_u32_be(0u32)
-        out.push_u32_be(0u32)
-        out.push_u32_be(count.to_u32())
-        for k in s0..s1 {
-            out.push_u32_be(tracks[ti].samples[k].size)
+        if fixed_sz > 0u32 {
+            out.push_u32_be(fixed_sz)
+            out.push_u32_be(td.to_u32())
+        } else {
+            out.push_u32_be(0u32)
+            out.push_u32_be(count.to_u32())
+            for k in s0..s1 {
+                out.push_u32_be(tracks[ti].samples[k].size)
+            }
         }
         end_box(mut out, stsz_at)
 
-        // co64 (always 64-bit safe, constant size for exact two-pass offset patching)
+        // co64 (always 64-bit safe, constant size across pass 1 & pass 2 for exact offset patching)
         let co64_at = begin_box(mut out, b"co64")
         out.push_u32_be(0u32)
-        out.push_u32_be(1u32)
-        out.push_u64_be(mdat_track_offsets[ti])
+        out.push_u32_be(chunk_offs.len().to_u32())
+        for co in chunk_offs {
+            out.push_u64_be(co)
+        }
         end_box(mut out, co64_at)
 
         end_box(mut out, stbl_at)
@@ -1040,9 +1192,10 @@ priv fn should_use_atomic_mp4(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-// Stream-copy MP4 remux + optional trim (`ss_us`, `duration_us` < 0 means to end) + optional `-map` track filter.
-// Honors per-track source edit lists (empty-edit delays, AAC priming, B-frame CTS shift), checks SIGINT/SIGTERM,
-// and writes atomically via temporary file + rename for regular files.
+// Stream-copy MP4/MOV remux + optional trim (`ss_us`, `duration_us` < 0 means to end) + optional `-map` track filter.
+// Interleaves tracks in ~0.5s chunks for true +faststart streaming, coalesces contiguous source reads/writes,
+// preserves fixed-size PCM stsz/stts without table bloat, honors per-track source edit lists, and checks SIGINT/SIGTERM
+// every 4 MB with atomic temp-file + rename for regular files.
 pub fn remux_stream_copy(
     in_fd: std.os.Fd
     mp4: Mp4File
@@ -1068,6 +1221,7 @@ pub fn remux_stream_copy(
                 sample_rate: src.sample_rate
                 channels: src.channels
                 language: src.language
+                fixed_sample_size: src.fixed_sample_size
                 tkhd_matrix: src.tkhd_matrix.clone()
                 src_elst: src.src_elst.clone()
                 stsd_payload: src.stsd_payload.clone()
@@ -1080,24 +1234,79 @@ pub fn remux_stream_copy(
     }
 
     let is_trimmed = ss_us > 0i64 || duration_us >= 0i64 || max_video_frames >= 0i64
-    let ranges: Vec<(u64, u64)> = []
-    let out_empty_mov: Vec<i64> = []
-    let out_media_skip: Vec<i64> = []
-    let out_play_dur_mov: Vec<i64> = []
-    let track_payload_sizes: Vec<u64> = []
-    let total_mdat_payload: u64 = 0u64
-    let total_selected_packets: u64 = 0u64
-
     let mts = if mp4.timescale > 0u32 { mp4.timescale.to_i64() } else { 1000i64 }
     let us_tb = bffmpeg.avutil.rational.make(1i64, 1000000i64)?
     let mov_tb = bffmpeg.avutil.rational.make(1i64, mts)?
 
+    // Pre-pass: enforce F10 (refuse trims on multi-segment edit lists), F9 (refuse -ss past end),
+    // and F7 (-frames:v N clamps effective duration for all tracks so audio stops with video).
+    let max_movie_end_us: i64 = 0i64
+    let eff_duration_us: i64 = duration_us
+    let found_video_cap = false
     for ti in 0u64..active_tracks.len() {
         let ts = active_tracks[ti].timescale.to_i64()
         let tr_tb = bffmpeg.avutil.rational.make(1i64, ts)?
-        let (src_empty_mov, src_media_skip) = parse_elst_offsets(active_tracks[ti].src_elst.view_of())
+        let (src_empty_mov, src_media_skip, real_edits) = parse_elst_offsets(active_tracks[ti].src_elst.view_of())
+        if is_trimmed && real_edits > 1u64 {
+            fail bffmpeg.avutil.error.AvError.Unsupported { msg: "trimming MP4 track with multi-segment edit list ($real_edits segments) is not supported in Milestone 1 (whole-file -c copy without -ss/-t preserves complex edit lists verbatim)" }
+        }
         let empty_delay_us = if src_empty_mov > 0i64 { bffmpeg.avutil.rational.rescale_q(src_empty_mov, mov_tb, us_tb)? } else { 0i64 }
-        let has_end = duration_us >= 0i64
+        let n = active_tracks[ti].samples.len()
+        if n > 0u64 {
+            let max_end_ts = slice_max_pts_end(active_tracks[ti].samples, 0u64, n) + active_tracks[ti].samples[0].dts
+            let vis_end_ts = if max_end_ts > src_media_skip { max_end_ts - src_media_skip } else { 0i64 }
+            let tr_end_us = empty_delay_us + bffmpeg.avutil.rational.rescale_q(vis_end_ts, tr_tb, us_tb)?
+            if tr_end_us > max_movie_end_us { max_movie_end_us = tr_end_us }
+
+            if max_video_frames >= 0i64 && !found_video_cap && active_tracks[ti].handler_type == "vide" {
+                found_video_cap = true
+                if max_video_frames == 0i64 {
+                    eff_duration_us = 0i64
+                } else {
+                    let rel_ss_us = if ss_us > empty_delay_us { ss_us - empty_delay_us } else { 0i64 }
+                    let target_media_ts = src_media_skip + bffmpeg.avutil.rational.rescale_q(rel_ss_us, us_tb, tr_tb)?
+                    let base_idx: u64 = 0u64
+                    if rel_ss_us > 0i64 {
+                        while base_idx < n && active_tracks[ti].samples[base_idx].dts + active_tracks[ti].samples[base_idx].cts_offset.to_i64() < target_media_ts {
+                            base_idx += 1u64
+                        }
+                    }
+                    let cap_end = base_idx + max_video_frames.to_u64()
+                    let clamped_end = if cap_end < n { cap_end } else { n }
+                    let kept_ticks: i64 = 0i64
+                    for k in base_idx..clamped_end {
+                        kept_ticks += active_tracks[ti].samples[k].duration.to_i64()
+                    }
+                    let rem_delay_us = if ss_us < empty_delay_us { empty_delay_us - ss_us } else { 0i64 }
+                    let v_dur_us = rem_delay_us + bffmpeg.avutil.rational.rescale_q(kept_ticks, tr_tb, us_tb)?
+                    if eff_duration_us < 0i64 || v_dur_us < eff_duration_us {
+                        eff_duration_us = v_dur_us
+                    }
+                }
+            }
+        }
+    }
+    if ss_us > 0i64 && ss_us >= max_movie_end_us {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "trim range (-ss) is past end of MP4 input; nothing to copy" }
+    }
+    if eff_duration_us == 0i64 {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "trim duration / frame limit is 0; nothing to copy" }
+    }
+
+    let ranges: Vec<(u64, u64)> = []
+    let out_empty_mov: Vec<i64> = []
+    let out_media_skip: Vec<i64> = []
+    let out_play_dur_mov: Vec<i64> = []
+    let total_mdat_payload: u64 = 0u64
+    let total_selected_packets: u64 = 0u64
+    let any_visible = false
+
+    for ti in 0u64..active_tracks.len() {
+        let ts = active_tracks[ti].timescale.to_i64()
+        let tr_tb = bffmpeg.avutil.rational.make(1i64, ts)?
+        let (src_empty_mov, src_media_skip, _re) = parse_elst_offsets(active_tracks[ti].src_elst.view_of())
+        let empty_delay_us = if src_empty_mov > 0i64 { bffmpeg.avutil.rational.rescale_q(src_empty_mov, mov_tb, us_tb)? } else { 0i64 }
+        let has_end = eff_duration_us >= 0i64
         let n = active_tracks[ti].samples.len()
 
         let s0: u64 = 0u64
@@ -1118,7 +1327,7 @@ pub fn remux_stream_copy(
             s0 = 0u64
             mskip = src_media_skip
             if has_end {
-                let win_end_us = ss_us + duration_us
+                let win_end_us = ss_us + eff_duration_us
                 if win_end_us <= empty_delay_us {
                     s1 = 0u64
                 } else {
@@ -1175,12 +1384,12 @@ pub fn remux_stream_copy(
                 }
             }
             if has_end {
-                let end_media_ts = src_media_skip + bffmpeg.avutil.rational.rescale_q((ss_us + duration_us) - empty_delay_us, us_tb, tr_tb)?
+                let end_media_ts = src_media_skip + bffmpeg.avutil.rational.rescale_q((ss_us + eff_duration_us) - empty_delay_us, us_tb, tr_tb)?
                 s1 = s0
                 while s1 < n && active_tracks[ti].samples[s1].dts < end_media_ts {
                     s1 += 1u64
                 }
-                play_dur_mov = bffmpeg.avutil.rational.rescale_q(duration_us, us_tb, mov_tb)?
+                play_dur_mov = bffmpeg.avutil.rational.rescale_q(eff_duration_us, us_tb, mov_tb)?
             } else {
                 s1 = n
             }
@@ -1198,12 +1407,16 @@ pub fn remux_stream_copy(
 
         if s1 < s0 { s1 = s0 }
         if s1 > s0 {
-            let td: u64 = 0u64
-            for si in s0..s1 { td += active_tracks[ti].samples[si].duration.to_u64() }
-            let avail_tr = if td.to_i64() > mskip { td.to_i64() - mskip } else { td.to_i64() }
-            let avail_mov = bffmpeg.avutil.rational.rescale_q(avail_tr, tr_tb, mov_tb)?
-            if play_dur_mov <= 0i64 || avail_mov < play_dur_mov {
-                play_dur_mov = avail_mov
+            let max_pts_end = slice_max_pts_end(active_tracks[ti].samples, s0, s1)
+            let avail_tr = max_pts_end - mskip
+            if avail_tr <= 0i64 {
+                s1 = s0
+            } else {
+                any_visible = true
+                let avail_mov = bffmpeg.avutil.rational.rescale_q(avail_tr, tr_tb, mov_tb)?
+                if play_dur_mov <= 0i64 || avail_mov < play_dur_mov {
+                    play_dur_mov = avail_mov
+                }
             }
         }
         ranges.push((s0, s1))
@@ -1211,16 +1424,80 @@ pub fn remux_stream_copy(
         out_media_skip.push(mskip)
         out_play_dur_mov.push(play_dur_mov)
         total_selected_packets += s1 - s0
-        let sz: u64 = 0u64
         for si in s0..s1 {
-            sz += active_tracks[ti].samples[si].size.to_u64()
+            total_mdat_payload += active_tracks[ti].samples[si].size.to_u64()
         }
-        track_payload_sizes.push(sz)
-        total_mdat_payload += sz
     }
 
-    if total_selected_packets == 0u64 {
-        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "MP4 remux selected 0 packets (empty trim window or no samples in tracks)" }
+    if total_selected_packets == 0u64 || !any_visible {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "trim range is past end of MP4 input (0 visible packets); nothing to copy" }
+    }
+
+    // Partition each track into ~0.5-second (max 4 MB) chunks, then k-way merge by presentation timestamp
+    // so video and audio alternate every ~0.5s in mdat (true +faststart progressive streaming).
+    let per_track_chunks: Vec<Vec<OutChunk>> = []
+    for ti in 0u64..active_tracks.len() {
+        let tchunks: Vec<OutChunk> = []
+        let (s0, s1) = ranges[ti]
+        let ts = if active_tracks[ti].timescale > 0u32 { active_tracks[ti].timescale.to_i64() } else { 1000i64 }
+        let tr_tb = bffmpeg.avutil.rational.make(1i64, ts)?
+        let emp_us = if out_empty_mov[ti] > 0i64 { bffmpeg.avutil.rational.rescale_q(out_empty_mov[ti], mov_tb, us_tb)? } else { 0i64 }
+        let base_dts = if s0 < s1 { active_tracks[ti].samples[s0].dts } else { 0i64 }
+        let mskip = out_media_skip[ti]
+        let chunk_ticks_cap = if ts / 2i64 > 0i64 { ts / 2i64 } else { 1i64 }
+        let fixed_sz = active_tracks[ti].fixed_sample_size
+
+        let si = s0
+        while si < s1 {
+            let cs0 = si
+            let first_dts = active_tracks[ti].samples[cs0].dts
+            let c_bytes: u64 = 0u64
+            let c_units: u32 = 0u32
+            while si < s1 {
+                let smp = active_tracks[ti].samples[si]
+                if si > cs0 {
+                    if smp.dts - first_dts >= chunk_ticks_cap || c_bytes + smp.size.to_u64() > 4194304u64 {
+                        break
+                    }
+                }
+                c_bytes += smp.size.to_u64()
+                c_units += if fixed_sz > 0u32 { smp.duration } else { 1u32 }
+                si += 1u64
+            }
+            let rel_ticks = (first_dts - base_dts) - mskip
+            let sort_us = emp_us + bffmpeg.avutil.rational.rescale_q(rel_ticks, tr_tb, us_tb)?
+            tchunks.push(OutChunk {
+                track_idx: ti
+                s0: cs0
+                s1: si
+                byte_size: c_bytes
+                sample_units: c_units
+                sort_us
+                mdat_offset: 0u64
+            })
+        }
+        per_track_chunks.push(move tchunks)
+    }
+
+    let interleaved: Vec<OutChunk> = []
+    let cursors: Vec<u64> = Vec.filled(active_tracks.len(), 0u64)
+    let nt = active_tracks.len()
+    while true {
+        let best_t: u64 = nt
+        let best_us: i64 = 0i64
+        for ti in 0u64..nt {
+            let ci = cursors[ti]
+            if ci >= per_track_chunks[ti].len() { continue }
+            let su = per_track_chunks[ti][ci].sort_us
+            if best_t == nt || su < best_us {
+                best_t = ti
+                best_us = su
+            }
+        }
+        if best_t == nt { break }
+        let ci = cursors[best_t]
+        cursors[best_t] = ci + 1u64
+        interleaved.push(per_track_chunks[best_t][ci])
     }
 
     // Build ftyp box (24 bytes)
@@ -1233,20 +1510,18 @@ pub fn remux_stream_copy(
     ftyp.push_bytes(b"mp41")
     end_box(mut ftyp, ftyp_at)
 
-    // Pass 1: compute exact moov size with dummy offsets
-    let dummy_offs: Vec<u64> = Vec.filled(active_tracks.len(), 0u64)
+    // Pass 1: compute exact moov size with dummy chunk offsets
     let moov = std.bytes.Bytes.with_capacity(4096u64)
-    build_moov(mp4.timescale, mp4.udta_payload.view_of(), active_tracks, ranges, out_empty_mov, out_media_skip, out_play_dur_mov, !is_trimmed, dummy_offs, mut moov)
+    build_moov(mp4.timescale, mp4.udta_payload.view_of(), active_tracks, ranges, out_empty_mov, out_media_skip, out_play_dur_mov, !is_trimmed, interleaved, mut moov)
 
-    // Pass 2: fill exact mdat offsets (ftyp + moov + 16-byte mdat64 header)
+    // Pass 2: assign exact sequential mdat offsets to every interleaved chunk and rewrite moov
     let mdat_hdr_len: u64 = 16u64
     let cursor = ftyp.len() + moov.len() + mdat_hdr_len
-    let real_offs: Vec<u64> = []
-    for ti in 0u64..active_tracks.len() {
-        real_offs.push(cursor)
-        cursor += track_payload_sizes[ti]
+    for ci in 0u64..interleaved.len() {
+        interleaved[ci].mdat_offset = cursor
+        cursor += interleaved[ci].byte_size
     }
-    build_moov(mp4.timescale, mp4.udta_payload.view_of(), active_tracks, ranges, out_empty_mov, out_media_skip, out_play_dur_mov, !is_trimmed, real_offs, mut moov)
+    build_moov(mp4.timescale, mp4.udta_payload.view_of(), active_tracks, ranges, out_empty_mov, out_media_skip, out_play_dur_mov, !is_trimmed, interleaved, mut moov)
 
     let use_tmp = should_use_atomic_mp4(out_path)
     let write_path = if use_tmp { "${out_path}.bffmpeg.tmp" } else { out_path.clone() }
@@ -1269,23 +1544,38 @@ pub fn remux_stream_copy(
         mdat_hdr.push_u64_be(mdat_hdr_len + total_mdat_payload)
         std.sys.Fs.write_all(out_fd, mdat_hdr.view_of())?
 
-        let chunk_buf = std.bytes.Bytes.with_capacity(65536u64)
-        for ti in 0u64..active_tracks.len() {
-            let (s0, s1) = ranges[ti]
-            for si in s0..s1 {
-                let sig = std.sys.Signals.try_recv(sig_w) catch { std.sys.IoError { .. } => .None }
-                if sig is .Some(_) {
-                    fail bffmpeg.avutil.error.AvError.Interrupted { msg: "stopped by signal" }
+        // Initial signal check + batched every 4 MB copied (avoids 1M syscalls on macOS while keeping Ctrl-C <5ms).
+        let sig0 = std.sys.Signals.try_recv(sig_w) catch { std.sys.IoError { .. } => .None }
+        if sig0 is .Some(_) {
+            fail bffmpeg.avutil.error.AvError.Interrupted { msg: "stopped by signal" }
+        }
+        let chunk_buf = std.bytes.Bytes.with_capacity(262144u64)
+        let bytes_since_sig: u64 = 0u64
+        for ck in interleaved {
+            let ti = ck.track_idx
+            let si = ck.s0
+            while si < ck.s1 {
+                // Coalesce contiguous source samples into 256 KB sequential I/O bursts.
+                let run_off = active_tracks[ti].samples[si].offset
+                let run_len = active_tracks[ti].samples[si].size.to_u64()
+                si += 1u64
+                while si < ck.s1 && run_len < 262144u64 {
+                    let nxt = active_tracks[ti].samples[si]
+                    if nxt.offset != run_off + run_len { break }
+                    run_len += nxt.size.to_u64()
+                    si += 1u64
                 }
-                let smp = active_tracks[ti].samples[si]
-                let rem = smp.size.to_u64()
-                let off = smp.offset
+                let rem = run_len
+                let off = run_off
                 while rem > 0u64 {
-                    let sig2 = std.sys.Signals.try_recv(sig_w) catch { std.sys.IoError { .. } => .None }
-                    if sig2 is .Some(_) {
-                        fail bffmpeg.avutil.error.AvError.Interrupted { msg: "stopped by signal" }
+                    if bytes_since_sig >= 4194304u64 {
+                        let sig = std.sys.Signals.try_recv(sig_w) catch { std.sys.IoError { .. } => .None }
+                        if sig is .Some(_) {
+                            fail bffmpeg.avutil.error.AvError.Interrupted { msg: "stopped by signal" }
+                        }
+                        bytes_since_sig = 0u64
                     }
-                    let take = if rem > 65536u64 { 65536u64 } else { rem }
+                    let take = if rem > 262144u64 { 262144u64 } else { rem }
                     chunk_buf.clear()
                     let n = std.sys.Fs.read_at(in_fd, off, take, mut chunk_buf)?
                     if n == 0u64 {
@@ -1294,6 +1584,7 @@ pub fn remux_stream_copy(
                     std.sys.Fs.write_all(out_fd, chunk_buf.view_of())?
                     off += n
                     rem -= n
+                    bytes_since_sig += n
                 }
             }
         }

@@ -1483,6 +1483,16 @@ priv fn build_audio_plan(
     validate_requested_codec(req_codec, true)?
 
     let out_fmt_str = resolve_output_fmt(opts)
+    let is_hash_pre = out_fmt_str == "crc" || out_fmt_str == "md5" || out_fmt_str == "framecrc" || out_fmt_str == "framemd5" || out_fmt_str == "null"
+    if req_codec == "copy" && (!opts.audio_filter.is_empty() || opts.sample_rate > 0u32 || opts.channels > 0u16) {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "filtering or resampling (-af/-ar/-ac) cannot be combined with stream copy (-c copy); omit -c copy to re-encode" }
+    }
+    if out_fmt_str == "flac" && !req_codec.is_empty() && req_codec != "flac" && req_codec != "copy" {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "codec '$req_codec' is not supported in FLAC container (FLAC requires -c:a flac)" }
+    }
+    if req_codec == "flac" && out_fmt_str != "flac" && !is_hash_pre {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "FLAC codec (-c:a flac) cannot be muxed into '$out_fmt_str' in Milestone 1 (use .flac or -f flac)" }
+    }
     let is_flac_out = out_fmt_str == "flac" || req_codec == "flac"
     let filters = bffmpeg.avfilter.audio.parse_chain(opts.audio_filter)?
 
@@ -2910,8 +2920,13 @@ priv fn run_mp4_source(
             shifts.push(dshift)
         }
         let nsel = selected.len()
+        let hash_bytes_since_sig: u64 = 0u64
+        check_signal_interrupted(sig_w)?
         while true {
-            check_signal_interrupted(sig_w)?
+            if hash_bytes_since_sig >= 4194304u64 {
+                check_signal_interrupted(sig_w)?
+                hash_bytes_since_sig = 0u64
+            }
             let best_k: u64 = nsel
             let best_dts: i64 = 0i64
             let best_scale: i64 = 1i64
@@ -2952,6 +2967,7 @@ priv fn run_mp4_source(
                 }
                 off += nr
                 rem -= nr
+                hash_bytes_since_sig += nr
             }
         }
         if out_fmt_str == "crc" {
@@ -3055,6 +3071,52 @@ priv fn compute_video_trim(
     (start_frame, emit_limit, first_out_pts)
 }
 
+priv fn image_ext_matches_codec(out_fmt_str: str, req_vcodec: str) -> bool {
+    let c = std.text.ascii_lower_str(req_vcodec)
+    if out_fmt_str == "png" { c == "png" }
+    else if out_fmt_str == "bmp" { c == "bmp" }
+    else if out_fmt_str == "ppm" { c == "ppm" }
+    else if out_fmt_str == "pgm" { c == "pgm" }
+    else if out_fmt_str == "qoi" { c == "qoi" }
+    else if out_fmt_str == "tga" || out_fmt_str == "targa" { c == "targa" || c == "tga" }
+    else if out_fmt_str == "tif" || out_fmt_str == "tiff" { c == "tiff" || c == "tif" }
+    else if out_fmt_str == "jpg" || out_fmt_str == "jpeg" { c == "mjpeg" || c == "jpeg" || c == "jpg" }
+    else if out_fmt_str == "webp" { c == "webp" }
+    else { false }
+}
+
+priv fn validate_video_output_codec(
+    req_vcodec: str
+    out_fmt_str: str
+    src_is_avi: bool
+    has_vf_or_pix: bool
+) fails { bffmpeg.avutil.error.AvError } {
+    if req_vcodec.is_empty() { return }
+    let c = std.text.ascii_lower_str(req_vcodec)
+    if c == "copy" && has_vf_or_pix {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "video filtering or pixel format conversion (-vf/-pix_fmt) cannot be combined with stream copy (-c copy); omit -c copy to re-encode" }
+    }
+    if out_fmt_str == "avi" {
+        if c == "ffv1" || (c == "copy" && src_is_avi) { return }
+        if c == "copy" {
+            fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "stream copy (-c copy) cannot copy uncompressed video into FFV1 AVI; omit -c copy or pass -c:v ffv1" }
+        }
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "AVI output in Milestone 1 supports FFV1 only (-c:v ffv1); requested codec '$req_vcodec' cannot be written to .avi" }
+    }
+    if out_fmt_str == "y4m" || out_fmt_str == "yuv4mpegpipe" || out_fmt_str == "rawvideo" {
+        if c == "rawvideo" || (c == "copy" && !src_is_avi) { return }
+        if c == "copy" {
+            fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "stream copy (-c copy) cannot copy compressed FFV1 into '$out_fmt_str'; omit -c copy to decode" }
+        }
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "output format '$out_fmt_str' writes rawvideo only; requested codec '$req_vcodec' cannot be used" }
+    }
+    if is_image_ext(out_fmt_str) {
+        if !image_ext_matches_codec(out_fmt_str, c) {
+            fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "codec '$req_vcodec' does not match image output format '$out_fmt_str'" }
+        }
+    }
+}
+
 priv fn run_y4m_source(
     fd: std.os.Fd
     file_size: u64
@@ -3080,10 +3142,15 @@ priv fn run_y4m_source(
     }
 
     let out_fmt_str = resolve_output_fmt(opts)
+    validate_video_output_codec(req_vcodec, out_fmt_str, false, !opts.video_filter.is_empty() || !opts.pix_fmt.is_empty())?
     let is_file_stream = out_fmt_str == "y4m" || out_fmt_str == "yuv4mpegpipe"
         || out_fmt_str == "avi" || out_fmt_str == "rawvideo"
     if req_vcodec == "ffv1" && out_fmt_str != "avi" {
         fail bffmpeg.avutil.error.AvError.Unsupported { msg: "FFV1 encoding requires standard AVI container (.avi or -f avi) in Milestone 1" }
+    }
+    if hdr.interlace != 'p' && out_fmt_str == "avi" {
+        let ic = if hdr.interlace == 't' { "It" } else if hdr.interlace == 'b' { "Ib" } else { "Im" }
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "interlaced Y4M input ($ic) cannot be encoded to interlaced FFV1 AVI in Milestone 1 (only progressive Ip is supported for FFV1; Y4M-to-Y4M preserves $ic)" }
     }
     if !is_file_stream && out_fmt_str != "crc" && out_fmt_str != "md5"
         && out_fmt_str != "framecrc" && out_fmt_str != "framemd5"
@@ -3323,7 +3390,7 @@ priv fn stream_y4m_to_stdout(
             if !wrote_hdr {
                 let (out_sn, out_sd) = bffmpeg.avfilter.video.compute_chain_sar(filters, hdr.width, hdr.height, hdr.pix_fmt, hdr.sar_num, hdr.sar_den)
                 let y4m_hdr = std.bytes.Bytes.with_capacity(64u64)
-                bffmpeg.avformat.y4m.write_header(mut y4m_hdr, final_frame.width, final_frame.height, hdr.fps_num, hdr.fps_den, out_sn, out_sd, final_frame.fmt)?
+                bffmpeg.avformat.y4m.write_header(mut y4m_hdr, final_frame.width, final_frame.height, hdr.fps_num, hdr.fps_den, out_sn, out_sd, hdr.interlace, final_frame.fmt)?
                 std.sys.Stdio.write_out(y4m_hdr.view_of())?
                 wrote_hdr = true
             }
@@ -3424,7 +3491,7 @@ priv fn stream_y4m_to_fd(
             if !wrote_hdr {
                 let (out_sn, out_sd) = bffmpeg.avfilter.video.compute_chain_sar(filters, hdr.width, hdr.height, hdr.pix_fmt, hdr.sar_num, hdr.sar_den)
                 let y4m_hdr = std.bytes.Bytes.with_capacity(64u64)
-                bffmpeg.avformat.y4m.write_header(mut y4m_hdr, final_frame.width, final_frame.height, hdr.fps_num, hdr.fps_den, out_sn, out_sd, final_frame.fmt)?
+                bffmpeg.avformat.y4m.write_header(mut y4m_hdr, final_frame.width, final_frame.height, hdr.fps_num, hdr.fps_den, out_sn, out_sd, hdr.interlace, final_frame.fmt)?
                 std.sys.Fs.write_all(out_fd, y4m_hdr.view_of())?
                 wrote_hdr = true
             }
@@ -3528,13 +3595,11 @@ priv fn run_avi_source(
     }
 
     let out_fmt_str = resolve_output_fmt(opts)
+    validate_video_output_codec(req_vcodec, out_fmt_str, true, !opts.video_filter.is_empty() || !opts.pix_fmt.is_empty())?
     let is_file_stream = out_fmt_str == "y4m" || out_fmt_str == "yuv4mpegpipe"
         || out_fmt_str == "avi" || out_fmt_str == "rawvideo"
     if req_vcodec == "ffv1" && out_fmt_str != "avi" {
         fail bffmpeg.avutil.error.AvError.Unsupported { msg: "FFV1 encoding requires standard AVI container (.avi or -f avi) in Milestone 1" }
-    }
-    if req_vcodec == "copy" && out_fmt_str != "avi" {
-        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "stream copy (-c copy) cannot copy compressed FFV1 into '$out_fmt_str'; omit -c copy to decode" }
     }
     if !is_file_stream && out_fmt_str != "crc" && out_fmt_str != "md5"
         && out_fmt_str != "framecrc" && out_fmt_str != "framemd5"
@@ -3601,7 +3666,7 @@ priv fn run_avi_source(
                     if !wrote_hdr {
                         let (osn, osd) = bffmpeg.avfilter.video.compute_chain_sar(filters, info.width, info.height, pix_fmt, info.sar_num, info.sar_den)
                         let y4m_hdr = std.bytes.Bytes.with_capacity(64u64)
-                        bffmpeg.avformat.y4m.write_header(mut y4m_hdr, final_frame.width, final_frame.height, fps_num, fps_den, osn, osd, final_frame.fmt)?
+                        bffmpeg.avformat.y4m.write_header(mut y4m_hdr, final_frame.width, final_frame.height, fps_num, fps_den, osn, osd, 'p', final_frame.fmt)?
                         std.sys.Stdio.write_out(y4m_hdr.view_of())?
                         wrote_hdr = true
                     }
@@ -3658,7 +3723,7 @@ priv fn run_avi_source(
                 if !wrote_hdr {
                     let (osn, osd) = bffmpeg.avfilter.video.compute_chain_sar(filters, info.width, info.height, pix_fmt, info.sar_num, info.sar_den)
                     let y4m_hdr = std.bytes.Bytes.with_capacity(64u64)
-                    bffmpeg.avformat.y4m.write_header(mut y4m_hdr, final_frame.width, final_frame.height, fps_num, fps_den, osn, osd, final_frame.fmt)?
+                    bffmpeg.avformat.y4m.write_header(mut y4m_hdr, final_frame.width, final_frame.height, fps_num, fps_den, osn, osd, 'p', final_frame.fmt)?
                     std.sys.Fs.write_all(out_fd, y4m_hdr.view_of())?
                     wrote_hdr = true
                 }
@@ -3817,6 +3882,7 @@ priv fn run_image_source(
     }
 
     let out_fmt_str = resolve_output_fmt(opts)
+    validate_video_output_codec(req_vcodec, out_fmt_str, false, !opts.video_filter.is_empty() || !opts.pix_fmt.is_empty())?
     if out_fmt_str == "null" {
         return
     }
@@ -3864,7 +3930,7 @@ priv fn run_image_source(
             bffmpeg.swscale.scale.convert_pix_fmt(final_frame, bffmpeg.avutil.frame.PixFmt.Yuv420p)?
         }
         let out = std.bytes.Bytes.with_capacity(64u64 + yuv.data.len())
-        bffmpeg.avformat.y4m.write_header(mut out, yuv.width, yuv.height, 25i64, 1i64, 0i64, 0i64, yuv.fmt)?
+        bffmpeg.avformat.y4m.write_header(mut out, yuv.width, yuv.height, 25i64, 1i64, 0i64, 0i64, 'p', yuv.fmt)?
         bffmpeg.avformat.y4m.write_frame(mut out, yuv.data.view_of())
         write_text_output(opts.output_path, out.view_of())?
         return

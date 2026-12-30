@@ -73,6 +73,7 @@ const y4m720 = path.join(BENCH_DIR, "video_720p_150f.y4m");
 const aviFfv1 = path.join(BENCH_DIR, "video_720p_150f_ffv1.avi");
 const png1080 = path.join(BENCH_DIR, "frame_1080p.png");
 const mp4Clip = path.join(BENCH_DIR, "clip.mp4");
+const mp4Long = path.join(BENCH_DIR, "long_60s.mp4");
 
 // Mix tone + filtered noise so FLAC compression is realistic (not a trivial pure sine)
 execQuiet(FFMPEG, [
@@ -92,6 +93,12 @@ execQuiet(FFMPEG, [
   "-f", "lavfi", "-i", "sine=frequency=440:duration=6",
   "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac", mp4Clip,
 ]);
+execQuiet(FFMPEG, [
+  "-v", "error", "-y",
+  "-f", "lavfi", "-i", "testsrc2=duration=60:size=1280x720:rate=30",
+  "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=60", "-ac", "2",
+  "-c:v", "libx264", "-preset", "ultrafast", "-crf", "16", "-pix_fmt", "yuv420p", "-c:a", "aac", mp4Long,
+]);
 
 const outFfWav = path.join(BENCH_DIR, "out_ff.wav");
 const outBfWav = path.join(BENCH_DIR, "out_bf.wav");
@@ -107,6 +114,8 @@ const encFfFlac = path.join(BENCH_DIR, "enc_ff.flac");
 const encBfFlac = path.join(BENCH_DIR, "enc_bf.flac");
 const remuxFfMp4 = path.join(BENCH_DIR, "remux_ff.mp4");
 const remuxBfMp4 = path.join(BENCH_DIR, "remux_bf.mp4");
+const remuxLongFf = path.join(BENCH_DIR, "remux_long_ff.mp4");
+const remuxLongBf = path.join(BENCH_DIR, "remux_long_bf.mp4");
 const ffv1FfAvi = path.join(BENCH_DIR, "ffv1_ff.avi");
 const ffv1BfAvi = path.join(BENCH_DIR, "ffv1_bf.avi");
 
@@ -132,6 +141,22 @@ const workloads = [
       const ba = execQuiet(FFMPEG, ["-v", "error", "-i", remuxBfMp4, "-map", "0:a", "-c", "copy", "-f", "md5", "-"]);
       if (fv !== bv || fa !== ba) throw new Error(`MP4 remux mismatch`);
       return "bit-exact V+A packets";
+    },
+  },
+  {
+    id: "mp4-60s-remux-copy",
+    category: "sustained",
+    label: "60s 720p MP4 -c copy",
+    ffArgs: ["-v", "error", "-y", "-i", mp4Long, "-c", "copy", "-movflags", "+faststart", remuxLongFf],
+    bfArgs: ["-y", "-i", mp4Long, "-c", "copy", remuxLongBf],
+    checkParity: () => {
+      const fv = execQuiet(FFMPEG, ["-v", "error", "-i", remuxLongFf, "-map", "0:v", "-c", "copy", "-f", "md5", "-"]);
+      const bv = execQuiet(FFMPEG, ["-v", "error", "-i", remuxLongBf, "-map", "0:v", "-c", "copy", "-f", "md5", "-"]);
+      const fa = execQuiet(FFMPEG, ["-v", "error", "-i", remuxLongFf, "-map", "0:a", "-c", "copy", "-f", "md5", "-"]);
+      const ba = execQuiet(FFMPEG, ["-v", "error", "-i", remuxLongBf, "-map", "0:a", "-c", "copy", "-f", "md5", "-"]);
+      if (fv !== bv || fa !== ba) throw new Error(`Long MP4 remux mismatch`);
+      const mb = (statSync(remuxLongBf).size / (1024 * 1024)).toFixed(1);
+      return `bit-exact interleaved +faststart (${mb}MB)`;
     },
   },
   {

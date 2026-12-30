@@ -11,6 +11,7 @@ pub struct Y4mHeader {
     pub fps_den: i64
     pub sar_num: i64
     pub sar_den: i64
+    pub interlace: u8
     pub pix_fmt: bffmpeg.avutil.frame.PixFmt
     pub header_end: u64
     pub frame_bytes: u64
@@ -61,6 +62,7 @@ pub fn parse_header(data: [u8]) -> Y4mHeader fails { bffmpeg.avutil.error.AvErro
     let fps_den: i64 = 1i64
     let sar_num: i64 = 0i64
     let sar_den: i64 = 0i64
+    let interlace: u8 = 'p'
     let pix_fmt = bffmpeg.avutil.frame.PixFmt.Yuv420p
 
     let tokens = line.split(" ")
@@ -85,6 +87,13 @@ pub fn parse_header(data: [u8]) -> Y4mHeader fails { bffmpeg.avutil.error.AvErro
                 let (an, ad) = parse_ratio(rest)?
                 sar_num = an
                 sar_den = ad
+            } else if tag == 'I' {
+                let ic = rest.byte(0u64)
+                if ic == 'p' || ic == 't' || ic == 'b' || ic == 'm' {
+                    interlace = ic
+                } else {
+                    fail bffmpeg.avutil.error.AvError.Unsupported { msg: "unsupported Y4M interlacing mode I$rest" }
+                }
             } else if tag == 'C' {
                 if rest == "420" || rest == "420jpeg" || rest == "420mpeg2" || rest == "420paldv" {
                     pix_fmt = bffmpeg.avutil.frame.PixFmt.Yuv420p
@@ -110,6 +119,7 @@ pub fn parse_header(data: [u8]) -> Y4mHeader fails { bffmpeg.avutil.error.AvErro
         fps_den
         sar_num
         sar_den
+        interlace
         pix_fmt
         header_end: nl + 1u64
         frame_bytes
@@ -124,6 +134,7 @@ pub fn write_header(
     fps_den: i64
     sar_num: i64
     sar_den: i64
+    interlace: u8
     pix_fmt: bffmpeg.avutil.frame.PixFmt
 ) fails { bffmpeg.avutil.error.AvError } {
     out.push_str("YUV4MPEG2 W")
@@ -134,7 +145,9 @@ pub fn write_header(
     out.push_i64(fps_num)
     out.push_byte(':')
     out.push_i64(fps_den)
-    out.push_str(" Ip A")
+    out.push_str(" I")
+    out.push_byte(if interlace == 't' || interlace == 'b' || interlace == 'm' { interlace } else { 'p' })
+    out.push_str(" A")
     out.push_i64(sar_num)
     out.push_byte(':')
     out.push_i64(sar_den)

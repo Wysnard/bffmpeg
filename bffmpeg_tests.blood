@@ -110,7 +110,7 @@ test "aiff and au header roundtrip" {
 
 test "y4m header parse and write roundtrip" {
     let out = std.bytes.Bytes.new()
-    bffmpeg.avformat.y4m.write_header(mut out, 160u32, 120u32, 25i64, 1i64, 1i64, 1i64, bffmpeg.avutil.frame.PixFmt.Yuv420p)?
+    bffmpeg.avformat.y4m.write_header(mut out, 160u32, 120u32, 25i64, 1i64, 1i64, 1i64, 'p', bffmpeg.avutil.frame.PixFmt.Yuv420p)?
     let hdr = bffmpeg.avformat.y4m.parse_header(out.view_of())?
     std.test.assert_eq("y4m w", hdr.width, 160u32)
     std.test.assert_eq("y4m h", hdr.height, 120u32)

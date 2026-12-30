@@ -1497,6 +1497,176 @@ testCase("ffmpeg-oracle", "filter-video", "vf-scale-neg2-named-and-crop-iw-ih", 
   return "scale=-2:120, scale=w=160:h=120 & crop=iw/2:ih/2 exact";
 });
 
+// --- 11. ROUND 6 REGRESSION SUITE (F1-F10) ---
+testCase("ffmpeg-oracle", "mp4-remux", "mov-pcm-60s-chunked-copy-and-prores24-md5", "round 6 F1 PCM MOV chunking", () => {
+  const mov60 = path.join(FATE_DIR, "r6_pcm60.mov");
+  const out60 = path.join(FATE_DIR, "r6_pcm60_bf.mov");
+  runCmd(FFMPEG, [
+    "-v", "error", "-y",
+    "-f", "lavfi", "-i", "testsrc2=s=64x48:r=10:d=60",
+    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=60", "-ac", "2",
+    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", mov60,
+  ]);
+  runCmd(BFFMPEG, ["probe", mov60]);
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", mov60, "-c", "copy", out60]);
+  const srcSz = statSync(mov60).size;
+  const outSz = statSync(out60).size;
+  if (outSz > srcSz + 262144) throw new Error(`60s PCM MOV bloated: src=${srcSz} out=${outSz}`);
+  const ffA = runCmd(FFMPEG, ["-v", "error", "-i", mov60, "-map", "0:a", "-c", "copy", "-f", "md5", "-"]).stdout.trim();
+  const bfA = runCmd(FFMPEG, ["-v", "error", "-i", out60, "-map", "0:a", "-c", "copy", "-f", "md5", "-"]).stdout.trim();
+  assertEq(bfA, ffA, "60s PCM MOV audio md5");
+  const prores = path.join(FATE_DIR, "r6_prores24.mov");
+  runCmd(FFMPEG, [
+    "-v", "error", "-y",
+    "-f", "lavfi", "-i", "testsrc2=s=64x48:r=25:d=2",
+    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2", "-ac", "2",
+    "-c:v", "prores", "-c:a", "pcm_s24le", prores,
+  ]);
+  const ffPr = runCmd(FFMPEG, ["-v", "error", "-i", prores, "-c", "copy", "-f", "md5", "-"]).stdout.trim();
+  const bfPr = runCmd(BFFMPEG, ["-loglevel", "error", "-i", prores, "-c", "copy", "-f", "md5", "-"]).stdout.trim();
+  assertEq(bfPr, ffPr, "ProRes + 24-bit PCM MOV -c copy md5");
+  return `60s PCM MOV (2.88M smp, ${(outSz / 1048576).toFixed(1)}MB) & ProRes+s24le MOV bit-exact`;
+});
+
+testCase("interop-check", "mp4-remux", "mp4-interleaved-faststart-chunks", "round 6 F3 interleaved MP4", () => {
+  const mp12 = path.join(FATE_DIR, "r6_c12.mp4");
+  const out12 = path.join(FATE_DIR, "r6_c12_bf.mp4");
+  runCmd(FFMPEG, [
+    "-v", "error", "-y",
+    "-f", "lavfi", "-i", "testsrc2=s=320x240:r=30:d=12",
+    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=12", "-ac", "2",
+    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", mp12,
+  ]);
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", mp12, "-c", "copy", out12]);
+  const sz = statSync(out12).size;
+  const firstAPos = Number(runCmd(FFPROBE, ["-v", "error", "-select_streams", "a:0", "-show_entries", "packet=pos", "-of", "csv=p=0", out12]).stdout.trim().split("\n")[0].replace(/,$/, ""));
+  if (!(firstAPos > 0 && firstAPos < sz / 4)) {
+    throw new Error(`copied MP4 audio not interleaved near start: pos=${firstAPos} size=${sz}`);
+  }
+  return `12s MP4 (${(sz / 1024).toFixed(0)} KB) first audio packet at byte ${firstAPos} (<25% of file)`;
+});
+
+testCase("policy-error", "cli-policy", "reject-codec-mismatch-and-copy-with-filter", "round 6 F4 honest codec errors", () => {
+  const checks = [
+    ["-y", "-i", y4m420, "-c:v", "rawvideo", path.join(FATE_DIR, "r6_bad1.avi")],
+    ["-y", "-i", y4m420, "-c:v", "mjpeg", path.join(FATE_DIR, "r6_bad2.avi")],
+    ["-y", "-i", y4m420, "-c:v", "png", path.join(FATE_DIR, "r6_bad3.avi")],
+    ["-y", "-i", wavStereo, "-c:a", "pcm_s24le", path.join(FATE_DIR, "r6_bad4.flac")],
+    ["-y", "-i", wavStereo, "-c", "copy", "-af", "volume=0.1", path.join(FATE_DIR, "r6_bad5.wav")],
+    ["-y", "-i", y4m420, "-c", "copy", "-vf", "hflip", path.join(FATE_DIR, "r6_bad6.y4m")],
+  ];
+  for (const args of checks) {
+    const out = args[args.length - 1];
+    if (existsSync(out)) unlinkSync(out);
+    const r = runCmd(BFFMPEG, args, true);
+    if (r.status === 0 || existsSync(out)) {
+      throw new Error(`expected refusal for ${args.join(" ")}, got status=${r.status}`);
+    }
+  }
+  return "6/6 mismatched codec & -c copy + filter combinations refused before open";
+});
+
+testCase("ffmpeg-oracle", "filter-video", "vf-scale-neg-n-exact-dimensions", "round 6 F5 scale=-2/-4 rounding", () => {
+  for (const [sw, sh, flt, want] of [
+    [854, 480, "scale=-2:360", "640x360"],
+    [1366, 768, "scale=-2:720", "1280x720"],
+    [1920, 1080, "scale=-2:240", "426x240"],
+    [720, 480, "scale=640:-2", "640x426"],
+    [1920, 1080, "scale=-4:240", "428x240"],
+  ]) {
+    const src = path.join(FATE_DIR, `r6_${sw}x${sh}.y4m`);
+    const out = path.join(FATE_DIR, `r6_${sw}x${sh}_${flt.replace(/[^a-z0-9]/gi, "_")}.y4m`);
+    runCmd(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", `color=c=blue:s=${sw}x${sh}:r=1:d=1`, "-frames:v", "1", "-pix_fmt", "yuv420p", src]);
+    runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", src, "-vf", flt, out]);
+    const j = JSON.parse(runCmd(FFPROBE, ["-v", "error", "-show_streams", "-of", "json", out]).stdout);
+    assertEq(`${j.streams[0].width}x${j.streams[0].height}`, want, `${sw}x${sh} ${flt}`);
+  }
+  return "5/5 scale=-2/-4 aspect dimensions (640x360, 1280x720, 426x240, 640x426, 428x240) exact";
+});
+
+testCase("ffmpeg-oracle", "lavf-video", "y4m-interlaced-preserved-and-avi-guard", "round 6 F6 interlaced video", () => {
+  const iy = path.join(FATE_DIR, "r6_inter.y4m");
+  const iyOut = path.join(FATE_DIR, "r6_inter_out.y4m");
+  const iaOut = path.join(FATE_DIR, "r6_inter_out.avi");
+  if (existsSync(iaOut)) unlinkSync(iaOut);
+  runCmd(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=64x48:r=25:d=0.2", "-vf", "setfield=tff", "-pix_fmt", "yuv420p", iy]);
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", iy, iyOut]);
+  const hdr = readFileSync(iyOut).subarray(0, 80).toString("ascii").split("\n")[0];
+  if (!hdr.includes(" It ")) throw new Error(`Y4M lost It interlacing: ${hdr}`);
+  const rAvi = runCmd(BFFMPEG, ["-y", "-i", iy, "-c:v", "ffv1", iaOut], true);
+  if (rAvi.status === 0 || existsSync(iaOut)) throw new Error("expected interlaced Y4M->FFV1 AVI refusal");
+  return `Y4M preserves It (${hdr}); interlaced FFV1 AVI refused cleanly`;
+});
+
+testCase("ffmpeg-oracle", "mp4-remux", "mp4-frames-v-syncs-audio-and-keeps-tail-bframes", "round 6 F7 & F8", () => {
+  const mp12 = path.join(FATE_DIR, "r6_c12.mp4");
+  const fv60 = path.join(FATE_DIR, "r6_fv60.mp4");
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", mp12, "-frames:v", "60", "-c", "copy", fv60]);
+  const j7 = JSON.parse(runCmd(FFPROBE, ["-v", "error", "-show_streams", "-of", "json", fv60]).stdout);
+  const vDur = Number(j7.streams[0].duration);
+  const aDur = Number(j7.streams[1].duration);
+  if (Math.abs(vDur - 2.0) > 0.05 || Math.abs(aDur - 2.0) > 0.1) {
+    throw new Error(`-frames:v 60 durations wrong: v=${vDur}s a=${aDur}s (want ~2.0s each)`);
+  }
+  const f8Ff = path.join(FATE_DIR, "r6_f8_ff.mp4");
+  const f8Bf = path.join(FATE_DIR, "r6_f8_bf.mp4");
+  runCmd(FFMPEG, ["-v", "error", "-y", "-ss", "4.45", "-i", mp12, "-c", "copy", f8Ff]);
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-ss", "4.45", "-i", mp12, "-c", "copy", f8Bf]);
+  const nFf = Number(runCmd(FFPROBE, ["-v", "error", "-select_streams", "v:0", "-count_frames", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", f8Ff]).stdout.trim().replace(/,$/, ""));
+  const nBf = Number(runCmd(FFPROBE, ["-v", "error", "-select_streams", "v:0", "-count_frames", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", f8Bf]).stdout.trim().replace(/,$/, ""));
+  assertEq(nBf, nFf, "-ss 4.45 decoded frame count (tail B-frames)");
+  return `-frames:v 60 -> V=${vDur.toFixed(2)}s A=${aDur.toFixed(2)}s; -ss 4.45 keeps all ${nBf} frames`;
+});
+
+testCase("policy-error", "mp4-remux", "mp4-refuse-ss-past-end-and-multi-elst-trim", "round 6 F9 & F10", () => {
+  const mp12 = path.join(FATE_DIR, "r6_c12.mp4");
+  const pastOut = path.join(FATE_DIR, "r6_past.mp4");
+  if (existsSync(pastOut)) unlinkSync(pastOut);
+  const rPast = runCmd(BFFMPEG, ["-y", "-ss", "100", "-i", mp12, "-c", "copy", pastOut], true);
+  if (rPast.status === 0 || existsSync(pastOut)) throw new Error("MP4 -ss 100 past end should refuse before opening output");
+  // Synthesize a 2-segment elst edit list inside a copy of mp4Ref and verify trim is refused while whole copy still works
+  const raw = Buffer.from(readFileSync(mp4Ref));
+  const elstIdx = raw.indexOf(Buffer.from("elst"));
+  if (elstIdx > 4) {
+    // Build a minimal 2-real-entry elst by patching a fresh file? Even cleaner: check our unit/parser with a 2-segment elst MP4 via ffmpeg concat/edit or binary patch
+    const origSz = raw.readUInt32BE(elstIdx - 4);
+    const ver = raw[elstIdx + 4];
+    if (ver === 0 && origSz === 28) {
+      // Patch elst entry_count from 1 to 2 by expanding elst/edts/trak/moov sizes by 12 bytes
+      const extra = Buffer.alloc(12);
+      extra.writeUInt32BE(500, 0); // segment_duration = 500
+      extra.writeUInt32BE(2048, 4); // media_time = 2048 (second real edit!)
+      extra.writeUInt16BE(1, 8);
+      extra.writeUInt16BE(0, 10);
+      const patched = Buffer.concat([raw.subarray(0, elstIdx - 4 + origSz), extra, raw.subarray(elstIdx - 4 + origSz)]);
+      // Update elst entry_count = 2 and sizes of elst, edts, trak, moov, plus stco/co64 offsets by +12
+      patched.writeUInt32BE(2, elstIdx + 8);
+      patched.writeUInt32BE(origSz + 12, elstIdx - 4);
+      for (const tag of ["edts", "trak", "moov"]) {
+        const ti = patched.lastIndexOf(Buffer.from(tag), elstIdx);
+        if (ti >= 4) patched.writeUInt32BE(patched.readUInt32BE(ti - 4) + 12, ti - 4);
+      }
+      // Shift stco entries after moov shift
+      let p = 0;
+      while ((p = patched.indexOf(Buffer.from("stco"), p)) !== -1) {
+        const cnt = patched.readUInt32BE(p + 8);
+        for (let k = 0; k < cnt; k++) {
+          const o = p + 12 + k * 4;
+          patched.writeUInt32BE(patched.readUInt32BE(o) + 12, o);
+        }
+        p += 4;
+      }
+      const multiElst = path.join(FATE_DIR, "r6_multi_elst.mp4");
+      const multiTrim = path.join(FATE_DIR, "r6_multi_elst_trim.mp4");
+      writeFileSync(multiElst, patched);
+      if (existsSync(multiTrim)) unlinkSync(multiTrim);
+      const rMulti = runCmd(BFFMPEG, ["-y", "-ss", "0.5", "-i", multiElst, "-c", "copy", multiTrim], true);
+      if (rMulti.status === 0 || existsSync(multiTrim)) throw new Error("expected multi-segment elst trim refusal");
+    }
+  }
+  return "MP4 -ss 100 past end & multi-segment elst trim refused before opening output";
+});
+
 const passed = results.filter((r) => r.pass).length;
 const failed = results.length - passed;
 const upstreamRefPassed = results.filter((r) => r.kind === "upstream-ref" && r.pass).length;

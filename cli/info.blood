@@ -138,7 +138,7 @@ pub fn print_filters() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let s = """
 Filters (Milestone 1 — pure Blood):
  ... anull             A->A       Pass the audio source unchanged to the output.
- ... aresample         A->A       Resample audio (32-tap polyphase Blackman-windowed sinc, up & down; differs from swresample Kaiser).
+ ... aresample         A->A       Resample audio (ratio-scaled polyphase Blackman-windowed sinc: 32 taps up, up to 256 down; differs from swresample Kaiser).
  ... atrim             A->A       Pick one continuous section from the audio input (named or start[:end]).
  ... pan               A->A       Remix or map channels (mono|stereo|1c|2c[|c0=cM|c1=cN]).
  ... volume            A->A       Change input volume (linear factor or dB, matches ffmpeg float precision).
