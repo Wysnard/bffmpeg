@@ -77,7 +77,7 @@ test "checked_video_bytes rejects zero and oversized dimensions" {
 
 test "wav header roundtrip and malformed rejection" {
     let buf = std.bytes.Bytes.new()
-    bffmpeg.avformat.wav.write_header(mut buf, 1u16, 2u16, 48000u32, 16u16, 8u32)
+    bffmpeg.avformat.wav.write_header(mut buf, 1u16, 2u16, 48000u32, 16u16, 8u32, 0u32)
     buf.push_bytes(b"\x00\x01\x02\x03\x04\x05\x06\x07")
     let info = bffmpeg.avformat.wav.parse_with_file_size(buf.view_of(), buf.len())?
     std.test.assert_eq("ch", info.channels, 2u16)

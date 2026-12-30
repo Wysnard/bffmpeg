@@ -37,6 +37,7 @@ pub struct Mp4Track {
     pub track_id: u32
     pub src_track_id: u32
     pub handler_type: str
+    pub handler_name: Vec<u8>
     pub codec_tag: str
     pub timescale: u32
     pub duration: u64
@@ -550,6 +551,7 @@ priv fn parse_stbl(
 priv fn parse_trak(d: [u8], start: u64, end: u64, file_size: u64) -> Mp4Track fails { bffmpeg.avutil.error.AvError } {
     let track_id: u32 = 1u32
     let handler_type = "unknown"
+    let handler_name: Vec<u8> = []
     let codec_tag = "????"
     let timescale: u32 = 1000u32
     let duration: u64 = 0u64
@@ -635,6 +637,12 @@ priv fn parse_trak(d: [u8], start: u64, end: u64, file_size: u64) -> Mp4Track fa
                     if mb.box_end - mb.body_start >= 12u64 {
                         handler_type = fourcc_str(d, mb.body_start + 8u64)
                     }
+                    if mb.box_end > mb.body_start + 24u64 {
+                        handler_name.clear()
+                        for k in (mb.body_start + 24u64)..mb.box_end {
+                            handler_name.push(d[k])
+                        }
+                    }
                 } else if eq_fourcc(d, mb.kind_off, 'm', 'i', 'n', 'f') {
                     let ip = mb.body_start
                     while ip + 8u64 <= mb.box_end {
@@ -689,6 +697,7 @@ priv fn parse_trak(d: [u8], start: u64, end: u64, file_size: u64) -> Mp4Track fa
         track_id
         src_track_id: track_id
         handler_type
+        handler_name
         codec_tag
         timescale
         duration
@@ -1117,8 +1126,12 @@ priv fn build_moov(
         out.push_u32_be(0u32)
         out.push_u32_be(0u32)
         out.push_u32_be(0u32)
-        out.push_str("bffmpeg")
-        out.push_byte(0u8)
+        if tracks[ti].handler_name.len() > 0u64 {
+            out.push_bytes(tracks[ti].handler_name.view_of())
+        } else {
+            out.push_str("bffmpeg")
+            out.push_byte(0u8)
+        }
         end_box(mut out, hdlr_at)
 
         let minf_at = begin_box(mut out, b"minf")
@@ -1316,6 +1329,9 @@ priv fn build_moov(
                 out.push_bytes(sbv)
                 end_box(mut out, sb_at)
             } else if sbv.len() >= 12u64 {
+                // Only apply 1-entry trim rewrite to AAC roll/prol priming groups (never to HEVC sync/rap picture groups).
+                let is_roll_group = eq_fourcc(sbv, 4u64, 'r', 'o', 'l', 'l') || eq_fourcc(sbv, 4u64, 'p', 'r', 'o', 'l')
+                if !is_roll_group { continue }
                 let ver = sbv[0]
                 let hdr_len: u64 = if ver == 1u8 { 12u64 } else { 8u64 }
                 if sbv.len() >= hdr_len + 4u64 {
@@ -1397,6 +1413,7 @@ pub fn remux_stream_copy(
                 track_id: (active_tracks.len() + 1u64).to_u32()
                 src_track_id: src.src_track_id
                 handler_type: src.handler_type.clone()
+                handler_name: src.handler_name.clone()
                 codec_tag: src.codec_tag.clone()
                 timescale: src.timescale
                 duration: src.duration
@@ -1442,8 +1459,11 @@ pub fn remux_stream_copy(
     if is_trimmed {
         for ti in 0u64..active_tracks.len() {
             let ht = active_tracks[ti].handler_type
-            if ht == "text" || ht == "sbtl" || ht == "tmcd" {
-                fail bffmpeg.avutil.error.AvError.Unsupported { msg: "trimming MP4/MOV with chapter, subtitle, or timecode track ('$ht') is not supported in Milestone 1 (pass -sn or -map 0:v -map 0:a to trim audio/video, or omit -ss/-t for whole-file -c copy)" }
+            if ht == "tmcd" {
+                fail bffmpeg.avutil.error.AvError.Unsupported { msg: "trimming MOV/MP4 with timecode track ('tmcd') is not supported in Milestone 1 (pass -dn or -map 0:v -map 0:a to trim audio/video, or omit -ss/-t for whole-file -c copy)" }
+            }
+            if ht == "text" || ht == "sbtl" {
+                fail bffmpeg.avutil.error.AvError.Unsupported { msg: "trimming MP4/MOV with chapter or subtitle track ('$ht') is not supported in Milestone 1 (pass -sn or -map 0:v -map 0:a to trim audio/video, or omit -ss/-t for whole-file -c copy)" }
             }
         }
     }

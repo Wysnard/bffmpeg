@@ -7,6 +7,7 @@ pub struct FlacStreamInfo {
     pub sample_rate: u32
     pub channels: u8
     pub bits_per_sample: u8
+    pub channel_mask: u32
     pub min_frame_size: u64
     pub max_frame_size: u64
     pub total_samples: u64
@@ -16,6 +17,81 @@ pub struct FlacStreamInfo {
     pub has_user_tags: bool
     pub pictures: Vec<Vec<u8>>
     pub picture_mimes: Vec<str>
+}
+
+priv fn parse_hex_or_dec_u32(s: str) -> u32 {
+    let t = std.text.ascii_lower_str(s.trim())
+    if t.starts_with("0x") {
+        let val: u64 = 0u64
+        let b: [u8] = t
+        for i in 2u64..b.len() {
+            let c = b[i]
+            let d: u64 = if c >= '0' && c <= '9' {
+                (c - '0').to_u64()
+            } else if c >= 'a' && c <= 'f' {
+                (c - 'a').to_u64() + 10u64
+            } else {
+                return 0u32
+            }
+            val = (val << 4u64) | d
+            if val > 4294967295u64 { return 0u32 }
+        }
+        return val.to_u32()
+    }
+    let v = std.num.parse_u64(t) catch {
+        std.Malformed { .. } => return 0u32
+        std.Overflow { .. } => return 0u32
+    }
+    if v > 4294967295u64 { 0u32 } else { v.to_u32() }
+}
+
+priv fn parse_flac_vorbis_channel_mask(vb: [u8]) -> u32 {
+    if vb.len() < 8u64 { return 0u32 }
+    let vlen = vb[0].to_u64() | (vb[1].to_u64() << 8u64) | (vb[2].to_u64() << 16u64) | (vb[3].to_u64() << 24u64)
+    if 4u64 + vlen + 4u64 > vb.len() { return 0u32 }
+    let off = 4u64 + vlen
+    let ntags = vb[off].to_u64() | (vb[off + 1u64].to_u64() << 8u64) | (vb[off + 2u64].to_u64() << 16u64) | (vb[off + 3u64].to_u64() << 24u64)
+    off += 4u64
+    for _ in 0u64..ntags {
+        if off + 4u64 > vb.len() { break }
+        let clen = vb[off].to_u64() | (vb[off + 1u64].to_u64() << 8u64) | (vb[off + 2u64].to_u64() << 16u64) | (vb[off + 3u64].to_u64() << 24u64)
+        off += 4u64
+        if clen > vb.len() - off { break }
+        if clen >= 34u64 && clen <= 128u64 {
+            let cs_res = try std.text.from_utf8_slice(vb[off..(off + clen)])
+            if cs_res is .Ok(cs) {
+                let low = std.text.ascii_lower_str(cs)
+                if low.starts_with("waveformatextensible_channel_mask=") {
+                    return parse_hex_or_dec_u32(cs[34u64..cs.len()].clone())
+                }
+            }
+        }
+        off += clen
+    }
+    0u32
+}
+
+pub fn build_vorbis_comment_with_mask(mask: u32) -> Vec<u8> {
+    let hex_digits: [u8; 16] = ['0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f']
+    let tag = std.bytes.Bytes.with_capacity(48u64)
+    tag.push_str("WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x")
+    let started = false
+    for shift_idx in 0u64..8u64 {
+        let sh = ((7u64 - shift_idx) * 4u64).to_u32()
+        let nib = ((mask >> sh) & 0x0fu32).to_u64()
+        if nib != 0u64 || started || shift_idx == 7u64 {
+            started = true
+            tag.push_byte(hex_digits[nib])
+        }
+    }
+    let vendor = "bffmpeg"
+    let out = std.bytes.Bytes.with_capacity(16u64 + vendor.len() + tag.len())
+    out.push_u32_le(vendor.len().to_u32())
+    out.push_str(vendor)
+    out.push_u32_le(1u32)
+    out.push_u32_le(tag.len().to_u32())
+    out.push_bytes(tag.view_of())
+    out.view_of().to_vec()
 }
 
 // RFC 9639 §9.1.8 CRC-16 (polynomial 0x8005, init 0) with 256-entry lookup table.
@@ -131,6 +207,7 @@ pub fn open_stream_from_fd(fd: std.os.Fd, file_size: u64) -> FlacStreamInfo need
     let mb_hdr = std.bytes.Bytes.with_capacity(4u64)
     let vorbis_comment: Vec<u8> = []
     let has_user_tags = false
+    let channel_mask: u32 = 0u32
     let pictures: Vec<Vec<u8>> = []
     let picture_mimes: Vec<str> = []
     while !is_last && pos + 4u64 <= file_size {
@@ -151,7 +228,12 @@ pub fn open_stream_from_fd(fd: std.os.Fd, file_size: u64) -> FlacStreamInfo need
                     let off = 4u64 + vlen
                     let ntags = vb[off].to_u64() | (vb[off + 1u64].to_u64() << 8u64) | (vb[off + 2u64].to_u64() << 16u64) | (vb[off + 3u64].to_u64() << 24u64)
                     if ntags > 0u64 {
-                        has_user_tags = true
+                        let parsed_mask = parse_flac_vorbis_channel_mask(vb)
+                        if parsed_mask > 0u32 { channel_mask = parsed_mask }
+                        // Only count as user tags if there is more than just the channel-mask tag
+                        if ntags > 1u64 || parsed_mask == 0u32 {
+                            has_user_tags = true
+                        }
                         vorbis_comment = vb.to_vec()
                     }
                 }
@@ -190,10 +272,15 @@ pub fn open_stream_from_fd(fd: std.os.Fd, file_size: u64) -> FlacStreamInfo need
     si[16] = 0u8
     si[17] = 0u8
 
+    if channel_mask == 0u32 && channels > 2u8 {
+        channel_mask = bffmpeg.avformat.wav.default_wav_channel_mask(channels.to_u16())
+    }
+
     FlacStreamInfo {
         sample_rate
         channels
         bits_per_sample: bps
+        channel_mask
         min_frame_size
         max_frame_size
         total_samples

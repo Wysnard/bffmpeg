@@ -512,6 +512,19 @@ const html = `<!doctype html>
     .bench-table td.cell-mem { grid-column: 2 / 3; text-align: right; }
     .speed-wrap { min-width: 0; }
     .div-track { min-width: 72px; }
+    .roadmap-table thead { display: none; }
+    .roadmap-table tbody, .roadmap-table tr, .roadmap-table td { display: block; width: 100%; }
+    .roadmap-table tbody tr {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 6px 12px;
+      padding: 12px;
+      border-bottom: 1px solid var(--rule);
+    }
+    .roadmap-table td { padding: 0; border: none; }
+    .roadmap-table td:nth-child(1) { grid-column: 1 / 2; font-weight: 700; }
+    .roadmap-table td:nth-child(3) { grid-column: 2 / 3; justify-self: end; }
+    .roadmap-table td:nth-child(2) { grid-column: 1 / -1; color: var(--muted); font-size: 13px; }
   }
 
   /* Conformance filters & details disclosure */
@@ -736,7 +749,7 @@ ${esc(probeOut)}</pre></div>
 
   <h2>Milestone roadmap to full FFmpeg parity</h2>
   <div class="table-frame">
-    <table>
+    <table class="roadmap-table">
       <thead>
         <tr><th>Milestone</th><th>Scope</th><th>Status</th></tr>
       </thead>
@@ -863,7 +876,7 @@ ${hiRows}
 
 - **Upstream FATE coverage:** **${passKind("upstream-ref")} of ${fate.upstreamFateRefs.toLocaleString()}** upstream FATE reference files (\`${fate.upstreamTotalRefs.toLocaleString()}\` total in \`FFmpeg/tests/ref/\`).
 - **Milestone 1 suite (\`node scripts/fate.mjs\` · \`${fate.ffmpegVersion || "local ffmpeg"}\`):** \`${passedTests}/${totalTests} passed (${passRate}%)\` — ${passKind("upstream-ref")} upstream FATE refs, ${passKind("ffmpeg-oracle")} bit-exact \`ffmpeg\` oracle cases, ${passKind("interop-check")} decode/metadata interop checks, ${passKind("policy-error")} error/safety policy checks. Also passes 100% on native Linux \`aarch64\` FFmpeg 6.1.1 inside \`Dockerfile.bench\`.
-- **Known kernel & format differences:** \`scale\` uses area-box downscaling / bilinear upscaling (vs \`swscale\` bicubic); \`aresample\` uses a ratio-scaled polyphase Blackman-windowed sinc filter (32 taps for upsampling, up to 256 taps proportional to \`in_rate/out_rate\` for downsampling, attenuating out-of-band aliasing/imaging below -70 dB across tested ratios, differing bit-for-bit from \`swresample\` Kaiser); \`-ac 1\` stereo-to-mono downmix and FFmpeg 6.1 \`volume\` can differ by up to ±1 LSB on half-integer ties; \`format=gray\` is 0-diff, while \`yuv420p\` -> \`yuv422p\`/\`yuv444p\` chroma upsampling uses bilinear/nearest resizing (vs \`swscale\` bicubic, differing on sharp chroma edges), RGB<->YUV uses integer BT.601, and JPEG decodes to \`rgb24\` via Blood's pure JPEG decoder (differing from \`libjpeg\`/\`ffmpeg\` YUV IDCT/chroma rounding on edges); 24-bit and float WAV -> WAV preserve input bit depth by default (whereas \`ffmpeg\` defaults to 16-bit \`pcm_s16le\`); MP4 \`-c copy\` preserves all streams by default (whereas \`ffmpeg\` selects one per type unless \`-map 0\` is passed), interleaves chunks every ~0.5 s (\`+faststart\`), preserves \`tkhd\` flags/alternate groups, \`sgpd\`/\`sbgp\` priming groups, and \`tref\` chapter/timecode links, refuses \`-f framecrc\`/\`-f framemd5\` (use \`-c copy -f crc\` or \`-f md5\` for exact packet hashes), and refuses trims on multi-segment edit lists or chapter/timecode tracks; FLAC Vorbis comment tags and embedded cover art (\`PICTURE\`) are preserved on FLAC->FLAC (warned when converting to WAV/AIFF/AU, and FLAC hashing inspects audio only — pass \`-map 0:a\` to match \`ffmpeg\`, which hashes attached cover art too); WAV/AIFF metadata tags warn when not copied; FFV1 supports RFC 9043 v3 (\`-level 3\`) progressive frames only and preserves \`vprp\` SAR (Y4M-to-Y4M preserves \`It\`/\`Ib\`/\`Im\` interlacing); \`framemd5\` emits FFmpeg 6+ \`#channel_layout_name\` (omitting FFmpeg 5's legacy \`#channel_layout\` hex line), re-packets WAV trimmed with \`-ss\` after \`-i\` at 1024-sample boundaries (audio samples match bit-exact), and emits \`#sar 0: 0/1\` on single images even when PNG/TIFF headers state 1:1; \`verify/\` runs bounded state-space tests over fixed fixtures.
+- **Known kernel & format differences:** \`scale\` uses area-box downscaling / bilinear upscaling (vs \`swscale\` bicubic); \`aresample\` uses a ratio-scaled polyphase Blackman-windowed sinc filter (32 taps for upsampling, up to 256 taps proportional to \`in_rate/out_rate\` for downsampling, attenuating out-of-band aliasing/imaging below -70 dB across tested ratios, differing bit-for-bit from \`swresample\` Kaiser); \`-ac 1\` stereo-to-mono downmix and FFmpeg 6.1 \`volume\` can differ by up to ±1 LSB on half-integer ties; \`format=gray\` is 0-diff, while \`yuv420p\` -> \`yuv422p\`/\`yuv444p\` chroma upsampling uses bilinear/nearest resizing (vs \`swscale\` bicubic, differing on sharp chroma edges), RGB<->YUV uses integer BT.601, JPEG decodes to \`rgb24\` via Blood's pure JPEG decoder (differing from \`libjpeg\`/\`ffmpeg\` YUV IDCT/chroma rounding on edges), 16-bit PNG/TIFF images are downconverted to 8-bit/channel with a warning (so \`race.mjs\` mismatches 16-bit images), and TIFF output writes RGBA; 24-bit and float WAV -> WAV preserve input bit depth by default (whereas \`ffmpeg\` defaults to 16-bit \`pcm_s16le\`); MP4 \`-c copy\` preserves all streams by default (whereas \`ffmpeg\` selects one per type unless \`-map 0\` is passed), interleaves chunks every ~0.5 s (\`+faststart\`), preserves \`tkhd\` flags/alternate groups, \`hdlr\` track names, \`sgpd\`/\`sbgp\` priming groups, and \`tref\` chapter/timecode links, refuses \`-f framecrc\`/\`-f framemd5\` (use \`-c copy -f crc\` or \`-f md5\` for exact packet hashes), and refuses trims on multi-segment edit lists or chapter/timecode tracks (pass \`-sn\` / \`-dn\` / \`-map\`); FLAC Vorbis comment tags and embedded cover art (\`PICTURE\`) are preserved on FLAC->FLAC (warned when converting to WAV/AIFF/AU, and FLAC hashing inspects audio only — pass \`-map 0:a\` to match \`ffmpeg\`, which hashes attached cover art too); WAV/AIFF metadata tags warn when not copied; FFV1 supports RFC 9043 v3 (\`-level 3\`) progressive frames only and preserves \`vprp\` SAR (Y4M-to-Y4M preserves \`It\`/\`Ib\`/\`Im\` interlacing); \`framemd5\` emits FFmpeg 6+ \`#channel_layout_name\` (omitting FFmpeg 5's legacy \`#channel_layout\` hex line), re-packets WAV trimmed with \`-ss\` after \`-i\` at 1024-sample boundaries (audio samples match bit-exact), and emits \`#sar 0: 0/1\` on single images even when PNG/TIFF headers state 1:1; \`verify/\` runs bounded state-space tests over fixed fixtures.
 
 ## Roadmap
 

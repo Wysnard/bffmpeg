@@ -1048,6 +1048,7 @@ priv struct AudioPlan {
     pub out_rate: u32
     pub in_ch: u16
     pub out_ch: u16
+    pub channel_mask: u32
     pub pan_has_map: bool
     pub pan_c0: u16
     pub pan_c1: u16
@@ -1487,6 +1488,7 @@ priv fn build_audio_plan(
     in_fmt: bffmpeg.avutil.frame.SampleFmt
     in_rate: u32
     in_ch: u16
+    in_channel_mask: u32
     opts: bffmpeg.cli.args.CliOptions
 ) -> AudioPlan fails { bffmpeg.avutil.error.AvError } {
     if opts.disable_audio {
@@ -1605,6 +1607,8 @@ priv fn build_audio_plan(
         validate_audio_container_codec(out_fmt_str, dst_fmt, req_codec)?
     }
 
+    let out_mask: u32 = if out_ch == in_ch && !pan_has_map { in_channel_mask } else { 0u32 }
+
     AudioPlan {
         in_fmt
         dst_fmt
@@ -1612,6 +1616,7 @@ priv fn build_audio_plan(
         out_rate
         in_ch
         out_ch
+        channel_mask: out_mask
         pan_has_map
         pan_c0
         pan_c1
@@ -1997,7 +2002,7 @@ priv fn write_audio_container_header(plan: AudioPlan, data_bytes: u32, mut hdr: 
     hdr.clear()
     if plan.out_fmt_str == "wav" {
         let afmt: u16 = if plan.dst_fmt == bffmpeg.avutil.frame.SampleFmt.F32le { 3u16 } else { 1u16 }
-        bffmpeg.avformat.wav.write_header(mut hdr, afmt, plan.out_ch, plan.out_rate, bffmpeg.avutil.frame.sample_bits(plan.dst_fmt), data_bytes)
+        bffmpeg.avformat.wav.write_header(mut hdr, afmt, plan.out_ch, plan.out_rate, bffmpeg.avutil.frame.sample_bits(plan.dst_fmt), data_bytes, plan.channel_mask)
     } else if plan.out_fmt_str == "aiff" {
         bffmpeg.avformat.aiff.write_header(mut hdr, plan.out_ch, plan.out_rate, bffmpeg.avutil.frame.sample_bits(plan.dst_fmt), data_bytes)
     } else if plan.out_fmt_str == "au" {
@@ -2025,6 +2030,7 @@ priv fn run_audio_pcm_source(
     let in_ch: u16 = 2u16
     let data_offset: u64 = 0u64
     let data_size: u64 = file_size
+    let in_channel_mask: u32 = 0u32
     let src_has_tags = false
 
     match kind {
@@ -2038,6 +2044,7 @@ priv fn run_audio_pcm_source(
             in_fmt = wav_sample_fmt(info)?
             in_rate = info.sample_rate
             in_ch = info.channels
+            in_channel_mask = info.channel_mask
             data_offset = info.data_offset
             data_size = info.data_size
             src_has_tags = info.has_tags
@@ -2068,7 +2075,7 @@ priv fn run_audio_pcm_source(
         }
     }
 
-    let plan = build_audio_plan(in_fmt, in_rate, in_ch, opts)?
+    let plan = build_audio_plan(in_fmt, in_rate, in_ch, in_channel_mask, opts)?
     let in_stride = bffmpeg.avutil.frame.checked_audio_frame_stride(in_ch, in_fmt)?
     let total_samples = data_size / in_stride
     let base_win = bffmpeg.avutil.rational.compute_sample_window(total_samples, in_rate, opts.ss_us, opts.duration_us)?
@@ -2190,9 +2197,14 @@ priv fn run_audio_pcm_source(
                 std.sys.IoError { kind: io_kind, .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "cannot write output '${opts.output_path}': $io_kind" }
             }
             defer std.sys.Fs.close_quiet(move out_fd)
-            let empty_vc: Vec<u8> = []
+            let mask_vc: Vec<u8> = if plan.out_ch > 2u16 && plan.channel_mask > 0u32 && plan.channel_mask != bffmpeg.avformat.wav.default_wav_channel_mask(plan.out_ch) {
+                bffmpeg.avcodec.flac_codec.build_vorbis_comment_with_mask(plan.channel_mask)
+            } else {
+                []
+            }
+            let has_mask_vc = mask_vc.len() > 0u64
             let empty_pics: Vec<Vec<u8>> = []
-            let fs = new_flac_stream_sink(plan, out_fd, empty_vc.view_of(), empty_pics)?
+            let fs = new_flac_stream_sink(plan, out_fd, mask_vc.view_of(), empty_pics)?
             let pos = slice_offset
             let rem = slice_bytes
             while rem > 0u64 {
@@ -2221,7 +2233,7 @@ priv fn run_audio_pcm_source(
             }
             flush_audio_processor(plan, mut sc)
             flac_sink_push(mut fs, out_fd, sc.conv_buf.view_of())?
-            flac_sink_finish(mut fs, out_fd, false)?
+            flac_sink_finish(mut fs, out_fd, has_mask_vc)?
         }
         if use_tmp {
             std.sys.Fs.rename(write_path, opts.output_path)?
@@ -2423,7 +2435,7 @@ priv fn run_audio_flac_source(
     let in_rate = sinfo.sample_rate
     let in_ch = sinfo.channels.to_u16()
     let in_stride = bffmpeg.avutil.frame.checked_audio_frame_stride(in_ch, in_fmt)?
-    let plan = build_audio_plan(in_fmt, in_rate, in_ch, opts)?
+    let plan = build_audio_plan(in_fmt, in_rate, in_ch, sinfo.channel_mask, opts)?
     if plan.req_codec == "copy" && !plan.is_flac_out {
         fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "stream copy (-c copy) cannot copy compressed FLAC into '${plan.out_fmt_str}'; omit -c copy to decode" }
     }
@@ -2709,6 +2721,7 @@ priv fn resolve_mp4_map_tracks(
     disable_audio: bool
     disable_video: bool
     disable_subtitles: bool
+    disable_data: bool
 ) -> Vec<u64> fails { bffmpeg.avutil.error.AvError } {
     let raw_sel: Vec<u64> = []
     if map_specs.len() == 0u64 {
@@ -2716,7 +2729,9 @@ priv fn resolve_mp4_map_tracks(
             raw_sel.push(ti)
         }
     } else {
-        for spec in map_specs {
+        for raw_spec in map_specs {
+            let optional = raw_spec.ends_with("?")
+            let spec = if optional { raw_spec[0u64..(raw_spec.len() - 1u64)].clone() } else { raw_spec.clone() }
             let matched = false
             if spec == "0" {
                 for ti in 0u64..mp4.tracks.len() {
@@ -2729,8 +2744,8 @@ priv fn resolve_mp4_map_tracks(
                 } else {
                     let ns = spec[4u64..spec.len()].clone()
                     let parsed = std.num.parse_u64(ns) catch {
-                        std.Malformed { .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "invalid video stream map '$spec'" }
-                        std.Overflow { .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "invalid video stream map '$spec'" }
+                        std.Malformed { .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "invalid video stream map '$raw_spec'" }
+                        std.Overflow { .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "invalid video stream map '$raw_spec'" }
                     }
                     .Some(parsed)
                 }
@@ -2756,8 +2771,8 @@ priv fn resolve_mp4_map_tracks(
                 } else {
                     let ns = spec[4u64..spec.len()].clone()
                     let parsed = std.num.parse_u64(ns) catch {
-                        std.Malformed { .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "invalid audio stream map '$spec'" }
-                        std.Overflow { .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "invalid audio stream map '$spec'" }
+                        std.Malformed { .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "invalid audio stream map '$raw_spec'" }
+                        std.Overflow { .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "invalid audio stream map '$raw_spec'" }
                     }
                     .Some(parsed)
                 }
@@ -2777,21 +2792,77 @@ priv fn resolve_mp4_map_tracks(
                         seen_a += 1u64
                     }
                 }
+            } else if spec == "0:s" || spec.starts_with("0:s:") {
+                let want_n: Option<u64> = if spec == "0:s" {
+                    .None
+                } else {
+                    let ns = spec[4u64..spec.len()].clone()
+                    let parsed = std.num.parse_u64(ns) catch {
+                        std.Malformed { .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "invalid subtitle stream map '$raw_spec'" }
+                        std.Overflow { .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "invalid subtitle stream map '$raw_spec'" }
+                    }
+                    .Some(parsed)
+                }
+                let seen_s: u64 = 0u64
+                for ti in 0u64..mp4.tracks.len() {
+                    let ht = mp4.tracks[ti].handler_type
+                    if ht == "sbtl" || ht == "text" || ht == "subp" {
+                        if want_n is .Some(w) {
+                            if seen_s == w {
+                                raw_sel.push(ti)
+                                matched = true
+                                break
+                            }
+                        } else {
+                            raw_sel.push(ti)
+                            matched = true
+                        }
+                        seen_s += 1u64
+                    }
+                }
+            } else if spec == "0:d" || spec.starts_with("0:d:") {
+                let want_n: Option<u64> = if spec == "0:d" {
+                    .None
+                } else {
+                    let ns = spec[4u64..spec.len()].clone()
+                    let parsed = std.num.parse_u64(ns) catch {
+                        std.Malformed { .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "invalid data stream map '$raw_spec'" }
+                        std.Overflow { .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "invalid data stream map '$raw_spec'" }
+                    }
+                    .Some(parsed)
+                }
+                let seen_d: u64 = 0u64
+                for ti in 0u64..mp4.tracks.len() {
+                    let ht = mp4.tracks[ti].handler_type
+                    if ht == "tmcd" || ht == "data" || ht == "meta" {
+                        if want_n is .Some(w) {
+                            if seen_d == w {
+                                raw_sel.push(ti)
+                                matched = true
+                                break
+                            }
+                        } else {
+                            raw_sel.push(ti)
+                            matched = true
+                        }
+                        seen_d += 1u64
+                    }
+                }
             } else if spec.starts_with("0:") {
                 let idx_str = spec[2u64..spec.len()].clone()
                 let idx = std.num.parse_u64(idx_str) catch {
-                    std.Malformed { .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "unsupported -map spec '$spec' (supported: 0, 0:v, 0:a, 0:v:0, 0:a:0, 0:<index>)" }
-                    std.Overflow { .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "invalid -map index '$spec'" }
+                    std.Malformed { .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "unsupported -map spec '$raw_spec' (supported: 0, 0:v[?], 0:a[?], 0:s[?], 0:d[?], 0:v:N, 0:a:N, 0:<index>)" }
+                    std.Overflow { .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "invalid -map index '$raw_spec'" }
                 }
                 if idx < mp4.tracks.len() {
                     raw_sel.push(idx)
                     matched = true
                 }
             } else {
-                fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "unsupported -map spec '$spec' (supported: 0, 0:v, 0:a, 0:v:0, 0:a:0, 0:<index>)" }
+                fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "unsupported -map spec '$raw_spec' (supported: 0, 0:v[?], 0:a[?], 0:s[?], 0:d[?], 0:v:N, 0:a:N, 0:<index>)" }
             }
-            if !matched {
-                fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "stream map '$spec' matches no track in MP4" }
+            if !matched && !optional {
+                fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "stream map '$raw_spec' matches no track in MP4" }
             }
         }
     }
@@ -2802,10 +2873,11 @@ priv fn resolve_mp4_map_tracks(
         if disable_audio && ht == "soun" { continue }
         if disable_video && ht == "vide" { continue }
         if disable_subtitles && (ht == "sbtl" || ht == "text" || ht == "subp") { continue }
+        if disable_data && (ht == "tmcd" || ht == "data" || ht == "meta") { continue }
         selected.push(ti)
     }
     if selected.len() == 0u64 {
-        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "no output streams remaining after -map/-an/-vn/-sn selection" }
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "no output streams remaining after -map/-an/-vn/-sn/-dn selection" }
     }
     selected
 }
@@ -2881,7 +2953,7 @@ priv fn run_mp4_source(
     }
 
     let mp4 = bffmpeg.avformat.mp4.parse_from_fd(fd, file_size)?
-    let selected = resolve_mp4_map_tracks(mp4, opts.map_specs, opts.disable_audio, opts.disable_video, opts.disable_subtitles)?
+    let selected = resolve_mp4_map_tracks(mp4, opts.map_specs, opts.disable_audio, opts.disable_video, opts.disable_subtitles, opts.disable_data)?
     let out_fmt_str = resolve_output_fmt(opts)
 
     if out_fmt_str == "mp4" || out_fmt_str == "mov" || out_fmt_str == "m4a" {
@@ -3862,6 +3934,64 @@ priv fn run_avi_source(
 
 // ---------- IMAGE PIPELINE ----------
 
+priv fn tiff_is_16bit(rb: [u8]) -> bool {
+    if rb.len() < 16u64 { return false }
+    let le = rb[0] == 'I' && rb[1] == 'I' && rb[2] == 42u8 && rb[3] == 0u8
+    let be = rb[0] == 'M' && rb[1] == 'M' && rb[2] == 0u8 && rb[3] == 42u8
+    if !le && !be { return false }
+    let ifd_off: u64 = if le {
+        rb[4].to_u64() | (rb[5].to_u64() << 8u64) | (rb[6].to_u64() << 16u64) | (rb[7].to_u64() << 24u64)
+    } else {
+        (rb[4].to_u64() << 24u64) | (rb[5].to_u64() << 16u64) | (rb[6].to_u64() << 8u64) | rb[7].to_u64()
+    }
+    if ifd_off + 2u64 > rb.len() { return false }
+    let n_ent: u64 = if le {
+        rb[ifd_off].to_u64() | (rb[ifd_off + 1u64].to_u64() << 8u64)
+    } else {
+        (rb[ifd_off].to_u64() << 8u64) | rb[ifd_off + 1u64].to_u64()
+    }
+    let pos = ifd_off + 2u64
+    for _ in 0u64..n_ent {
+        if pos + 12u64 > rb.len() { break }
+        let tag: u32 = if le {
+            rb[pos].to_u32() | (rb[pos + 1u64].to_u32() << 8u32)
+        } else {
+            (rb[pos].to_u32() << 8u32) | rb[pos + 1u64].to_u32()
+        }
+        if tag == 258u32 {
+            let cnt: u64 = if le {
+                rb[pos + 4u64].to_u64() | (rb[pos + 5u64].to_u64() << 8u64) | (rb[pos + 6u64].to_u64() << 16u64) | (rb[pos + 7u64].to_u64() << 24u64)
+            } else {
+                (rb[pos + 4u64].to_u64() << 24u64) | (rb[pos + 5u64].to_u64() << 16u64) | (rb[pos + 6u64].to_u64() << 8u64) | rb[pos + 7u64].to_u64()
+            }
+            if cnt <= 2u64 {
+                let bps: u32 = if le {
+                    rb[pos + 8u64].to_u32() | (rb[pos + 9u64].to_u32() << 8u32)
+                } else {
+                    (rb[pos + 8u64].to_u32() << 8u32) | rb[pos + 9u64].to_u32()
+                }
+                return bps > 8u32
+            } else {
+                let voff: u64 = if le {
+                    rb[pos + 8u64].to_u64() | (rb[pos + 9u64].to_u64() << 8u64) | (rb[pos + 10u64].to_u64() << 16u64) | (rb[pos + 11u64].to_u64() << 24u64)
+                } else {
+                    (rb[pos + 8u64].to_u64() << 24u64) | (rb[pos + 9u64].to_u64() << 16u64) | (rb[pos + 10u64].to_u64() << 8u64) | rb[pos + 11u64].to_u64()
+                }
+                if voff + 2u64 <= rb.len() {
+                    let bps: u32 = if le {
+                        rb[voff].to_u32() | (rb[voff + 1u64].to_u32() << 8u32)
+                    } else {
+                        (rb[voff].to_u32() << 8u32) | rb[voff + 1u64].to_u32()
+                    }
+                    return bps > 8u32
+                }
+            }
+        }
+        pos += 12u64
+    }
+    false
+}
+
 priv fn run_image_source(
     fd: std.os.Fd
     file_size: u64
@@ -3881,6 +4011,9 @@ priv fn run_image_source(
     }
     if rb.len() >= 26u64 && rb[0] == 0x89u8 && rb[1] == 'P' && rb[2] == 'N' && rb[3] == 'G' && rb[24] == 16u8 && opts.log_level >= 24i32 {
         std.sys.Stdio.eprintln("bffmpeg: warning: 16-bit/channel PNG downconverted to 8-bit/channel in Milestone 1")
+    }
+    if tiff_is_16bit(rb) && opts.log_level >= 24i32 {
+        std.sys.Stdio.eprintln("bffmpeg: warning: 16-bit/channel TIFF downconverted to 8-bit/channel in Milestone 1")
     }
     let (decoded, _cname) = bffmpeg.avcodec.image_codec.decode_any(rb)?
     let filters = bffmpeg.avfilter.video.parse_chain(opts.video_filter)?

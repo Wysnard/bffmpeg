@@ -51,6 +51,7 @@ pub struct CliOptions {
     pub disable_audio: bool
     pub disable_video: bool
     pub disable_subtitles: bool
+    pub disable_data: bool
     pub faststart: bool
 }
 
@@ -90,6 +91,7 @@ pub fn default_options() -> CliOptions {
         disable_audio: false
         disable_video: false
         disable_subtitles: false
+        disable_data: false
         faststart: false
     }
 }
@@ -251,6 +253,9 @@ pub fn parse(args: Vec<str>) -> CliOptions fails { bffmpeg.avutil.error.AvError 
             i += 1u64
         } else if a == "-sn" {
             opts.disable_subtitles = true
+            i += 1u64
+        } else if a == "-dn" {
+            opts.disable_data = true
             i += 1u64
         } else if a == "-movflags" {
             let v = std.text.ascii_lower_str(need_val(args, i, a)?)

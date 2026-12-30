@@ -2,12 +2,18 @@
 // Host wrapper to build and run the reproducible native linux/arm64 Docker benchmark.
 // Writes fair native-vs-native results to .100x/bench-linux-arm64.json.
 
-import { execFileSync } from "node:child_process";
-import { mkdirSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
 
 const ROOT = process.cwd();
-const DOCKER = process.env.DOCKER_BIN || "/usr/local/bin/docker";
+const DOCKER = (() => {
+  if (process.env.DOCKER_BIN) return process.env.DOCKER_BIN;
+  const probe = spawnSync("docker", ["--version"], { stdio: "ignore" });
+  if (!probe.error && probe.status === 0) return "docker";
+  if (existsSync("/usr/local/bin/docker")) return "/usr/local/bin/docker";
+  return "docker";
+})();
 const IMAGE = "bffmpeg-bench-arm64";
 const RUNS = process.env.BENCH_RUNS || "7";
 

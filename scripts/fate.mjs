@@ -14,6 +14,10 @@ import { findFfmpeg, findFfprobe } from "./find-ffmpeg.mjs";
 
 const ROOT = process.cwd();
 const BFFMPEG = path.join(ROOT, "bffmpeg");
+if (!existsSync(BFFMPEG)) {
+  console.error("bffmpeg binary not found. Build it first: BLOOD_CPU=native blood build --opt 3 --lto thin -o bffmpeg && strip bffmpeg");
+  process.exit(1);
+}
 const FFMPEG = findFfmpeg();
 const FFPROBE = findFfprobe();
 const FFMPEG_VERSION = execFileSync(FFMPEG, ["-version"], { encoding: "utf8" }).split("\n")[0].trim();
@@ -135,12 +139,17 @@ function generateAudiogenSw(outPath, sampleRate = 44100, nbChannels = 2, initSee
 function runCmd(bin, args, allowFail = false) {
   const r = spawnSync(bin, args, { encoding: "utf8", timeout: 30000, maxBuffer: 32 * 1024 * 1024 });
   if (r.error) {
-    if (!allowFail) throw r.error;
-    return { status: 1, stdout: "", stderr: r.error.message };
+    throw r.error;
+  }
+  if (r.signal) {
+    throw new Error(`${path.basename(bin)} killed by signal ${r.signal}`);
   }
   const status = typeof r.status === "number" ? r.status : 1;
   const stdout = (r.stdout || "").trim();
   const stderr = (r.stderr || "").trim();
+  if (status > 100 && status !== 130) {
+    throw new Error(`${path.basename(bin)} crashed with exit ${status}: ${stderr || stdout}`);
+  }
   if (status !== 0 && !allowFail) {
     throw new Error(`${path.basename(bin)} exited ${status}: ${stderr || stdout}`);
   }
@@ -1775,6 +1784,74 @@ testCase("ffmpeg-oracle", "pcm", "wav-surround-51-extensible-channel-layout", "r
   const bfMd5 = runCmd(FFMPEG, ["-v", "error", "-i", w51Bf, "-f", "md5", "-"]).stdout.trim();
   assertEq(bfMd5, ffMd5, "5.1 WAV audio samples bit-exact");
   return `5.1 WAV writes WAVE_FORMAT_EXTENSIBLE (channel_layout=${layout}, ${bfMd5})`;
+});
+
+// --- 13. ROUND 8 REGRESSION SUITE (F1-F7) ---
+testCase("ffmpeg-oracle", "pcm", "wav-flac-surround-channel-masks-preserved", "round 8 F1 surround speaker layouts", () => {
+  const layouts = ["2.1", "4.0", "5.1(side)", "6.1", "7.0", "7.1(wide)"];
+  const checked = [];
+  for (const lay of layouts) {
+    const tag = lay.replace(/[^a-z0-9]/gi, "_");
+    const srcW = path.join(FATE_DIR, `r8_${tag}.wav`);
+    const bfW = path.join(FATE_DIR, `r8_${tag}_bf.wav`);
+    const bfF = path.join(FATE_DIR, `r8_${tag}_bf.flac`);
+    const bfF2W = path.join(FATE_DIR, `r8_${tag}_f2w.wav`);
+    runCmd(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", `anullsrc=r=44100:cl=${lay}:d=0.2`, "-c:a", "pcm_s16le", srcW]);
+    const wantLay = runCmd(FFPROBE, ["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=channel_layout", "-of", "csv=p=0", srcW]).stdout.trim().replace(/,$/, "");
+    runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", srcW, bfW]);
+    const gotW = runCmd(FFPROBE, ["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=channel_layout", "-of", "csv=p=0", bfW]).stdout.trim().replace(/,$/, "");
+    assertEq(gotW, wantLay, `WAV->WAV ${lay} channel_layout`);
+    runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", srcW, bfF]);
+    runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", bfF, bfF2W]);
+    const gotF2W = runCmd(FFPROBE, ["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=channel_layout", "-of", "csv=p=0", bfF2W]).stdout.trim().replace(/,$/, "");
+    assertEq(gotF2W, wantLay, `WAV->FLAC->WAV ${lay} channel_layout`);
+    checked.push(wantLay);
+  }
+  return `WAV->WAV & WAV->FLAC->WAV preserve exact layouts: ${checked.join(", ")}`;
+});
+
+testCase("ffmpeg-oracle", "mp4-remux", "mp4-handler-name-dn-and-optional-map-q", "round 8 F2, F5 & F7", () => {
+  const named = path.join(FATE_DIR, "r8_named.mp4");
+  const namedBf = path.join(FATE_DIR, "r8_named_bf.mp4");
+  runCmd(FFMPEG, [
+    "-v", "error", "-y",
+    "-f", "lavfi", "-i", "testsrc2=s=64x48:r=10:d=1",
+    "-f", "lavfi", "-i", "sine=frequency=440:d=1",
+    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+    "-metadata:s:a:0", "handler_name=Commentary", named,
+  ]);
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", named, "-map", "0:v?", "-map", "0:a?", "-map", "0:s?", "-c", "copy", namedBf]);
+  const j = JSON.parse(runCmd(FFPROBE, ["-v", "error", "-show_streams", "-of", "json", namedBf]).stdout);
+  assertEq(j.streams[1].tags?.handler_name, "Commentary", "MP4 audio handler_name preserved");
+  const tc = path.join(FATE_DIR, "r7_tc.mov");
+  const tcTrim = path.join(FATE_DIR, "r8_tc_dn.mov");
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-ss", "0.2", "-t", "0.5", "-i", tc, "-dn", "-c", "copy", tcTrim]);
+  const jTc = JSON.parse(runCmd(FFPROBE, ["-v", "error", "-show_streams", "-of", "json", tcTrim]).stdout);
+  assertEq(jTc.streams.length, 1, "-dn strips tmcd track for clean trim");
+  return "handler_name=Commentary preserved; -map 0:v?/0:a?/0:s? & -dn timecode trim work";
+});
+
+testCase("policy-error", "cli-policy", "wav-absurd-sample-rate-and-16bit-tiff-warn", "round 8 F3 & F6", () => {
+  // Craft a 4-channel WAV with absurd sample_rate=0x7fffffff (must exit 1 cleanly, never trap 101!)
+  const badSr = path.join(FATE_DIR, "r8_bad_sr.wav");
+  const b = Buffer.alloc(60);
+  b.write("RIFF", 0); b.writeUInt32LE(52, 4); b.write("WAVEfmt ", 8);
+  b.writeUInt32LE(16, 16); b.writeUInt16LE(1, 20); b.writeUInt16LE(4, 22);
+  b.writeUInt32LE(0x7fffffff, 24); b.writeUInt32LE(0x7fffffff, 28);
+  b.writeUInt16LE(8, 32); b.writeUInt16LE(16, 34);
+  b.write("data", 36); b.writeUInt32LE(16, 40);
+  writeFileSync(badSr, b);
+  const outBad = path.join(FATE_DIR, "r8_bad_sr_out.wav");
+  const rBad = runCmd(BFFMPEG, ["-y", "-i", badSr, outBad], true);
+  if (rBad.status !== 1 || existsSync(`${outBad}.bffmpeg.tmp`)) {
+    throw new Error(`expected clean exit 1 without leftover tmp, got status=${rBad.status}`);
+  }
+  const t16 = path.join(FATE_DIR, "r8_16.tif");
+  const t16Out = path.join(FATE_DIR, "r8_16_out.png");
+  runCmd(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=16x16:d=0.1", "-frames:v", "1", "-pix_fmt", "rgb48le", t16]);
+  const rT16 = runCmd(BFFMPEG, ["-y", "-i", t16, t16Out]);
+  if (!rT16.stderr.includes("16-bit/channel TIFF")) throw new Error(`expected 16-bit TIFF warning, got: ${rT16.stderr}`);
+  return "absurd WAV sample rate exits 1 (no trap, 0 tmp); 16-bit TIFF warns cleanly";
 });
 
 const passed = results.filter((r) => r.pass).length;

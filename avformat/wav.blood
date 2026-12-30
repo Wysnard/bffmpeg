@@ -16,10 +16,14 @@ pub struct WavInfo {
     pub byte_rate: u32
     pub block_align: u16
     pub bits_per_sample: u16
+    pub channel_mask: u32
     pub data_offset: u64
     pub data_size: u64
     pub has_tags: bool
 }
+
+priv const MAX_WAV_SAMPLE_RATE: u32 = 1536000u32
+priv const MAX_WAV_CHANNELS: u16 = 32u16
 
 priv fn wav_list_has_user_tags(body: [u8]) -> bool {
     if body.len() < 12u64 || body[0] != 'I' || body[1] != 'N' || body[2] != 'F' || body[3] != 'O' {
@@ -65,6 +69,7 @@ pub fn parse_with_file_size(data: [u8], file_size: u64) -> WavInfo fails { WavEr
     let byte_rate: u32 = 0u32
     let block_align: u16 = 0u16
     let bits_per_sample: u16 = 0u16
+    let channel_mask: u32 = 0u32
     let data_offset: u64 = 0u64
     let data_size: u64 = 0u64
     let has_tags = false
@@ -84,13 +89,13 @@ pub fn parse_with_file_size(data: [u8], file_size: u64) -> WavInfo fails { WavEr
             byte_rate = r.u32_le() ?? fail WavError.Truncated { msg: "fmt" }
             block_align = r.u16_le() ?? fail WavError.Truncated { msg: "fmt" }
             bits_per_sample = r.u16_le() ?? fail WavError.Truncated { msg: "fmt" }
-            if channels == 0u16 || sample_rate == 0u32 {
-                fail WavError.BadHeader { msg: "zero channels or sample_rate in WAV fmt" }
+            if channels == 0u16 || channels > MAX_WAV_CHANNELS || sample_rate == 0u32 || sample_rate > MAX_WAV_SAMPLE_RATE || bits_per_sample == 0u16 || bits_per_sample > 64u16 {
+                fail WavError.BadHeader { msg: "invalid WAV fmt parameters (channels=$channels, sample_rate=$sample_rate, bits=$bits_per_sample)" }
             }
             if audio_format == 0xfffeu16 && sz >= 40u64 && r.remaining() >= 24u64 {
                 let _cb_size = r.u16_le() ?? 0u16
                 let _valid_bits = r.u16_le() ?? 0u16
-                let _chan_mask = r.u32_le() ?? 0u32
+                channel_mask = r.u32_le() ?? 0u32
                 let sub_fmt = r.u16_le() ?? 1u16
                 audio_format = sub_fmt
             }
@@ -141,6 +146,7 @@ pub fn parse_with_file_size(data: [u8], file_size: u64) -> WavInfo fails { WavEr
             byte_rate
             block_align
             bits_per_sample
+            channel_mask
             data_offset
             data_size
             has_tags
@@ -193,6 +199,7 @@ pub fn parse_from_fd(fd: std.os.Fd, file_size: u64) -> WavInfo needs { std.sys.F
     let byte_rate: u32 = 0u32
     let block_align: u16 = 0u16
     let bits_per_sample: u16 = 0u16
+    let channel_mask: u32 = 0u32
     let data_offset: u64 = 0u64
     let data_size: u64 = 0u64
     let has_tags = false
@@ -224,10 +231,11 @@ pub fn parse_from_fd(fd: std.os.Fd, file_size: u64) -> WavInfo needs { std.sys.F
             block_align = u16_le_buf(fb, 12u64)
             bits_per_sample = u16_le_buf(fb, 14u64)
             if audio_format == 0xfffeu16 && fn_read >= 40u64 {
+                channel_mask = u32_le_buf(fb, 20u64)
                 audio_format = u16_le_buf(fb, 24u64)
             }
-            if channels == 0u16 || sample_rate == 0u32 || bits_per_sample == 0u16 {
-                fail WavError.BadHeader { msg: "zero channels, sample_rate, or bits_per_sample" }
+            if channels == 0u16 || channels > MAX_WAV_CHANNELS || sample_rate == 0u32 || sample_rate > MAX_WAV_SAMPLE_RATE || bits_per_sample == 0u16 || bits_per_sample > 64u16 {
+                fail WavError.BadHeader { msg: "invalid WAV fmt parameters (channels=$channels, sample_rate=$sample_rate, bits=$bits_per_sample)" }
             }
             got_fmt = true
         } else if cb[0] == 'd' && cb[1] == 'a' && cb[2] == 't' && cb[3] == 'a' {
@@ -263,6 +271,7 @@ pub fn parse_from_fd(fd: std.os.Fd, file_size: u64) -> WavInfo needs { std.sys.F
             byte_rate
             block_align
             bits_per_sample
+            channel_mask
             data_offset
             data_size
             has_tags
@@ -272,16 +281,16 @@ pub fn parse_from_fd(fd: std.os.Fd, file_size: u64) -> WavInfo needs { std.sys.F
     fail WavError.BadHeader { msg: "missing WAV fmt or data chunk" }
 }
 
-priv fn default_wav_channel_mask(channels: u16) -> u32 {
+pub fn default_wav_channel_mask(channels: u16) -> u32 {
     match channels {
         1u16 => 0x0004u32   // mono (FC)
         2u16 => 0x0003u32   // stereo (FL|FR)
-        3u16 => 0x0007u32   // 2.1 / 3.0 (FL|FR|FC)
+        3u16 => 0x0007u32   // 3.0 (FL|FR|FC)
         4u16 => 0x0033u32   // quad (FL|FR|BL|BR)
         5u16 => 0x0037u32   // 5.0 (FL|FR|FC|BL|BR)
         6u16 => 0x003fu32   // 5.1 (FL|FR|FC|LFE|BL|BR)
-        7u16 => 0x013fu32   // 6.1
-        8u16 => 0x063fu32   // 7.1
+        7u16 => 0x070fu32   // 6.1 (FL|FR|FC|LFE|BC|SL|SR, RFC 9639 / FFmpeg order)
+        8u16 => 0x063fu32   // 7.1 (FL|FR|FC|LFE|BL|BR|SL|SR)
         _ => 0u32
     }
 }
@@ -293,12 +302,13 @@ pub fn write_header(
     sample_rate: u32
     bits_per_sample: u16
     data_size: u32
+    channel_mask: u32
 ) {
     let block_align: u16 = channels * (bits_per_sample / 8u16)
     let byte_rate: u32 = sample_rate * block_align.to_u32()
 
-    if channels > 2u16 {
-        // WAVE_FORMAT_EXTENSIBLE (68-byte header) so surround files preserve speaker channel layout (e.g. 5.1).
+    if channels > 2u16 && channel_mask > 0u32 {
+        // WAVE_FORMAT_EXTENSIBLE (68-byte header) preserving exact source speaker channel mask.
         let riff_size: u32 = 60u32 + data_size
         out.push_bytes(b"RIFF")
         out.push_u32_le(riff_size)
@@ -313,7 +323,7 @@ pub fn write_header(
         out.push_u16_le(bits_per_sample)
         out.push_u16_le(22u16)
         out.push_u16_le(bits_per_sample)
-        out.push_u32_le(default_wav_channel_mask(channels))
+        out.push_u32_le(channel_mask)
         // KSDATAFORMAT_SUBTYPE_PCM (1) or KSDATAFORMAT_SUBTYPE_IEEE_FLOAT (3)
         out.push_u16_le(audio_format)
         out.push_u16_le(0u16)
