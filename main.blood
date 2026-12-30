@@ -23,6 +23,12 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std
     let opts = bffmpeg.cli.args.parse(args)?
 
     match opts.mode {
+        bffmpeg.cli.args.CliMode.NoArgs => {
+            std.sys.Stdio.eprintln("bffmpeg 0.1.0 (pure Blood FFmpeg rewrite) — missing arguments")
+            std.sys.Stdio.eprintln("Usage: bffmpeg [in-opts] -i <input> [out-opts] <output>  |  bffmpeg probe [--json] <input>")
+            std.sys.Stdio.eprintln("Run `bffmpeg -help` for options, or `-formats` / `-codecs` / `-filters`.")
+            1u8
+        }
         bffmpeg.cli.args.CliMode.Version => {
             bffmpeg.cli.info.print_version()?
             0u8

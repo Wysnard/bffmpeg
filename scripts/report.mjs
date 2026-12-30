@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Generates a standalone Instrument Console HTML report (report.html) from .100x/fate-report.json and .100x/bench.json.
-// Captures real CLI output using relative paths (no host home directory leaks) and responsive zero-clip layout.
+// Captures real CLI output using relative paths (no host home directory leaks), tabular decimal alignment,
+// interactive conformance filters, and zero-clip responsive layout.
 
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -34,11 +35,11 @@ const rowsHtml = bench.workloads
       <td class="mono">${esc(w.label)}</td>
       <td class="num">${w.ffmpegMs.toFixed(1)}</td>
       <td class="num accent">${w.bffmpegMs.toFixed(1)}</td>
-      <td class="num win">${w.speedup}x</td>
+      <td class="num win">${w.speedup.toFixed(2)}x</td>
       <td class="bar-cell hide-md"><div class="bar-track"><div class="bar-fill" style="width:${speedPct}%"></div></div></td>
       <td class="num">${w.ffmpegRssMb.toFixed(2)}</td>
       <td class="num accent">${w.bffmpegRssMb.toFixed(2)}</td>
-      <td class="num win">${w.memFactor}x</td>
+      <td class="num win">${w.memFactor.toFixed(2)}x</td>
       <td class="bar-cell hide-md"><div class="bar-track"><div class="bar-fill mem" style="width:${rssPct}%"></div></div></td>
       <td class="mono muted hide-lg">${esc(w.parity)}</td>
     </tr>`;
@@ -61,12 +62,12 @@ const suiteBadgesHtml = [...suiteCounts.entries()]
 
 const fateHtml = fate.results
   .map(
-    (r) => `<tr>
+    (r) => `<tr data-kind="${esc(r.kind)}">
       <td><span class="pill ${r.pass ? "pass" : "fail"}">${r.pass ? "PASS" : "FAIL"}</span></td>
       <td class="mono nowrap muted">${esc(r.kind)}</td>
       <td class="mono nowrap muted">${esc(r.suite)}</td>
       <td class="mono nowrap">${esc(r.name)}</td>
-      <td class="num">${r.ms} ms</td>
+      <td class="num">${Number(r.ms).toFixed(1)} ms</td>
       <td class="mono evidence">${esc(r.detail)}</td>
     </tr>`
   )
@@ -81,15 +82,15 @@ const html = `<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>bffmpeg — Pure-Blood FFmpeg Rewrite Report</title>
+<title>bffmpeg: Pure-Blood FFmpeg Rewrite Report</title>
 <style>
   :root {
-    --bg: #0b1120; --surface: #131c2e; --panel: #1a263b; --line: #2a3a54;
+    --bg: #0b1120; --surface: #131c2e; --panel: #1a263b; --panel-hi: #22314c; --line: #2a3a54;
     --ink: #f8fafc; --muted: #94a3b8; --pass: #10b981; --fail: #ef4444;
     --amber: #f59e0b; --cyan: #38bdf8;
     --sp-1: 4px; --sp-2: 8px; --sp-3: 12px; --sp-4: 16px; --sp-5: 24px;
-    --t-xs: 12px; --t-sm: 13px; --t-md: 15px; --t-xl: 26px;
-    --rad: 8px;
+    --t-xs: 12px; --t-sm: 13px; --t-xl: 26px;
+    --rad: 8px; --ease: 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
   }
   * { box-sizing: border-box; }
   body {
@@ -99,7 +100,9 @@ const html = `<!doctype html>
   }
   .wrap { max-width: 1220px; margin: 0 auto; }
   header { border-bottom: 1px solid var(--line); padding-bottom: var(--sp-3); margin-bottom: var(--sp-4); }
-  .head-row { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--sp-2); }
+  .head-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--sp-2); }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand svg { flex: none; }
   h1 { margin: 0; font-size: var(--t-xl); letter-spacing: -0.02em; line-height: 1.2; }
   .badge-zero {
     display: inline-block; padding: var(--sp-1) var(--sp-3); border-radius: 999px;
@@ -138,6 +141,8 @@ const html = `<!doctype html>
   }
   table { width: 100%; border-collapse: collapse; font-size: var(--t-sm); }
   th, td { padding: 8px 10px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+  tbody tr { transition: background var(--ease); }
+  tbody tr:hover { background: var(--panel-hi); }
   th {
     color: var(--muted); font-weight: 600; font-size: var(--t-xs);
     text-transform: uppercase; letter-spacing: 0.04em; white-space: nowrap;
@@ -156,6 +161,17 @@ const html = `<!doctype html>
   .bar-fill.mem { background: var(--cyan); }
   @media (max-width: 1080px) { .hide-lg { display: none; } }
   @media (max-width: 920px) { .hide-md { display: none; } }
+  .toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--sp-2); margin-bottom: var(--sp-2); }
+  .filters { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+  .fbtn {
+    min-height: 44px; min-width: 44px; padding: 8px 14px; border-radius: var(--rad);
+    border: 1px solid var(--line); background: var(--panel); color: var(--muted);
+    font: 600 var(--t-xs) ui-monospace, "SF Mono", Menlo, monospace; cursor: pointer;
+    transition: background var(--ease), color var(--ease), border-color var(--ease);
+  }
+  .fbtn:hover { background: var(--panel-hi); color: var(--ink); }
+  .fbtn:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+  .fbtn[aria-pressed="true"] { background: rgba(56,189,248,0.16); border-color: var(--cyan); color: var(--ink); }
   .suites { display: flex; flex-wrap: wrap; gap: var(--sp-2); margin-bottom: var(--sp-2); }
   .suite-chip {
     display: inline-flex; align-items: center; gap: var(--sp-2);
@@ -177,24 +193,32 @@ const html = `<!doctype html>
     color: #e2e8f0; white-space: pre-wrap; overflow-wrap: anywhere;
   }
   .cmd-line { color: var(--cyan); font-weight: 600; }
+  .hidden-row { display: none; }
 </style>
 </head>
 <body>
 <div class="wrap">
   <header>
     <div class="head-row">
-      <h1>bffmpeg — Pure-Blood FFmpeg Rewrite</h1>
+      <div class="brand">
+        <svg width="28" height="28" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+          <rect x="1.5" y="1.5" width="25" height="25" rx="6" fill="#131c2e" stroke="#38bdf8" stroke-width="1.5"/>
+          <path d="M8 9.5L13.5 14L8 18.5V9.5Z" fill="#10b981"/>
+          <path d="M14.5 9.5L20 14L14.5 18.5V9.5Z" fill="#38bdf8"/>
+        </svg>
+        <h1>bffmpeg: Pure-Blood FFmpeg Rewrite</h1>
+      </div>
       <span class="badge-zero">ZERO C / LIBAV* DEPS · LIBSYSTEM ONLY</span>
     </div>
-    <p class="sub">Milestone 1 instrumented verification &amp; 3-way comparison (binary size, speed, peak RSS) against upstream FFmpeg.</p>
+    <p class="sub">Milestone 1 size, speed, and peak memory comparison against upstream FFmpeg.</p>
     <div class="caveat"><strong>Architecture disclosure:</strong> ${esc(bench.host.caveat)}</div>
   </header>
 
   <section class="kpis">
     <div class="kpi">
       <div class="lbl">Standalone Binary</div>
-      <div class="val win">${bench.binarySize.bffmpegMb} MB</div>
-      <div class="note">${bench.binarySize.smallerFactor}x smaller than ffmpeg+libav* (${bench.binarySize.ffmpegCoreTotalMb} MB)</div>
+      <div class="val win">${bench.binarySize.bffmpegMb.toFixed(2)} MB</div>
+      <div class="note">${bench.binarySize.smallerFactor.toFixed(2)}x smaller than ffmpeg+libav* (${bench.binarySize.ffmpegCoreTotalMb.toFixed(2)} MB)</div>
     </div>
     <div class="kpi">
       <div class="lbl">Mean Speedup (arm64 vs x86)</div>
@@ -204,7 +228,7 @@ const html = `<!doctype html>
     <div class="kpi">
       <div class="lbl">Mean Peak RSS Cut</div>
       <div class="val win">${avgMem}x</div>
-      <div class="note">${bench.workloads.filter((w) => w.memoryWin).length}/${bench.workloads.length} lower RSS (streaming O(1) FLAC/WAV/MP4)</div>
+      <div class="note">${bench.workloads.filter((w) => w.memoryWin).length}/${bench.workloads.length} lower RSS (O(1) streaming FLAC/WAV/MP4)</div>
     </div>
     <div class="kpi">
       <div class="lbl">Conformance Suite</div>
@@ -213,7 +237,7 @@ const html = `<!doctype html>
     </div>
   </section>
 
-  <h2>3-Way Head-to-Head Benchmark (${bench.runsPerWorkload} Interleaved Runs · All Outputs Verified)</h2>
+  <h2>3-Way Head-to-Head Benchmark (${bench.runsPerWorkload} Interleaved Runs · Outputs Verified)</h2>
   <p class="scroll-hint">Swipe table horizontally to see all columns.</p>
   <div class="card">
     <table>
@@ -227,7 +251,7 @@ const html = `<!doctype html>
     </table>
   </div>
 
-  <h2>Live CLI Output (Captured Directly from ./bffmpeg)</h2>
+  <h2>Live CLI Capture (From ./bffmpeg)</h2>
   <div class="terminal"><pre><span class="cmd-line">$ ./bffmpeg -version</span>
 ${esc(versionOut)}
 
@@ -237,11 +261,19 @@ ${esc(otoolOut)}
 <span class="cmd-line">$ ./bffmpeg probe .tmp/fate/ref.mp4</span>
 ${esc(probeOut)}</pre></div>
 
-  <h2>FFmpeg Conformance Scoreboard (${fate.coveredPassed}/${fate.coveredTotal} Passed · ${fate.upstreamTotalRefs.toLocaleString()} Upstream Refs Total)</h2>
+  <h2>FFmpeg Conformance Scoreboard (${fate.coveredPassed}/${fate.coveredTotal} Passed · ${fate.upstreamTotalRefs.toLocaleString()} Upstream Refs)</h2>
+  <div class="toolbar">
+    <div class="filters" role="group" aria-label="Filter conformance cases">
+      <button type="button" class="fbtn" data-filter="all" aria-pressed="true">All (${fate.coveredTotal})</button>
+      <button type="button" class="fbtn" data-filter="upstream-ref" aria-pressed="false">Upstream Ref (${bd.upstreamRef.total})</button>
+      <button type="button" class="fbtn" data-filter="ffmpeg-oracle" aria-pressed="false">Live Oracle (${bd.ffmpegOracle.total})</button>
+      <button type="button" class="fbtn" data-filter="policy-error" aria-pressed="false">Policy (${bd.policyError.total})</button>
+    </div>
+  </div>
   <div class="suites">${suiteBadgesHtml}</div>
   <p class="scroll-hint">Swipe table horizontally to see full hashes.</p>
   <div class="card">
-    <table>
+    <table id="fate-table">
       <thead>
         <tr><th>Status</th><th>Kind</th><th>Suite</th><th>Test</th><th class="num">Time</th><th>Verified Output</th></tr>
       </thead>
@@ -249,21 +281,39 @@ ${esc(probeOut)}</pre></div>
     </table>
   </div>
 
-  <h2>Honest Milestone Roadmap to Full FFmpeg Parity</h2>
+  <h2>Milestone Roadmap to Full FFmpeg Parity</h2>
   <div class="card">
     <table>
       <thead>
         <tr><th>Milestone</th><th>Scope</th><th>Status</th></tr>
       </thead>
       <tbody>
-        <tr><td class="mono nowrap">Milestone 1</td><td>Modular 7-lib core, streaming WAV/AIFF/AU/PCM/FLAC, MP4 stream-copy remux/trim/-map, Y4M, standard AVI+FFV1, 10 image formats, filters, probe, conformance &amp; bench</td><td><span class="pill pass">SHIPPED</span></td></tr>
-        <tr><td class="mono nowrap">Milestone 2</td><td>Matroska/WebM/Ogg containers, windowed-sinc resampler, frame-rate conversion (-r), hardware-independent SIMD scaling</td><td class="muted mono nowrap">Planned</td></tr>
-        <tr><td class="mono nowrap">Milestone 3</td><td>Pure-Blood lossy audio codecs (AAC-LC, Opus, MP3, Vorbis) + upstream FATE audio suites</td><td class="muted mono nowrap">Planned</td></tr>
-        <tr><td class="mono nowrap">Milestone 4</td><td>Pure-Blood lossy video codecs (H.264/AVC, VP9, AV1) with std.simd + upstream FATE video suites</td><td class="muted mono nowrap">Planned</td></tr>
+        <tr><td class="mono nowrap">Milestone 1</td><td>7-lib core, streaming WAV/AIFF/AU/PCM/FLAC, MP4 remux/-map, Y4M, AVI+FFV1, 10 image formats, filters, probe.</td><td><span class="pill pass">SHIPPED</span></td></tr>
+        <tr><td class="mono nowrap">Milestone 2</td><td>Matroska/WebM/Ogg containers, windowed-sinc resampler, frame-rate conversion (-r), SIMD scaling.</td><td class="muted mono nowrap">Planned</td></tr>
+        <tr><td class="mono nowrap">Milestone 3</td><td>Pure-Blood lossy audio codecs (AAC-LC, Opus, MP3, Vorbis) and FATE audio suites.</td><td class="muted mono nowrap">Planned</td></tr>
+        <tr><td class="mono nowrap">Milestone 4</td><td>Pure-Blood lossy video codecs (H.264, VP9, AV1) with std.simd and FATE video suites.</td><td class="muted mono nowrap">Planned</td></tr>
       </tbody>
     </table>
   </div>
+
+  <h2>Reproduce Every Number</h2>
+  <div class="terminal"><pre><span class="cmd-line">$ BLOOD_CPU=native blood build --opt 3 --lto thin -o bffmpeg &amp;&amp; strip bffmpeg</span>
+<span class="cmd-line">$ blood check &amp;&amp; blood lint &amp;&amp; blood test</span>
+<span class="cmd-line">$ node scripts/fate.mjs &amp;&amp; node scripts/bench.mjs &amp;&amp; node scripts/report.mjs</span></pre></div>
 </div>
+<script>
+  const btns = document.querySelectorAll('.fbtn');
+  const rows = document.querySelectorAll('#fate-table tbody tr');
+  for (const btn of btns) {
+    btn.addEventListener('click', () => {
+      const f = btn.dataset.filter;
+      for (const b of btns) b.setAttribute('aria-pressed', String(b === btn));
+      for (const r of rows) {
+        r.classList.toggle('hidden-row', f !== 'all' && r.dataset.kind !== f);
+      }
+    });
+  }
+</script>
 </body>
 </html>`;
 

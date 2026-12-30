@@ -274,7 +274,7 @@ const summary = {
     bffmpegBinary: bffmpegArch,
     ffmpegBinary: ffmpegArch,
     caveat:
-      "Installed /usr/local/bin/ffmpeg is x86_64 running under Rosetta 2 on arm64 Apple Silicon, while ./bffmpeg is a native arm64 Blood binary — this architecture gap inflates wall-clock speedup numbers.",
+      "Installed /usr/local/bin/ffmpeg is x86_64 on Rosetta 2 (arm64 Mac). Native arm64 ./bffmpeg gets an architecture boost on wall-clock speed.",
   },
   binarySize: {
     bffmpegBytes: bffmpegSize,

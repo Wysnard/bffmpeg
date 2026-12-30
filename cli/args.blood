@@ -5,6 +5,7 @@ namespace bffmpeg.cli.args
 
 @derive(Copy, Eq)
 pub enum CliMode {
+    NoArgs
     Transcode
     Probe
     Version
@@ -93,7 +94,7 @@ priv fn parse_pos_u32(val: str, flag: str) -> u32 fails { bffmpeg.avutil.error.A
 pub fn parse(args: Vec<str>) -> CliOptions fails { bffmpeg.avutil.error.AvError } {
     let opts = default_options()
     if args.len() == 0u64 {
-        opts.mode = CliMode.Help
+        opts.mode = CliMode.NoArgs
         return opts
     }
 
