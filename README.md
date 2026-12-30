@@ -60,32 +60,32 @@ node scripts/bench.mjs && node scripts/report.mjs
 <!-- BEGIN AUTO-SYNC -->
 ## Native `linux/arm64` Snapshot (Wins & Losses)
 
-Both binaries compiled natively for `aarch64` Linux inside `Dockerfile.bench` (zero Rosetta, GNU `/usr/bin/time -v`, 7 interleaved runs, commit `10126f5`). Full 19-workload native + macOS tables live in [`BENCHMARKS.md`](BENCHMARKS.md) and [`report.html`](report.html).
+Both binaries compiled natively for `aarch64` Linux inside `Dockerfile.bench` (zero Rosetta, GNU `/usr/bin/time -v`, 7 interleaved runs, commit `d5d732e`). Full 19-workload native + macOS tables live in [`BENCHMARKS.md`](BENCHMARKS.md) and [`report.html`](report.html).
 
-- **Standalone binary:** **2.01 MB** (`libc`/`libm` only) vs **30.72 MB** `ffmpeg`+`libav*` (**15.30× smaller**)
-- **Peak memory:** **18/18** lower RSS (**16.8×** mean reduction)
+- **Standalone binary:** **2.03 MB** (`libc`/`libm` only) vs **30.72 MB** `ffmpeg`+`libav*` (**15.16× smaller**)
+- **Peak memory:** **18/18** lower RSS (**16.5×** mean reduction)
 - **Native speed:** **9** faster · **2** tie · **7** slower (**7/16** sustained)
 
 | Sustained Workload (`linux/arm64`) | `ffmpeg` | `bffmpeg` | Speed | Peak RSS |
 |---|---:|---:|---:|---:|
-| 300s WAV -> FLAC encode | 904.0 ms | 302.1 ms | **2.99× faster** | **3.1 MB** vs 52.5 MB (**17.0× less**) |
-| 300s FLAC -> WAV decode | 199.1 ms | 200.4 ms | 0.99× (tie) | **3.2 MB** vs 51.4 MB (**16.0× less**) |
-| 300s (52 MB) WAV -> CRC | 569.2 ms | 19.7 ms | **28.89× faster** | **2.6 MB** vs 51.1 MB (**19.8× less**) |
-| 720p (150f) -> FFV1 AVI | 270.7 ms | 836.9 ms | 0.32× (ffmpeg wins) | **6.6 MB** vs 189.2 MB (**28.7× less**) |
+| 300s WAV -> FLAC encode | 907.3 ms | 299.1 ms | **3.03× faster** | **3.1 MB** vs 52.4 MB (**16.9× less**) |
+| 300s FLAC -> WAV decode | 199.0 ms | 200.4 ms | 0.99× (tie) | **3.2 MB** vs 51.2 MB (**15.9× less**) |
+| 300s (52 MB) WAV -> CRC | 573.7 ms | 19.4 ms | **29.57× faster** | **2.8 MB** vs 50.9 MB (**17.9× less**) |
+| 720p (150f) -> FFV1 AVI | 271.1 ms | 836.5 ms | 0.32× (ffmpeg wins) | **6.7 MB** vs 189.2 MB (**28.1× less**) |
 
 *Note on the WAV row: default `ffmpeg` reads 4 KB PCM packets across thread queues; passing `-max_size 65536` narrows its WAV CRC runtime to ~130 ms (~6× vs `bffmpeg`). The 300s FLAC encode row (~3× faster at identical 21.3 MB output size) reflects sustained codec work.*
 
 ## Conformance Scoreboard
 
 - **Upstream FATE coverage:** **3 of 4,947** upstream FATE reference files (`6,954` total in `FFmpeg/tests/ref/`).
-- **Milestone 1 suite (`node scripts/fate.mjs` · `ffmpeg version 5.0 Copyright (c) 2000-2022 the FFmpeg developers`):** `109/109 passed (100%)` — 3 upstream FATE refs, 74 bit-exact `ffmpeg` oracle cases, 9 decode/metadata interop checks, 23 error/safety policy checks. Also passes 100% on native Linux `aarch64` FFmpeg 6.1.1 inside `Dockerfile.bench`.
-- **Known kernel & format differences:** `scale` uses area-box downscaling / bilinear upscaling (vs `swscale` bicubic); `aresample` uses a ratio-scaled polyphase Blackman-windowed sinc filter (32 taps for upsampling, up to 256 taps proportional to `in_rate/out_rate` for downsampling, attenuating out-of-band aliasing/imaging below -70 dB across tested ratios, differing bit-for-bit from `swresample` Kaiser); `-ac 1` stereo-to-mono downmix and FFmpeg 6.1 `volume` can differ by up to ±1 LSB on half-integer ties; `format=rgb24`/`yuv444p` use integer BT.601 (`format=gray` is 0-diff); 24-bit and float WAV -> WAV preserve input bit depth by default (whereas `ffmpeg` defaults to 16-bit `pcm_s16le`); MP4 `-c copy` preserves all streams by default (whereas `ffmpeg` selects one per type unless `-map 0` is passed), interleaves chunks every ~0.5 s (`+faststart`), refuses `-f framecrc`/`-f framemd5` (use `-c copy -f crc` or `-f md5` for exact packet hashes), and refuses trims on multi-segment edit lists; FLAC Vorbis comment tags and embedded cover art (`PICTURE`) are preserved on FLAC->FLAC (warned when converting to WAV/AIFF/AU, and FLAC hashing inspects audio only — pass `-map 0:a` to match `ffmpeg`, which hashes attached cover art too); WAV/AIFF metadata tags warn when not copied; FFV1 supports RFC 9043 v3 (`-level 3`) progressive frames only and preserves `vprp` SAR (Y4M-to-Y4M preserves `It`/`Ib`/`Im` interlacing); `framemd5` emits FFmpeg 6+ `#channel_layout_name` (omitting FFmpeg 5's legacy `#channel_layout` hex line), re-packets WAV trimmed with `-ss` after `-i` at 1024-sample boundaries (audio samples match bit-exact), and emits `#sar 0: 0/1` on single images even when PNG/TIFF headers state 1:1; `verify/` runs bounded state-space tests over fixed fixtures.
+- **Milestone 1 suite (`node scripts/fate.mjs` · `ffmpeg version 5.0 Copyright (c) 2000-2022 the FFmpeg developers`):** `114/114 passed (100%)` — 3 upstream FATE refs, 79 bit-exact `ffmpeg` oracle cases, 9 decode/metadata interop checks, 23 error/safety policy checks. Also passes 100% on native Linux `aarch64` FFmpeg 6.1.1 inside `Dockerfile.bench`.
+- **Known kernel & format differences:** `scale` uses area-box downscaling / bilinear upscaling (vs `swscale` bicubic); `aresample` uses a ratio-scaled polyphase Blackman-windowed sinc filter (32 taps for upsampling, up to 256 taps proportional to `in_rate/out_rate` for downsampling, attenuating out-of-band aliasing/imaging below -70 dB across tested ratios, differing bit-for-bit from `swresample` Kaiser); `-ac 1` stereo-to-mono downmix and FFmpeg 6.1 `volume` can differ by up to ±1 LSB on half-integer ties; `format=gray` is 0-diff, while `yuv420p` -> `yuv422p`/`yuv444p` chroma upsampling uses bilinear/nearest resizing (vs `swscale` bicubic, differing on sharp chroma edges), RGB<->YUV uses integer BT.601, and JPEG decodes to `rgb24` via Blood's pure JPEG decoder (differing from `libjpeg`/`ffmpeg` YUV IDCT/chroma rounding on edges); 24-bit and float WAV -> WAV preserve input bit depth by default (whereas `ffmpeg` defaults to 16-bit `pcm_s16le`); MP4 `-c copy` preserves all streams by default (whereas `ffmpeg` selects one per type unless `-map 0` is passed), interleaves chunks every ~0.5 s (`+faststart`), preserves `tkhd` flags/alternate groups, `sgpd`/`sbgp` priming groups, and `tref` chapter/timecode links, refuses `-f framecrc`/`-f framemd5` (use `-c copy -f crc` or `-f md5` for exact packet hashes), and refuses trims on multi-segment edit lists or chapter/timecode tracks; FLAC Vorbis comment tags and embedded cover art (`PICTURE`) are preserved on FLAC->FLAC (warned when converting to WAV/AIFF/AU, and FLAC hashing inspects audio only — pass `-map 0:a` to match `ffmpeg`, which hashes attached cover art too); WAV/AIFF metadata tags warn when not copied; FFV1 supports RFC 9043 v3 (`-level 3`) progressive frames only and preserves `vprp` SAR (Y4M-to-Y4M preserves `It`/`Ib`/`Im` interlacing); `framemd5` emits FFmpeg 6+ `#channel_layout_name` (omitting FFmpeg 5's legacy `#channel_layout` hex line), re-packets WAV trimmed with `-ss` after `-i` at 1024-sample boundaries (audio samples match bit-exact), and emits `#sar 0: 0/1` on single images even when PNG/TIFF headers state 1:1; `verify/` runs bounded state-space tests over fixed fixtures.
 
 ## Roadmap
 
 | Milestone | Scope | Status |
 |---|---|---|
-| **Milestone 1** | 7-lib core, WAV/AIFF/AIFC/AU/PCM/FLAC, MP4 stream-copy/edts/-map, Y4M, AVI+FFV1 v3, 10 image formats, filters, probe, Docker bench | **Shipped** (`109/109` covered; `3/4,947` upstream FATE) |
+| **Milestone 1** | 7-lib core, WAV/AIFF/AIFC/AU/PCM/FLAC, MP4 stream-copy/edts/-map, Y4M, AVI+FFV1 v3, 10 image formats, filters, probe, Docker bench | **Shipped** (`114/114` covered; `3/4,947` upstream FATE) |
 | **Milestone 2** | Matroska/WebM/Ogg, FFV1 v0/v1, frame-rate conversion (`-r`), bicubic SIMD scaling, multi-input muxing | Planned |
 | **Milestone 3** | Pure-Blood lossy audio codecs (AAC-LC, Opus, MP3, Vorbis) + FATE audio suites | Planned |
 | **Milestone 4** | Pure-Blood lossy video codecs (H.264, VP9, AV1) with `std.simd` + FATE video suites | Planned |
