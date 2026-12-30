@@ -60,18 +60,18 @@ node scripts/bench.mjs && node scripts/report.mjs
 <!-- BEGIN AUTO-SYNC -->
 ## Native `linux/arm64` Snapshot (Wins & Losses)
 
-Both binaries compiled natively for `aarch64` Linux inside `Dockerfile.bench` (zero Rosetta, GNU `/usr/bin/time -v`, 7 interleaved runs, commit `58bf8b3`). Full 15-workload native + macOS tables live in [`BENCHMARKS.md`](BENCHMARKS.md) and [`report.html`](report.html).
+Both binaries compiled natively for `aarch64` Linux inside `Dockerfile.bench` (zero Rosetta, GNU `/usr/bin/time -v`, 7 interleaved runs, commit `624e369`). Full 15-workload native + macOS tables live in [`BENCHMARKS.md`](BENCHMARKS.md) and [`report.html`](report.html).
 
 - **Standalone binary:** **1.91 MB** (`libc`/`libm` only) vs **30.72 MB** `ffmpeg`+`libav*` (**16.07× smaller**)
 - **Peak memory:** **14/14** lower RSS (**17.7×** mean reduction)
-- **Native speed:** **9** faster · **1** tie · **4** slower (**7/12** sustained)
+- **Native speed:** **8** faster · **0** tie · **6** slower (**6/12** sustained)
 
 | Sustained Workload (`linux/arm64`) | `ffmpeg` | `bffmpeg` | Speed | Peak RSS |
 |---|---:|---:|---:|---:|
-| 300s WAV -> FLAC encode | 972.4 ms | 319.3 ms | **3.05× faster** | **3.0 MB** vs 52.4 MB (**17.2× less**) |
-| 300s FLAC -> WAV decode | 213.8 ms | 208.4 ms | **1.03× faster** | **3.3 MB** vs 51.4 MB (**15.6× less**) |
-| 300s (52 MB) WAV -> CRC | 623.3 ms | 19.6 ms | **31.80× faster** | **2.7 MB** vs 50.9 MB (**19.0× less**) |
-| 720p (150f) -> FFV1 AVI | 283.5 ms | 908.3 ms | 0.31× (ffmpeg wins) | **6.5 MB** vs 189.2 MB (**28.9× less**) |
+| 300s WAV -> FLAC encode | 916.4 ms | 302.4 ms | **3.03× faster** | **3.0 MB** vs 52.6 MB (**17.2× less**) |
+| 300s FLAC -> WAV decode | 199.8 ms | 204.3 ms | 0.98× (ffmpeg wins) | **3.3 MB** vs 51.4 MB (**15.6× less**) |
+| 300s (52 MB) WAV -> CRC | 583.4 ms | 19.3 ms | **30.23× faster** | **2.7 MB** vs 51.2 MB (**19.1× less**) |
+| 720p (150f) -> FFV1 AVI | 281.3 ms | 868.0 ms | 0.32× (ffmpeg wins) | **6.5 MB** vs 189.2 MB (**28.9× less**) |
 
 *Note on the WAV row: default `ffmpeg` reads 4 KB PCM packets across thread queues; passing `-max_size 65536` narrows its WAV CRC runtime to ~130 ms (~6× vs `bffmpeg`). The 300s FLAC encode row (~3× faster at identical 21.3 MB output size) reflects sustained codec work.*
 
