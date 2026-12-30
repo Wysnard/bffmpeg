@@ -1,0 +1,20 @@
+# made by 100x verify mutate
+# command: node verify/check-trim.mjs
+# defect: avutil/rational.blood:111 edit: halve microsecond conversion factor in parse_time_us
+# exit: 1
+# digest: 8e0208cfd26b0624
+FAIL  trim-and-volume. a planted defect made the check fail at avutil/rational.blood:111: edit: halve microsecond conversion factor in parse_time_us (exit 1)
+Model bffmpeg trim window (-ss/-to) and volume=0.5 ties-to-even fidelity. 2 states, 1 transitions, deepest path 1.
+Exhaustive. Every reachable state was visited, so a pass is a proof for this model and these bounds.
+  assumes fixed 4-second 100 Hz mono s16le WAV with repeating [1, 3, -1, -3] pattern and fixed start -ss 1
+  assumes toSec tried over [-1, 0, 0.5, 1, 2, 3, 4] covering negative, zero, fraction, boundary, valid, and >3 bound
+  assumes strong fairness: trim_to is eventually taken from initial state
+pass  inv:bounds. 2 states checked, exhaustive
+FAIL  guard:trim_to. the model allows trim_to(2) but the implementation refused it: volume=0.5 ties-to-even broke: got [0,-2,0,2] (and 1 more). Steps: trim_to(2).
+pass  post:trim_to. 1 transitions checked, exhaustive
+pass  pinned:trim_to. done pinned. Each was asked against up to 1 other values, a sample and not a proof
+pass  values:trim_to. tried [-1,0,0.5,1,2,3,4]
+pass  pure. no apply changed its input
+pass  deadlock. every state has a step or is a stopping point, exhaustive
+pass  coverage. every step was possible somewhere, 1 of 1
+pass  live:reaches-done. holds from 1 states under strong fairness, exhaustive

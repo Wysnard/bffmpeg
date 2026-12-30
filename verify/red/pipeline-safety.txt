@@ -1,0 +1,30 @@
+# made by 100x verify mutate
+# command: node verify/check-system.mjs
+# defect: cli/args.blood:162 edit: weaken -ac upper bound guard from 32 to 100 channels
+# exit: 1
+# digest: b1d2a7706ead215c
+FAIL  pipeline-safety. a planted defect made the check fail at cli/args.blood:162: edit: weaken -ac upper bound guard from 32 to 100 channels (exit 1)
+Model bffmpeg system pipeline (channels, overwrite/same-file safety, WAV framing, hash determinism). 14 states, 19 transitions, deepest path 3.
+Exhaustive. Every reachable state was visited, so a pass is a proof for this model and these bounds.
+  assumes single 256-sample 44100Hz 16-bit stereo WAV fixture processed sequentially with no concurrent writers
+  assumes channel counts tested across [-1, 0, 0.5, 1, 2, 33] covering zero, negative, fraction, valid, and >32 limit
+  assumes strong fairness: every enabled pipeline step is eventually taken
+FAIL  inv:channels-in-bounds. channels out of bounds (and 2 more). Steps: !configure_channels(33).
+pass  inv:stride-exact. 14 states checked, exhaustive
+pass  inv:verified-requires-output. 14 states checked, exhaustive
+FAIL  guard:configure_channels. the model forbids configure_channels(33) but the implementation accepted it and changed the state to {"phase":"configured","channels":33,"outBytes":16896,"outExists":false,"overwriteFlag":false,"crcMatch":false}. Steps: configure_channels(33).
+pass  post:configure_channels. 2 transitions checked, exhaustive
+pass  pinned:configure_channels. phase, channels, outBytes pinned. Each was asked against up to 9 other values, a sample and not a proof
+pass  values:configure_channels. tried [-1,0,0.5,1,2,33]
+pass  guard:write_output. 98 enabled and refused cases agree with the implementation, every refusal an error, exhaustive
+pass  post:write_output. 12 transitions checked, exhaustive
+pass  pinned:write_output. phase, outExists, overwriteFlag pinned. Each was asked against up to 11 other values, a sample and not a proof
+pass  values:write_output. tried ["new:no","new:yes","existing:no","existing:yes","same:no","same:yes","same-sym:yes"]. They are not all numbers, so zero, a negative and a fraction are not asked for
+FAIL  guard:verify_hash. the model allows verify_hash but the implementation refused it: bffmpeg: invalid argument: invalid channel count: 33 (and 1 more). Steps: !configure_channels(33), write_output("new:no"), verify_hash.
+pass  post:verify_hash. 4 transitions checked, exhaustive
+pass  pinned:verify_hash. phase, crcMatch pinned. Each was asked against up to 8 other values, a sample and not a proof
+pass  pure. no apply changed its input
+pass  deadlock. every state has a step or is a stopping point, exhaustive
+pass  coverage. every step was possible somewhere, 3 of 3
+FAIL  live:idle-reaches-verified. from {"phase":"idle","channels":2,"outBytes":0,"outExists":false,"overwriteFlag":false,"crcMatch":false} the run can stay away from to forever. It gets stuck at {"phase":"written","channels":33,"outBytes":16896,"outExists":true,"overwriteFlag":true,"crcMatch":false}. Steps: !configure_channels(33), write_output("new:yes").
+FAIL  live:configured-reaches-verified. from {"phase":"configured","channels":33,"outBytes":16896,"outExists":false,"overwriteFlag":false,"crcMatch":false} the run can stay away from to forever. It gets stuck at {"phase":"written","channels":33,"outBytes":16896,"outExists":true,"overwriteFlag":true,"crcMatch":false}. Steps: !configure_channels(33), write_output("new:yes").

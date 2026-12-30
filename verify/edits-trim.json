@@ -1,0 +1,20 @@
+[
+  {
+    "file": "avutil/rational.blood",
+    "find": "    (secs * 1000000.0 + 0.5).to_i64()",
+    "replace": "    (secs * 500000.0 + 0.5).to_i64()",
+    "why": "halve microsecond conversion factor in parse_time_us"
+  },
+  {
+    "file": "cli/args.blood",
+    "find": "            if to_us < opts.ss_us {\n                fail bffmpeg.avutil.error.AvError.InvalidArg { msg: \"-to timestamp is before -ss\" }\n            }",
+    "replace": "            if false {\n                fail bffmpeg.avutil.error.AvError.InvalidArg { msg: \"-to timestamp is before -ss\" }\n            }",
+    "why": "allow -to timestamp earlier than -ss"
+  },
+  {
+    "file": "avcodec/pcm.blood",
+    "find": "        let rounded = round_ties_even(back)",
+    "replace": "        let rounded = back.to_i64()",
+    "why": "replace IEEE round-ties-to-even with truncation in volume_s16le"
+  }
+]

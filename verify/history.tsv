@@ -1,0 +1,13 @@
+ts	id	event	commit	hash	note	result
+2026-12-30T18:20:07Z	waived-scripts-bench-mjs	waive	0962dc7		benchmark, conformance harness, and static HTML report scripts (no media codec logic; verified by live ffmpeg oracle runs)	waived
+2026-12-30T18:20:07Z	waived-scripts-fate-mjs	waive	0962dc7		benchmark, conformance harness, and static HTML report scripts (no media codec logic; verified by live ffmpeg oracle runs)	waived
+2026-12-30T18:20:07Z	waived-scripts-report-mjs	waive	0962dc7		benchmark, conformance harness, and static HTML report scripts (no media codec logic; verified by live ffmpeg oracle runs)	waived
+2026-12-30T18:20:07Z	pipeline-safety	add	0962dc7	4e064abcb237db22	Channel counts stay in [1,2], WAV byte stride equals SAMPLES*channels*2, and same-file or non--y overwrite attempts exit non-zero leaving files untouched	unchecked
+2026-12-30T18:20:07Z	trim-and-volume	add	0962dc7	18a808de46349452	Trim window (-ss/-to) rejects negative or inverted bounds, emits exact (to-ss)*SR samples, and volume=0.5 rounds ties to even matching FFmpeg	unchecked
+2026-12-30T18:20:07Z	pipeline-safety	run	0962dc7	4e064abcb237db22	exit 0, 0.2 s	holds
+2026-12-30T18:20:08Z	trim-and-volume	run	0962dc7	18a808de46349452	exit 0, 0.1 s	holds
+2026-12-30T18:20:21Z	pipeline-safety	mutate	0962dc7	4e064abcb237db22	killed 5, survived 0, invalid 0. 5 planted. Report in verify/mutation/pipeline-safety.txt	killed 5 of 5
+2026-12-30T18:20:24Z	trim-and-volume	mutate	0962dc7	18a808de46349452	killed 2, survived 1, invalid 0. 3 planted. Report in verify/mutation/trim-and-volume.txt	killed 2 of 3
+2026-12-30T18:20:39Z	trim-and-volume	run	0962dc7	18a808de46349452	exit 0, 0.1 s	holds
+2026-12-30T18:20:39Z	trim-and-volume	mutate	0962dc7	18a808de46349452	killed 2, survived 1, invalid 0. 3 planted. Report in verify/mutation/trim-and-volume.txt	killed 2 of 3
+2026-12-30T18:20:53Z	trim-and-volume	mutate	0962dc7	18a808de46349452	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/trim-and-volume.txt	killed 3 of 3
