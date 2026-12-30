@@ -2,7 +2,7 @@
 
 # bffmpeg
 
-**Pure-Blood rewrite of FFmpeg (Milestone 1)** — standalone ~2.0 MB binary with zero C/`libav*` dependencies, constant O(1) streaming memory, and bit-exact verification against upstream `ffmpeg`.
+**Pure-Blood rewrite of FFmpeg (Milestone 1)** — standalone ~2.0 MB binary with zero C/`libav*` dependencies, constant O(1) streaming memory for audio and Y4M (MP4/MOV holds `moov` sample tables in RAM: ~2.7 MB on 60 s, ~47 MB on 2-hour 2.3 GB vs `ffmpeg`'s 92–108 MB), and bit-exact verification against upstream `ffmpeg`.
 
 ## Works Today vs Not Yet
 

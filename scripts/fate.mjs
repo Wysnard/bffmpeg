@@ -1667,6 +1667,116 @@ testCase("policy-error", "mp4-remux", "mp4-refuse-ss-past-end-and-multi-elst-tri
   return "MP4 -ss 100 past end & multi-segment elst trim refused before opening output";
 });
 
+// --- 12. ROUND 7 REGRESSION SUITE (F1-F9, F13) ---
+testCase("ffmpeg-oracle", "mp4-remux", "mp4-tkhd-flags-altgroup-and-sgpd-sbgp-priming", "round 7 F1 & F2 Apple player parity", () => {
+  const bi = path.join(FATE_DIR, "r7_bilingual.mp4");
+  const biBf = path.join(FATE_DIR, "r7_bilingual_bf.mp4");
+  const biTrim = path.join(FATE_DIR, "r7_bilingual_trim.mp4");
+  runCmd(FFMPEG, [
+    "-v", "error", "-y",
+    "-f", "lavfi", "-i", "testsrc2=s=64x48:r=10:d=2",
+    "-f", "lavfi", "-i", "sine=frequency=440:d=2",
+    "-f", "lavfi", "-i", "sine=frequency=880:d=2",
+    "-map", "0:v", "-map", "1:a", "-map", "2:a",
+    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+    "-metadata:s:a:0", "language=eng", "-metadata:s:a:1", "language=fra", bi,
+  ]);
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", bi, "-c", "copy", biBf]);
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-ss", "0.5", "-t", "1", "-i", bi, "-c", "copy", biTrim]);
+  const parseTkhds = (p) => {
+    const b = readFileSync(p);
+    const out = [];
+    let i = 0;
+    while ((i = b.indexOf(Buffer.from("tkhd"), i)) !== -1) {
+      const ver = b[i + 4];
+      const flags = (b[i + 5] << 16) | (b[i + 6] << 8) | b[i + 7];
+      const alt = b.readUInt16BE(i + 4 + (ver === 1 ? 46 : 34));
+      out.push(`${flags}:${alt}`);
+      i += 4;
+    }
+    return out.join(",");
+  };
+  assertEq(parseTkhds(biBf), parseTkhds(bi), "tkhd (flags:alt_group) preserved");
+  const rawBf = readFileSync(biBf);
+  const rawTrim = readFileSync(biTrim);
+  if (!rawBf.includes(Buffer.from("sgpd")) || !rawBf.includes(Buffer.from("sbgp"))) {
+    throw new Error("copied MP4 dropped sgpd/sbgp AAC priming boxes");
+  }
+  if (!rawTrim.includes(Buffer.from("sgpd")) || !rawTrim.includes(Buffer.from("sbgp"))) {
+    throw new Error("trimmed MP4 dropped sgpd/sbgp AAC priming boxes");
+  }
+  return `tkhd flags:alt=${parseTkhds(biBf)} & sgpd/sbgp preserved on copy and trim`;
+});
+
+testCase("ffmpeg-oracle", "mp4-remux", "mp4-chapters-timecode-tref-gmhd-and-mov-ftyp", "round 7 F3 & F13", () => {
+  const meta = path.join(FATE_DIR, "r7_meta.txt");
+  writeFileSync(meta, ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=2000\ntitle=Intro\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=2000\nEND=4000\ntitle=Main\n");
+  const ch = path.join(FATE_DIR, "r7_ch.mp4");
+  const chBf = path.join(FATE_DIR, "r7_ch_bf.mp4");
+  const chTrim = path.join(FATE_DIR, "r7_ch_trim.mp4");
+  if (existsSync(chTrim)) unlinkSync(chTrim);
+  runCmd(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=64x48:r=10:d=4", "-i", meta, "-map_metadata", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p", ch]);
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", ch, "-c", "copy", chBf]);
+  const chJ = JSON.parse(runCmd(FFPROBE, ["-v", "error", "-show_chapters", "-of", "json", chBf]).stdout);
+  assertEq((chJ.chapters || []).length, 2, "copied chapter count");
+  assertEq(chJ.chapters[0].tags?.title, "Intro", "chapter 0 title");
+  assertEq(chJ.chapters[1].tags?.title, "Main", "chapter 1 title");
+  const rTrim = runCmd(BFFMPEG, ["-y", "-ss", "1", "-t", "2", "-i", ch, "-c", "copy", chTrim], true);
+  if (rTrim.status === 0 || existsSync(chTrim)) throw new Error("chapter trim should refuse cleanly");
+  const tc = path.join(FATE_DIR, "r7_tc.mov");
+  const tcBf = path.join(FATE_DIR, "r7_tc_bf.mov");
+  runCmd(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=64x48:r=25:d=1", "-c:v", "prores", "-timecode", "01:02:03:04", tc]);
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", tc, "-c", "copy", tcBf]);
+  const ftypBrand = readFileSync(tcBf).subarray(8, 12).toString("ascii");
+  assertEq(ftypBrand, "qt  ", ".mov ftyp brand");
+  const tcJ = JSON.parse(runCmd(FFPROBE, ["-v", "error", "-show_streams", "-of", "json", tcBf]).stdout);
+  assertEq(tcJ.streams[0].tags?.timecode, "01:02:03:04", "ProRes video linked timecode");
+  return "chapters (2/2), ProRes tmcd tref+gmhd & .mov qt ftyp preserved; chapter trim refused";
+});
+
+testCase("ffmpeg-oracle", "mp4-remux", "mp4-mdhd-64bit-long-timescale-duration", "round 7 F6 64-bit mdhd v1", () => {
+  const hi = path.join(FATE_DIR, "r7_hi_ts.mp4");
+  const hiBf = path.join(FATE_DIR, "r7_hi_ts_bf.mp4");
+  runCmd(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=black:s=16x16:r=1:d=500", "-c:v", "libx264", "-preset", "ultrafast", "-video_track_timescale", "10000000", hi]);
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", hi, "-c", "copy", hiBf]);
+  const dur = Number(runCmd(FFPROBE, ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=duration", "-of", "csv=p=0", hiBf]).stdout.trim().replace(/,$/, ""));
+  if (Math.abs(dur - 500) > 1.0) throw new Error(`64-bit mdhd wrapped: got ${dur}s want 500s`);
+  return `500s @ 10M timescale (5B ticks) preserved as ${dur.toFixed(1)}s via mdhd v1`;
+});
+
+testCase("ffmpeg-oracle", "mp4-remux", "mov-pcm-s8-and-96khz-v2-probe-and-rf64-error", "round 7 F7 & F9", () => {
+  const s8 = path.join(FATE_DIR, "r7_s8.mov");
+  const s8Bf = path.join(FATE_DIR, "r7_s8_bf.mov");
+  runCmd(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1", "-ac", "2", "-c:a", "pcm_s8", s8]);
+  runCmd(BFFMPEG, ["probe", s8]);
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", s8, "-c", "copy", s8Bf]);
+  const hi96 = path.join(FATE_DIR, "r7_hi96.mov");
+  runCmd(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=96000:duration=0.5", "-ac", "2", "-c:a", "pcm_s24le", hi96]);
+  const pr96 = JSON.parse(runCmd(BFFMPEG, ["probe", "--json", hi96]).stdout);
+  assertEq(pr96.streams[0].codec_name, "pcm_s24le", "96kHz MOV normalized codec_name");
+  assertEq(pr96.streams[0].channels, 2, "96kHz MOV v2 channel count");
+  const prTc = JSON.parse(runCmd(BFFMPEG, ["probe", "--json", path.join(FATE_DIR, "r7_tc.mov")]).stdout);
+  assertEq(prTc.streams[0].codec_name, "prores", "ProRes normalized codec_name");
+  const rf64 = path.join(FATE_DIR, "r7_rf64.wav");
+  writeFileSync(rf64, Buffer.concat([Buffer.from("RF64\xff\xff\xff\xffWAVEds64\x1c\x00\x00\x00"), Buffer.alloc(28)]));
+  const rRf = runCmd(BFFMPEG, ["-i", rf64, "-f", "null", "-"], true);
+  if (rRf.status === 0 || !rRf.stderr.includes("RF64")) throw new Error(`expected RF64 diagnostic, got: ${rRf.stderr}`);
+  return "pcm_s8 MOV copies; 96kHz v2 probe=pcm_s24le 2ch; prores normalized; RF64 named";
+});
+
+testCase("ffmpeg-oracle", "pcm", "wav-surround-51-extensible-channel-layout", "round 7 F8 surround WAV layout", () => {
+  const w51 = path.join(FATE_DIR, "r7_s51.wav");
+  const w51Bf = path.join(FATE_DIR, "r7_s51_bf.wav");
+  runCmd(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=0.4", "-ac", "6", "-c:a", "pcm_s16le", w51]);
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", w51, w51Bf]);
+  const layout = runCmd(FFPROBE, ["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=channel_layout", "-of", "csv=p=0", w51Bf]).stdout.trim().replace(/,$/, "");
+  assertEq(layout, "5.1", "5.1 WAV channel_layout via WAVE_FORMAT_EXTENSIBLE");
+  const ffMd5 = runCmd(FFMPEG, ["-v", "error", "-i", w51, "-f", "md5", "-"]).stdout.trim();
+  const bfMd5 = runCmd(FFMPEG, ["-v", "error", "-i", w51Bf, "-f", "md5", "-"]).stdout.trim();
+  assertEq(bfMd5, ffMd5, "5.1 WAV audio samples bit-exact");
+  return `5.1 WAV writes WAVE_FORMAT_EXTENSIBLE (channel_layout=${layout}, ${bfMd5})`;
+});
+
 const passed = results.filter((r) => r.pass).length;
 const failed = results.length - passed;
 const upstreamRefPassed = results.filter((r) => r.kind === "upstream-ref" && r.pass).length;

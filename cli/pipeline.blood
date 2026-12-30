@@ -782,6 +782,19 @@ priv fn normalize_mp4_codec(tag: str) -> str {
         "mp4a" => "aac"
         "Opus" => "opus"
         "fLaC" => "flac"
+        "sowt" => "pcm_s16le"
+        "twos" => "pcm_s16be"
+        "raw " => "pcm_u8"
+        "in24" => "pcm_s24le"
+        "in32" => "pcm_s32le"
+        "fl32" => "pcm_f32le"
+        "fl64" => "pcm_f64le"
+        "lpcm" => "pcm_s24le"
+        "alaw" => "pcm_alaw"
+        "ulaw" => "pcm_mulaw"
+        "apch" | "apcn" | "apcs" | "apco" | "ap4h" | "ap4x" => "prores"
+        "jpeg" | "mjpa" | "mjpb" => "mjpeg"
+        "tx3g" | "text" => "mov_text"
         _ => tag.clone()
     }
 }
@@ -2274,7 +2287,8 @@ priv fn run_audio_pcm_source(
                 std.sys.Fs.write_all(out_fd, sc.conv_buf.view_of())?
                 written_bytes += sc.conv_buf.len()
             }
-            if plan.out_fmt_str == "wav" && written_bytes > 4294967251u64 {
+            let wav_cap: u64 = if plan.out_ch > 2u16 { 4294967227u64 } else { 4294967251u64 }
+        if plan.out_fmt_str == "wav" && written_bytes > wav_cap {
                 fail bffmpeg.avutil.error.AvError.Unsupported { msg: "WAV output exceeded 4 GB RIFF 32-bit limit; use FLAC or split with -ss/-t" }
             }
             pos += n
@@ -2294,7 +2308,8 @@ priv fn run_audio_pcm_source(
             std.sys.Fs.write_all(out_fd, sc.conv_buf.view_of())?
             written_bytes += sc.conv_buf.len()
         }
-        if plan.out_fmt_str == "wav" && written_bytes > 4294967251u64 {
+        let wav_cap: u64 = if plan.out_ch > 2u16 { 4294967227u64 } else { 4294967251u64 }
+        if plan.out_fmt_str == "wav" && written_bytes > wav_cap {
             fail bffmpeg.avutil.error.AvError.Unsupported { msg: "WAV output exceeded 4 GB RIFF 32-bit limit; use FLAC or split with -ss/-t" }
         }
         if plan.out_fmt_str == "aiff" && (written_bytes & 1u64) == 1u64 {
@@ -2647,7 +2662,8 @@ priv fn run_audio_flac_source(
                 std.sys.Fs.write_all(out_fd, sc.conv_buf.view_of())?
                 written_bytes += sc.conv_buf.len()
             }
-            if plan.out_fmt_str == "wav" && written_bytes > 4294967251u64 {
+            let wav_cap: u64 = if plan.out_ch > 2u16 { 4294967227u64 } else { 4294967251u64 }
+        if plan.out_fmt_str == "wav" && written_bytes > wav_cap {
                 fail bffmpeg.avutil.error.AvError.Unsupported { msg: "WAV output exceeded 4 GB RIFF 32-bit limit; use FLAC or split with -ss/-t" }
             }
             if opts.log_level >= 32i32 {
@@ -2666,7 +2682,8 @@ priv fn run_audio_flac_source(
             std.sys.Fs.write_all(out_fd, sc.conv_buf.view_of())?
             written_bytes += sc.conv_buf.len()
         }
-        if plan.out_fmt_str == "wav" && written_bytes > 4294967251u64 {
+        let wav_cap: u64 = if plan.out_ch > 2u16 { 4294967227u64 } else { 4294967251u64 }
+        if plan.out_fmt_str == "wav" && written_bytes > wav_cap {
             fail bffmpeg.avutil.error.AvError.Unsupported { msg: "WAV output exceeded 4 GB RIFF 32-bit limit; use FLAC or split with -ss/-t" }
         }
         if plan.out_fmt_str == "aiff" && (written_bytes & 1u64) == 1u64 {

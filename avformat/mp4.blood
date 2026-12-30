@@ -10,6 +10,7 @@ pub struct Mp4Sample {
     pub dts: i64
     pub duration: u32
     pub cts_offset: i32
+    pub sdi: u32
     pub is_sync: bool
 }
 
@@ -34,6 +35,7 @@ pub struct CttsEntry {
 
 pub struct Mp4Track {
     pub track_id: u32
+    pub src_track_id: u32
     pub handler_type: str
     pub codec_tag: str
     pub timescale: u32
@@ -44,8 +46,16 @@ pub struct Mp4Track {
     pub channels: u16
     pub language: u16
     pub fixed_sample_size: u32
+    pub tkhd_flags: u32
+    pub tkhd_layer: u16
+    pub tkhd_alt_group: u16
     pub tkhd_matrix: Vec<u8>
     pub src_elst: Vec<u8>
+    pub src_tref: Vec<u8>
+    pub src_minf_hdr_tag: str
+    pub src_minf_hdr_body: Vec<u8>
+    pub src_sgpd: Vec<Vec<u8>>
+    pub src_sbgp: Vec<Vec<u8>>
     pub stsd_payload: Vec<u8>
     pub samples: Vec<Mp4Sample>
 }
@@ -146,6 +156,8 @@ priv fn parse_stbl(
     mut sample_rate: u32
     mut channels: u16
     mut out_fixed_sample_size: u32
+    mut src_sgpd: Vec<Vec<u8>>
+    mut src_sbgp: Vec<Vec<u8>>
     mut samples: Vec<Mp4Sample>
 ) fails { bffmpeg.avutil.error.AvError } {
     let stts: Vec<SttsEntry> = []
@@ -174,7 +186,7 @@ priv fn parse_stbl(
                     codec_tag = fourcc_str(d, bs + 12u64)
                     // Extract video width/height or audio channels/sample_rate from stsd entry
                     let entry_start = bs + 8u64
-                    if entry_start + 36u64 <= be {
+                    if handler_type == "vide" && entry_start + 36u64 <= be {
                         let cw = u16_be_at(d, entry_start + 32u64).to_u32()
                         let ch = u16_be_at(d, entry_start + 34u64).to_u32()
                         if width == 0u32 && cw > 0u32 && cw <= 16384u32 && ch > 0u32 && ch <= 16384u32 {
@@ -182,23 +194,24 @@ priv fn parse_stbl(
                             height = ch
                         }
                     }
-                    if entry_start + 36u64 <= be {
+                    if handler_type == "soun" && entry_start + 36u64 <= be {
                         let sound_ver = u16_be_at(d, entry_start + 16u64)
-                        let ach = u16_be_at(d, entry_start + 24u64)
-                        let asr = u16_be_at(d, entry_start + 32u64).to_u32()
-                        if ach >= 1u16 && ach <= 16u16 && asr >= 4000u32 && asr <= 192000u32 {
-                            channels = ach
-                            sample_rate = asr
-                        }
-                        if handler_type == "soun" {
-                            if sound_ver == 1u16 && entry_start + 52u64 <= be {
-                                let bpf = u32_be_at(d, entry_start + 48u64)
+                        if sound_ver == 2u16 && entry_start + 68u64 <= be {
+                            let v2ch = u32_be_at(d, entry_start + 48u64)
+                            if v2ch >= 1u32 && v2ch <= 16u32 { channels = v2ch.to_u16() }
+                            let bpf = u32_be_at(d, entry_start + 64u64)
+                            if bpf > 0u32 && bpf <= 256u32 { stsd_bytes_per_frame = bpf }
+                        } else {
+                            let ach = u16_be_at(d, entry_start + 24u64)
+                            let abits = u16_be_at(d, entry_start + 26u64)
+                            let asr = u16_be_at(d, entry_start + 32u64).to_u32()
+                            if ach >= 1u16 && ach <= 16u16 { channels = ach }
+                            if asr >= 4000u32 && asr <= 192000u32 { sample_rate = asr }
+                            if sound_ver == 1u16 && entry_start + 48u64 <= be {
+                                let bpf = u32_be_at(d, entry_start + 44u64)
                                 if bpf > 0u32 && bpf <= 256u32 { stsd_bytes_per_frame = bpf }
-                            } else if sound_ver == 2u16 && entry_start + 56u64 <= be {
-                                let v2ch = u32_be_at(d, entry_start + 40u64)
-                                if v2ch >= 1u32 && v2ch <= 16u32 { channels = v2ch.to_u16() }
-                                let bpf = u32_be_at(d, entry_start + 52u64)
-                                if bpf > 0u32 && bpf <= 256u32 { stsd_bytes_per_frame = bpf }
+                            } else if ach >= 1u16 && ach <= 16u16 && (abits == 8u16 || abits == 16u16 || abits == 24u16 || abits == 32u16 || abits == 64u16) {
+                                stsd_bytes_per_frame = (abits / 8u16).to_u32() * ach.to_u32()
                             }
                         }
                         // ISO 14496-12 mp4a hardcodes channelcount=2; extract true channel count from esds AudioSpecificConfig.
@@ -349,6 +362,18 @@ priv fn parse_stbl(
                     k += 1u64
                 }
             }
+        } else if eq_fourcc(d, b.kind_off, 's', 'g', 'p', 'd') {
+            if be > bs {
+                let raw: Vec<u8> = []
+                for k in bs..be { raw.push(d[k]) }
+                src_sgpd.push(move raw)
+            }
+        } else if eq_fourcc(d, b.kind_off, 's', 'b', 'g', 'p') {
+            if be > bs {
+                let raw: Vec<u8> = []
+                for k in bs..be { raw.push(d[k]) }
+                src_sbgp.push(move raw)
+            }
         }
 
         pos = be
@@ -360,7 +385,8 @@ priv fn parse_stbl(
         return
     }
     let eff_fixed = fixed_sample_size
-    if handler_type == "soun" && eff_fixed > 0u32 {
+    if handler_type == "soun" && eff_fixed == 1u32 {
+        // QuickTime v0/v1/v2 sometimes sets stsz sample_size=1 when real bytes/frame lives in stsd.
         let tag_bpf = pcm_tag_bytes_per_sample(codec_tag) * channels.to_u32()
         let ref_bpf = if stsd_bytes_per_frame > 0u32 { stsd_bytes_per_frame } else { tag_bpf }
         if ref_bpf > eff_fixed {
@@ -387,6 +413,7 @@ priv fn parse_stbl(
                 stsc_idx += 1u64
             }
             let spc = if stsc_idx < stsc.len() { stsc[stsc_idx].samples_per_chunk.to_u64() } else { 0u64 }
+            let chunk_sdi = if stsc_idx < stsc.len() && stsc[stsc_idx].sdi > 0u32 { stsc[stsc_idx].sdi } else { 1u32 }
             let rem_in_chunk = if spc > total - sample_idx { total - sample_idx } else { spc }
             let file_off = chunk_offsets[chunk_zero]
             // Match FFmpeg mov.c:5684: group uncompressed PCM audio into <=1024-sample packets per source chunk.
@@ -405,6 +432,7 @@ priv fn parse_stbl(
                     dts: cur_dts
                     duration: take.to_u32()
                     cts_offset: 0i32
+                    sdi: chunk_sdi
                     is_sync: true
                 })
                 file_off += pkt_bytes
@@ -451,6 +479,7 @@ priv fn parse_stbl(
             stsc_idx += 1u64
         }
         let spc = if stsc_idx < stsc.len() { stsc[stsc_idx].samples_per_chunk.to_u64() } else { 0u64 }
+        let chunk_sdi = if stsc_idx < stsc.len() && stsc[stsc_idx].sdi > 0u32 { stsc[stsc_idx].sdi } else { 1u32 }
         let file_off = chunk_offsets[chunk_zero]
 
         for _ in 0u64..spc {
@@ -508,6 +537,7 @@ priv fn parse_stbl(
                 dts: cur_dts
                 duration: dur
                 cts_offset: cts
+                sdi: chunk_sdi
                 is_sync
             })
             file_off += sz.to_u64()
@@ -529,8 +559,16 @@ priv fn parse_trak(d: [u8], start: u64, end: u64, file_size: u64) -> Mp4Track fa
     let channels: u16 = 0u16
     let language: u16 = 0x55c4u16
     let fixed_sample_size: u32 = 0u32
+    let tkhd_flags: u32 = 3u32
+    let tkhd_layer: u16 = 0u16
+    let tkhd_alt_group: u16 = 0u16
     let tkhd_matrix: Vec<u8> = []
     let src_elst: Vec<u8> = []
+    let src_tref: Vec<u8> = []
+    let src_minf_hdr_tag = ""
+    let src_minf_hdr_body: Vec<u8> = []
+    let src_sgpd: Vec<Vec<u8>> = []
+    let src_sbgp: Vec<Vec<u8>> = []
     let stsd_payload: Vec<u8> = []
     let samples: Vec<Mp4Sample> = []
 
@@ -543,20 +581,28 @@ priv fn parse_trak(d: [u8], start: u64, end: u64, file_size: u64) -> Mp4Track fa
         if eq_fourcc(d, b.kind_off, 't', 'k', 'h', 'd') {
             if be - bs >= 84u64 {
                 let ver = d[bs]
+                tkhd_flags = u32_be_at(d, bs) & 0x00ffffffu32
                 if ver == 1u8 && be - bs >= 96u64 {
                     track_id = u32_be_at(d, bs + 20u64)
+                    tkhd_layer = u16_be_at(d, bs + 44u64)
+                    tkhd_alt_group = u16_be_at(d, bs + 46u64)
                     tkhd_matrix.clear()
                     for k in (bs + 52u64)..(bs + 88u64) { tkhd_matrix.push(d[k]) }
                     width = u32_be_at(d, bs + 88u64) >> 16u32
                     height = u32_be_at(d, bs + 92u64) >> 16u32
                 } else {
                     track_id = u32_be_at(d, bs + 12u64)
+                    tkhd_layer = u16_be_at(d, bs + 32u64)
+                    tkhd_alt_group = u16_be_at(d, bs + 34u64)
                     tkhd_matrix.clear()
                     for k in (bs + 40u64)..(bs + 76u64) { tkhd_matrix.push(d[k]) }
                     width = u32_be_at(d, bs + 76u64) >> 16u32
                     height = u32_be_at(d, bs + 80u64) >> 16u32
                 }
             }
+        } else if eq_fourcc(d, b.kind_off, 't', 'r', 'e', 'f') {
+            src_tref.clear()
+            for k in bs..be { src_tref.push(d[k]) }
         } else if eq_fourcc(d, b.kind_off, 'e', 'd', 't', 's') {
             let ep = bs
             while ep + 8u64 <= be {
@@ -593,7 +639,17 @@ priv fn parse_trak(d: [u8], start: u64, end: u64, file_size: u64) -> Mp4Track fa
                     let ip = mb.body_start
                     while ip + 8u64 <= mb.box_end {
                         let .Some(ib) = next_box(d, ip, mb.box_end) else { break }
-                        if eq_fourcc(d, ib.kind_off, 's', 't', 'b', 'l') {
+                        if eq_fourcc(d, ib.kind_off, 'v', 'm', 'h', 'd')
+                            || eq_fourcc(d, ib.kind_off, 's', 'm', 'h', 'd')
+                            || eq_fourcc(d, ib.kind_off, 'g', 'm', 'h', 'd')
+                            || eq_fourcc(d, ib.kind_off, 'n', 'm', 'h', 'd')
+                            || eq_fourcc(d, ib.kind_off, 'h', 'm', 'h', 'd')
+                            || eq_fourcc(d, ib.kind_off, 's', 't', 'h', 'd')
+                        {
+                            src_minf_hdr_tag = fourcc_str(d, ib.kind_off)
+                            src_minf_hdr_body.clear()
+                            for k in ib.body_start..ib.box_end { src_minf_hdr_body.push(d[k]) }
+                        } else if eq_fourcc(d, ib.kind_off, 's', 't', 'b', 'l') {
                             parse_stbl(
                                 d
                                 ib.body_start
@@ -607,6 +663,8 @@ priv fn parse_trak(d: [u8], start: u64, end: u64, file_size: u64) -> Mp4Track fa
                                 mut sample_rate
                                 mut channels
                                 mut fixed_sample_size
+                                mut src_sgpd
+                                mut src_sbgp
                                 mut samples
                             )?
                         }
@@ -629,6 +687,7 @@ priv fn parse_trak(d: [u8], start: u64, end: u64, file_size: u64) -> Mp4Track fa
 
     Mp4Track {
         track_id
+        src_track_id: track_id
         handler_type
         codec_tag
         timescale
@@ -639,8 +698,16 @@ priv fn parse_trak(d: [u8], start: u64, end: u64, file_size: u64) -> Mp4Track fa
         channels
         language
         fixed_sample_size
+        tkhd_flags
+        tkhd_layer
+        tkhd_alt_group
         tkhd_matrix
         src_elst
+        src_tref
+        src_minf_hdr_tag
+        src_minf_hdr_body
+        src_sgpd
+        src_sbgp
         stsd_payload
         samples
     }
@@ -766,6 +833,7 @@ priv struct OutChunk {
     pub s1: u64
     pub byte_size: u64
     pub sample_units: u32
+    pub sdi: u32
     pub sort_us: i64
     pub mdat_offset: u64
 }
@@ -867,13 +935,21 @@ priv fn build_moov(
         }
     }
 
-    // mvhd (version 0)
+    // mvhd (version 1 64-bit if duration exceeds u32 max, else version 0)
     let mvhd_at = begin_box(mut out, b"mvhd")
-    out.push_u32_be(0u32)
-    out.push_u32_be(0u32)
-    out.push_u32_be(0u32)
-    out.push_u32_be(movie_ts)
-    out.push_u32_be(max_movie_dur.to_u32())
+    if max_movie_dur > 4294967295u64 {
+        out.push_u32_be(0x01000000u32)
+        out.push_u64_be(0u64)
+        out.push_u64_be(0u64)
+        out.push_u32_be(movie_ts)
+        out.push_u64_be(max_movie_dur)
+    } else {
+        out.push_u32_be(0u32)
+        out.push_u32_be(0u32)
+        out.push_u32_be(0u32)
+        out.push_u32_be(movie_ts)
+        out.push_u32_be(max_movie_dur.to_u32())
+    }
     out.push_u32_be(0x00010000u32)
     out.push_u16_be(0x0100u16)
     out.push_u16_be(0u16)
@@ -907,18 +983,27 @@ priv fn build_moov(
 
         let trak_at = begin_box(mut out, b"trak")
 
-        // tkhd (version 0, flags=3 enabled+in_movie; preserves source rotation/transform matrix)
+        // tkhd (version 1 64-bit if m_dur > u32 max; preserves source flags, alternate_group, layer & rotation matrix)
         let tkhd_at = begin_box(mut out, b"tkhd")
-        out.push_u32_be(0x00000003u32)
+        if m_dur > 4294967295u64 {
+            out.push_u32_be(0x01000000u32 | (tracks[ti].tkhd_flags & 0x00ffffffu32))
+            out.push_u64_be(0u64)
+            out.push_u64_be(0u64)
+            out.push_u32_be(tracks[ti].track_id)
+            out.push_u32_be(0u32)
+            out.push_u64_be(m_dur)
+        } else {
+            out.push_u32_be(tracks[ti].tkhd_flags & 0x00ffffffu32)
+            out.push_u32_be(0u32)
+            out.push_u32_be(0u32)
+            out.push_u32_be(tracks[ti].track_id)
+            out.push_u32_be(0u32)
+            out.push_u32_be(m_dur.to_u32())
+        }
         out.push_u32_be(0u32)
         out.push_u32_be(0u32)
-        out.push_u32_be(tracks[ti].track_id)
-        out.push_u32_be(0u32)
-        out.push_u32_be(m_dur.to_u32())
-        out.push_u32_be(0u32)
-        out.push_u32_be(0u32)
-        out.push_u16_be(0u16)
-        out.push_u16_be(0u16)
+        out.push_u16_be(tracks[ti].tkhd_layer)
+        out.push_u16_be(tracks[ti].tkhd_alt_group)
         out.push_u16_be(if tracks[ti].handler_type == "soun" { 0x0100u16 } else { 0u16 })
         out.push_u16_be(0u16)
         if tracks[ti].tkhd_matrix.len() == 36u64 {
@@ -937,6 +1022,42 @@ priv fn build_moov(
         out.push_u32_be(tracks[ti].width << 16u32)
         out.push_u32_be(tracks[ti].height << 16u32)
         end_box(mut out, tkhd_at)
+
+        // Preserve tref track references (chap chapters, tmcd timecode, etc.) with remapped output track IDs.
+        if tracks[ti].src_tref.len() >= 8u64 {
+            let tref_body = std.bytes.Bytes.with_capacity(tracks[ti].src_tref.len())
+            let td_bytes = tracks[ti].src_tref.view_of()
+            let tp: u64 = 0u64
+            while tp + 8u64 <= td_bytes.len() {
+                let .Some(tb) = next_box(td_bytes, tp, td_bytes.len()) else { break }
+                let mapped_ids: Vec<u32> = []
+                let ip = tb.body_start
+                while ip + 4u64 <= tb.box_end {
+                    let old_id = u32_be_at(td_bytes, ip)
+                    for ok in 0u64..tracks.len() {
+                        if tracks[ok].src_track_id == old_id {
+                            mapped_ids.push(tracks[ok].track_id)
+                            break
+                        }
+                    }
+                    ip += 4u64
+                }
+                if mapped_ids.len() > 0u64 {
+                    let sub_tag = fourcc_str(td_bytes, tb.kind_off)
+                    let sub_at = tref_body.len()
+                    tref_body.push_u32_be(0u32)
+                    write_fourcc_str(mut tref_body, sub_tag)
+                    for nid in mapped_ids { tref_body.push_u32_be(nid) }
+                    end_box(mut tref_body, sub_at)
+                }
+                tp = tb.box_end
+            }
+            if tref_body.len() > 0u64 {
+                let tref_at = begin_box(mut out, b"tref")
+                out.push_bytes(tref_body.view_of())
+                end_box(mut out, tref_at)
+            }
+        }
 
         // Preserve source edts/elst verbatim on untrimmed remux,
         // or write exact edit list preserving delayed start (empty edit) + media skip (keyframe pre-roll / AAC priming / B-frames).
@@ -969,14 +1090,22 @@ priv fn build_moov(
             end_box(mut out, edts_at)
         }
 
-        // mdia
+        // mdia (mdhd version 1 64-bit if td > u32 max)
         let mdia_at = begin_box(mut out, b"mdia")
         let mdhd_at = begin_box(mut out, b"mdhd")
-        out.push_u32_be(0u32)
-        out.push_u32_be(0u32)
-        out.push_u32_be(0u32)
-        out.push_u32_be(tracks[ti].timescale)
-        out.push_u32_be(td.to_u32())
+        if td > 4294967295u64 {
+            out.push_u32_be(0x01000000u32)
+            out.push_u64_be(0u64)
+            out.push_u64_be(0u64)
+            out.push_u32_be(tracks[ti].timescale)
+            out.push_u64_be(td)
+        } else {
+            out.push_u32_be(0u32)
+            out.push_u32_be(0u32)
+            out.push_u32_be(0u32)
+            out.push_u32_be(tracks[ti].timescale)
+            out.push_u32_be(td.to_u32())
+        }
         out.push_u16_be(tracks[ti].language)
         out.push_u16_be(0u16)
         end_box(mut out, mdhd_at)
@@ -993,7 +1122,13 @@ priv fn build_moov(
         end_box(mut out, hdlr_at)
 
         let minf_at = begin_box(mut out, b"minf")
-        if tracks[ti].handler_type == "vide" {
+        if tracks[ti].src_minf_hdr_tag.len() == 4u64 && tracks[ti].src_minf_hdr_body.len() > 0u64 {
+            let mh_at = out.len()
+            out.push_u32_be(0u32)
+            write_fourcc_str(mut out, tracks[ti].src_minf_hdr_tag)
+            out.push_bytes(tracks[ti].src_minf_hdr_body.view_of())
+            end_box(mut out, mh_at)
+        } else if tracks[ti].handler_type == "vide" {
             let vmhd_at = begin_box(mut out, b"vmhd")
             out.push_u32_be(1u32)
             out.push_u16_be(0u16)
@@ -1001,12 +1136,16 @@ priv fn build_moov(
             out.push_u16_be(0u16)
             out.push_u16_be(0u16)
             end_box(mut out, vmhd_at)
-        } else {
+        } else if tracks[ti].handler_type == "soun" {
             let smhd_at = begin_box(mut out, b"smhd")
             out.push_u32_be(0u32)
             out.push_u16_be(0u16)
             out.push_u16_be(0u16)
             end_box(mut out, smhd_at)
+        } else {
+            let nmhd_at = begin_box(mut out, b"nmhd")
+            out.push_u32_be(0u32)
+            end_box(mut out, nmhd_at)
         }
 
         // dinf + dref
@@ -1110,21 +1249,23 @@ priv fn build_moov(
             }
         }
 
-        // stsc & co64 (interleaved ~0.5s chunks for true +faststart streaming)
+        // stsc & co64 (interleaved ~0.5s chunks for true +faststart streaming; preserves per-chunk sdi)
         let stsc_entries: Vec<StscEntry> = []
         let chunk_offs: Vec<u64> = []
         let prev_units: u32 = 0u32
+        let prev_sdi: u32 = 0u32
         let chunk_ordinal: u32 = 0u32
         for ck in interleaved_chunks {
             if ck.track_idx != ti { continue }
             chunk_ordinal += 1u32
-            if chunk_ordinal == 1u32 || ck.sample_units != prev_units {
+            if chunk_ordinal == 1u32 || ck.sample_units != prev_units || ck.sdi != prev_sdi {
                 stsc_entries.push(StscEntry {
                     first_chunk: chunk_ordinal
                     samples_per_chunk: ck.sample_units
-                    sdi: 1u32
+                    sdi: ck.sdi
                 })
                 prev_units = ck.sample_units
+                prev_sdi = ck.sdi
             }
             chunk_offs.push(ck.mdat_offset)
         }
@@ -1161,6 +1302,44 @@ priv fn build_moov(
             out.push_u64_be(co)
         }
         end_box(mut out, co64_at)
+
+        // Preserve sgpd & sbgp sample groups (critical for Apple AVFoundation AAC roll/prol priming sync).
+        for sg in tracks[ti].src_sgpd {
+            let sg_at = begin_box(mut out, b"sgpd")
+            out.push_bytes(sg.view_of())
+            end_box(mut out, sg_at)
+        }
+        for sb in tracks[ti].src_sbgp {
+            let sbv = sb.view_of()
+            if preserve_src_elst {
+                let sb_at = begin_box(mut out, b"sbgp")
+                out.push_bytes(sbv)
+                end_box(mut out, sb_at)
+            } else if sbv.len() >= 12u64 {
+                let ver = sbv[0]
+                let hdr_len: u64 = if ver == 1u8 { 12u64 } else { 8u64 }
+                if sbv.len() >= hdr_len + 4u64 {
+                    let gdi: u32 = 1u32
+                    let ent_cnt = u32_be_at(sbv, hdr_len).to_u64()
+                    let eo = hdr_len + 4u64
+                    for _ in 0u64..ent_cnt {
+                        if eo + 8u64 > sbv.len() { break }
+                        let idx_val = u32_be_at(sbv, eo + 4u64)
+                        if idx_val > 0u32 {
+                            gdi = idx_val
+                            break
+                        }
+                        eo += 8u64
+                    }
+                    let sb_at = begin_box(mut out, b"sbgp")
+                    for k in 0u64..hdr_len { out.push_byte(sbv[k]) }
+                    out.push_u32_be(1u32)
+                    out.push_u32_be(if fixed_sz > 0u32 { td.to_u32() } else { count.to_u32() })
+                    out.push_u32_be(gdi)
+                    end_box(mut out, sb_at)
+                }
+            }
+        }
 
         end_box(mut out, stbl_at)
         end_box(mut out, minf_at)
@@ -1210,8 +1389,13 @@ pub fn remux_stream_copy(
     for idx in selected_tracks {
         if idx < mp4.tracks.len() {
             let src = mp4.tracks[idx]
+            let sgpd_copy: Vec<Vec<u8>> = []
+            for sg in src.src_sgpd { sgpd_copy.push(sg.clone()) }
+            let sbgp_copy: Vec<Vec<u8>> = []
+            for sb in src.src_sbgp { sbgp_copy.push(sb.clone()) }
             active_tracks.push(Mp4Track {
                 track_id: (active_tracks.len() + 1u64).to_u32()
+                src_track_id: src.src_track_id
                 handler_type: src.handler_type.clone()
                 codec_tag: src.codec_tag.clone()
                 timescale: src.timescale
@@ -1222,8 +1406,16 @@ pub fn remux_stream_copy(
                 channels: src.channels
                 language: src.language
                 fixed_sample_size: src.fixed_sample_size
+                tkhd_flags: src.tkhd_flags
+                tkhd_layer: src.tkhd_layer
+                tkhd_alt_group: src.tkhd_alt_group
                 tkhd_matrix: src.tkhd_matrix.clone()
                 src_elst: src.src_elst.clone()
+                src_tref: src.src_tref.clone()
+                src_minf_hdr_tag: src.src_minf_hdr_tag.clone()
+                src_minf_hdr_body: src.src_minf_hdr_body.clone()
+                src_sgpd: move sgpd_copy
+                src_sbgp: move sbgp_copy
                 stsd_payload: src.stsd_payload.clone()
                 samples: src.samples.clone()
             })
@@ -1232,8 +1424,29 @@ pub fn remux_stream_copy(
     if active_tracks.len() == 0u64 {
         fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "no matching tracks selected by -map" }
     }
+    // If explicit -map selected only a single audio track that was disabled in an alternate group (e.g. -map 0:a:1), enable it.
+    let audio_cnt: u64 = 0u64
+    let only_audio_idx: u64 = 0u64
+    for ti in 0u64..active_tracks.len() {
+        if active_tracks[ti].handler_type == "soun" {
+            audio_cnt += 1u64
+            only_audio_idx = ti
+        }
+    }
+    if audio_cnt == 1u64 && active_tracks[only_audio_idx].tkhd_alt_group != 0u16 {
+        active_tracks[only_audio_idx].tkhd_flags = active_tracks[only_audio_idx].tkhd_flags | 3u32
+        active_tracks[only_audio_idx].tkhd_alt_group = 0u16
+    }
 
     let is_trimmed = ss_us > 0i64 || duration_us >= 0i64 || max_video_frames >= 0i64
+    if is_trimmed {
+        for ti in 0u64..active_tracks.len() {
+            let ht = active_tracks[ti].handler_type
+            if ht == "text" || ht == "sbtl" || ht == "tmcd" {
+                fail bffmpeg.avutil.error.AvError.Unsupported { msg: "trimming MP4/MOV with chapter, subtitle, or timecode track ('$ht') is not supported in Milestone 1 (pass -sn or -map 0:v -map 0:a to trim audio/video, or omit -ss/-t for whole-file -c copy)" }
+            }
+        }
+    }
     let mts = if mp4.timescale > 0u32 { mp4.timescale.to_i64() } else { 1000i64 }
     let us_tb = bffmpeg.avutil.rational.make(1i64, 1000000i64)?
     let mov_tb = bffmpeg.avutil.rational.make(1i64, mts)?
@@ -1451,12 +1664,13 @@ pub fn remux_stream_copy(
         while si < s1 {
             let cs0 = si
             let first_dts = active_tracks[ti].samples[cs0].dts
+            let c_sdi = active_tracks[ti].samples[cs0].sdi
             let c_bytes: u64 = 0u64
             let c_units: u32 = 0u32
             while si < s1 {
                 let smp = active_tracks[ti].samples[si]
                 if si > cs0 {
-                    if smp.dts - first_dts >= chunk_ticks_cap || c_bytes + smp.size.to_u64() > 4194304u64 {
+                    if smp.sdi != c_sdi || smp.dts - first_dts >= chunk_ticks_cap || c_bytes + smp.size.to_u64() > 4194304u64 {
                         break
                     }
                 }
@@ -1472,6 +1686,7 @@ pub fn remux_stream_copy(
                 s1: si
                 byte_size: c_bytes
                 sample_units: c_units
+                sdi: if c_sdi > 0u32 { c_sdi } else { 1u32 }
                 sort_us
                 mdat_offset: 0u64
             })
@@ -1500,14 +1715,21 @@ pub fn remux_stream_copy(
         interleaved.push(per_track_chunks[best_t][ci])
     }
 
-    // Build ftyp box (24 bytes)
-    let ftyp = std.bytes.Bytes.with_capacity(24u64)
+    // Build ftyp box (qt  brand for .mov outputs, isom/iso2/mp41 otherwise)
+    let is_mov_out = std.text.ascii_lower_str(out_path).ends_with(".mov")
+    let ftyp = std.bytes.Bytes.with_capacity(28u64)
     let ftyp_at = begin_box(mut ftyp, b"ftyp")
-    ftyp.push_bytes(b"isom")
-    ftyp.push_u32_be(512u32)
-    ftyp.push_bytes(b"isom")
-    ftyp.push_bytes(b"iso2")
-    ftyp.push_bytes(b"mp41")
+    if is_mov_out {
+        ftyp.push_bytes(b"qt  ")
+        ftyp.push_u32_be(0x00000200u32)
+        ftyp.push_bytes(b"qt  ")
+    } else {
+        ftyp.push_bytes(b"isom")
+        ftyp.push_u32_be(512u32)
+        ftyp.push_bytes(b"isom")
+        ftyp.push_bytes(b"iso2")
+        ftyp.push_bytes(b"mp41")
+    }
     end_box(mut ftyp, ftyp_at)
 
     // Pass 1: compute exact moov size with dummy chunk offsets

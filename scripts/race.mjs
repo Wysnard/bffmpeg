@@ -61,10 +61,26 @@ if (isMp4) {
     process.exit(1);
   }
   const p = JSON.parse(probeR.stdout);
-  const kinds = (p.streams || []).map((s) => s.codec_type);
-  streamDesc = `${kinds.join(" + ") || "all"} (stream-copy packets)`;
-  ffArgs = ["-v", "error", "-i", inputPath, "-c", "copy", "-f", "md5", "-"];
-  bfArgs = ["-loglevel", "error", "-i", inputPath, "-c", "copy", "-f", "md5", "-"];
+  const streams = p.streams || [];
+  const hasV = streams.some((s) => s.codec_type === "video");
+  const hasA = streams.some((s) => s.codec_type === "audio");
+  const mapArgs = [];
+  const descParts = [];
+  if (hasV) {
+    mapArgs.push("-map", "0:v:0");
+    descParts.push("video (0:v:0)");
+  }
+  if (hasA) {
+    mapArgs.push("-map", "0:a:0");
+    descParts.push("audio (0:a:0)");
+  }
+  if (mapArgs.length === 0) {
+    mapArgs.push("-map", "0:0");
+    descParts.push("stream 0:0");
+  }
+  streamDesc = `${descParts.join(" + ")} (stream-copy packets)`;
+  ffArgs = ["-v", "error", "-i", inputPath, ...mapArgs, "-c", "copy", "-f", "md5", "-"];
+  bfArgs = ["-loglevel", "error", "-i", inputPath, ...mapArgs, "-c", "copy", "-f", "md5", "-"];
 } else if (isLosslessImg) {
   streamDesc = "video (rgb24 decoded frame)";
   ffArgs = ["-v", "error", "-i", inputPath, "-pix_fmt", "rgb24", "-f", "md5", "-"];
