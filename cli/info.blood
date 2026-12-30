@@ -1,7 +1,6 @@
 namespace bffmpeg.cli.info
 
-// Crisp broadcast-engineering CLI listings (-version, -help, -formats, -codecs, -filters)
-// and structured media inspector (`bffmpeg probe`).
+// Crisp broadcast-engineering CLI listings (-version, -help, -formats, -codecs, -filters, -pix_fmts).
 
 pub fn print_version() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let s = """
@@ -26,10 +25,10 @@ bffmpeg 0.1.0 — Pure-Blood FFmpeg Rewrite (Milestone 1)
 USAGE
   bffmpeg [in-opts] -i <input> [out-opts] <output>
   bffmpeg probe [--json | -of json] <input>
-  bffmpeg -version | -formats | -codecs | -filters | -help
+  bffmpeg -version | -formats | -codecs | -filters | -pix_fmts | -help
 
 CORE OPTIONS (FFmpeg-compatible)
-  -i <path>          Input media file
+  -i <path>          Input media file (omit output to inspect media)
   -f <fmt>           Force input (before -i) or output (after -i) format
   -c / -c:a / -c:v   Codec name or 'copy' for lossless stream copy
   -ar <hz>           Audio sample rate (Hz)
@@ -44,15 +43,16 @@ CORE OPTIONS (FFmpeg-compatible)
   -frames:v <n>      Limit output video frame count
   -bitexact          Omit software banner line in framecrc/framemd5 headers
   -y / -n            Overwrite existing file / refuse to overwrite (default: refuse)
-  -hide_banner       Suppress banner output
-  -loglevel <lvl>    Verbosity level
+  -threads <n>       Accepted for script compatibility (Milestone 1 runs single-threaded)
+  -hide_banner       Accepted for ffmpeg script compatibility
+  -loglevel <lvl>    Verbosity: quiet, error, warning, info (default), verbose, debug
 
 HONEST MILESTONE 1 LIMITS
-  Implemented:  WAV, AIFF, AU, raw PCM, FLAC, MP4/MOV stream-copy remux/trim,
-                Y4M (yuv4mpegpipe), PNG, JPEG, BMP, GIF, WebP, QOI, PPM, PGM,
-                TGA, TIFF, FFV1 lossless video, crc/md5/framecrc/framemd5/null.
+  Implemented:  WAV, AIFF/AIFC, AU, raw PCM, FLAC, MP4/MOV stream-copy remux/trim,
+                Y4M (yuv4mpegpipe), PNG, JPEG, BMP, GIF (decode), WebP, QOI, PPM, PGM,
+                TGA, TIFF, FFV1 v3 lossless video, crc/md5/framecrc/framemd5/null.
   Not yet in M1: H.264/HEVC/VP9/AV1 encode/decode, AAC/MP3/Opus encode/decode,
-                Matroska/WebM mux, hardware acceleration, network protocols, ffplay.
+                Matroska/WebM/Ogg, hardware acceleration, network protocols, ffplay.
   Run `bffmpeg -codecs` or `bffmpeg -formats` for the full matrix.
 """
     std.sys.Stdio.write_out(s)?
@@ -65,23 +65,25 @@ File formats (Milestone 1 — pure Blood):
  D. = Demuxing supported
  .E = Muxing supported
  --
- DE aiff            Audio IFF (big-endian PCM)
+ DE aiff            Audio IFF (AIFF / AIFC)
  DE au              Sun AU (.snd)
- DE avi             AVI (Audio Video Interleaved — FFV1 lossless video)
+ DE avi             AVI (Audio Video Interleaved — FFV1 v3 lossless video)
   E crc             CRC testing (FFmpeg Adler-32, init=1)
  DE flac            raw FLAC (RFC 9639, streaming O(1)-RSS decode & encode)
   E framecrc        framecrc testing (FFmpeg per-frame Adler-32, init=0)
   E framemd5        Per-frame MD5 testing (FFmpeg v2 header)
- DE image2          Image formats (PNG, JPEG, BMP, GIF, WebP, QOI, PPM, PGM, TGA, TIFF)
+ DE image2          Image formats (PNG, JPEG, BMP, GIF decode, WebP, QOI, PPM, PGM, TGA, TIFF)
   E md5             MD5 testing (RFC 1321)
  DE mp4             MP4 / ISO BMFF (demux, probe, stream-copy remux & trim)
   E null            raw null video/audio sink
  DE s16le           PCM signed 16-bit little-endian
  DE s16be           PCM signed 16-bit big-endian
  DE s24le           PCM signed 24-bit little-endian
+ DE s24be           PCM signed 24-bit big-endian
  DE s32le           PCM signed 32-bit little-endian
  DE f32le           PCM 32-bit floating-point little-endian
  DE u8              PCM unsigned 8-bit
+ DE s8              PCM signed 8-bit
  DE wav             WAV / WAVE (Waveform Audio)
  DE yuv4mpegpipe    YUV4MPEG pipe (.y4m)
 """
@@ -135,7 +137,7 @@ pub fn print_filters() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let s = """
 Filters (Milestone 1 — pure Blood):
  ... anull             A->A       Pass the audio source unchanged to the output.
- ... aresample         A->A       Resample audio (windowed-sinc anti-aliased; differs from libswresample Kaiser).
+ ... aresample         A->A       Resample audio (33-tap Hann windowed-sinc; differs from swresample Kaiser).
  ... atrim             A->A       Pick one continuous section from the audio input (named or start[:end]).
  ... pan               A->A       Remix or map channels (mono|stereo|1c|2c[|c0=cM|c1=cN]).
  ... volume            A->A       Change input volume (linear factor or dB, matches ffmpeg float precision).
@@ -145,6 +147,23 @@ Filters (Milestone 1 — pure Blood):
  ... null              V->V       Pass the video source unchanged to the output.
  ... scale             V->V       Scale video (area-box downscale / bilinear upscale; differs from swscale bicubic).
  ... vflip             V->V       Vertically flip the input video.
+"""
+    std.sys.Stdio.write_out(s)?
+    std.sys.Stdio.write_out("\n")?
+}
+
+pub fn print_pix_fmts() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let s = """
+Pixel formats (Milestone 1 — pure Blood):
+ IO... = Input / Output supported
+ -----
+ IO... yuv420p      3 components, 12 bpp
+ IO... yuv422p      3 components, 16 bpp
+ IO... yuv444p      3 components, 24 bpp
+ IO... gray         1 component,   8 bpp
+ IO... rgb24        3 components, 24 bpp
+ IO... bgr24        3 components, 24 bpp
+ IO... rgba         4 components, 32 bpp
 """
     std.sys.Stdio.write_out(s)?
     std.sys.Stdio.write_out("\n")?

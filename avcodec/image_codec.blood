@@ -254,7 +254,7 @@ pub fn encode_by_ext(frame: bffmpeg.avutil.frame.VideoFrame, format_hint: str) -
         "png" => image.png_encode(img) catch { e => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "PNG encode: $e" } }
         "bmp" => image.bmp_encode(img) catch { e => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "BMP encode: $e" } }
         "jpg" | "jpeg" | "mjpeg" => image.jpeg_encode(img, 90u32) catch { e => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "JPEG encode: $e" } }
-        "gif" => image.gif_encode(img) catch { e => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "GIF encode: $e" } }
+        "gif" => fail bffmpeg.avutil.error.AvError.Unsupported { msg: "GIF encoding is not supported in Milestone 1 (GIF is decode-only; supported image encoders: png, bmp, ppm, pgm, qoi, tga, tiff, jpg, webp)" }
         "webp" => image.webp_encode(img) catch { e => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "WebP encode: $e" } }
         "qoi" => image.qoi_encode(img) catch { e => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "QOI encode: $e" } }
         "tga" | "targa" => image.tga_encode(img) catch { e => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "TGA encode: $e" } }

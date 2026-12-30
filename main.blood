@@ -2,31 +2,53 @@ namespace bffmpeg
 
 // Entry point for bffmpeg — Pure-Blood FFmpeg Rewrite (Milestone 1).
 
+priv fn is_quiet_from_args(args: Vec<str>) -> bool {
+    let i: u64 = 0u64
+    let n = args.len()
+    while i + 1u64 < n {
+        if args[i] == "-loglevel" || args[i] == "-v" {
+            let v = std.text.ascii_lower_str(args[i + 1u64])
+            if v == "quiet" || v == "-8" || v == "panic" || v == "0" || v == "fatal" || v == "8" {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        run() catch {
+        let args = std.os.args()
+        let quiet = is_quiet_from_args(args)
+        run(args) catch {
             std.sys.IoError { kind, .. } => {
-                std.sys.Stdio.eprintln("bffmpeg: I/O error ($kind)")
+                if !quiet {
+                    std.sys.Stdio.eprintln("bffmpeg: I/O error ($kind)")
+                }
                 1u8
             }
             e => {
-                let msg = bffmpeg.avutil.error.describe(e)
-                std.sys.Stdio.eprintln("bffmpeg: $msg")
+                if !quiet {
+                    let msg = bffmpeg.avutil.error.describe(e)
+                    std.sys.Stdio.eprintln("bffmpeg: $msg")
+                }
                 1u8
             }
         }
     }
 }
 
-priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, bffmpeg.avutil.error.AvError } {
-    let args = std.os.args()
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, bffmpeg.avutil.error.AvError } {
     let opts = bffmpeg.cli.args.parse(args)?
 
     match opts.mode {
         bffmpeg.cli.args.CliMode.NoArgs => {
-            std.sys.Stdio.eprintln("bffmpeg 0.1.0 (pure Blood FFmpeg rewrite) — missing arguments")
-            std.sys.Stdio.eprintln("Usage: bffmpeg [in-opts] -i <input> [out-opts] <output>  |  bffmpeg probe [--json] <input>")
-            std.sys.Stdio.eprintln("Run `bffmpeg -help` for options, or `-formats` / `-codecs` / `-filters`.")
+            if opts.log_level >= 16i32 {
+                std.sys.Stdio.eprintln("bffmpeg 0.1.0 (pure Blood FFmpeg rewrite) — missing arguments")
+                std.sys.Stdio.eprintln("Usage: bffmpeg [in-opts] -i <input> [out-opts] <output>  |  bffmpeg probe [--json] <input>")
+                std.sys.Stdio.eprintln("Run `bffmpeg -help` for options, or `-formats` / `-codecs` / `-filters` / `-pix_fmts`.")
+            }
             1u8
         }
         bffmpeg.cli.args.CliMode.Version => {
@@ -49,11 +71,23 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std
             bffmpeg.cli.info.print_filters()?
             0u8
         }
+        bffmpeg.cli.args.CliMode.ListPixFmts => {
+            bffmpeg.cli.info.print_pix_fmts()?
+            0u8
+        }
         bffmpeg.cli.args.CliMode.Probe => {
             bffmpeg.cli.pipeline.run_probe(opts)?
             0u8
         }
         bffmpeg.cli.args.CliMode.Transcode => {
+            if !opts.input_path.is_empty() && opts.output_path.is_empty() {
+                // Match `ffmpeg -i <file>` inspection idiom: probe the input, then report missing output.
+                if opts.log_level >= 16i32 {
+                    bffmpeg.cli.pipeline.run_probe(opts)?
+                    std.sys.Stdio.eprintln("At least one output file must be specified")
+                }
+                return 1u8
+            }
             bffmpeg.cli.pipeline.run_transcode(opts)?
             0u8
         }

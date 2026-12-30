@@ -13,6 +13,7 @@ pub enum CliMode {
     ListFormats
     ListCodecs
     ListFilters
+    ListPixFmts
 }
 
 pub struct CliOptions {
@@ -40,6 +41,8 @@ pub struct CliOptions {
     pub bitexact: bool
     pub json_output: bool
     pub loglevel: str
+    pub log_level: i32
+    pub threads_requested: str
     pub map_specs: Vec<str>
     pub disable_audio: bool
     pub disable_video: bool
@@ -71,6 +74,8 @@ pub fn default_options() -> CliOptions {
         bitexact: false
         json_output: false
         loglevel: "info"
+        log_level: 32i32
+        threads_requested: ""
         map_specs: []
         disable_audio: false
         disable_video: false
@@ -95,6 +100,20 @@ priv fn parse_pos_u32(val: str, flag: str) -> u32 fails { bffmpeg.avutil.error.A
     v.to_u32()
 }
 
+priv fn parse_log_level(lvl: str) -> (str, i32) fails { bffmpeg.avutil.error.AvError } {
+    let clean = std.text.ascii_lower_str(lvl)
+    if clean == "quiet" || clean == "-8" { return ("quiet", -8i32) }
+    if clean == "panic" || clean == "0" { return ("panic", 0i32) }
+    if clean == "fatal" || clean == "8" { return ("fatal", 8i32) }
+    if clean == "error" || clean == "16" { return ("error", 16i32) }
+    if clean == "warning" || clean == "24" { return ("warning", 24i32) }
+    if clean == "info" || clean == "32" { return ("info", 32i32) }
+    if clean == "verbose" || clean == "40" { return ("verbose", 40i32) }
+    if clean == "debug" || clean == "48" { return ("debug", 48i32) }
+    if clean == "trace" || clean == "56" { return ("trace", 56i32) }
+    fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "invalid -loglevel '$lvl' (expected quiet|panic|fatal|error|warning|info|verbose|debug|trace)" }
+}
+
 pub fn parse(args: Vec<str>) -> CliOptions fails { bffmpeg.avutil.error.AvError } {
     let opts = default_options()
     if args.len() == 0u64 {
@@ -112,14 +131,12 @@ pub fn parse(args: Vec<str>) -> CliOptions fails { bffmpeg.avutil.error.AvError 
     let i: u64 = 0u64
     let n = args.len()
 
-    if args[0] == "probe" {
-        opts.mode = CliMode.Probe
-        i = 1u64
-    }
-
     while i < n {
         let a = args[i]
-        if a == "-version" || a == "--version" || a == "-V" {
+        if a == "probe" && !seen_input && opts.mode == CliMode.Transcode && opts.output_path.is_empty() {
+            opts.mode = CliMode.Probe
+            i += 1u64
+        } else if a == "-version" || a == "--version" || a == "-V" {
             opts.mode = CliMode.Version
             return opts
         } else if a == "-h" || a == "-help" || a == "--help" {
@@ -128,11 +145,14 @@ pub fn parse(args: Vec<str>) -> CliOptions fails { bffmpeg.avutil.error.AvError 
         } else if a == "-formats" {
             opts.mode = CliMode.ListFormats
             return opts
-        } else if a == "-codecs" {
+        } else if a == "-codecs" || a == "-encoders" || a == "-decoders" {
             opts.mode = CliMode.ListCodecs
             return opts
         } else if a == "-filters" {
             opts.mode = CliMode.ListFilters
+            return opts
+        } else if a == "-pix_fmts" {
+            opts.mode = CliMode.ListPixFmts
             return opts
         } else if a == "-i" {
             if !opts.input_path.is_empty() {
@@ -223,7 +243,7 @@ pub fn parse(args: Vec<str>) -> CliOptions fails { bffmpeg.avutil.error.AvError 
         } else if a == "-n" {
             opts.never_overwrite = true
             i += 1u64
-        } else if a == "-hide_banner" || a == "-nostats" || a == "-nostdin" {
+        } else if a == "-hide_banner" || a == "-nostats" || a == "-stats" || a == "-nostdin" {
             opts.hide_banner = true
             i += 1u64
         } else if a == "-bitexact" {
@@ -237,14 +257,13 @@ pub fn parse(args: Vec<str>) -> CliOptions fails { bffmpeg.avutil.error.AvError 
             i += 2u64
         } else if a == "-loglevel" || a == "-v" {
             let lvl = need_val(args, i, a)?
-            let clean = std.text.ascii_lower_str(lvl)
-            if clean != "quiet" && clean != "panic" && clean != "fatal" && clean != "error"
-                && clean != "warning" && clean != "info" && clean != "verbose" && clean != "debug" && clean != "trace"
-                && clean != "-8" && clean != "0" && clean != "8" && clean != "16" && clean != "24" && clean != "32" && clean != "40" && clean != "48" && clean != "56"
-            {
-                fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "invalid -loglevel '$lvl' (expected quiet|panic|fatal|error|warning|info|verbose|debug|trace)" }
-            }
+            let (clean, num) = parse_log_level(lvl)?
             opts.loglevel = clean
+            opts.log_level = num
+            i += 2u64
+        } else if a == "-threads" {
+            let v = need_val(args, i, a)?
+            opts.threads_requested = v
             i += 2u64
         } else if a == "-map" {
             opts.map_specs.push(need_val(args, i, a)?)
@@ -252,13 +271,18 @@ pub fn parse(args: Vec<str>) -> CliOptions fails { bffmpeg.avutil.error.AvError 
         } else if a == "-r" {
             let _ = need_val(args, i, a)?
             fail bffmpeg.avutil.error.AvError.Unsupported { msg: "frame rate conversion (-r) is not implemented in Milestone 1" }
-        } else if a == "-threads" || a == "-strict" {
+        } else if a == "-strict" {
             let _ = need_val(args, i, a)?
             fail bffmpeg.avutil.error.AvError.Unsupported { msg: "option '$a' is not implemented in Milestone 1" }
         } else if a == "-of" || a == "-print_format" {
             let v = need_val(args, i, a)?
-            if v == "json" {
+            let vl = std.text.ascii_lower_str(v)
+            if vl == "json" {
                 opts.json_output = true
+            } else if vl == "default" {
+                opts.json_output = false
+            } else {
+                fail bffmpeg.avutil.error.AvError.Unsupported { msg: "output format '-of $v' is not supported (supported: default, json)" }
             }
             i += 2u64
         } else if a == "--json" {
@@ -267,7 +291,10 @@ pub fn parse(args: Vec<str>) -> CliOptions fails { bffmpeg.avutil.error.AvError 
         } else if a.starts_with("-") && a != "-" {
             fail bffmpeg.avutil.error.AvError.Unsupported { msg: "unrecognized option '$a' (run `bffmpeg -help` for supported Milestone 1 flags)" }
         } else {
-            if opts.mode == CliMode.Probe && opts.input_path.is_empty() {
+            if opts.mode == CliMode.Probe {
+                if !opts.input_path.is_empty() {
+                    fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "probe accepts a single input file (got '${opts.input_path}' and '$a')" }
+                }
                 opts.input_path = a.clone()
                 seen_input = true
             } else {

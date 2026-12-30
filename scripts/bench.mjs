@@ -9,10 +9,11 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { findFfmpeg } from "./find-ffmpeg.mjs";
 
 const ROOT = process.cwd();
 const BFFMPEG = path.join(ROOT, "bffmpeg");
-const FFMPEG = "/usr/local/bin/ffmpeg";
+const FFMPEG = findFfmpeg();
 const BENCH_DIR = path.join(ROOT, ".tmp", "bench");
 const RUNS = Number(process.env.BENCH_RUNS || 7);
 
@@ -47,7 +48,7 @@ const bffmpegSize = statSync(BFFMPEG).size;
 const ffmpegRealPath = execQuiet("readlink", ["-f", FFMPEG]);
 const ffmpegRawBinSize = statSync(ffmpegRealPath).size;
 const bffmpegArch = execQuiet("file", [BFFMPEG]).replace(BFFMPEG, "./bffmpeg");
-const ffmpegArch = execQuiet("file", [ffmpegRealPath]).replace(ffmpegRealPath, "/usr/local/bin/ffmpeg");
+const ffmpegArch = execQuiet("file", [ffmpegRealPath]).replace(ffmpegRealPath, FFMPEG);
 const bffmpegOtool = execQuiet("otool", ["-L", BFFMPEG]);
 
 let libavCoreBytes = 0;
@@ -330,6 +331,7 @@ for (const w of workloads) {
   const bfRssMb = +(median(bfRss) / (1024 * 1024)).toFixed(2);
   const speedup = +(ffMs / Math.max(bfMs, 0.1)).toFixed(2);
   const memFactor = +(ffRssMb / Math.max(bfRssMb, 0.01)).toFixed(2);
+  const tied = Math.abs(bfMs - ffMs) / Math.max(ffMs, 0.1) < 0.02;
 
   benchResults.push({
     id: w.id,
@@ -343,7 +345,8 @@ for (const w of workloads) {
     ffmpegRssMb: ffRssMb,
     bffmpegRssMb: bfRssMb,
     memFactor,
-    fasterWin: bfMs < ffMs,
+    tied,
+    fasterWin: !tied && bfMs < ffMs,
     memoryWin: bfRssMb < ffRssMb,
   });
 }

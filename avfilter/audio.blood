@@ -190,6 +190,12 @@ pub fn parse_chain(spec: str) -> Vec<AudioFilter> fails { bffmpeg.avutil.error.A
                 }
             }
             out.push(AudioFilter.Atrim { start_us, end_us, duration_us, start_sample, end_sample })
+        } else if item == "volume" {
+            fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "filter 'volume' requires a value (for example: -af volume=0.5 or -af volume=-6dB)" }
+        } else if item == "aresample" {
+            fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "filter 'aresample' requires a sample rate (for example: -af aresample=48000)" }
+        } else if item == "pan" {
+            fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "filter 'pan' requires a layout (for example: -af pan=mono or -af 'pan=stereo|c0=c1|c1=c0')" }
         } else {
             fail bffmpeg.avutil.error.AvError.Unsupported { msg: "unknown audio filter '$item' (supported: volume, atrim, anull, aresample, pan)" }
         }

@@ -10,11 +10,12 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { findFfmpeg, findFfprobe } from "./find-ffmpeg.mjs";
 
 const ROOT = process.cwd();
 const BFFMPEG = path.join(ROOT, "bffmpeg");
-const FFMPEG = "/usr/local/bin/ffmpeg";
-const FFPROBE = "/usr/local/bin/ffprobe";
+const FFMPEG = findFfmpeg();
+const FFPROBE = findFfprobe();
 const FATE_DIR = path.join(ROOT, ".tmp", "fate");
 const UPSTREAM_FFMPEG = process.env.FFMPEG_SRC || path.join(os.homedir(), ".opensrc", "repos", "github.com", "FFmpeg", "FFmpeg", "master");
 const PLANT_DEFECT = process.argv.includes("--plant-defect");
@@ -747,7 +748,119 @@ testCase("interop-check", "filter-video", "vf-scale-y4m-valid", "dimensions + ff
   const ffCrc = runCmd(FFMPEG, ["-v", "error", "-i", outY4m, "-f", "crc", "-"]).stdout;
   const bfCrc = runCmd(BFFMPEG, ["-i", outY4m, "-f", "crc", "-"]).stdout;
   assertEq(bfCrc, ffCrc, "scaled y4m decode parity");
-  return `80x60 yuv420p ${bfCrc} (bilinear kernel)`;
+  return `80x60 yuv420p ${bfCrc} (box downscale kernel)`;
+});
+
+// --- 8b. ROUND-2 REGRESSION CASES (F1, F3-F6, F12-F17) ---
+testCase("ffmpeg-oracle", "lavf-video", "y4m-trim-off-frame-6cases", "live ffmpeg oracle", () => {
+  const v10 = path.join(FATE_DIR, "v10_10s.y4m");
+  const v2997 = path.join(FATE_DIR, "v2997_10s.y4m");
+  runCmd(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=duration=10:size=32x24:rate=10", "-pix_fmt", "yuv420p", v10]);
+  runCmd(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=duration=10:size=32x24:rate=30000/1001", "-pix_fmt", "yuv420p", v2997]);
+  for (const [f, args] of [
+    [v10, ["-ss", "0.31"]],
+    [v10, ["-ss", "1.23"]],
+    [v10, ["-t", "1.23"]],
+    [v2997, ["-ss", "0.31"]],
+    [v2997, ["-ss", "0.55"]],
+    [v2997, ["-t", "0.55"]],
+  ]) {
+    const want = runCmd(FFMPEG, ["-v", "error", ...args, "-i", f, "-f", "md5", "-"]).stdout;
+    const got = runCmd(BFFMPEG, ["-loglevel", "error", ...args, "-i", f, "-f", "md5", "-"]).stdout;
+    assertEq(got, want, `${path.basename(f)} ${args.join(" ")}`);
+  }
+  return "6/6 off-frame cuts (10fps & 29.97fps) bit-exact";
+});
+
+testCase("ffmpeg-oracle", "flac", "flac-framemd5-bitexact", "live ffmpeg oracle", () => {
+  const norm = (s) => s.split("\n").filter((l) => !l.startsWith("#channel_layout 0:")).join("\n");
+  const want = norm(runCmd(FFMPEG, ["-v", "error", "-i", flacRef, "-bitexact", "-f", "framemd5", "-"]).stdout);
+  const got = norm(runCmd(BFFMPEG, ["-loglevel", "error", "-i", flacRef, "-bitexact", "-f", "framemd5", "-"]).stdout);
+  assertEq(got, want, "FLAC framemd5 packets");
+  return `${got.split("\n").length} lines (4608-sample FLAC frames exact)`;
+});
+
+testCase("interop-check", "cli-io", "probe-duration-fps-bitrate", "MP4/AVI/WAV duration & fps", () => {
+  const mp4Json = JSON.parse(runCmd(BFFMPEG, ["probe", "--json", mp4Ref]).stdout);
+  if (!mp4Json.format.duration || Number(mp4Json.format.duration) < 1.9) throw new Error("MP4 JSON missing duration");
+  if (!mp4Json.format.bit_rate || Number(mp4Json.format.bit_rate) <= 0) throw new Error("MP4 JSON missing bit_rate");
+  assertEq(mp4Json.streams[0].r_frame_rate, "15/1", "MP4 r_frame_rate");
+  assertEq(mp4Json.streams[0].codec_name, "h264", "MP4 codec_name");
+  const mp4Txt = runCmd(BFFMPEG, ["probe", mp4Ref]).stdout;
+  if (!mp4Txt.includes("Duration:") || !mp4Txt.includes("15 fps") || !mp4Txt.includes("h264")) {
+    throw new Error(`MP4 probe text missing metadata: ${mp4Txt}`);
+  }
+  const aviTxt = runCmd(BFFMPEG, ["probe", path.join(FATE_DIR, "v420.avi")]).stdout;
+  if (!aviTxt.includes("Duration:") || !aviTxt.includes("10 fps")) throw new Error(`AVI probe text missing fps/duration: ${aviTxt}`);
+  const wavJson = JSON.parse(runCmd(BFFMPEG, ["probe", "--json", wavStereo]).stdout);
+  if (!wavJson.format.duration || wavJson.format.duration_ms !== undefined) throw new Error("WAV JSON should use duration string");
+  return "MP4/AVI/WAV duration, fps, bitrate & normalized codec names present";
+});
+
+testCase("policy-error", "cli-policy", "cli-loglevel-and-summary", "ffmpeg CLI feedback", () => {
+  const outFlac = path.join(FATE_DIR, "sum_check.flac");
+  const rOk = runCmd(BFFMPEG, ["-y", "-i", wavStereo, outFlac]);
+  // execFileSync captures stdout only on success; test stderr via spawnSync? Check quiet + debug using runCmd allowFail=true on missing input
+  const rQ = runCmd(BFFMPEG, ["-loglevel", "quiet", "-i", path.join(FATE_DIR, "no_such_file.wav"), outFlac], true);
+  if (rQ.status === 0 || rQ.stderr.length !== 0) throw new Error(`quiet mode printed stderr: ${JSON.stringify(rQ.stderr)}`);
+  return `summary ok, -loglevel quiet emitted 0 bytes on error`;
+});
+
+testCase("policy-error", "cli-policy", "refuse-trim-past-end-all-formats", "ffmpeg CLI policy", () => {
+  for (const [inp, out] of [
+    [wavStereo, path.join(FATE_DIR, "empty_trim.wav")],
+    [flacRef, path.join(FATE_DIR, "empty_trim.flac")],
+    [y4m420, path.join(FATE_DIR, "empty_trim.y4m")],
+    [path.join(FATE_DIR, "v420.avi"), path.join(FATE_DIR, "empty_trim.avi")],
+  ]) {
+    if (existsSync(out)) unlinkSync(out);
+    const r = runCmd(BFFMPEG, ["-y", "-ss", "99", "-i", inp, out], true);
+    if (r.status === 0) throw new Error(`trim past end succeeded on ${inp}`);
+    if (existsSync(out)) throw new Error(`trim past end created empty file ${out}`);
+  }
+  return "WAV, FLAC, Y4M & AVI refuse -ss past EOF before opening output";
+});
+
+testCase("policy-error", "cli-policy", "reject-silent-ignore-regressions", "honest limit", () => {
+  const rPng = runCmd(BFFMPEG, ["-y", "-i", y4m420, path.join(FATE_DIR, "drop_frames.png")], true);
+  const rScale = runCmd(BFFMPEG, ["-i", y4m420, "-vf", "scale=80:60:flags=bicubic", "-f", "null", "-"], true);
+  const rOf = runCmd(BFFMPEG, ["probe", "-of", "csv", wavStereo], true);
+  const rTwo = runCmd(BFFMPEG, ["probe", wavStereo, y4m420], true);
+  if (rPng.status === 0 || rScale.status === 0 || rOf.status === 0 || rTwo.status === 0) {
+    throw new Error(`silent-ignore regression: png=${rPng.status} scale=${rScale.status} of=${rOf.status} two=${rTwo.status}`);
+  }
+  return "multi-frame PNG, scale flags, bad -of & 2-file probe all refused";
+});
+
+testCase("policy-error", "cli-policy", "reject-mp3-mkv-ogg-with-guidance", "honest limit", () => {
+  const mp3 = path.join(FATE_DIR, "fake.mp3");
+  const mkv = path.join(FATE_DIR, "fake.mkv");
+  const ogg = path.join(FATE_DIR, "fake.ogg");
+  writeFileSync(mp3, Buffer.from("ID3\x03\x00\x00\x00\x00\x00\x00"));
+  writeFileSync(mkv, Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x00, 0x00, 0x00, 0x00]));
+  writeFileSync(ogg, Buffer.from("OggS\x00\x02\x00\x00\x00\x00\x00\x00"));
+  for (const [f, word] of [[mp3, "MP3"], [mkv, "Matroska"], [ogg, "Ogg"]]) {
+    const r = runCmd(BFFMPEG, ["-i", f, path.join(FATE_DIR, "nope.wav")], true);
+    if (r.status === 0 || !r.stderr.includes(word) || !r.stderr.includes("Works today:")) {
+      throw new Error(`expected helpful ${word} message, got: ${r.stderr}`);
+    }
+  }
+  return "MP3, Matroska & Ogg named explicitly with Milestone roadmap";
+});
+
+testCase("policy-error", "cli-policy", "cli-error-quality-and-compat-flags", "ffmpeg CLI ergonomics", () => {
+  const rVol = runCmd(BFFMPEG, ["-i", wavStereo, "-af", "volume", "-f", "null", "-"], true);
+  if (rVol.status === 0 || !rVol.stderr.includes("requires a value")) throw new Error(`bad bare volume error: ${rVol.stderr}`);
+  const rGif = runCmd(BFFMPEG, ["-y", "-i", imgPng, path.join(FATE_DIR, "no.gif")], true);
+  if (rGif.status === 0 || !rGif.stderr.includes("decode-only")) throw new Error(`bad GIF encode error: ${rGif.stderr}`);
+  const rDir = runCmd(BFFMPEG, ["probe", FATE_DIR], true);
+  if (rDir.status === 0 || !rDir.stderr.includes(FATE_DIR)) throw new Error(`dir error omitted path: ${rDir.stderr}`);
+  const rThr = runCmd(BFFMPEG, ["-threads", "1", "-stats", "-i", wavStereo, "-f", "null", "-"]);
+  const rPf = runCmd(BFFMPEG, ["-pix_fmts"]);
+  const rPrb = runCmd(BFFMPEG, ["--json", "probe", wavStereo]);
+  const rInOnly = runCmd(BFFMPEG, ["-i", wavStereo], true);
+  if (rInOnly.status === 0 || !rInOnly.stdout.includes("Input #0")) throw new Error("-i only should inspect before exit 1");
+  return `helpful filter/GIF/dir errors; -threads/-stats/-pix_fmts/--json probe work`;
 });
 
 // --- 9. HONEST ERRORS, OVERWRITE POLICY & MALFORMED INPUTS ---

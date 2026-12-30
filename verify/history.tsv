@@ -21,3 +21,13 @@ ts	id	event	commit	hash	note	result
 2026-12-30T18:52:59Z	trim-and-volume	sync	d8712a1	6d2f954f64535c4f	Round 1 fixes: separated input/output -ss/-to, NTSC 29.97fps ceil rounding, optimized f32 volume; 9/9 checks pass	holds
 2026-12-30T18:53:56Z	pipeline-safety	mutate	d8712a1	71d7a10dd98eaa7a	killed 5, survived 0, invalid 0. 5 planted. Report in verify/mutation/pipeline-safety.txt	killed 5 of 5
 2026-12-30T18:54:00Z	trim-and-volume	mutate	d8712a1	6d2f954f64535c4f	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/trim-and-volume.txt	killed 3 of 3
+2026-12-30T19:10:54Z	waived-scripts-find-ffmpeg-mjs	waive	2c08da5		ffmpeg PATH lookup helper and 1-command side-by-side race script (no media codec logic; verified by live ffmpeg oracle runs)	waived
+2026-12-30T19:10:54Z	waived-scripts-race-mjs	waive	2c08da5		ffmpeg PATH lookup helper and 1-command side-by-side race script (no media codec logic; verified by live ffmpeg oracle runs)	waived
+2026-12-30T19:10:54Z	pipeline-safety	run	2c08da5	88226a20f5776d61	exit 0, 1 s	holds
+2026-12-30T19:10:55Z	trim-and-volume	run	2c08da5	bc17e847b3d68b97	exit 1, 0.1 s	broken
+2026-12-30T19:11:47Z	pipeline-safety	run	2c08da5	0dd29ae33145cebe	exit 0, 1.4 s	holds
+2026-12-30T19:11:48Z	trim-and-volume	run	2c08da5	bc17e847b3d68b97	exit 0, 0.1 s	holds
+2026-12-30T19:11:48Z	pipeline-safety	sync	2c08da5	0dd29ae33145cebe	Round 2 fixes: -loglevel, stderr summary, past-EOF trim refusal, MP3/MKV/OGG guidance, atomic AVI rename, probe duration/fps/bitrate, FLAC framemd5	holds
+2026-12-30T19:11:48Z	trim-and-volume	sync	2c08da5	bc17e847b3d68b97	Round 2 fixes: us_to_frames_round nearest-frame video trim matching FFmpeg on 6 off-frame cuts + 29.97fps	holds
+2026-12-30T19:11:54Z	pipeline-safety	mutate	2c08da5	0dd29ae33145cebe	killed 5, survived 0, invalid 0. 5 planted. Report in verify/mutation/pipeline-safety.txt	killed 5 of 5
+2026-12-30T19:11:57Z	trim-and-volume	mutate	2c08da5	bc17e847b3d68b97	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/trim-and-volume.txt	killed 3 of 3
