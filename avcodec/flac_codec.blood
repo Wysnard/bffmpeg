@@ -1,6 +1,70 @@
 namespace bffmpeg.avcodec.flac_codec
 
-// Pure-Blood FLAC codec adapter wrapping Blood's RFC 9639 `flac` package.
+// Pure-Blood FLAC codec adapter wrapping Blood's RFC 9639 `flac` package,
+// plus an O(1)-memory streaming frame-by-frame FLAC demuxer/decoder using CRC-16 frame sync.
+
+pub struct FlacStreamInfo {
+    pub sample_rate: u32
+    pub channels: u8
+    pub bits_per_sample: u8
+    pub min_frame_size: u64
+    pub max_frame_size: u64
+    pub total_samples: u64
+    pub first_frame_offset: u64
+    pub streaminfo: [u8; 34]
+}
+
+// RFC 9639 §9.1.8 CRC-16 (polynomial 0x8005, init 0) with 256-entry lookup table.
+priv const CRC16_TABLE: [u16; 256] = [
+    0x0000u16, 0x8005u16, 0x800fu16, 0x000au16, 0x801bu16, 0x001eu16, 0x0014u16, 0x8011u16,
+    0x8033u16, 0x0036u16, 0x003cu16, 0x8039u16, 0x0028u16, 0x802du16, 0x8027u16, 0x0022u16,
+    0x8063u16, 0x0066u16, 0x006cu16, 0x8069u16, 0x0078u16, 0x807du16, 0x8077u16, 0x0072u16,
+    0x0050u16, 0x8055u16, 0x805fu16, 0x005au16, 0x804bu16, 0x004eu16, 0x0044u16, 0x8041u16,
+    0x80c3u16, 0x00c6u16, 0x00ccu16, 0x80c9u16, 0x00d8u16, 0x80ddu16, 0x80d7u16, 0x00d2u16,
+    0x00f0u16, 0x80f5u16, 0x80ffu16, 0x00fau16, 0x80ebu16, 0x00eeu16, 0x00e4u16, 0x80e1u16,
+    0x00a0u16, 0x80a5u16, 0x80afu16, 0x00aau16, 0x80bbu16, 0x00beu16, 0x00b4u16, 0x80b1u16,
+    0x8093u16, 0x0096u16, 0x009cu16, 0x8099u16, 0x0088u16, 0x808du16, 0x8087u16, 0x0082u16,
+    0x8183u16, 0x0186u16, 0x018cu16, 0x8189u16, 0x0198u16, 0x819du16, 0x8197u16, 0x0192u16,
+    0x01b0u16, 0x81b5u16, 0x81bfu16, 0x01bau16, 0x81abu16, 0x01aeu16, 0x01a4u16, 0x81a1u16,
+    0x01e0u16, 0x81e5u16, 0x81efu16, 0x01eau16, 0x81fbu16, 0x01feu16, 0x01f4u16, 0x81f1u16,
+    0x81d3u16, 0x01d6u16, 0x01dcu16, 0x81d9u16, 0x01c8u16, 0x81cdu16, 0x81c7u16, 0x01c2u16,
+    0x0140u16, 0x8145u16, 0x814fu16, 0x014au16, 0x815bu16, 0x015eu16, 0x0154u16, 0x8151u16,
+    0x8173u16, 0x0176u16, 0x017cu16, 0x8179u16, 0x0168u16, 0x816du16, 0x8167u16, 0x0162u16,
+    0x8123u16, 0x0126u16, 0x012cu16, 0x8129u16, 0x0138u16, 0x813du16, 0x8137u16, 0x0132u16,
+    0x0110u16, 0x8115u16, 0x811fu16, 0x011au16, 0x810bu16, 0x010eu16, 0x0104u16, 0x8101u16,
+    0x8303u16, 0x0306u16, 0x030cu16, 0x8309u16, 0x0318u16, 0x831du16, 0x8317u16, 0x0312u16,
+    0x0330u16, 0x8335u16, 0x833fu16, 0x033au16, 0x832bu16, 0x032eu16, 0x0324u16, 0x8321u16,
+    0x0360u16, 0x8365u16, 0x836fu16, 0x036au16, 0x837bu16, 0x037eu16, 0x0374u16, 0x8371u16,
+    0x8353u16, 0x0356u16, 0x035cu16, 0x8359u16, 0x0348u16, 0x834du16, 0x8347u16, 0x0342u16,
+    0x03c0u16, 0x83c5u16, 0x83cfu16, 0x03cau16, 0x83dbu16, 0x03deu16, 0x03d4u16, 0x83d1u16,
+    0x83f3u16, 0x03f6u16, 0x03fcu16, 0x83f9u16, 0x03e8u16, 0x83edu16, 0x83e7u16, 0x03e2u16,
+    0x83a3u16, 0x03a6u16, 0x03acu16, 0x83a9u16, 0x03b8u16, 0x83bdu16, 0x83b7u16, 0x03b2u16,
+    0x0390u16, 0x8395u16, 0x839fu16, 0x039au16, 0x838bu16, 0x038eu16, 0x0384u16, 0x8381u16,
+    0x0280u16, 0x8285u16, 0x828fu16, 0x028au16, 0x829bu16, 0x029eu16, 0x0294u16, 0x8291u16,
+    0x82b3u16, 0x02b6u16, 0x02bcu16, 0x82b9u16, 0x02a8u16, 0x82adu16, 0x82a7u16, 0x02a2u16,
+    0x82e3u16, 0x02e6u16, 0x02ecu16, 0x82e9u16, 0x02f8u16, 0x82fdu16, 0x82f7u16, 0x02f2u16,
+    0x02d0u16, 0x82d5u16, 0x82dfu16, 0x02dau16, 0x82cbu16, 0x02ceu16, 0x02c4u16, 0x82c1u16,
+    0x8243u16, 0x0246u16, 0x024cu16, 0x8249u16, 0x0258u16, 0x825du16, 0x8257u16, 0x0252u16,
+    0x0270u16, 0x8275u16, 0x827fu16, 0x027au16, 0x826bu16, 0x026eu16, 0x0264u16, 0x8261u16,
+    0x0220u16, 0x8225u16, 0x822fu16, 0x022au16, 0x823bu16, 0x023eu16, 0x0234u16, 0x8231u16,
+    0x8213u16, 0x0216u16, 0x021cu16, 0x8219u16, 0x0208u16, 0x820du16, 0x8207u16, 0x0202u16,
+]
+
+@inline(always)
+@overflow(wrap)
+priv fn crc16_step(crc: u16, byte: u8) -> u16 {
+    let idx = (((crc >> 8u16) ^ byte.to_u16()) & 0xffu16).to_u64()
+    (crc << 8u16) ^ CRC16_TABLE[idx]
+}
+
+@overflow(wrap)
+priv fn crc16_slice(data: [u8]) -> u16 {
+    let c: u16 = 0u16
+    for i in 0u64..data.len() {
+        c = crc16_step(c, data[i])
+    }
+    c
+}
 
 pub fn probe_header(data: [u8]) -> flac.Info fails { bffmpeg.avutil.error.AvError } {
     if data.len() < 42u64 {
@@ -23,12 +87,142 @@ pub fn probe_header(data: [u8]) -> flac.Info fails { bffmpeg.avutil.error.AvErro
     dec.info()
 }
 
-pub fn decode_all(data: [u8], max_bytes: u64, mut pcm_le: Vec<u8>) -> flac.Format fails { bffmpeg.avutil.error.AvError } {
-    pcm_le.clear()
-    let fmt = flac.decode_into(data, max_bytes, mut pcm_le) catch {
-        e => fail bffmpeg.avutil.error.AvError.BadHeader { msg: "FLAC decode: $e" }
+// Parse STREAMINFO and skip all FLAC metadata blocks from Fd (O(1) memory, tolerates wrong total_samples).
+pub fn open_stream_from_fd(fd: std.os.Fd, file_size: u64) -> FlacStreamInfo needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    if file_size < 42u64 {
+        fail bffmpeg.avutil.error.AvError.Truncated { msg: "FLAC file shorter than 42 bytes" }
     }
-    fmt
+    let hdr = std.bytes.Bytes.with_capacity(42u64)
+    let _ = std.sys.Fs.read_at(fd, 0u64, 42u64, mut hdr)?
+    let d = hdr.view_of()
+    if d[0] != 'f' || d[1] != 'L' || d[2] != 'a' || d[3] != 'C' {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "missing fLaC magic" }
+    }
+    let first_hdr = d[4]
+    if (first_hdr & 0x7fu8) != 0u8 {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "first FLAC metadata block is not STREAMINFO" }
+    }
+    let si_len = (d[5].to_u64() << 16u64) | (d[6].to_u64() << 8u64) | d[7].to_u64()
+    if si_len != 34u64 {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "invalid STREAMINFO length $si_len" }
+    }
+    let si: [u8; 34] = [0u8; 34]
+    for i in 0u64..34u64 {
+        si[i] = d[8u64 + i]
+    }
+    let min_frame_size = (si[4].to_u64() << 16u64) | (si[5].to_u64() << 8u64) | si[6].to_u64()
+    let max_frame_size = (si[7].to_u64() << 16u64) | (si[8].to_u64() << 8u64) | si[9].to_u64()
+    let sample_rate = (si[10].to_u32() << 12u32) | (si[11].to_u32() << 4u32) | ((si[12].to_u32() >> 4u32) & 0x0fu32)
+    let channels = (((si[12] >> 1u8) & 0x07u8) + 1u8)
+    let bps = ((((si[12] & 0x01u8) << 4u8) | ((si[13] >> 4u8) & 0x0fu8)) + 1u8)
+    let total_samples = ((si[13] & 0x0fu8).to_u64() << 32u64)
+        | (si[14].to_u64() << 24u64)
+        | (si[15].to_u64() << 16u64)
+        | (si[16].to_u64() << 8u64)
+        | si[17].to_u64()
+
+    // Skip remaining metadata blocks without reading their payloads into RAM.
+    let pos: u64 = 42u64
+    let is_last = (first_hdr & 0x80u8) != 0u8
+    let mb_hdr = std.bytes.Bytes.with_capacity(4u64)
+    while !is_last && pos + 4u64 <= file_size {
+        mb_hdr.clear()
+        let n = std.sys.Fs.read_at(fd, pos, 4u64, mut mb_hdr)?
+        if n < 4u64 { break }
+        let mb = mb_hdr.view_of()
+        is_last = (mb[0] & 0x80u8) != 0u8
+        let mlen = (mb[1].to_u64() << 16u64) | (mb[2].to_u64() << 8u64) | mb[3].to_u64()
+        pos = pos + 4u64 + mlen
+    }
+
+    // Zero out total_samples (36 bits) and min/max frame bounds in the decoder's STREAMINFO copy
+    // so `Decoder.decode_frame_into` tolerates files whose header sample count is wrong or 0 (matching ffmpeg).
+    si[4] = 0u8
+    si[5] = 0u8
+    si[6] = 0u8
+    si[7] = 0u8
+    si[8] = 0u8
+    si[9] = 0u8
+    si[13] = si[13] & 0xf0u8
+    si[14] = 0u8
+    si[15] = 0u8
+    si[16] = 0u8
+    si[17] = 0u8
+
+    FlacStreamInfo {
+        sample_rate
+        channels
+        bits_per_sample: bps
+        min_frame_size
+        max_frame_size
+        total_samples
+        first_frame_offset: pos
+        streaminfo: si
+    }
+}
+
+pub fn make_stream_decoder(info: FlacStreamInfo) -> flac.Decoder fails { bffmpeg.avutil.error.AvError } {
+    flac.Decoder.from_streaminfo(info.streaminfo) catch {
+        e => fail bffmpeg.avutil.error.AvError.BadHeader { msg: "FLAC stream decoder init: $e" }
+    }
+}
+
+// Decode the next FLAC frame from `win` (starting at byte 0), returning bytes consumed (0 if EOF/empty).
+// Uses incremental CRC-16 + sync-code scan so O(1) memory works on arbitrarily large FLAC files.
+pub fn decode_next_frame_from_window(
+    mut dec: flac.Decoder
+    win: [u8]
+    at_eof: bool
+    min_frame: u64
+    mut pcm_out: Vec<u8>
+) -> (u64, u64) fails { bffmpeg.avutil.error.AvError } {
+    let n = win.len()
+    if n == 0u64 {
+        return (0u64, 0u64)
+    }
+    if n < 6u64 || win[0] != 0xffu8 || (win[1] & 0xfeu8) != 0xf8u8 {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "lost FLAC frame sync" }
+    }
+
+    let start_scan: u64 = if min_frame > 10u64 { min_frame } else { 10u64 }
+    let crc: u16 = 0u16
+    let crc_upto: u64 = 0u64
+
+    let pos = start_scan
+    while pos + 1u64 < n {
+        if win[pos] == 0xffu8 && (win[pos + 1u64] & 0xfeu8) == 0xf8u8 {
+            // Advance incremental CRC-16 up to pos - 2
+            let target = pos - 2u64
+            while crc_upto < target {
+                crc = crc16_step(crc, win[crc_upto])
+                crc_upto += 1u64
+            }
+            let stored = (win[target].to_u16() << 8u16) | win[target + 1u64].to_u16()
+            if crc == stored {
+                let res = try dec.decode_frame_into(win[0u64..pos], mut pcm_out)
+                if res is .Ok(fi) {
+                    return (pos, fi.samples_per_channel)
+                }
+            }
+        }
+        pos += 1u64
+    }
+
+    if at_eof {
+        let target = n - 2u64
+        let final_crc = crc16_slice(win[0u64..target])
+        let stored = (win[target].to_u16() << 8u16) | win[target + 1u64].to_u16()
+        if final_crc == stored {
+            let fi = dec.decode_frame_into(win[0u64..n], mut pcm_out) catch {
+                e => fail bffmpeg.avutil.error.AvError.BadHeader { msg: "FLAC final frame decode: $e" }
+            }
+            return (n, fi.samples_per_channel)
+        }
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "FLAC final frame CRC-16 mismatch" }
+    }
+
+    // Need more bytes in window to reach the end of this frame
+    (0u64, 0u64)
 }
 
 pub fn encode_all(

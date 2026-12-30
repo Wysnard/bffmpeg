@@ -37,11 +37,12 @@ CORE OPTIONS (FFmpeg-compatible)
   -af <chain>        Audio filters: volume, atrim, anull, aresample, pan
   -vf <chain>        Video filters: scale, crop, hflip, vflip, format, null
   -pix_fmt <fmt>     Pixel format: rgb24, rgba, bgr24, gray, yuv420p, yuv422p, yuv444p
+  -map <spec>        Select streams (e.g. 0:v, 0:a, 0:0, 0:1 for MP4 remux/hash)
   -ss <time>         Seek / start trim (seconds, ms, MM:SS, HH:MM:SS.ms)
   -t / -to <time>    Duration or end trim timestamp
   -frames:v <n>      Limit output video frame count
   -bitexact          Omit software banner line in framecrc/framemd5 headers
-  -y / -n            Overwrite / never overwrite output file
+  -y / -n            Overwrite existing file / refuse to overwrite (default: refuse)
   -hide_banner       Suppress banner output
   -loglevel <lvl>    Verbosity level
 
@@ -65,9 +66,9 @@ File formats (Milestone 1 — pure Blood):
  --
  DE aiff            Audio IFF (big-endian PCM)
  DE au              Sun AU (.snd)
+ DE avi             AVI (Audio Video Interleaved — FFV1 lossless video)
   E crc             CRC testing (FFmpeg Adler-32, init=1)
- DE ffv1            Framed FFV1 lossless elementary stream (BFFV1)
- DE flac            raw FLAC (RFC 9639)
+ DE flac            raw FLAC (RFC 9639, streaming O(1)-RSS decode & encode)
   E framecrc        framecrc testing (FFmpeg per-frame Adler-32, init=0)
   E framemd5        Per-frame MD5 testing (FFmpeg v2 header)
  DE image2          Image formats (PNG, JPEG, BMP, GIF, WebP, QOI, PPM, PGM, TGA, TIFF)

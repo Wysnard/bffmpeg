@@ -833,53 +833,77 @@ priv fn build_moov(
     end_box(mut out, moov_at)
 }
 
-// Stream-copy MP4 remux + optional trim (`ss_us`, `duration_us` < 0 means to end).
+// Stream-copy MP4 remux + optional trim (`ss_us`, `duration_us` < 0 means to end) + optional `-map` track filter.
 // Streams `mdat` packets in 64 KB chunks directly from `in_fd` to `out_fd`.
 pub fn remux_stream_copy(
     in_fd: std.os.Fd
     mp4: Mp4File
+    selected_tracks: Vec<u64>
     ss_us: i64
     duration_us: i64
     out_fd: std.os.Fd
 ) needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    let active_tracks: Vec<Mp4Track> = []
+    for idx in selected_tracks {
+        if idx < mp4.tracks.len() {
+            let src = mp4.tracks[idx]
+            active_tracks.push(Mp4Track {
+                track_id: (active_tracks.len() + 1u64).to_u32()
+                handler_type: src.handler_type.clone()
+                codec_tag: src.codec_tag.clone()
+                timescale: src.timescale
+                duration: src.duration
+                width: src.width
+                height: src.height
+                sample_rate: src.sample_rate
+                channels: src.channels
+                stsd_payload: src.stsd_payload.clone()
+                samples: src.samples.clone()
+            })
+        }
+    }
+    if active_tracks.len() == 0u64 {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "no matching tracks selected by -map" }
+    }
+
     let ranges: Vec<(u64, u64)> = []
     let track_payload_sizes: Vec<u64> = []
     let total_mdat_payload: u64 = 0u64
 
     let us_tb = bffmpeg.avutil.rational.make(1i64, 1000000i64)?
-    for ti in 0u64..mp4.tracks.len() {
-        let ts = mp4.tracks[ti].timescale.to_i64()
+    for ti in 0u64..active_tracks.len() {
+        let ts = active_tracks[ti].timescale.to_i64()
         let tr_tb = bffmpeg.avutil.rational.make(1i64, ts)?
         let start_ts: i64 = if ss_us > 0i64 { bffmpeg.avutil.rational.rescale_q(ss_us, us_tb, tr_tb)? } else { 0i64 }
         let has_end = duration_us >= 0i64
         let end_ts: i64 = if has_end { bffmpeg.avutil.rational.rescale_q(ss_us + duration_us, us_tb, tr_tb)? } else { 0i64 }
 
         let s0: u64 = 0u64
-        let n = mp4.tracks[ti].samples.len()
-        while s0 < n && mp4.tracks[ti].samples[s0].dts < start_ts {
+        let n = active_tracks[ti].samples.len()
+        while s0 < n && active_tracks[ti].samples[s0].dts < start_ts {
             s0 += 1u64
         }
         // For video tracks, snap start back to nearest preceding keyframe when trimming.
-        if s0 > 0u64 && s0 < n && mp4.tracks[ti].handler_type == "vide" {
+        if s0 > 0u64 && s0 < n && active_tracks[ti].handler_type == "vide" {
             let k = s0
-            while k > 0u64 && !mp4.tracks[ti].samples[k].is_sync {
+            while k > 0u64 && !active_tracks[ti].samples[k].is_sync {
                 k -= 1u64
             }
-            if mp4.tracks[ti].samples[k].is_sync {
+            if active_tracks[ti].samples[k].is_sync {
                 s0 = k
             }
         }
         let s1 = n
         if has_end {
             s1 = s0
-            while s1 < n && mp4.tracks[ti].samples[s1].dts < end_ts {
+            while s1 < n && active_tracks[ti].samples[s1].dts < end_ts {
                 s1 += 1u64
             }
         }
         ranges.push((s0, s1))
         let sz: u64 = 0u64
         for si in s0..s1 {
-            sz += mp4.tracks[ti].samples[si].size.to_u64()
+            sz += active_tracks[ti].samples[si].size.to_u64()
         }
         track_payload_sizes.push(sz)
         total_mdat_payload += sz
@@ -896,19 +920,19 @@ pub fn remux_stream_copy(
     end_box(mut ftyp, ftyp_at)
 
     // Pass 1: compute exact moov size with dummy offsets
-    let dummy_offs: Vec<u64> = Vec.filled(mp4.tracks.len(), 0u64)
+    let dummy_offs: Vec<u64> = Vec.filled(active_tracks.len(), 0u64)
     let moov = std.bytes.Bytes.with_capacity(4096u64)
-    build_moov(mp4.timescale, mp4.tracks, ranges, dummy_offs, mut moov)
+    build_moov(mp4.timescale, active_tracks, ranges, dummy_offs, mut moov)
 
     // Pass 2: fill exact mdat offsets (ftyp + moov + 16-byte mdat64 header)
     let mdat_hdr_len: u64 = 16u64
     let cursor = ftyp.len() + moov.len() + mdat_hdr_len
     let real_offs: Vec<u64> = []
-    for ti in 0u64..mp4.tracks.len() {
+    for ti in 0u64..active_tracks.len() {
         real_offs.push(cursor)
         cursor += track_payload_sizes[ti]
     }
-    build_moov(mp4.timescale, mp4.tracks, ranges, real_offs, mut moov)
+    build_moov(mp4.timescale, active_tracks, ranges, real_offs, mut moov)
 
     // Write ftyp + moov + mdat header
     std.sys.Fs.write_all(out_fd, ftyp.view_of())?
@@ -922,10 +946,10 @@ pub fn remux_stream_copy(
 
     // Stream each track's selected samples directly from in_fd to out_fd in 64KB chunks!
     let chunk_buf = std.bytes.Bytes.with_capacity(65536u64)
-    for ti in 0u64..mp4.tracks.len() {
+    for ti in 0u64..active_tracks.len() {
         let (s0, s1) = ranges[ti]
         for si in s0..s1 {
-            let smp = mp4.tracks[ti].samples[si]
+            let smp = active_tracks[ti].samples[si]
             let rem = smp.size.to_u64()
             let off = smp.offset
             while rem > 0u64 {

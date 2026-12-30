@@ -1,0 +1,299 @@
+namespace bffmpeg.avformat.avi
+
+// Standard RIFF/AVI container muxer & demuxer for FFV1 lossless video (FourCC "FFV1").
+// Produces standard AVI 1.0 files (`hdrl`/`avih`/`strl`/`strh`/`strf`+extradata, `movi` `00dc` chunks, `idx1`)
+// that upstream FFmpeg decodes bit-for-bit without any private container wrapper.
+
+pub struct AviVideoInfo {
+    pub width: u32
+    pub height: u32
+    pub fps_num: u32
+    pub fps_den: u32
+    pub fourcc: str
+    pub extradata: Vec<u8>
+    pub frame_offsets: Vec<(u64, u32)>
+}
+
+priv fn u32_le_at(d: [u8], off: u64) -> u32 {
+    d[off].to_u32()
+        | (d[off + 1u64].to_u32() << 8u32)
+        | (d[off + 2u64].to_u32() << 16u32)
+        | (d[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn fourcc_eq(d: [u8], off: u64, a: u8, b: u8, c: u8, e: u8) -> bool {
+    d[off] == a && d[off + 1u64] == b && d[off + 2u64] == c && d[off + 3u64] == e
+}
+
+priv fn fourcc_str(d: [u8], off: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    for i in 0u64..4u64 {
+        b.push_byte(d[off + i])
+    }
+    b.to_str() catch { std.Malformed { .. } => "????" }
+}
+
+pub fn is_avi(head: [u8]) -> bool {
+    head.len() >= 12u64
+        && fourcc_eq(head, 0u64, 'R', 'I', 'F', 'F')
+        && fourcc_eq(head, 8u64, 'A', 'V', 'I', ' ')
+}
+
+// Write a complete standard RIFF/AVI file containing FFV1 frames + extradata + idx1 index.
+pub fn write_ffv1_avi(
+    out_fd: std.os.Fd
+    width: u32
+    height: u32
+    fps_num: u32
+    fps_den: u32
+    extradata: [u8]
+    packets: Vec<Vec<u8>>
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let nb_frames = packets.len().to_u32()
+    let rate = if fps_num == 0u32 { 25u32 } else { fps_num }
+    let scale = if fps_den == 0u32 { 1u32 } else { fps_den }
+    let us_per_frame = ((scale.to_u64() * 1000000u64) / rate.to_u64()).to_u32()
+
+    let max_pkt: u32 = 0u32
+    let movi_body_len: u64 = 4u64 // "movi"
+    for p in packets {
+        let psz = p.len().to_u32()
+        if psz > max_pkt { max_pkt = psz }
+        movi_body_len += 8u64 + p.len() + (p.len() & 1u64)
+    }
+
+    // Build strf (BITMAPINFOHEADER 40 bytes + FFV1 v3 configuration record extradata)
+    let strf = std.bytes.Bytes.with_capacity(48u64 + extradata.len())
+    let bi_size = (40u64 + extradata.len()).to_u32()
+    strf.push_bytes(b"strf")
+    strf.push_u32_le(bi_size)
+    strf.push_u32_le(bi_size)
+    strf.push_u32_le(width)
+    strf.push_u32_le(height)
+    strf.push_u16_le(1u16)
+    strf.push_u16_le(24u16)
+    strf.push_bytes(b"FFV1")
+    strf.push_u32_le(width * height * 3u32)
+    strf.push_u32_le(0u32)
+    strf.push_u32_le(0u32)
+    strf.push_u32_le(0u32)
+    strf.push_u32_le(0u32)
+    strf.push_bytes(extradata)
+    if (extradata.len() & 1u64) == 1u64 {
+        strf.push_byte(0u8)
+    }
+
+    // Build strh (56 bytes)
+    let strh = std.bytes.Bytes.with_capacity(64u64)
+    strh.push_bytes(b"strh")
+    strh.push_u32_le(56u32)
+    strh.push_bytes(b"vids")
+    strh.push_bytes(b"FFV1")
+    strh.push_u32_le(0u32)
+    strh.push_u16_le(0u16)
+    strh.push_u16_le(0u16)
+    strh.push_u32_le(0u32)
+    strh.push_u32_le(scale)
+    strh.push_u32_le(rate)
+    strh.push_u32_le(0u32)
+    strh.push_u32_le(nb_frames)
+    strh.push_u32_le(max_pkt)
+    strh.push_u32_le(0xffffffffu32)
+    strh.push_u32_le(0u32)
+    strh.push_u16_le(0u16)
+    strh.push_u16_le(0u16)
+    strh.push_u16_le(width.to_u16())
+    strh.push_u16_le(height.to_u16())
+
+    // Build LIST strl
+    let strl = std.bytes.Bytes.with_capacity(16u64 + strh.len() + strf.len())
+    strl.push_bytes(b"LIST")
+    strl.push_u32_le((4u64 + strh.len() + strf.len()).to_u32())
+    strl.push_bytes(b"strl")
+    strl.push_bytes(strh.view_of())
+    strl.push_bytes(strf.view_of())
+
+    // Build avih (56 bytes)
+    let avih = std.bytes.Bytes.with_capacity(64u64)
+    avih.push_bytes(b"avih")
+    avih.push_u32_le(56u32)
+    avih.push_u32_le(us_per_frame)
+    avih.push_u32_le(0u32)
+    avih.push_u32_le(0u32)
+    avih.push_u32_le(0x10u32) // AVIF_HASINDEX
+    avih.push_u32_le(nb_frames)
+    avih.push_u32_le(0u32)
+    avih.push_u32_le(1u32)
+    avih.push_u32_le(max_pkt)
+    avih.push_u32_le(width)
+    avih.push_u32_le(height)
+    avih.push_u32_le(0u32)
+    avih.push_u32_le(0u32)
+    avih.push_u32_le(0u32)
+    avih.push_u32_le(0u32)
+
+    // Build LIST hdrl
+    let hdrl = std.bytes.Bytes.with_capacity(16u64 + avih.len() + strl.len())
+    hdrl.push_bytes(b"LIST")
+    hdrl.push_u32_le((4u64 + avih.len() + strl.len()).to_u32())
+    hdrl.push_bytes(b"hdrl")
+    hdrl.push_bytes(avih.view_of())
+    hdrl.push_bytes(strl.view_of())
+
+    let idx1_body_len = packets.len() * 16u64
+    let riff_size = (4u64 + hdrl.len() + 8u64 + movi_body_len + 8u64 + idx1_body_len).to_u32()
+
+    let top = std.bytes.Bytes.with_capacity(32u64 + hdrl.len())
+    top.push_bytes(b"RIFF")
+    top.push_u32_le(riff_size)
+    top.push_bytes(b"AVI ")
+    top.push_bytes(hdrl.view_of())
+    top.push_bytes(b"LIST")
+    top.push_u32_le(movi_body_len.to_u32())
+    top.push_bytes(b"movi")
+    std.sys.Fs.write_all(out_fd, top.view_of())?
+
+    // Stream packets + build idx1
+    let idx1 = std.bytes.Bytes.with_capacity(8u64 + idx1_body_len)
+    idx1.push_bytes(b"idx1")
+    idx1.push_u32_le(idx1_body_len.to_u32())
+    let rel_off: u32 = 4u32 // offset relative to "movi"
+    let chdr = std.bytes.Bytes.with_capacity(8u64)
+    let pad_byte: [u8; 1] = [0u8]
+
+    for p in packets {
+        let psz = p.len().to_u32()
+        chdr.clear()
+        chdr.push_bytes(b"00dc")
+        chdr.push_u32_le(psz)
+        std.sys.Fs.write_all(out_fd, chdr.view_of())?
+        std.sys.Fs.write_all(out_fd, p.view_of())?
+        if (p.len() & 1u64) == 1u64 {
+            std.sys.Fs.write_all(out_fd, pad_byte)?
+        }
+        idx1.push_bytes(b"00dc")
+        idx1.push_u32_le(0x10u32) // AVIIF_KEYFRAME
+        idx1.push_u32_le(rel_off)
+        idx1.push_u32_le(psz)
+        rel_off += 8u32 + psz + (psz & 1u32)
+    }
+
+    std.sys.Fs.write_all(out_fd, idx1.view_of())?
+}
+
+// Parse standard RIFF/AVI file from Fd (header + movi frame offsets, zero full-file video payload copy).
+pub fn parse_from_fd(fd: std.os.Fd, file_size: u64) -> AviVideoInfo needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    if file_size < 12u64 {
+        fail bffmpeg.avutil.error.AvError.Truncated { msg: "AVI file shorter than 12 bytes" }
+    }
+    let head = std.bytes.Bytes.with_capacity(12u64)
+    let _ = std.sys.Fs.read_at(fd, 0u64, 12u64, mut head)?
+    if !is_avi(head.view_of()) {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "missing RIFF/AVI magic" }
+    }
+
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    let fps_num: u32 = 25u32
+    let fps_den: u32 = 1u32
+    let fourcc = "????"
+    let extradata: Vec<u8> = []
+    let frame_offsets: Vec<(u64, u32)> = []
+
+    let chdr = std.bytes.Bytes.with_capacity(12u64)
+    let pos: u64 = 12u64
+    while pos + 8u64 <= file_size {
+        chdr.clear()
+        let to_read = if file_size - pos < 12u64 { file_size - pos } else { 12u64 }
+        let n = std.sys.Fs.read_at(fd, pos, to_read, mut chdr)?
+        if n < 8u64 { break }
+        let hb = chdr.view_of()
+        let sz = u32_le_at(hb, 4u64).to_u64()
+        let body_start = pos + 8u64
+        let next_pos = body_start + sz + (sz & 1u64)
+        if next_pos > file_size { break }
+
+        if fourcc_eq(hb, 0u64, 'L', 'I', 'S', 'T') && n >= 12u64 {
+            if fourcc_eq(hb, 8u64, 'h', 'd', 'r', 'l') {
+                let hdr_buf = std.bytes.Bytes.with_capacity(sz)
+                let _ = std.sys.Fs.read_at(fd, body_start + 4u64, sz - 4u64, mut hdr_buf)?
+                parse_hdrl(hdr_buf.view_of(), mut width, mut height, mut fps_num, mut fps_den, mut fourcc, mut extradata)
+            } else if fourcc_eq(hb, 8u64, 'm', 'o', 'v', 'i') {
+                // Scan movi child chunks by reading only their 8-byte headers (O(1) RAM!)
+                let mp = body_start + 4u64
+                let mend = body_start + sz
+                let mh = std.bytes.Bytes.with_capacity(8u64)
+                while mp + 8u64 <= mend {
+                    mh.clear()
+                    let mn = std.sys.Fs.read_at(fd, mp, 8u64, mut mh)?
+                    if mn < 8u64 { break }
+                    let mhb = mh.view_of()
+                    let msz = u32_le_at(mhb, 4u64)
+                    if fourcc_eq(mhb, 0u64, '0', '0', 'd', 'c') || fourcc_eq(mhb, 0u64, '0', '0', 'd', 'b') {
+                        frame_offsets.push((mp + 8u64, msz))
+                    }
+                    mp = mp + 8u64 + msz.to_u64() + (msz.to_u64() & 1u64)
+                }
+            }
+        }
+        pos = next_pos
+    }
+
+    if width == 0u32 || height == 0u32 {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "AVI missing video stream header" }
+    }
+    AviVideoInfo { width, height, fps_num, fps_den, fourcc, extradata, frame_offsets }
+}
+
+priv fn parse_hdrl(
+    d: [u8]
+    mut width: u32
+    mut height: u32
+    mut fps_num: u32
+    mut fps_den: u32
+    mut fourcc: str
+    mut extradata: Vec<u8>
+) {
+    let pos: u64 = 0u64
+    let n = d.len()
+    while pos + 8u64 <= n {
+        let sz = u32_le_at(d, pos + 4u64).to_u64()
+        let bs = pos + 8u64
+        let be = bs + sz
+        if be > n { break }
+
+        if fourcc_eq(d, pos, 'L', 'I', 'S', 'T') && sz >= 4u64 && fourcc_eq(d, bs, 's', 't', 'r', 'l') {
+            let sp = bs + 4u64
+            let is_video = false
+            while sp + 8u64 <= be {
+                let ssz = u32_le_at(d, sp + 4u64).to_u64()
+                let sbs = sp + 8u64
+                let sbe = sbs + ssz
+                if sbe > be { break }
+                if fourcc_eq(d, sp, 's', 't', 'r', 'h') && ssz >= 28u64 {
+                    if fourcc_eq(d, sbs, 'v', 'i', 'd', 's') {
+                        is_video = true
+                        let sc = u32_le_at(d, sbs + 20u64)
+                        let rt = u32_le_at(d, sbs + 24u64)
+                        if sc > 0u32 && rt > 0u32 {
+                            fps_den = sc
+                            fps_num = rt
+                        }
+                    }
+                } else if is_video && fourcc_eq(d, sp, 's', 't', 'r', 'f') && ssz >= 40u64 {
+                    width = u32_le_at(d, sbs + 4u64)
+                    height = u32_le_at(d, sbs + 8u64)
+                    fourcc = fourcc_str(d, sbs + 16u64)
+                    extradata.clear()
+                    if ssz > 40u64 {
+                        for k in (sbs + 40u64)..sbe {
+                            extradata.push(d[k])
+                        }
+                    }
+                }
+                sp = sbe + (ssz & 1u64)
+            }
+        }
+        pos = be + (sz & 1u64)
+    }
+}

@@ -9,79 +9,76 @@
     --bg: #0b1120; --surface: #131c2e; --panel: #1a263b; --line: #2a3a54;
     --ink: #f8fafc; --muted: #94a3b8; --pass: #10b981; --fail: #ef4444;
     --amber: #f59e0b; --cyan: #38bdf8;
-    --sp-1: 4px; --sp-2: 8px; --sp-3: 12px; --sp-4: 16px; --sp-5: 24px; --sp-6: 32px;
-    --t-xs: 12px; --t-sm: 13px; --t-md: 15px; --t-lg: 22px; --t-xl: 28px;
+    --sp-1: 4px; --sp-2: 8px; --sp-3: 12px; --sp-4: 16px; --sp-5: 24px;
+    --t-xs: 12px; --t-sm: 13px; --t-md: 15px; --t-xl: 26px;
     --rad: 8px;
   }
   * { box-sizing: border-box; }
   body {
-    margin: 0; padding: var(--sp-5) var(--sp-4) 56px;
+    margin: 0; padding: var(--sp-4) var(--sp-4) 56px;
     background: var(--bg); color: var(--ink);
-    font: var(--t-sm)/1.55 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+    font: var(--t-sm)/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
   }
-  .wrap { max-width: 1180px; margin: 0 auto; }
-  header { border-bottom: 1px solid var(--line); padding-bottom: var(--sp-4); margin-bottom: var(--sp-5); }
-  .head-row { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--sp-3); }
+  .wrap { max-width: 1220px; margin: 0 auto; }
+  header { border-bottom: 1px solid var(--line); padding-bottom: var(--sp-3); margin-bottom: var(--sp-4); }
+  .head-row { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--sp-2); }
   h1 { margin: 0; font-size: var(--t-xl); letter-spacing: -0.02em; line-height: 1.2; }
   .badge-zero {
     display: inline-block; padding: var(--sp-1) var(--sp-3); border-radius: 999px;
     background: rgba(16,185,129,0.14); border: 1px solid rgba(16,185,129,0.35);
     color: var(--pass); font: 600 var(--t-xs) ui-monospace, "SF Mono", Menlo, monospace;
   }
-  .sub { color: var(--muted); margin: var(--sp-2) 0 0; font-size: var(--t-md); }
+  .sub { color: var(--muted); margin: var(--sp-1) 0 0; font-size: var(--t-sm); }
   .caveat {
-    margin-top: var(--sp-3); padding: var(--sp-3) var(--sp-4);
-    background: rgba(245,158,11,0.09); border-left: 3px solid var(--amber);
-    border-radius: 0 var(--rad) var(--rad) 0; color: #fde68a; font-size: var(--t-sm);
+    margin-top: var(--sp-3); padding: var(--sp-2) var(--sp-3);
+    background: rgba(245,158,11,0.1); border-left: 3px solid var(--amber);
+    border-radius: 0 var(--rad) var(--rad) 0; color: #fde68a; font-size: var(--t-xs);
   }
   .kpis {
     display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: var(--sp-3); margin-bottom: var(--sp-5);
+    gap: var(--sp-3); margin-bottom: var(--sp-4);
   }
-  @media (max-width: 900px) { .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-  @media (max-width: 480px) { .kpis { grid-template-columns: 1fr; } }
+  @media (max-width: 720px) { .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 440px) { .kpis { grid-template-columns: 1fr; } }
   .kpi {
     background: var(--panel); border: 1px solid var(--line);
-    border-radius: var(--rad); padding: var(--sp-4);
+    border-radius: var(--rad); padding: var(--sp-3) var(--sp-4);
   }
-  .kpi .lbl { color: var(--muted); font-size: var(--t-xs); text-transform: uppercase; letter-spacing: 0.06em; font-weight: 600; }
+  .kpi .lbl { color: var(--muted); font-size: var(--t-xs); text-transform: uppercase; letter-spacing: 0.05em; font-weight: 600; }
   .kpi .val { font-size: var(--t-xl); font-weight: 700; margin: var(--sp-1) 0; font-variant-numeric: tabular-nums; line-height: 1.15; }
   .kpi .val.win { color: var(--pass); }
   .kpi .note { color: var(--muted); font-size: var(--t-xs); }
   h2 {
-    font-size: var(--t-sm); text-transform: uppercase; letter-spacing: 0.08em;
-    color: var(--muted); margin: var(--sp-5) 0 var(--sp-3); font-weight: 600;
+    font-size: var(--t-xs); text-transform: uppercase; letter-spacing: 0.08em;
+    color: var(--muted); margin: var(--sp-5) 0 var(--sp-2); font-weight: 700;
   }
-  .terminal {
-    background: var(--surface); border: 1px solid var(--line); border-radius: var(--rad);
-    padding: var(--sp-4); margin-bottom: var(--sp-5); overflow-x: auto;
-  }
-  .terminal pre {
-    margin: 0; font: var(--t-xs)/1.5 ui-monospace, "SF Mono", Menlo, monospace;
-    color: #e2e8f0; white-space: pre;
-  }
-  .cmd-line { color: var(--cyan); font-weight: 600; }
+  .scroll-hint { display: none; color: var(--muted); font-size: var(--t-xs); margin: 0 0 var(--sp-2); }
+  @media (max-width: 760px) { .scroll-hint { display: block; } }
   .card {
     background: var(--panel); border: 1px solid var(--line);
-    border-radius: var(--rad); overflow-x: auto; margin-bottom: var(--sp-5);
+    border-radius: var(--rad); overflow-x: auto; margin-bottom: var(--sp-4);
   }
   table { width: 100%; border-collapse: collapse; font-size: var(--t-sm); }
-  th, td { padding: 10px var(--sp-3); border-bottom: 1px solid var(--line); text-align: left; }
+  th, td { padding: 8px 10px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
   th {
     color: var(--muted); font-weight: 600; font-size: var(--t-xs);
-    text-transform: uppercase; letter-spacing: 0.05em; white-space: nowrap;
+    text-transform: uppercase; letter-spacing: 0.04em; white-space: nowrap;
   }
   tr:last-child td { border-bottom: none; }
   .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: var(--t-xs); }
+  .nowrap { white-space: nowrap; }
+  .evidence { overflow-wrap: anywhere; }
   .num { text-align: right; font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: var(--t-xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
   .accent { color: var(--cyan); }
   .win { color: var(--pass); font-weight: 600; }
   .muted { color: var(--muted); }
-  .bar-cell { width: 96px; }
-  .bar-track { width: 84px; height: 8px; background: var(--bg); border-radius: 4px; overflow: hidden; }
+  .bar-cell { width: 82px; }
+  .bar-track { width: 72px; height: 8px; background: var(--bg); border-radius: 4px; overflow: hidden; margin-top: 4px; }
   .bar-fill { height: 100%; background: var(--pass); border-radius: 4px; }
   .bar-fill.mem { background: var(--cyan); }
-  .suites { display: flex; flex-wrap: wrap; gap: var(--sp-2); margin-bottom: var(--sp-3); }
+  @media (max-width: 1080px) { .hide-lg { display: none; } }
+  @media (max-width: 920px) { .hide-md { display: none; } }
+  .suites { display: flex; flex-wrap: wrap; gap: var(--sp-2); margin-bottom: var(--sp-2); }
   .suite-chip {
     display: inline-flex; align-items: center; gap: var(--sp-2);
     padding: var(--sp-1) var(--sp-3); border-radius: var(--rad);
@@ -93,8 +90,15 @@
   }
   .pill.pass { background: rgba(16,185,129,0.18); color: var(--pass); }
   .pill.fail { background: rgba(239,68,68,0.18); color: var(--fail); }
-  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-4); }
-  @media (max-width: 820px) { .grid-2 { grid-template-columns: 1fr; } }
+  .terminal {
+    background: var(--surface); border: 1px solid var(--line); border-radius: var(--rad);
+    padding: var(--sp-3) var(--sp-4); margin-bottom: var(--sp-4);
+  }
+  .terminal pre {
+    margin: 0; font: var(--t-xs)/1.5 ui-monospace, "SF Mono", Menlo, monospace;
+    color: #e2e8f0; white-space: pre-wrap; overflow-wrap: anywhere;
+  }
+  .cmd-line { color: var(--cyan); font-weight: 600; }
 </style>
 </head>
 <body>
@@ -104,36 +108,168 @@
       <h1>bffmpeg — Pure-Blood FFmpeg Rewrite</h1>
       <span class="badge-zero">ZERO C / LIBAV* DEPS · LIBSYSTEM ONLY</span>
     </div>
-    <p class="sub">Milestone 1 verification &amp; 3-way comparison (standalone binary size, speed, peak RSS) against upstream FFmpeg.</p>
-    <div class="caveat"><strong>Architecture disclosure:</strong> Installed /usr/local/bin/ffmpeg is x86_64 (running via Rosetta 2 on arm64 Apple Silicon), while ./bffmpeg is a native arm64 Blood binary. Disclosed explicitly for honest comparison.</div>
+    <p class="sub">Milestone 1 instrumented verification &amp; 3-way comparison (binary size, speed, peak RSS) against upstream FFmpeg.</p>
+    <div class="caveat"><strong>Architecture disclosure:</strong> Installed /usr/local/bin/ffmpeg is x86_64 running under Rosetta 2 on arm64 Apple Silicon, while ./bffmpeg is a native arm64 Blood binary — this architecture gap inflates wall-clock speedup numbers.</div>
   </header>
 
   <section class="kpis">
     <div class="kpi">
       <div class="lbl">Standalone Binary</div>
-      <div class="val win">1.83 MB</div>
-      <div class="note">9.74x smaller than ffmpeg+libav* (17.84 MB)</div>
+      <div class="val win">1.86 MB</div>
+      <div class="note">9.57x smaller than ffmpeg+libav* (17.84 MB)</div>
     </div>
     <div class="kpi">
-      <div class="lbl">Mean Speedup</div>
-      <div class="val win">6.02x</div>
-      <div class="note">10/10 faster across 10 interleaved runs</div>
+      <div class="lbl">Mean Speedup (arm64 vs x86)</div>
+      <div class="val win">5.60x</div>
+      <div class="note">10/10 faster · Rosetta inflates ratio</div>
     </div>
     <div class="kpi">
       <div class="lbl">Mean Peak RSS Cut</div>
-      <div class="val win">6.60x</div>
-      <div class="note">10/10 lower RSS via /usr/bin/time -l</div>
+      <div class="val win">7.01x</div>
+      <div class="note">10/10 lower RSS (streaming O(1) FLAC/WAV/MP4)</div>
     </div>
     <div class="kpi">
-      <div class="lbl">FATE Covered Suite</div>
-      <div class="val win">40/40</div>
-      <div class="note">100% pass · 6,954 upstream refs total</div>
+      <div class="lbl">Conformance Suite</div>
+      <div class="val win">45/45</div>
+      <div class="note">3 upstream ref · 37 live oracle · 5 policy</div>
     </div>
   </section>
 
-  <h2>Live CLI Capture (Real Output)</h2>
-  <div class="grid-2">
-    <div class="terminal"><pre><span class="cmd-line">$ ./bffmpeg -version</span>
+  <h2>3-Way Head-to-Head Benchmark (10 Interleaved Runs · All Outputs Verified)</h2>
+  <p class="scroll-hint">Swipe table horizontally to see all columns.</p>
+  <div class="card">
+    <table>
+      <thead>
+        <tr>
+          <th>Workload</th><th class="num">ff ms</th><th class="num">bf ms</th><th class="num">Speedup</th><th class="hide-md">Time</th>
+          <th class="num">ff MB</th><th class="num">bf MB</th><th class="num">Mem Cut</th><th class="hide-md">RSS</th><th class="hide-lg">Output Parity</th>
+        </tr>
+      </thead>
+      <tbody><tr>
+      <td class="mono">20 MB WAV -&gt; CRC</td>
+      <td class="num">105.5</td>
+      <td class="num accent">13.9</td>
+      <td class="num win">7.59x</td>
+      <td class="bar-cell hide-md"><div class="bar-track"><div class="bar-fill" style="width:13%"></div></div></td>
+      <td class="num">16.71</td>
+      <td class="num accent">2.17</td>
+      <td class="num win">7.7x</td>
+      <td class="bar-cell hide-md"><div class="bar-track"><div class="bar-fill mem" style="width:13%"></div></div></td>
+      <td class="mono muted hide-lg">bit-exact (CRC=0x95bfdab1)</td>
+    </tr>
+<tr>
+      <td class="mono">20 MB WAV -&gt; MD5</td>
+      <td class="num">135.7</td>
+      <td class="num accent">32.6</td>
+      <td class="num win">4.16x</td>
+      <td class="bar-cell hide-md"><div class="bar-track"><div class="bar-fill" style="width:24%"></div></div></td>
+      <td class="num">16.73</td>
+      <td class="num accent">2.16</td>
+      <td class="num win">7.75x</td>
+      <td class="bar-cell hide-md"><div class="bar-track"><div class="bar-fill mem" style="width:13%"></div></div></td>
+      <td class="mono muted hide-lg">bit-exact (MD5=919a926f)</td>
+    </tr>
+<tr>
+      <td class="mono">20 MB WAV stream copy</td>
+      <td class="num">88.7</td>
+      <td class="num accent">10.2</td>
+      <td class="num win">8.7x</td>
+      <td class="bar-cell hide-md"><div class="bar-track"><div class="bar-fill" style="width:11%"></div></div></td>
+      <td class="num">16.34</td>
+      <td class="num accent">2.09</td>
+      <td class="num win">7.82x</td>
+      <td class="bar-cell hide-md"><div class="bar-track"><div class="bar-fill mem" style="width:13%"></div></div></td>
+      <td class="mono muted hide-lg">bit-exact (MD5=919a926f)</td>
+    </tr>
+<tr>
+      <td class="mono">20 MB WAV -af volume=0.5</td>
+      <td class="num">115.1</td>
+      <td class="num accent">36.5</td>
+      <td class="num win">3.15x</td>
+      <td class="bar-cell hide-md"><div class="bar-track"><div class="bar-fill" style="width:32%"></div></div></td>
+      <td class="num">17.30</td>
+      <td class="num accent">2.23</td>
+      <td class="num win">7.76x</td>
+      <td class="bar-cell hide-md"><div class="bar-track"><div class="bar-fill mem" style="width:13%"></div></div></td>
+      <td class="mono muted hide-lg">bit-exact (MD5=f4879350)</td>
+    </tr>
+<tr>
+      <td class="mono">5 MB WAV -&gt; FLAC encode</td>
+      <td class="num">108.7</td>
+      <td class="num accent">29.6</td>
+      <td class="num win">3.67x</td>
+      <td class="bar-cell hide-md"><div class="bar-track"><div class="bar-fill" style="width:27%"></div></div></td>
+      <td class="num">23.67</td>
+      <td class="num accent">2.38</td>
+      <td class="num win">9.95x</td>
+      <td class="bar-cell hide-md"><div class="bar-track"><div class="bar-fill mem" style="width:10%"></div></div></td>
+      <td class="mono muted hide-lg">bit-exact decode (MD5=51dc86f6)</td>
+    </tr>
+<tr>
+      <td class="mono">60s 24-bit FLAC -&gt; CRC</td>
+      <td class="num">86.2</td>
+      <td class="num accent">38.3</td>
+      <td class="num win">2.25x</td>
+      <td class="bar-cell hide-md"><div class="bar-track"><div class="bar-fill" style="width:44%"></div></div></td>
+      <td class="num">18.12</td>
+      <td class="num accent">2.55</td>
+      <td class="num win">7.11x</td>
+      <td class="bar-cell hide-md"><div class="bar-track"><div class="bar-fill mem" style="width:14%"></div></div></td>
+      <td class="mono muted hide-lg">bit-exact (CRC=0xeb86a487)</td>
+    </tr>
+<tr>
+      <td class="mono">MP4 H.264+AAC -c copy</td>
+      <td class="num">75.5</td>
+      <td class="num accent">7.3</td>
+      <td class="num win">10.34x</td>
+      <td class="bar-cell hide-md"><div class="bar-track"><div class="bar-fill" style="width:10%"></div></div></td>
+      <td class="num">19.75</td>
+      <td class="num accent">2.19</td>
+      <td class="num win">9.02x</td>
+      <td class="bar-cell hide-md"><div class="bar-track"><div class="bar-fill mem" style="width:11%"></div></div></td>
+      <td class="mono muted hide-lg">bit-exact V+A packets</td>
+    </tr>
+<tr>
+      <td class="mono">720p Y4M (15f, 20MB) -&gt; CRC</td>
+      <td class="num">79.7</td>
+      <td class="num accent">14.2</td>
+      <td class="num win">5.61x</td>
+      <td class="bar-cell hide-md"><div class="bar-track"><div class="bar-fill" style="width:18%"></div></div></td>
+      <td class="num">26.43</td>
+      <td class="num accent">4.73</td>
+      <td class="num win">5.59x</td>
+      <td class="bar-cell hide-md"><div class="bar-track"><div class="bar-fill mem" style="width:18%"></div></div></td>
+      <td class="mono muted hide-lg">bit-exact (CRC=0x217efd8a)</td>
+    </tr>
+<tr>
+      <td class="mono">720p Y4M -vf scale=640:360</td>
+      <td class="num">97.4</td>
+      <td class="num accent">26.6</td>
+      <td class="num win">3.66x</td>
+      <td class="bar-cell hide-md"><div class="bar-track"><div class="bar-fill" style="width:27%"></div></div></td>
+      <td class="num">31.07</td>
+      <td class="num accent">5.95</td>
+      <td class="num win">5.22x</td>
+      <td class="bar-cell hide-md"><div class="bar-track"><div class="bar-fill mem" style="width:19%"></div></div></td>
+      <td class="mono muted hide-lg">bilinear kernel (differs from swscale bicubic)</td>
+    </tr>
+<tr>
+      <td class="mono">1080p PNG decode -&gt; CRC</td>
+      <td class="num">84.3</td>
+      <td class="num accent">12.3</td>
+      <td class="num win">6.85x</td>
+      <td class="bar-cell hide-md"><div class="bar-track"><div class="bar-fill" style="width:15%"></div></div></td>
+      <td class="num">34.79</td>
+      <td class="num accent">16.25</td>
+      <td class="num win">2.14x</td>
+      <td class="bar-cell hide-md"><div class="bar-track"><div class="bar-fill mem" style="width:47%"></div></div></td>
+      <td class="mono muted hide-lg">bit-exact (CRC=0xd57f8a89)</td>
+    </tr></tbody>
+    </table>
+  </div>
+
+  <h2>Live CLI Output (Captured Directly from ./bffmpeg)</h2>
+  <div class="terminal"><pre><span class="cmd-line">$ ./bffmpeg -version</span>
 bffmpeg version 0.1.0-milestone1 (pure Blood 0.0.28, zero C/libav* dependencies)
 built with Blood native backend (--opt 3 --lto thin)
 architecture: avutil | avcodec | avformat | avfilter | swscale | swresample | cli
@@ -142,465 +278,384 @@ libavcodec     61. 0.100 (pure Blood)
 libavformat    61. 0.100 (pure Blood)
 libavfilter    10. 0.100 (pure Blood)
 libswscale      8. 0.100 (pure Blood)
-libswresample   5. 0.100 (pure Blood)</pre></div>
-    <div class="terminal"><pre><span class="cmd-line">$ otool -L ./bffmpeg</span>
-/Users/vincentlay/.t3/projects/bffmpeg/bffmpeg:
+libswresample   5. 0.100 (pure Blood)
+
+<span class="cmd-line">$ otool -L ./bffmpeg</span>
+./bffmpeg:
 	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)
 
 <span class="cmd-line">$ ./bffmpeg probe .tmp/fate/ref.mp4</span>
-Input #0, mov,mp4,m4a (brand=isom), from '/Users/vincentlay/.t3/projects/bffmpeg/.tmp/fate/ref.mp4':
+Input #0, mov,mp4,m4a (brand=isom), from '.tmp/fate/ref.mp4':
   Stream #0:0: Video: avc1, 320x240, 30 packets
   Stream #0:1: Audio: mp4a, 44100 Hz, 2 ch, 88 packets</pre></div>
-  </div>
 
-  <h2>3-Way Head-to-Head Benchmark (Size, Speed, Peak RSS)</h2>
+  <h2>FFmpeg Conformance Scoreboard (45/45 Passed · 6,954 Upstream Refs Total)</h2>
+  <div class="suites"><div class="suite-chip"><span class="mono">fate-lavf-audio</span><span class="win mono">3/3</span></div><div class="suite-chip"><span class="mono">pcm</span><span class="win mono">8/8</span></div><div class="suite-chip"><span class="mono">flac</span><span class="win mono">5/5</span></div><div class="suite-chip"><span class="mono">lavf-video</span><span class="win mono">6/6</span></div><div class="suite-chip"><span class="mono">lavf-image</span><span class="win mono">6/6</span></div><div class="suite-chip"><span class="mono">ffv1-avi</span><span class="win mono">2/2</span></div><div class="suite-chip"><span class="mono">mov-mp4</span><span class="win mono">4/4</span></div><div class="suite-chip"><span class="mono">filter-audio</span><span class="win mono">3/3</span></div><div class="suite-chip"><span class="mono">filter-video</span><span class="win mono">3/3</span></div><div class="suite-chip"><span class="mono">cli-policy</span><span class="win mono">5/5</span></div></div>
+  <p class="scroll-hint">Swipe table horizontally to see full hashes.</p>
   <div class="card">
     <table>
       <thead>
-        <tr>
-          <th>Workload</th><th class="num">ffmpeg ms</th><th class="num">bffmpeg ms</th><th class="num">Speedup</th><th>Time Ratio</th>
-          <th class="num">ffmpeg RSS</th><th class="num">bffmpeg RSS</th><th class="num">Mem Cut</th><th>RSS Ratio</th>
-        </tr>
-      </thead>
-      <tbody><tr>
-      <td class="mono">20 MB WAV -&gt; CRC</td>
-      <td class="num">101.5 ms</td>
-      <td class="num accent">13.2 ms</td>
-      <td class="num win">7.69x</td>
-      <td class="bar-cell"><div class="bar-track" title="bffmpeg / ffmpeg runtime ratio"><div class="bar-fill" style="width:13%"></div></div></td>
-      <td class="num">16.66 MB</td>
-      <td class="num accent">2.16 MB</td>
-      <td class="num win">7.71x</td>
-      <td class="bar-cell"><div class="bar-track" title="bffmpeg / ffmpeg RSS ratio"><div class="bar-fill mem" style="width:13%"></div></div></td>
-    </tr>
-<tr>
-      <td class="mono">20 MB WAV -&gt; MD5</td>
-      <td class="num">132.0 ms</td>
-      <td class="num accent">32.2 ms</td>
-      <td class="num win">4.1x</td>
-      <td class="bar-cell"><div class="bar-track" title="bffmpeg / ffmpeg runtime ratio"><div class="bar-fill" style="width:24%"></div></div></td>
-      <td class="num">16.63 MB</td>
-      <td class="num accent">2.14 MB</td>
-      <td class="num win">7.77x</td>
-      <td class="bar-cell"><div class="bar-track" title="bffmpeg / ffmpeg RSS ratio"><div class="bar-fill mem" style="width:13%"></div></div></td>
-    </tr>
-<tr>
-      <td class="mono">20 MB WAV stream copy</td>
-      <td class="num">87.5 ms</td>
-      <td class="num accent">10.2 ms</td>
-      <td class="num win">8.58x</td>
-      <td class="bar-cell"><div class="bar-track" title="bffmpeg / ffmpeg runtime ratio"><div class="bar-fill" style="width:12%"></div></div></td>
-      <td class="num">16.35 MB</td>
-      <td class="num accent">2.08 MB</td>
-      <td class="num win">7.86x</td>
-      <td class="bar-cell"><div class="bar-track" title="bffmpeg / ffmpeg RSS ratio"><div class="bar-fill mem" style="width:13%"></div></div></td>
-    </tr>
-<tr>
-      <td class="mono">20 MB WAV -af volume=0.5</td>
-      <td class="num">114.0 ms</td>
-      <td class="num accent">18.9 ms</td>
-      <td class="num win">6.03x</td>
-      <td class="bar-cell"><div class="bar-track" title="bffmpeg / ffmpeg runtime ratio"><div class="bar-fill" style="width:17%"></div></div></td>
-      <td class="num">17.27 MB</td>
-      <td class="num accent">2.22 MB</td>
-      <td class="num win">7.78x</td>
-      <td class="bar-cell"><div class="bar-track" title="bffmpeg / ffmpeg RSS ratio"><div class="bar-fill mem" style="width:13%"></div></div></td>
-    </tr>
-<tr>
-      <td class="mono">5 MB WAV -&gt; FLAC encode</td>
-      <td class="num">105.2 ms</td>
-      <td class="num accent">29.3 ms</td>
-      <td class="num win">3.59x</td>
-      <td class="bar-cell"><div class="bar-track" title="bffmpeg / ffmpeg runtime ratio"><div class="bar-fill" style="width:28%"></div></div></td>
-      <td class="num">23.61 MB</td>
-      <td class="num accent">2.39 MB</td>
-      <td class="num win">9.88x</td>
-      <td class="bar-cell"><div class="bar-track" title="bffmpeg / ffmpeg RSS ratio"><div class="bar-fill mem" style="width:10%"></div></div></td>
-    </tr>
-<tr>
-      <td class="mono">FLAC decode -&gt; CRC</td>
-      <td class="num">81.9 ms</td>
-      <td class="num accent">20.9 ms</td>
-      <td class="num win">3.92x</td>
-      <td class="bar-cell"><div class="bar-track" title="bffmpeg / ffmpeg runtime ratio"><div class="bar-fill" style="width:26%"></div></div></td>
-      <td class="num">17.82 MB</td>
-      <td class="num accent">7.31 MB</td>
-      <td class="num win">2.44x</td>
-      <td class="bar-cell"><div class="bar-track" title="bffmpeg / ffmpeg RSS ratio"><div class="bar-fill mem" style="width:41%"></div></div></td>
-    </tr>
-<tr>
-      <td class="mono">MP4 H.264+AAC -c copy remux</td>
-      <td class="num">81.8 ms</td>
-      <td class="num accent">8.1 ms</td>
-      <td class="num win">10.1x</td>
-      <td class="bar-cell"><div class="bar-track" title="bffmpeg / ffmpeg runtime ratio"><div class="bar-fill" style="width:10%"></div></div></td>
-      <td class="num">19.78 MB</td>
-      <td class="num accent">2.16 MB</td>
-      <td class="num win">9.16x</td>
-      <td class="bar-cell"><div class="bar-track" title="bffmpeg / ffmpeg RSS ratio"><div class="bar-fill mem" style="width:11%"></div></div></td>
-    </tr>
-<tr>
-      <td class="mono">720p Y4M (15f, 20MB) -&gt; CRC</td>
-      <td class="num">77.4 ms</td>
-      <td class="num accent">13.6 ms</td>
-      <td class="num win">5.69x</td>
-      <td class="bar-cell"><div class="bar-track" title="bffmpeg / ffmpeg runtime ratio"><div class="bar-fill" style="width:18%"></div></div></td>
-      <td class="num">25.71 MB</td>
-      <td class="num accent">4.75 MB</td>
-      <td class="num win">5.41x</td>
-      <td class="bar-cell"><div class="bar-track" title="bffmpeg / ffmpeg RSS ratio"><div class="bar-fill mem" style="width:18%"></div></div></td>
-    </tr>
-<tr>
-      <td class="mono">720p Y4M -vf scale=640:360</td>
-      <td class="num">90.4 ms</td>
-      <td class="num accent">24.9 ms</td>
-      <td class="num win">3.63x</td>
-      <td class="bar-cell"><div class="bar-track" title="bffmpeg / ffmpeg runtime ratio"><div class="bar-fill" style="width:28%"></div></div></td>
-      <td class="num">30.79 MB</td>
-      <td class="num accent">5.14 MB</td>
-      <td class="num win">5.99x</td>
-      <td class="bar-cell"><div class="bar-track" title="bffmpeg / ffmpeg RSS ratio"><div class="bar-fill mem" style="width:17%"></div></div></td>
-    </tr>
-<tr>
-      <td class="mono">1080p PNG decode -&gt; CRC</td>
-      <td class="num">86.2 ms</td>
-      <td class="num accent">12.6 ms</td>
-      <td class="num win">6.84x</td>
-      <td class="bar-cell"><div class="bar-track" title="bffmpeg / ffmpeg runtime ratio"><div class="bar-fill" style="width:15%"></div></div></td>
-      <td class="num">31.83 MB</td>
-      <td class="num accent">16.27 MB</td>
-      <td class="num win">1.96x</td>
-      <td class="bar-cell"><div class="bar-track" title="bffmpeg / ffmpeg RSS ratio"><div class="bar-fill mem" style="width:51%"></div></div></td>
-    </tr></tbody>
-    </table>
-  </div>
-
-  <h2>FFmpeg FATE Conformance Scoreboard (40/40 Covered)</h2>
-  <div class="suites"><div class="suite-chip"><span class="mono">fate-lavf-audio</span><span class="win mono">3/3</span></div><div class="suite-chip"><span class="mono">fate-pcm</span><span class="win mono">8/8</span></div><div class="suite-chip"><span class="mono">fate-flac</span><span class="win mono">4/4</span></div><div class="suite-chip"><span class="mono">fate-lavf-video</span><span class="win mono">6/6</span></div><div class="suite-chip"><span class="mono">fate-lavf-image</span><span class="win mono">6/6</span></div><div class="suite-chip"><span class="mono">fate-ffv1</span><span class="win mono">2/2</span></div><div class="suite-chip"><span class="mono">fate-mov</span><span class="win mono">3/3</span></div><div class="suite-chip"><span class="mono">fate-filter-audio</span><span class="win mono">3/3</span></div><div class="suite-chip"><span class="mono">fate-filter-video</span><span class="win mono">2/2</span></div><div class="suite-chip"><span class="mono">fate-error</span><span class="win mono">3/3</span></div></div>
-  <div class="card">
-    <table>
-      <thead>
-        <tr><th>Status</th><th>Suite</th><th>Test</th><th>Reference</th><th class="num">Time</th><th>Evidence</th></tr>
+        <tr><th>Status</th><th>Kind</th><th>Suite</th><th>Test</th><th class="num">Time</th><th>Verified Output</th></tr>
       </thead>
       <tbody><tr>
       <td><span class="pill pass">PASS</span></td>
-      <td class="mono muted">fate-lavf-audio</td>
-      <td class="mono">fate-lavf-wav</td>
-      <td class="mono muted">tests/ref/lavf/wav</td>
-      <td class="num">98.3 ms</td>
-      <td class="mono">CRC=0x3a1da17e (upstream exact)</td>
+      <td class="mono nowrap muted">upstream-ref</td>
+      <td class="mono nowrap muted">fate-lavf-audio</td>
+      <td class="mono nowrap">fate-lavf-wav</td>
+      <td class="num">120.5 ms</td>
+      <td class="mono evidence">CRC=0x3a1da17e (upstream ref exact)</td>
     </tr>
 <tr>
       <td><span class="pill pass">PASS</span></td>
-      <td class="mono muted">fate-lavf-audio</td>
-      <td class="mono">fate-lavf-aiff</td>
-      <td class="mono muted">tests/ref/lavf/aiff</td>
-      <td class="num">91.8 ms</td>
-      <td class="mono">CRC=0x3a1da17e (upstream exact)</td>
+      <td class="mono nowrap muted">upstream-ref</td>
+      <td class="mono nowrap muted">fate-lavf-audio</td>
+      <td class="mono nowrap">fate-lavf-aiff</td>
+      <td class="num">118.9 ms</td>
+      <td class="mono evidence">CRC=0x3a1da17e (upstream ref exact)</td>
     </tr>
 <tr>
       <td><span class="pill pass">PASS</span></td>
-      <td class="mono muted">fate-lavf-audio</td>
-      <td class="mono">fate-lavf-au</td>
-      <td class="mono muted">tests/ref/lavf/au</td>
-      <td class="num">94.9 ms</td>
-      <td class="mono">CRC=0x3a1da17e (upstream exact)</td>
+      <td class="mono nowrap muted">upstream-ref</td>
+      <td class="mono nowrap muted">fate-lavf-audio</td>
+      <td class="mono nowrap">fate-lavf-au</td>
+      <td class="num">118.5 ms</td>
+      <td class="mono evidence">CRC=0x3a1da17e (upstream ref exact)</td>
     </tr>
 <tr>
       <td><span class="pill pass">PASS</span></td>
-      <td class="mono muted">fate-pcm</td>
-      <td class="mono">fate-pcm-s16le-crc</td>
-      <td class="mono muted">tests/fate/pcm.mak (oracle)</td>
+      <td class="mono nowrap muted">ffmpeg-oracle</td>
+      <td class="mono nowrap muted">pcm</td>
+      <td class="mono nowrap">pcm-s16le-crc</td>
+      <td class="num">111.4 ms</td>
+      <td class="mono evidence">CRC=0xf9ec6142</td>
+    </tr>
+<tr>
+      <td><span class="pill pass">PASS</span></td>
+      <td class="mono nowrap muted">ffmpeg-oracle</td>
+      <td class="mono nowrap muted">pcm</td>
+      <td class="mono nowrap">pcm-u8-crc</td>
+      <td class="num">99.5 ms</td>
+      <td class="mono evidence">CRC=0xb05fa11a</td>
+    </tr>
+<tr>
+      <td><span class="pill pass">PASS</span></td>
+      <td class="mono nowrap muted">ffmpeg-oracle</td>
+      <td class="mono nowrap muted">pcm</td>
+      <td class="mono nowrap">pcm-s24le-crc</td>
+      <td class="num">98.1 ms</td>
+      <td class="mono evidence">CRC=0xecf23bd0</td>
+    </tr>
+<tr>
+      <td><span class="pill pass">PASS</span></td>
+      <td class="mono nowrap muted">ffmpeg-oracle</td>
+      <td class="mono nowrap muted">pcm</td>
+      <td class="mono nowrap">pcm-s32le-crc</td>
+      <td class="num">92.8 ms</td>
+      <td class="mono evidence">CRC=0xf3c63bd0</td>
+    </tr>
+<tr>
+      <td><span class="pill pass">PASS</span></td>
+      <td class="mono nowrap muted">ffmpeg-oracle</td>
+      <td class="mono nowrap muted">pcm</td>
+      <td class="mono nowrap">pcm-f32le-crc</td>
+      <td class="num">88.6 ms</td>
+      <td class="mono evidence">CRC=0xd6256d52</td>
+    </tr>
+<tr>
+      <td><span class="pill pass">PASS</span></td>
+      <td class="mono nowrap muted">ffmpeg-oracle</td>
+      <td class="mono nowrap muted">pcm</td>
+      <td class="mono nowrap">pcm-s16le-md5</td>
+      <td class="num">95.8 ms</td>
+      <td class="mono evidence">MD5=8dd29b9abc9222c17905e0a12f27477e</td>
+    </tr>
+<tr>
+      <td><span class="pill pass">PASS</span></td>
+      <td class="mono nowrap muted">ffmpeg-oracle</td>
+      <td class="mono nowrap muted">pcm</td>
+      <td class="mono nowrap">pcm-s16be-roundtrip</td>
+      <td class="num">190.4 ms</td>
+      <td class="mono evidence">MD5=8dd29b9abc9222c17905e0a12f27477e</td>
+    </tr>
+<tr>
+      <td><span class="pill pass">PASS</span></td>
+      <td class="mono nowrap muted">ffmpeg-oracle</td>
+      <td class="mono nowrap muted">pcm</td>
+      <td class="mono nowrap">pcm-trim-ss-t</td>
+      <td class="num">101.1 ms</td>
+      <td class="mono evidence">MD5=48e6a6b871427b5147fb613e236369ab</td>
+    </tr>
+<tr>
+      <td><span class="pill pass">PASS</span></td>
+      <td class="mono nowrap muted">ffmpeg-oracle</td>
+      <td class="mono nowrap muted">flac</td>
+      <td class="mono nowrap">flac-16-stream-decode-crc</td>
+      <td class="num">96.7 ms</td>
+      <td class="mono evidence">CRC=0xf9ec6142</td>
+    </tr>
+<tr>
+      <td><span class="pill pass">PASS</span></td>
+      <td class="mono nowrap muted">ffmpeg-oracle</td>
+      <td class="mono nowrap muted">flac</td>
+      <td class="mono nowrap">flac-16-encode-roundtrip</td>
+      <td class="num">200.3 ms</td>
+      <td class="mono evidence">MD5=8dd29b9abc9222c17905e0a12f27477e (33692 B)</td>
+    </tr>
+<tr>
+      <td><span class="pill pass">PASS</span></td>
+      <td class="mono nowrap muted">ffmpeg-oracle</td>
+      <td class="mono nowrap muted">flac</td>
+      <td class="mono nowrap">flac-24-stream-decode-md5</td>
+      <td class="num">100.3 ms</td>
+      <td class="mono evidence">MD5=f4c648457c5eeea2ee28f00c24b24b98</td>
+    </tr>
+<tr>
+      <td><span class="pill pass">PASS</span></td>
+      <td class="mono nowrap muted">ffmpeg-oracle</td>
+      <td class="mono nowrap muted">flac</td>
+      <td class="mono nowrap">flac-24-encode-roundtrip</td>
+      <td class="num">204.3 ms</td>
+      <td class="mono evidence">MD5=f4c648457c5eeea2ee28f00c24b24b98</td>
+    </tr>
+<tr>
+      <td><span class="pill pass">PASS</span></td>
+      <td class="mono nowrap muted">ffmpeg-oracle</td>
+      <td class="mono nowrap muted">flac</td>
+      <td class="mono nowrap">flac-wrong-streaminfo-total</td>
+      <td class="num">100.6 ms</td>
+      <td class="mono evidence">CRC=0xf9ec6142 (tolerates wrong header count)</td>
+    </tr>
+<tr>
+      <td><span class="pill pass">PASS</span></td>
+      <td class="mono nowrap muted">ffmpeg-oracle</td>
+      <td class="mono nowrap muted">lavf-video</td>
+      <td class="mono nowrap">y4m-yuv420p</td>
+      <td class="num">99.3 ms</td>
+      <td class="mono evidence">CRC=0xfcbcd386</td>
+    </tr>
+<tr>
+      <td><span class="pill pass">PASS</span></td>
+      <td class="mono nowrap muted">ffmpeg-oracle</td>
+      <td class="mono nowrap muted">lavf-video</td>
+      <td class="mono nowrap">y4m-yuv422p</td>
+      <td class="num">94.2 ms</td>
+      <td class="mono evidence">CRC=0xb93ccc66</td>
+    </tr>
+<tr>
+      <td><span class="pill pass">PASS</span></td>
+      <td class="mono nowrap muted">ffmpeg-oracle</td>
+      <td class="mono nowrap muted">lavf-video</td>
+      <td class="mono nowrap">y4m-yuv444p</td>
       <td class="num">97 ms</td>
-      <td class="mono">CRC=0xf9ec6142</td>
+      <td class="mono evidence">CRC=0x9977318d</td>
     </tr>
 <tr>
       <td><span class="pill pass">PASS</span></td>
-      <td class="mono muted">fate-pcm</td>
-      <td class="mono">fate-pcm-u8-crc</td>
-      <td class="mono muted">tests/fate/pcm.mak (oracle)</td>
-      <td class="num">90.9 ms</td>
-      <td class="mono">CRC=0xb05fa11a</td>
+      <td class="mono nowrap muted">ffmpeg-oracle</td>
+      <td class="mono nowrap muted">lavf-video</td>
+      <td class="mono nowrap">y4m-gray</td>
+      <td class="num">90.3 ms</td>
+      <td class="mono evidence">CRC=0x29c23fcb</td>
     </tr>
 <tr>
       <td><span class="pill pass">PASS</span></td>
-      <td class="mono muted">fate-pcm</td>
-      <td class="mono">fate-pcm-s24le-crc</td>
-      <td class="mono muted">tests/fate/pcm.mak (oracle)</td>
-      <td class="num">91.4 ms</td>
-      <td class="mono">CRC=0xecf23bd0</td>
+      <td class="mono nowrap muted">ffmpeg-oracle</td>
+      <td class="mono nowrap muted">lavf-video</td>
+      <td class="mono nowrap">y4m-framecrc-bitexact</td>
+      <td class="num">93.6 ms</td>
+      <td class="mono evidence">11 lines byte-identical</td>
     </tr>
 <tr>
       <td><span class="pill pass">PASS</span></td>
-      <td class="mono muted">fate-pcm</td>
-      <td class="mono">fate-pcm-s32le-crc</td>
-      <td class="mono muted">tests/fate/pcm.mak (oracle)</td>
-      <td class="num">91.4 ms</td>
-      <td class="mono">CRC=0xf3c63bd0</td>
+      <td class="mono nowrap muted">ffmpeg-oracle</td>
+      <td class="mono nowrap muted">lavf-video</td>
+      <td class="mono nowrap">y4m-framemd5-bitexact</td>
+      <td class="num">96.5 ms</td>
+      <td class="mono evidence">15 lines byte-identical</td>
     </tr>
 <tr>
       <td><span class="pill pass">PASS</span></td>
-      <td class="mono muted">fate-pcm</td>
-      <td class="mono">fate-pcm-f32le-crc</td>
-      <td class="mono muted">tests/fate/pcm.mak (oracle)</td>
-      <td class="num">92.2 ms</td>
-      <td class="mono">CRC=0xd6256d52</td>
+      <td class="mono nowrap muted">ffmpeg-oracle</td>
+      <td class="mono nowrap muted">lavf-image</td>
+      <td class="mono nowrap">image-png-decode</td>
+      <td class="num">88.2 ms</td>
+      <td class="mono evidence">CRC=0xa8588a7e</td>
     </tr>
 <tr>
       <td><span class="pill pass">PASS</span></td>
-      <td class="mono muted">fate-pcm</td>
-      <td class="mono">fate-pcm-s16le-md5</td>
-      <td class="mono muted">tests/fate/pcm.mak (oracle)</td>
-      <td class="num">99.2 ms</td>
-      <td class="mono">MD5=8dd29b9abc9222c17905e0a12f27477e</td>
+      <td class="mono nowrap muted">ffmpeg-oracle</td>
+      <td class="mono nowrap muted">lavf-image</td>
+      <td class="mono nowrap">image-ppm-decode</td>
+      <td class="num">96.6 ms</td>
+      <td class="mono evidence">CRC=0xa8588a7e</td>
     </tr>
 <tr>
       <td><span class="pill pass">PASS</span></td>
-      <td class="mono muted">fate-pcm</td>
-      <td class="mono">fate-pcm-s16be-roundtrip</td>
-      <td class="mono muted">tests/fate/pcm.mak (oracle)</td>
-      <td class="num">187.5 ms</td>
-      <td class="mono">MD5=8dd29b9abc9222c17905e0a12f27477e</td>
+      <td class="mono nowrap muted">ffmpeg-oracle</td>
+      <td class="mono nowrap muted">lavf-image</td>
+      <td class="mono nowrap">image-pgm-decode</td>
+      <td class="num">94.9 ms</td>
+      <td class="mono evidence">CRC=0xe14a4480</td>
     </tr>
 <tr>
       <td><span class="pill pass">PASS</span></td>
-      <td class="mono muted">fate-pcm</td>
-      <td class="mono">fate-pcm-trim-ss-t</td>
-      <td class="mono muted">tests/fate/seek.mak (oracle)</td>
-      <td class="num">97.5 ms</td>
-      <td class="mono">MD5=48e6a6b871427b5147fb613e236369ab</td>
+      <td class="mono nowrap muted">ffmpeg-oracle</td>
+      <td class="mono nowrap muted">lavf-image</td>
+      <td class="mono nowrap">image-bmp-decode</td>
+      <td class="num">104.9 ms</td>
+      <td class="mono evidence">CRC=0x89798a7e</td>
     </tr>
 <tr>
       <td><span class="pill pass">PASS</span></td>
-      <td class="mono muted">fate-flac</td>
-      <td class="mono">fate-flac-16-decode-crc</td>
-      <td class="mono muted">tests/fate/flac.mak (oracle)</td>
-      <td class="num">93.3 ms</td>
-      <td class="mono">CRC=0xf9ec6142</td>
+      <td class="mono nowrap muted">ffmpeg-oracle</td>
+      <td class="mono nowrap muted">lavf-image</td>
+      <td class="mono nowrap">image-png-encode-roundtrip</td>
+      <td class="num">193.1 ms</td>
+      <td class="mono evidence">MD5=47ca8eccfad99c5d5eb9e685cec29924</td>
     </tr>
 <tr>
       <td><span class="pill pass">PASS</span></td>
-      <td class="mono muted">fate-flac</td>
-      <td class="mono">fate-flac-16-encode-roundtrip</td>
-      <td class="mono muted">tests/fate/flac.mak (oracle)</td>
-      <td class="num">190.3 ms</td>
-      <td class="mono">MD5=8dd29b9abc9222c17905e0a12f27477e (33692 B)</td>
+      <td class="mono nowrap muted">ffmpeg-oracle</td>
+      <td class="mono nowrap muted">lavf-image</td>
+      <td class="mono nowrap">image-ppm-encode-roundtrip</td>
+      <td class="num">186.7 ms</td>
+      <td class="mono evidence">MD5=47ca8eccfad99c5d5eb9e685cec29924</td>
     </tr>
 <tr>
       <td><span class="pill pass">PASS</span></td>
-      <td class="mono muted">fate-flac</td>
-      <td class="mono">fate-flac-24-decode-md5</td>
-      <td class="mono muted">tests/fate/flac.mak (oracle)</td>
-      <td class="num">92.7 ms</td>
-      <td class="mono">MD5=f4c648457c5eeea2ee28f00c24b24b98</td>
+      <td class="mono nowrap muted">ffmpeg-oracle</td>
+      <td class="mono nowrap muted">ffv1-avi</td>
+      <td class="mono nowrap">ffv1-avi-yuv420p-ffmpeg-interop</td>
+      <td class="num">187.8 ms</td>
+      <td class="mono evidence">MD5=40178f224ba77bc35be7b1a07406749f (ffmpeg &amp; bffmpeg decode identical)</td>
     </tr>
 <tr>
       <td><span class="pill pass">PASS</span></td>
-      <td class="mono muted">fate-flac</td>
-      <td class="mono">fate-flac-24-encode-roundtrip</td>
-      <td class="mono muted">tests/fate/flac.mak (oracle)</td>
-      <td class="num">182.2 ms</td>
-      <td class="mono">MD5=f4c648457c5eeea2ee28f00c24b24b98</td>
+      <td class="mono nowrap muted">ffmpeg-oracle</td>
+      <td class="mono nowrap muted">ffv1-avi</td>
+      <td class="mono nowrap">ffv1-avi-gray-ffmpeg-interop</td>
+      <td class="num">192.1 ms</td>
+      <td class="mono evidence">MD5=ecbca2e131e3b2318193f5ccf9ce139a</td>
     </tr>
 <tr>
       <td><span class="pill pass">PASS</span></td>
-      <td class="mono muted">fate-lavf-video</td>
-      <td class="mono">fate-lavf-y4m-yuv420p</td>
-      <td class="mono muted">tests/fate/lavf-video.mak (oracle)</td>
-      <td class="num">92.6 ms</td>
-      <td class="mono">CRC=0xfcbcd386</td>
+      <td class="mono nowrap muted">ffmpeg-oracle</td>
+      <td class="mono nowrap muted">mov-mp4</td>
+      <td class="mono nowrap">mp4-remux-stream-copy</td>
+      <td class="num">382.5 ms</td>
+      <td class="mono evidence">V=14590d2b A=c56595cf</td>
     </tr>
 <tr>
       <td><span class="pill pass">PASS</span></td>
-      <td class="mono muted">fate-lavf-video</td>
-      <td class="mono">fate-lavf-yuv422p.y4m</td>
-      <td class="mono muted">tests/fate/lavf-video.mak (oracle)</td>
-      <td class="num">93.4 ms</td>
-      <td class="mono">CRC=0xb93ccc66</td>
+      <td class="mono nowrap muted">ffmpeg-oracle</td>
+      <td class="mono nowrap muted">mov-mp4</td>
+      <td class="mono nowrap">mp4-map-video-and-audio</td>
+      <td class="num">191.8 ms</td>
+      <td class="mono evidence">0:v=14590d2b 0:a=c56595cf (1-track remux ok)</td>
     </tr>
 <tr>
       <td><span class="pill pass">PASS</span></td>
-      <td class="mono muted">fate-lavf-video</td>
-      <td class="mono">fate-lavf-yuv444p.y4m</td>
-      <td class="mono muted">tests/fate/lavf-video.mak (oracle)</td>
-      <td class="num">92 ms</td>
-      <td class="mono">CRC=0x9977318d</td>
+      <td class="mono nowrap muted">ffmpeg-oracle</td>
+      <td class="mono nowrap muted">mov-mp4</td>
+      <td class="mono nowrap">mp4-trim-ss-t</td>
+      <td class="num">102.5 ms</td>
+      <td class="mono evidence">2 streams decoded clean (23v/43a pkts)</td>
     </tr>
 <tr>
       <td><span class="pill pass">PASS</span></td>
-      <td class="mono muted">fate-lavf-video</td>
-      <td class="mono">fate-lavf-gray.y4m</td>
-      <td class="mono muted">tests/fate/lavf-video.mak (oracle)</td>
-      <td class="num">92.1 ms</td>
-      <td class="mono">CRC=0x29c23fcb</td>
+      <td class="mono nowrap muted">ffmpeg-oracle</td>
+      <td class="mono nowrap muted">mov-mp4</td>
+      <td class="mono nowrap">mp4-probe-json</td>
+      <td class="num">2.2 ms</td>
+      <td class="mono evidence">320x240 avc1 + 44100Hz mp4a</td>
     </tr>
 <tr>
       <td><span class="pill pass">PASS</span></td>
-      <td class="mono muted">fate-lavf-video</td>
-      <td class="mono">fate-y4m-framecrc-bitexact</td>
-      <td class="mono muted">libavformat/framecrcenc.c (oracle)</td>
-      <td class="num">91.3 ms</td>
-      <td class="mono">11 lines byte-identical</td>
+      <td class="mono nowrap muted">ffmpeg-oracle</td>
+      <td class="mono nowrap muted">filter-audio</td>
+      <td class="mono nowrap">af-anull</td>
+      <td class="num">102.4 ms</td>
+      <td class="mono evidence">CRC=0xf9ec6142</td>
     </tr>
 <tr>
       <td><span class="pill pass">PASS</span></td>
-      <td class="mono muted">fate-lavf-video</td>
-      <td class="mono">fate-y4m-framemd5-bitexact</td>
-      <td class="mono muted">libavformat/hashenc.c (oracle)</td>
-      <td class="num">92.4 ms</td>
-      <td class="mono">15 lines byte-identical</td>
+      <td class="mono nowrap muted">ffmpeg-oracle</td>
+      <td class="mono nowrap muted">filter-audio</td>
+      <td class="mono nowrap">af-atrim</td>
+      <td class="num">103.3 ms</td>
+      <td class="mono evidence">MD5=6cfdb471cf49eee4878f49d086981fd5</td>
     </tr>
 <tr>
       <td><span class="pill pass">PASS</span></td>
-      <td class="mono muted">fate-lavf-image</td>
-      <td class="mono">fate-lavf-png-decode</td>
-      <td class="mono muted">tests/fate/lavf-image.mak (oracle)</td>
-      <td class="num">92.4 ms</td>
-      <td class="mono">CRC=0xa8588a7e</td>
+      <td class="mono nowrap muted">ffmpeg-oracle</td>
+      <td class="mono nowrap muted">filter-audio</td>
+      <td class="mono nowrap">af-volume-half-bitexact</td>
+      <td class="num">103.7 ms</td>
+      <td class="mono evidence">MD5=55be7e84dcc06d0f7408d446803c90d8 (0 LSB diff)</td>
     </tr>
 <tr>
       <td><span class="pill pass">PASS</span></td>
-      <td class="mono muted">fate-lavf-image</td>
-      <td class="mono">fate-lavf-ppm-decode</td>
-      <td class="mono muted">tests/fate/lavf-image.mak (oracle)</td>
-      <td class="num">91.2 ms</td>
-      <td class="mono">CRC=0xa8588a7e</td>
+      <td class="mono nowrap muted">ffmpeg-oracle</td>
+      <td class="mono nowrap muted">filter-video</td>
+      <td class="mono nowrap">vf-hflip-vflip-crop</td>
+      <td class="num">382.5 ms</td>
+      <td class="mono evidence">hflip, vflip, crop, hflip+vflip bit-exact</td>
     </tr>
 <tr>
       <td><span class="pill pass">PASS</span></td>
-      <td class="mono muted">fate-lavf-image</td>
-      <td class="mono">fate-lavf-pgm-decode</td>
-      <td class="mono muted">tests/fate/lavf-image.mak (oracle)</td>
-      <td class="num">91.3 ms</td>
-      <td class="mono">CRC=0xe14a4480</td>
+      <td class="mono nowrap muted">ffmpeg-oracle</td>
+      <td class="mono nowrap muted">filter-video</td>
+      <td class="mono nowrap">vf-format-gray-bitexact</td>
+      <td class="num">93.5 ms</td>
+      <td class="mono evidence">MD5=7cb46d6177a8b25bb49f3307f723c70a (0 diff vs swscale)</td>
     </tr>
 <tr>
       <td><span class="pill pass">PASS</span></td>
-      <td class="mono muted">fate-lavf-image</td>
-      <td class="mono">fate-lavf-bmp-decode</td>
-      <td class="mono muted">tests/fate/lavf-image.mak (oracle)</td>
-      <td class="num">91.6 ms</td>
-      <td class="mono">CRC=0x89798a7e</td>
+      <td class="mono nowrap muted">ffmpeg-oracle</td>
+      <td class="mono nowrap muted">filter-video</td>
+      <td class="mono nowrap">vf-scale-y4m-valid</td>
+      <td class="num">95.7 ms</td>
+      <td class="mono evidence">80x60 yuv420p CRC=0x03a7daf7</td>
     </tr>
 <tr>
       <td><span class="pill pass">PASS</span></td>
-      <td class="mono muted">fate-lavf-image</td>
-      <td class="mono">fate-lavf-png-encode-roundtrip</td>
-      <td class="mono muted">tests/fate/lavf-image.mak (oracle)</td>
-      <td class="num">181.4 ms</td>
-      <td class="mono">MD5=47ca8eccfad99c5d5eb9e685cec29924</td>
+      <td class="mono nowrap muted">policy-error</td>
+      <td class="mono nowrap muted">cli-policy</td>
+      <td class="mono nowrap">refuse-overwrite-without-y</td>
+      <td class="num">2 ms</td>
+      <td class="mono evidence">exit 1, existing 5B file untouched</td>
     </tr>
 <tr>
       <td><span class="pill pass">PASS</span></td>
-      <td class="mono muted">fate-lavf-image</td>
-      <td class="mono">fate-lavf-ppm-encode-roundtrip</td>
-      <td class="mono muted">tests/fate/lavf-image.mak (oracle)</td>
-      <td class="num">182.9 ms</td>
-      <td class="mono">MD5=47ca8eccfad99c5d5eb9e685cec29924</td>
-    </tr>
-<tr>
-      <td><span class="pill pass">PASS</span></td>
-      <td class="mono muted">fate-ffv1</td>
-      <td class="mono">fate-ffv1-yuv420p-roundtrip</td>
-      <td class="mono muted">tests/fate/ffv1.mak (RFC 9043)</td>
-      <td class="num">184.3 ms</td>
-      <td class="mono">MD5=40178f224ba77bc35be7b1a07406749f (11539 B)</td>
-    </tr>
-<tr>
-      <td><span class="pill pass">PASS</span></td>
-      <td class="mono muted">fate-ffv1</td>
-      <td class="mono">fate-ffv1-gray-roundtrip</td>
-      <td class="mono muted">tests/fate/ffv1.mak (RFC 9043)</td>
-      <td class="num">184.2 ms</td>
-      <td class="mono">MD5=ecbca2e131e3b2318193f5ccf9ce139a</td>
-    </tr>
-<tr>
-      <td><span class="pill pass">PASS</span></td>
-      <td class="mono muted">fate-mov</td>
-      <td class="mono">fate-mp4-remux-stream-copy</td>
-      <td class="mono muted">tests/fate/mov.mak (oracle)</td>
-      <td class="num">363.7 ms</td>
-      <td class="mono">V=14590d2b A=c56595cf</td>
-    </tr>
-<tr>
-      <td><span class="pill pass">PASS</span></td>
-      <td class="mono muted">fate-mov</td>
-      <td class="mono">fate-mp4-trim-ss-t</td>
-      <td class="mono muted">tests/fate/mov.mak (oracle)</td>
-      <td class="num">103.4 ms</td>
-      <td class="mono">2 streams decoded clean (23v/43a pkts)</td>
-    </tr>
-<tr>
-      <td><span class="pill pass">PASS</span></td>
-      <td class="mono muted">fate-mov</td>
-      <td class="mono">fate-mp4-probe-json</td>
-      <td class="mono muted">tests/fate/ffprobe.mak (oracle)</td>
-      <td class="num">2.3 ms</td>
-      <td class="mono">320x240 avc1 + 44100Hz mp4a</td>
-    </tr>
-<tr>
-      <td><span class="pill pass">PASS</span></td>
-      <td class="mono muted">fate-filter-audio</td>
-      <td class="mono">fate-af-anull</td>
-      <td class="mono muted">tests/fate/filter-audio.mak (oracle)</td>
-      <td class="num">99.8 ms</td>
-      <td class="mono">CRC=0xf9ec6142</td>
-    </tr>
-<tr>
-      <td><span class="pill pass">PASS</span></td>
-      <td class="mono muted">fate-filter-audio</td>
-      <td class="mono">fate-af-atrim</td>
-      <td class="mono muted">tests/fate/filter-audio.mak (oracle)</td>
-      <td class="num">99.2 ms</td>
-      <td class="mono">MD5=6cfdb471cf49eee4878f49d086981fd5</td>
-    </tr>
-<tr>
-      <td><span class="pill pass">PASS</span></td>
-      <td class="mono muted">fate-filter-audio</td>
-      <td class="mono">fate-af-volume-half</td>
-      <td class="mono muted">tests/fate/filter-audio.mak (oracle)</td>
-      <td class="num">5.9 ms</td>
-      <td class="mono">exact within 0 LSB across 176400 samples</td>
-    </tr>
-<tr>
-      <td><span class="pill pass">PASS</span></td>
-      <td class="mono muted">fate-filter-video</td>
-      <td class="mono">fate-vf-hflip-vflip-crop</td>
-      <td class="mono muted">tests/fate/filter-video.mak (oracle)</td>
-      <td class="num">366.8 ms</td>
-      <td class="mono">hflip, vflip, crop, hflip+vflip 100% bit-exact</td>
-    </tr>
-<tr>
-      <td><span class="pill pass">PASS</span></td>
-      <td class="mono muted">fate-filter-video</td>
-      <td class="mono">fate-vf-scale-and-format-gray</td>
-      <td class="mono muted">tests/fate/filter-video.mak (oracle)</td>
-      <td class="num">95.4 ms</td>
-      <td class="mono">80x60 gray CRC=0xcd2fe86d</td>
-    </tr>
-<tr>
-      <td><span class="pill pass">PASS</span></td>
-      <td class="mono muted">fate-error</td>
-      <td class="mono">reject-truncated-wav</td>
-      <td class="mono muted">honest-limit</td>
-      <td class="num">2.1 ms</td>
-      <td class="mono">exit 1: bffmpeg: invalid header: missing WAV fmt or data chunk</td>
-    </tr>
-<tr>
-      <td><span class="pill pass">PASS</span></td>
-      <td class="mono muted">fate-error</td>
-      <td class="mono">reject-unsupported-codec</td>
-      <td class="mono muted">honest-limit</td>
+      <td class="mono nowrap muted">policy-error</td>
+      <td class="mono nowrap muted">cli-policy</td>
+      <td class="mono nowrap">reject-truncated-wav</td>
       <td class="num">1.8 ms</td>
-      <td class="mono">exit 1: bffmpeg: unsupported: video codec 'libx264' is not implemented in Milestone 1 (supported: copy, rawvideo, ffv1, png, bmp, ppm, pgm, mjpeg, gif, webp, qoi, targa, tiff; see `bffmpeg -codecs`)</td>
+      <td class="mono evidence">exit 1: bffmpeg: invalid header: missing WAV fmt or data chunk</td>
     </tr>
 <tr>
       <td><span class="pill pass">PASS</span></td>
-      <td class="mono muted">fate-error</td>
-      <td class="mono">reject-unknown-flag</td>
-      <td class="mono muted">honest-limit</td>
+      <td class="mono nowrap muted">policy-error</td>
+      <td class="mono nowrap muted">cli-policy</td>
+      <td class="mono nowrap">reject-unsupported-codec</td>
       <td class="num">1.7 ms</td>
-      <td class="mono">exit 1: bffmpeg: unsupported: unrecognized option '--definitely-not-a-flag' (run `bffmpeg -help` for supported Milestone 1 flags)</td>
+      <td class="mono evidence">exit 1: Milestone 1 limit stated</td>
+    </tr>
+<tr>
+      <td><span class="pill pass">PASS</span></td>
+      <td class="mono nowrap muted">policy-error</td>
+      <td class="mono nowrap muted">cli-policy</td>
+      <td class="mono nowrap">reject-unsupported-framerate-r</td>
+      <td class="num">1.5 ms</td>
+      <td class="mono evidence">exit 1: -r refused cleanly</td>
+    </tr>
+<tr>
+      <td><span class="pill pass">PASS</span></td>
+      <td class="mono nowrap muted">policy-error</td>
+      <td class="mono nowrap muted">cli-policy</td>
+      <td class="mono nowrap">reject-unknown-flag</td>
+      <td class="num">1.5 ms</td>
+      <td class="mono evidence">exit 1: unknown flag rejected</td>
     </tr></tbody>
     </table>
   </div>
@@ -612,10 +667,10 @@ Input #0, mov,mp4,m4a (brand=isom), from '/Users/vincentlay/.t3/projects/bffmpeg
         <tr><th>Milestone</th><th>Scope</th><th>Status</th></tr>
       </thead>
       <tbody>
-        <tr><td class="mono">Milestone 1</td><td>Modular 7-lib core, WAV/AIFF/AU/PCM, FLAC, MP4 stream-copy remux &amp; trim, Y4M, FFV1, 10 image formats, audio/video filters, probe, FATE &amp; bench</td><td><span class="pill pass">SHIPPED</span></td></tr>
-        <tr><td class="mono">Milestone 2</td><td>Matroska/WebM/Ogg containers, streaming frame-by-frame FLAC decode, windowed-sinc resampler</td><td class="muted mono">Planned</td></tr>
-        <tr><td class="mono">Milestone 3</td><td>Pure-Blood lossy audio codecs (AAC-LC, Opus, MP3, Vorbis) + FATE audio suites</td><td class="muted mono">Planned</td></tr>
-        <tr><td class="mono">Milestone 4</td><td>Pure-Blood lossy video codecs (H.264/AVC, VP9, AV1) with std.simd + FATE video suites</td><td class="muted mono">Planned</td></tr>
+        <tr><td class="mono nowrap">Milestone 1</td><td>Modular 7-lib core, streaming WAV/AIFF/AU/PCM/FLAC, MP4 stream-copy remux/trim/-map, Y4M, standard AVI+FFV1, 10 image formats, filters, probe, conformance &amp; bench</td><td><span class="pill pass">SHIPPED</span></td></tr>
+        <tr><td class="mono nowrap">Milestone 2</td><td>Matroska/WebM/Ogg containers, windowed-sinc resampler, frame-rate conversion (-r), hardware-independent SIMD scaling</td><td class="muted mono nowrap">Planned</td></tr>
+        <tr><td class="mono nowrap">Milestone 3</td><td>Pure-Blood lossy audio codecs (AAC-LC, Opus, MP3, Vorbis) + upstream FATE audio suites</td><td class="muted mono nowrap">Planned</td></tr>
+        <tr><td class="mono nowrap">Milestone 4</td><td>Pure-Blood lossy video codecs (H.264/AVC, VP9, AV1) with std.simd + upstream FATE video suites</td><td class="muted mono nowrap">Planned</td></tr>
       </tbody>
     </table>
   </div>

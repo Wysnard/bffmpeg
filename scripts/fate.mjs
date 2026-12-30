@@ -1,7 +1,9 @@
 #!/usr/bin/env node
-// Upstream-backed FFmpeg FATE Conformance Harness for bffmpeg.
-// Verifies bit-exact CRC, MD5, framecrc, framemd5, container, codec, filter, and error parity
-// against committed FFmpeg tests/ref/* files and live /usr/local/bin/ffmpeg oracle runs.
+// Upstream-backed FFmpeg FATE & Oracle Conformance Harness for bffmpeg.
+// Clearly separates:
+//   - upstream-ref:  exact match against committed FFmpeg tests/ref/lavf/* hashes
+//   - ffmpeg-oracle: bit-exact comparison against live /usr/local/bin/ffmpeg output
+//   - policy-error:  honest error handling, overwrite refusal without -y, and unsupported flag/codec exits
 
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
@@ -18,8 +20,7 @@ mkdirSync(FATE_DIR, { recursive: true });
 mkdirSync(path.join(ROOT, ".100x"), { recursive: true });
 
 // Bit-exact JavaScript port of FFmpeg's tests/audiogen.c (Fabrice Bellard, 2002).
-// Produces byte-identical asynth1.sw matching upstream tests/ref/lavf/{wav,aiff,au} (CRC=0x3a1da17e).
-function generateAudiogenSw(outPath, sampleRate = 44100, nbChannels = 1, initSeed = 1) {
+function generateAudiogenSw(outPath, sampleRate = 44100, nbChannels = 2, initSeed = 1) {
   const COS_TABLE = [
     0x8000, 0x7ffe, 0x7ff6, 0x7fea, 0x7fd9, 0x7fc2, 0x7fa7, 0x7f87,
     0x7f62, 0x7f38, 0x7f0a, 0x7ed6, 0x7e9d, 0x7e60, 0x7e1e, 0x7dd6,
@@ -152,7 +153,7 @@ function countUpstreamFateRefs() {
     }
   }
   walk(refRoot, false);
-  return { totalRefs: total, fateRefs: fate, source: UPSTREAM_FFMPEG };
+  return { totalRefs: total, fateRefs: fate, source: "FFmpeg/FFmpeg@master" };
 }
 
 function readUpstreamLavfCrc(name, fallback) {
@@ -163,10 +164,8 @@ function readUpstreamLavfCrc(name, fallback) {
   return m ? m[0] : fallback;
 }
 
-// Prepare deterministic FATE fixtures
-const asynthMono = path.join(FATE_DIR, "asynth1.sw");
-const asynthStereo = path.join(FATE_DIR, "asynth2.sw");
-generateAudiogenSw(asynthMono, 44100, 1, 1);
+// Prepare deterministic fixtures
+const asynthStereo = path.join(FATE_DIR, "asynth1.sw");
 generateAudiogenSw(asynthStereo, 44100, 2, 1);
 
 const wavStereo = path.join(FATE_DIR, "stereo.wav");
@@ -176,6 +175,7 @@ const wavS32 = path.join(FATE_DIR, "s32.wav");
 const wavF32 = path.join(FATE_DIR, "f32.wav");
 const flacRef = path.join(FATE_DIR, "ref.flac");
 const flac24Ref = path.join(FATE_DIR, "ref24.flac");
+const flacBadTotal = path.join(FATE_DIR, "ref_bad_total.flac");
 const y4m420 = path.join(FATE_DIR, "v420.y4m");
 const y4m422 = path.join(FATE_DIR, "v422.y4m");
 const y4m444 = path.join(FATE_DIR, "v444.y4m");
@@ -193,6 +193,11 @@ runCmd(FFMPEG, ["-v", "error", "-y", "-i", wavStereo, "-t", "1", "-c:a", "pcm_s3
 runCmd(FFMPEG, ["-v", "error", "-y", "-i", wavStereo, "-t", "1", "-c:a", "pcm_f32le", wavF32]);
 runCmd(FFMPEG, ["-v", "error", "-y", "-i", wavStereo, "-c:a", "flac", flacRef]);
 runCmd(FFMPEG, ["-v", "error", "-y", "-i", wavS24, "-c:a", "flac", flac24Ref]);
+// Copy FLAC and corrupt STREAMINFO total_samples to a wrong number (12345) to verify ffmpeg-like tolerance
+const badFlacBytes = Buffer.from(readFileSync(flacRef));
+badFlacBytes[22] = 0; badFlacBytes[23] = 0; badFlacBytes[24] = 0x30; badFlacBytes[25] = 0x39;
+writeFileSync(flacBadTotal, badFlacBytes);
+
 runCmd(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=0.6:size=160x120:rate=10", "-pix_fmt", "yuv420p", y4m420]);
 runCmd(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=0.5:size=160x120:rate=10", "-pix_fmt", "yuv422p", y4m422]);
 runCmd(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=0.5:size=160x120:rate=10", "-pix_fmt", "yuv444p", y4m444]);
@@ -204,13 +209,13 @@ runCmd(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=0.1:
 runCmd(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=2:size=320x240:rate=15", "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", mp4Ref]);
 
 const results = [];
-function testCase(suite, name, source, fn) {
+function testCase(kind, suite, name, source, fn) {
   const t0 = performance.now();
   try {
     const detail = fn();
-    results.push({ suite, name, source, pass: true, ms: +(performance.now() - t0).toFixed(1), detail });
+    results.push({ kind, suite, name, source, pass: true, ms: +(performance.now() - t0).toFixed(1), detail });
   } catch (err) {
-    results.push({ suite, name, source, pass: false, ms: +(performance.now() - t0).toFixed(1), detail: err.message });
+    results.push({ kind, suite, name, source, pass: false, ms: +(performance.now() - t0).toFixed(1), detail: err.message });
   }
 }
 
@@ -221,14 +226,12 @@ function assertEq(got, want, label) {
 }
 
 // --- 1. UPSTREAM COMMITTED FATE LAVF AUDIO TESTS (tests/ref/lavf/{wav,aiff,au}) ---
-// Matches FFmpeg tests/Makefile: `audiogen tests/data/asynth1.sw` (default 2ch) read as `-ar 44100 -ac 1 -f s16le -t 1`.
 for (const fmt of ["wav", "aiff", "au"]) {
   const refCrc = readUpstreamLavfCrc(fmt, "CRC=0x3a1da17e");
-  testCase("fate-lavf-audio", `fate-lavf-${fmt}`, `tests/ref/lavf/${fmt}`, () => {
+  testCase("upstream-ref", "fate-lavf-audio", `fate-lavf-${fmt}`, `tests/ref/lavf/${fmt}`, () => {
     const out = path.join(FATE_DIR, `lavf.${fmt}`);
     runCmd(BFFMPEG, ["-y", "-f", "s16le", "-ar", "44100", "-ac", "1", "-i", asynthStereo, "-t", "1", out]);
     if (PLANT_DEFECT && fmt === "wav") {
-      // Plant a single-byte bitflip in the PCM payload to prove FATE catches it!
       const raw = readFileSync(out);
       raw[100] ^= 0x01;
       writeFileSync(out, raw);
@@ -236,20 +239,20 @@ for (const fmt of ["wav", "aiff", "au"]) {
     const bfCrc = runCmd(BFFMPEG, ["-i", out, "-f", "crc", "-"]).stdout;
     const ffCrc = runCmd(FFMPEG, ["-v", "error", "-i", out, "-f", "crc", "-"]).stdout;
     assertEq(bfCrc, refCrc, "bffmpeg vs upstream ref");
-    assertEq(ffCrc, refCrc, "ffmpeg decode of bffmpeg output vs upstream ref");
-    return `${bfCrc} (upstream exact)`;
+    assertEq(ffCrc, refCrc, "ffmpeg decode vs upstream ref");
+    return `${bfCrc} (upstream ref exact)`;
   });
 }
 
-// --- 2. FATE PCM CODECS & TRIM ---
+// --- 2. FATE PCM CODECS & TRIM (live ffmpeg bit-exact oracle) ---
 for (const [name, file, codecFlag] of [
-  ["fate-pcm-s16le-crc", wavStereo, "pcm_s16le"],
-  ["fate-pcm-u8-crc", wavU8, "pcm_u8"],
-  ["fate-pcm-s24le-crc", wavS24, "pcm_s24le"],
-  ["fate-pcm-s32le-crc", wavS32, "pcm_s32le"],
-  ["fate-pcm-f32le-crc", wavF32, "pcm_f32le"],
+  ["pcm-s16le-crc", wavStereo, "pcm_s16le"],
+  ["pcm-u8-crc", wavU8, "pcm_u8"],
+  ["pcm-s24le-crc", wavS24, "pcm_s24le"],
+  ["pcm-s32le-crc", wavS32, "pcm_s32le"],
+  ["pcm-f32le-crc", wavF32, "pcm_f32le"],
 ]) {
-  testCase("fate-pcm", name, "tests/fate/pcm.mak (oracle)", () => {
+  testCase("ffmpeg-oracle", "pcm", name, "live ffmpeg oracle", () => {
     const want = runCmd(FFMPEG, ["-v", "error", "-i", file, "-c:a", codecFlag, "-f", "crc", "-"]).stdout;
     const got = runCmd(BFFMPEG, ["-i", file, "-c:a", codecFlag, "-f", "crc", "-"]).stdout;
     assertEq(got, want, name);
@@ -257,14 +260,14 @@ for (const [name, file, codecFlag] of [
   });
 }
 
-testCase("fate-pcm", "fate-pcm-s16le-md5", "tests/fate/pcm.mak (oracle)", () => {
+testCase("ffmpeg-oracle", "pcm", "pcm-s16le-md5", "live ffmpeg oracle", () => {
   const want = runCmd(FFMPEG, ["-v", "error", "-i", wavStereo, "-f", "md5", "-"]).stdout;
   const got = runCmd(BFFMPEG, ["-i", wavStereo, "-f", "md5", "-"]).stdout;
   assertEq(got, want, "md5");
   return got;
 });
 
-testCase("fate-pcm", "fate-pcm-s16be-roundtrip", "tests/fate/pcm.mak (oracle)", () => {
+testCase("ffmpeg-oracle", "pcm", "pcm-s16be-roundtrip", "live ffmpeg oracle", () => {
   const outBe = path.join(FATE_DIR, "out.s16be");
   runCmd(BFFMPEG, ["-y", "-i", wavStereo, "-c:a", "pcm_s16be", "-f", "s16be", outBe]);
   const want = runCmd(FFMPEG, ["-v", "error", "-i", wavStereo, "-f", "md5", "-"]).stdout;
@@ -273,22 +276,22 @@ testCase("fate-pcm", "fate-pcm-s16be-roundtrip", "tests/fate/pcm.mak (oracle)", 
   return got;
 });
 
-testCase("fate-pcm", "fate-pcm-trim-ss-t", "tests/fate/seek.mak (oracle)", () => {
+testCase("ffmpeg-oracle", "pcm", "pcm-trim-ss-t", "live ffmpeg oracle", () => {
   const want = runCmd(FFMPEG, ["-v", "error", "-ss", "0.25", "-t", "0.5", "-i", wavStereo, "-f", "md5", "-"]).stdout;
   const got = runCmd(BFFMPEG, ["-ss", "0.25", "-t", "0.5", "-i", wavStereo, "-f", "md5", "-"]).stdout;
   assertEq(got, want, "trim md5");
   return got;
 });
 
-// --- 3. FATE FLAC ---
-testCase("fate-flac", "fate-flac-16-decode-crc", "tests/fate/flac.mak (oracle)", () => {
+// --- 3. FLAC STREAMING DECODE/ENCODE (live ffmpeg bit-exact oracle) ---
+testCase("ffmpeg-oracle", "flac", "flac-16-stream-decode-crc", "live ffmpeg oracle", () => {
   const want = runCmd(FFMPEG, ["-v", "error", "-i", flacRef, "-f", "crc", "-"]).stdout;
   const got = runCmd(BFFMPEG, ["-i", flacRef, "-f", "crc", "-"]).stdout;
   assertEq(got, want, "flac 16 crc");
   return got;
 });
 
-testCase("fate-flac", "fate-flac-16-encode-roundtrip", "tests/fate/flac.mak (oracle)", () => {
+testCase("ffmpeg-oracle", "flac", "flac-16-encode-roundtrip", "live ffmpeg oracle", () => {
   const outFlac = path.join(FATE_DIR, "bf16.flac");
   runCmd(BFFMPEG, ["-y", "-i", wavStereo, "-c:a", "flac", outFlac]);
   const want = runCmd(FFMPEG, ["-v", "error", "-i", wavStereo, "-f", "md5", "-"]).stdout;
@@ -297,14 +300,14 @@ testCase("fate-flac", "fate-flac-16-encode-roundtrip", "tests/fate/flac.mak (ora
   return `${got} (${statSync(outFlac).size} B)`;
 });
 
-testCase("fate-flac", "fate-flac-24-decode-md5", "tests/fate/flac.mak (oracle)", () => {
+testCase("ffmpeg-oracle", "flac", "flac-24-stream-decode-md5", "live ffmpeg oracle", () => {
   const want = runCmd(FFMPEG, ["-v", "error", "-i", flac24Ref, "-c:a", "pcm_s24le", "-f", "md5", "-"]).stdout;
   const got = runCmd(BFFMPEG, ["-i", flac24Ref, "-c:a", "pcm_s24le", "-f", "md5", "-"]).stdout;
   assertEq(got, want, "flac24 decode");
   return got;
 });
 
-testCase("fate-flac", "fate-flac-24-encode-roundtrip", "tests/fate/flac.mak (oracle)", () => {
+testCase("ffmpeg-oracle", "flac", "flac-24-encode-roundtrip", "live ffmpeg oracle", () => {
   const outFlac = path.join(FATE_DIR, "bf24.flac");
   runCmd(BFFMPEG, ["-y", "-i", wavS24, "-c:a", "flac", outFlac]);
   const want = runCmd(FFMPEG, ["-v", "error", "-i", wavS24, "-c:a", "pcm_s24le", "-f", "md5", "-"]).stdout;
@@ -313,14 +316,21 @@ testCase("fate-flac", "fate-flac-24-encode-roundtrip", "tests/fate/flac.mak (ora
   return got;
 });
 
-// --- 4. FATE Y4M & FRAMEHASH ---
+testCase("ffmpeg-oracle", "flac", "flac-wrong-streaminfo-total", "live ffmpeg oracle", () => {
+  const want = runCmd(FFMPEG, ["-v", "error", "-i", flacBadTotal, "-f", "crc", "-"]).stdout;
+  const got = runCmd(BFFMPEG, ["-i", flacBadTotal, "-f", "crc", "-"]).stdout;
+  assertEq(got, want, "bad STREAMINFO total_samples");
+  return `${got} (tolerates wrong header count)`;
+});
+
+// --- 4. Y4M & FRAMEHASH (live ffmpeg bit-exact oracle) ---
 for (const [name, file] of [
-  ["fate-lavf-y4m-yuv420p", y4m420],
-  ["fate-lavf-yuv422p.y4m", y4m422],
-  ["fate-lavf-yuv444p.y4m", y4m444],
-  ["fate-lavf-gray.y4m", y4mGray],
+  ["y4m-yuv420p", y4m420],
+  ["y4m-yuv422p", y4m422],
+  ["y4m-yuv444p", y4m444],
+  ["y4m-gray", y4mGray],
 ]) {
-  testCase("fate-lavf-video", name, "tests/fate/lavf-video.mak (oracle)", () => {
+  testCase("ffmpeg-oracle", "lavf-video", name, "live ffmpeg oracle", () => {
     const want = runCmd(FFMPEG, ["-v", "error", "-i", file, "-f", "crc", "-"]).stdout;
     const got = runCmd(BFFMPEG, ["-i", file, "-f", "crc", "-"]).stdout;
     assertEq(got, want, name);
@@ -328,28 +338,28 @@ for (const [name, file] of [
   });
 }
 
-testCase("fate-lavf-video", "fate-y4m-framecrc-bitexact", "libavformat/framecrcenc.c (oracle)", () => {
+testCase("ffmpeg-oracle", "lavf-video", "y4m-framecrc-bitexact", "live ffmpeg oracle", () => {
   const want = runCmd(FFMPEG, ["-v", "error", "-i", y4m420, "-bitexact", "-f", "framecrc", "-"]).stdout;
   const got = runCmd(BFFMPEG, ["-i", y4m420, "-bitexact", "-f", "framecrc", "-"]).stdout;
   assertEq(got, want, "framecrc exact");
   return `${got.split("\n").length} lines byte-identical`;
 });
 
-testCase("fate-lavf-video", "fate-y4m-framemd5-bitexact", "libavformat/hashenc.c (oracle)", () => {
+testCase("ffmpeg-oracle", "lavf-video", "y4m-framemd5-bitexact", "live ffmpeg oracle", () => {
   const want = runCmd(FFMPEG, ["-v", "error", "-i", y4m420, "-bitexact", "-f", "framemd5", "-"]).stdout;
   const got = runCmd(BFFMPEG, ["-i", y4m420, "-bitexact", "-f", "framemd5", "-"]).stdout;
   assertEq(got, want, "framemd5 exact");
   return `${got.split("\n").length} lines byte-identical`;
 });
 
-// --- 5. FATE IMAGE FORMATS ---
+// --- 5. IMAGE FORMATS (live ffmpeg bit-exact oracle) ---
 for (const [name, file] of [
-  ["fate-lavf-png-decode", imgPng],
-  ["fate-lavf-ppm-decode", imgPpm],
-  ["fate-lavf-pgm-decode", imgPgm],
-  ["fate-lavf-bmp-decode", imgBmp],
+  ["image-png-decode", imgPng],
+  ["image-ppm-decode", imgPpm],
+  ["image-pgm-decode", imgPgm],
+  ["image-bmp-decode", imgBmp],
 ]) {
-  testCase("fate-lavf-image", name, "tests/fate/lavf-image.mak (oracle)", () => {
+  testCase("ffmpeg-oracle", "lavf-image", name, "live ffmpeg oracle", () => {
     const want = runCmd(FFMPEG, ["-v", "error", "-i", file, "-f", "crc", "-"]).stdout;
     const got = runCmd(BFFMPEG, ["-i", file, "-f", "crc", "-"]).stdout;
     assertEq(got, want, name);
@@ -357,7 +367,7 @@ for (const [name, file] of [
   });
 }
 
-testCase("fate-lavf-image", "fate-lavf-png-encode-roundtrip", "tests/fate/lavf-image.mak (oracle)", () => {
+testCase("ffmpeg-oracle", "lavf-image", "image-png-encode-roundtrip", "live ffmpeg oracle", () => {
   const outPng = path.join(FATE_DIR, "bf.png");
   runCmd(BFFMPEG, ["-y", "-i", imgPpm, outPng]);
   const want = runCmd(FFMPEG, ["-v", "error", "-i", imgPpm, "-f", "md5", "-"]).stdout;
@@ -366,7 +376,7 @@ testCase("fate-lavf-image", "fate-lavf-png-encode-roundtrip", "tests/fate/lavf-i
   return got;
 });
 
-testCase("fate-lavf-image", "fate-lavf-ppm-encode-roundtrip", "tests/fate/lavf-image.mak (oracle)", () => {
+testCase("ffmpeg-oracle", "lavf-image", "image-ppm-encode-roundtrip", "live ffmpeg oracle", () => {
   const outPpm = path.join(FATE_DIR, "bf.ppm");
   runCmd(BFFMPEG, ["-y", "-i", imgPng, outPpm]);
   const want = runCmd(FFMPEG, ["-v", "error", "-i", imgPng, "-f", "md5", "-"]).stdout;
@@ -375,31 +385,31 @@ testCase("fate-lavf-image", "fate-lavf-ppm-encode-roundtrip", "tests/fate/lavf-i
   return got;
 });
 
-// --- 6. FATE FFV1 LOSSLESS VIDEO ---
-testCase("fate-ffv1", "fate-ffv1-yuv420p-roundtrip", "tests/fate/ffv1.mak (RFC 9043)", () => {
-  const f1 = path.join(FATE_DIR, "v420.ffv1");
-  const back = path.join(FATE_DIR, "v420_back.y4m");
-  runCmd(BFFMPEG, ["-y", "-i", y4m420, "-c:v", "ffv1", f1]);
-  runCmd(BFFMPEG, ["-y", "-i", f1, back]);
+// --- 6. STANDARD RIFF/AVI FFV1 INTEROP WITH UPSTREAM FFMPEG ---
+testCase("ffmpeg-oracle", "ffv1-avi", "ffv1-avi-yuv420p-ffmpeg-interop", "live ffmpeg oracle", () => {
+  const avi = path.join(FATE_DIR, "v420.avi");
+  runCmd(BFFMPEG, ["-y", "-i", y4m420, "-c:v", "ffv1", avi]);
   const want = runCmd(FFMPEG, ["-v", "error", "-i", y4m420, "-f", "md5", "-"]).stdout;
-  const got = runCmd(FFMPEG, ["-v", "error", "-i", back, "-f", "md5", "-"]).stdout;
-  assertEq(got, want, "ffv1 yuv420p roundtrip");
-  return `${got} (${statSync(f1).size} B)`;
+  const ffDec = runCmd(FFMPEG, ["-v", "error", "-i", avi, "-f", "md5", "-"]).stdout;
+  const bfDec = runCmd(BFFMPEG, ["-i", avi, "-f", "md5", "-"]).stdout;
+  assertEq(ffDec, want, "ffmpeg decodes bffmpeg FFV1 AVI");
+  assertEq(bfDec, want, "bffmpeg decodes bffmpeg FFV1 AVI");
+  return `${ffDec} (ffmpeg & bffmpeg decode identical)`;
 });
 
-testCase("fate-ffv1", "fate-ffv1-gray-roundtrip", "tests/fate/ffv1.mak (RFC 9043)", () => {
-  const f1 = path.join(FATE_DIR, "vgray.ffv1");
-  const back = path.join(FATE_DIR, "vgray_back.y4m");
-  runCmd(BFFMPEG, ["-y", "-i", y4mGray, "-c:v", "ffv1", f1]);
-  runCmd(BFFMPEG, ["-y", "-i", f1, back]);
+testCase("ffmpeg-oracle", "ffv1-avi", "ffv1-avi-gray-ffmpeg-interop", "live ffmpeg oracle", () => {
+  const avi = path.join(FATE_DIR, "vgray.avi");
+  runCmd(BFFMPEG, ["-y", "-i", y4mGray, "-c:v", "ffv1", avi]);
   const want = runCmd(FFMPEG, ["-v", "error", "-i", y4mGray, "-f", "md5", "-"]).stdout;
-  const got = runCmd(FFMPEG, ["-v", "error", "-i", back, "-f", "md5", "-"]).stdout;
-  assertEq(got, want, "ffv1 gray roundtrip");
-  return got;
+  const ffDec = runCmd(FFMPEG, ["-v", "error", "-i", avi, "-f", "md5", "-"]).stdout;
+  const bfDec = runCmd(BFFMPEG, ["-i", avi, "-f", "md5", "-"]).stdout;
+  assertEq(ffDec, want, "ffmpeg decodes gray FFV1 AVI");
+  assertEq(bfDec, want, "bffmpeg decodes gray FFV1 AVI");
+  return ffDec;
 });
 
-// --- 7. FATE MP4 / ISOBMFF STREAM COPY & TRIM ---
-testCase("fate-mov", "fate-mp4-remux-stream-copy", "tests/fate/mov.mak (oracle)", () => {
+// --- 7. MP4 / ISOBMFF STREAM COPY, -map & TRIM ---
+testCase("ffmpeg-oracle", "mov-mp4", "mp4-remux-stream-copy", "live ffmpeg oracle", () => {
   const outMp4 = path.join(FATE_DIR, "remux.mp4");
   runCmd(BFFMPEG, ["-y", "-i", mp4Ref, "-c", "copy", outMp4]);
   const wantV = runCmd(FFMPEG, ["-v", "error", "-i", mp4Ref, "-map", "0:v", "-c", "copy", "-f", "md5", "-"]).stdout;
@@ -411,17 +421,32 @@ testCase("fate-mov", "fate-mp4-remux-stream-copy", "tests/fate/mov.mak (oracle)"
   return `V=${gotV.slice(4, 12)} A=${gotA.slice(4, 12)}`;
 });
 
-testCase("fate-mov", "fate-mp4-trim-ss-t", "tests/fate/mov.mak (oracle)", () => {
+testCase("ffmpeg-oracle", "mov-mp4", "mp4-map-video-and-audio", "live ffmpeg oracle", () => {
+  const wantV = runCmd(FFMPEG, ["-v", "error", "-i", mp4Ref, "-map", "0:v", "-c", "copy", "-f", "md5", "-"]).stdout;
+  const gotV = runCmd(BFFMPEG, ["-i", mp4Ref, "-map", "0:v", "-c", "copy", "-f", "md5", "-"]).stdout;
+  const wantA = runCmd(FFMPEG, ["-v", "error", "-i", mp4Ref, "-map", "0:a", "-c", "copy", "-f", "md5", "-"]).stdout;
+  const gotA = runCmd(BFFMPEG, ["-i", mp4Ref, "-map", "0:a", "-c", "copy", "-f", "md5", "-"]).stdout;
+  assertEq(gotV, wantV, "-map 0:v md5");
+  assertEq(gotA, wantA, "-map 0:a md5");
+  const audioOnly = path.join(FATE_DIR, "audio_only.mp4");
+  runCmd(BFFMPEG, ["-y", "-i", mp4Ref, "-map", "0:a", "-c", "copy", audioOnly]);
+  const p = JSON.parse(runCmd(BFFMPEG, ["probe", "--json", audioOnly]).stdout);
+  assertEq(p.streams.length, 1, "audio-only stream count");
+  assertEq(p.streams[0].codec_type, "audio", "audio-only codec_type");
+  return `0:v=${gotV.slice(4, 12)} 0:a=${gotA.slice(4, 12)} (1-track remux ok)`;
+});
+
+testCase("ffmpeg-oracle", "mov-mp4", "mp4-trim-ss-t", "live ffmpeg oracle", () => {
   const outTrim = path.join(FATE_DIR, "trim.mp4");
   runCmd(BFFMPEG, ["-y", "-ss", "0.5", "-t", "1.0", "-i", mp4Ref, "-c", "copy", outTrim]);
   const probe = JSON.parse(runCmd(BFFMPEG, ["probe", "--json", outTrim]).stdout);
-  if (probe.streams.length !== 2) throw new Error(`expected 2 streams, got ${probe.streams.length}`);
+  assertEq(probe.streams.length, 2, "trimmed stream count");
   const dec = runCmd(FFMPEG, ["-v", "error", "-i", outTrim, "-f", "null", "-"], true);
   if (dec.status !== 0) throw new Error(`ffmpeg failed to decode trimmed MP4: ${dec.stderr}`);
   return `2 streams decoded clean (${probe.streams[0].nb_frames}v/${probe.streams[1].nb_frames}a pkts)`;
 });
 
-testCase("fate-mov", "fate-mp4-probe-json", "tests/fate/ffprobe.mak (oracle)", () => {
+testCase("ffmpeg-oracle", "mov-mp4", "mp4-probe-json", "live ffmpeg oracle", () => {
   const probe = JSON.parse(runCmd(BFFMPEG, ["probe", "--json", mp4Ref]).stdout);
   assertEq(probe.format.format_name, "mp4", "format_name");
   assertEq(probe.streams[0].width, 320, "width");
@@ -430,66 +455,68 @@ testCase("fate-mov", "fate-mp4-probe-json", "tests/fate/ffprobe.mak (oracle)", (
   return "320x240 avc1 + 44100Hz mp4a";
 });
 
-// --- 8. FATE AUDIO & VIDEO FILTERS ---
-testCase("fate-filter-audio", "fate-af-anull", "tests/fate/filter-audio.mak (oracle)", () => {
+// --- 8. AUDIO & VIDEO FILTERS (live ffmpeg bit-exact oracle) ---
+testCase("ffmpeg-oracle", "filter-audio", "af-anull", "live ffmpeg oracle", () => {
   const want = runCmd(FFMPEG, ["-v", "error", "-i", wavStereo, "-af", "anull", "-f", "crc", "-"]).stdout;
   const got = runCmd(BFFMPEG, ["-i", wavStereo, "-af", "anull", "-f", "crc", "-"]).stdout;
   assertEq(got, want, "anull");
   return got;
 });
 
-testCase("fate-filter-audio", "fate-af-atrim", "tests/fate/filter-audio.mak (oracle)", () => {
+testCase("ffmpeg-oracle", "filter-audio", "af-atrim", "live ffmpeg oracle", () => {
   const want = runCmd(FFMPEG, ["-v", "error", "-i", wavStereo, "-af", "atrim=start_sample=4410:end_sample=13230", "-f", "md5", "-"]).stdout;
   const got = runCmd(BFFMPEG, ["-i", wavStereo, "-af", "atrim=start_sample=4410:end_sample=13230", "-f", "md5", "-"]).stdout;
   assertEq(got, want, "atrim");
   return got;
 });
 
-testCase("fate-filter-audio", "fate-af-volume-half", "tests/fate/filter-audio.mak (oracle)", () => {
-  const outWav = path.join(FATE_DIR, "vol_half.wav");
-  runCmd(BFFMPEG, ["-y", "-i", wavStereo, "-af", "volume=0.5", outWav]);
-  const origRaw = readFileSync(wavStereo);
-  const scaledRaw = readFileSync(outWav);
-  const origDataOff = origRaw.indexOf("data") + 8;
-  const scaledDataOff = scaledRaw.indexOf("data") + 8;
-  const origPcm = origRaw.subarray(origDataOff);
-  const scaledPcm = scaledRaw.subarray(scaledDataOff);
-  assertEq(scaledPcm.length, origPcm.length, "volume PCM payload length");
-  let maxErr = 0;
-  for (let off = 0; off < origPcm.length; off += 2) {
-    const s = origPcm.readInt16LE(off);
-    const gotS = scaledPcm.readInt16LE(off);
-    const exp = Math.round(s * 0.5);
-    maxErr = Math.max(maxErr, Math.abs(gotS - exp));
-  }
-  if (maxErr > 1) throw new Error(`volume max sample error ${maxErr} > 1 LSB`);
-  return `exact within ${maxErr} LSB across ${origPcm.length / 2} samples`;
+testCase("ffmpeg-oracle", "filter-audio", "af-volume-half-bitexact", "live ffmpeg oracle", () => {
+  const want = runCmd(FFMPEG, ["-v", "error", "-i", wavStereo, "-af", "volume=0.5", "-f", "md5", "-"]).stdout;
+  const got = runCmd(BFFMPEG, ["-i", wavStereo, "-af", "volume=0.5", "-f", "md5", "-"]).stdout;
+  assertEq(got, want, "volume=0.5 bit-exact md5");
+  return `${got} (0 LSB diff)`;
 });
 
-testCase("fate-filter-video", "fate-vf-hflip-vflip-crop", "tests/fate/filter-video.mak (oracle)", () => {
+testCase("ffmpeg-oracle", "filter-video", "vf-hflip-vflip-crop", "live ffmpeg oracle", () => {
   for (const vf of ["hflip", "vflip", "crop=80:60:20:10", "hflip,vflip"]) {
     const want = runCmd(FFMPEG, ["-v", "error", "-i", y4m420, "-vf", vf, "-f", "md5", "-"]).stdout;
     const got = runCmd(BFFMPEG, ["-i", y4m420, "-vf", vf, "-f", "md5", "-"]).stdout;
     assertEq(got, want, vf);
   }
-  return "hflip, vflip, crop, hflip+vflip 100% bit-exact";
+  return "hflip, vflip, crop, hflip+vflip bit-exact";
 });
 
-testCase("fate-filter-video", "fate-vf-scale-and-format-gray", "tests/fate/filter-video.mak (oracle)", () => {
-  const outY4m = path.join(FATE_DIR, "scaled_gray.y4m");
-  runCmd(BFFMPEG, ["-y", "-i", y4m420, "-vf", "scale=80:60,format=gray", outY4m]);
+testCase("ffmpeg-oracle", "filter-video", "vf-format-gray-bitexact", "live ffmpeg oracle", () => {
+  const want = runCmd(FFMPEG, ["-v", "error", "-i", y4m420, "-vf", "format=gray", "-f", "md5", "-"]).stdout;
+  const got = runCmd(BFFMPEG, ["-i", y4m420, "-vf", "format=gray", "-f", "md5", "-"]).stdout;
+  assertEq(got, want, "format=gray bit-exact md5");
+  return `${got} (0 diff vs swscale)`;
+});
+
+testCase("ffmpeg-oracle", "filter-video", "vf-scale-y4m-valid", "dimensions + ffmpeg decode", () => {
+  const outY4m = path.join(FATE_DIR, "scaled.y4m");
+  runCmd(BFFMPEG, ["-y", "-i", y4m420, "-vf", "scale=80:60", outY4m]);
   const probe = JSON.parse(runCmd(BFFMPEG, ["probe", "--json", outY4m]).stdout);
   assertEq(probe.streams[0].width, 80, "scaled width");
   assertEq(probe.streams[0].height, 60, "scaled height");
-  assertEq(probe.streams[0].pix_fmt, "gray", "pix_fmt");
-  const ffCheck = runCmd(FFMPEG, ["-v", "error", "-i", outY4m, "-f", "crc", "-"]).stdout;
-  const bfCheck = runCmd(BFFMPEG, ["-i", outY4m, "-f", "crc", "-"]).stdout;
-  assertEq(bfCheck, ffCheck, "scaled gray y4m crc");
-  return `80x60 gray ${bfCheck}`;
+  const ffCrc = runCmd(FFMPEG, ["-v", "error", "-i", outY4m, "-f", "crc", "-"]).stdout;
+  const bfCrc = runCmd(BFFMPEG, ["-i", outY4m, "-f", "crc", "-"]).stdout;
+  assertEq(bfCrc, ffCrc, "scaled y4m decode parity");
+  return `80x60 yuv420p ${bfCrc}`;
 });
 
-// --- 9. HONEST ERRORS & MALFORMED INPUT REJECTION ---
-testCase("fate-error", "reject-truncated-wav", "honest-limit", () => {
+// --- 9. HONEST ERRORS, OVERWRITE POLICY & MALFORMED INPUTS ---
+testCase("policy-error", "cli-policy", "refuse-overwrite-without-y", "ffmpeg CLI policy", () => {
+  const keep = path.join(FATE_DIR, "keep.wav");
+  writeFileSync(keep, "hello");
+  const r = runCmd(BFFMPEG, ["-i", wavStereo, keep], true);
+  if (r.status === 0) throw new Error("expected non-zero exit when overwriting without -y");
+  const after = readFileSync(keep, "utf8");
+  assertEq(after, "hello", "existing file must remain untouched");
+  return `exit ${r.status}, existing 5B file untouched`;
+});
+
+testCase("policy-error", "cli-policy", "reject-truncated-wav", "malformed input", () => {
   const bad = path.join(FATE_DIR, "bad.wav");
   writeFileSync(bad, Buffer.from("RIFF\x04\x00\x00\x00WAVEfmt "));
   const r = runCmd(BFFMPEG, ["-i", bad, "-f", "crc", "-"], true);
@@ -497,21 +524,33 @@ testCase("fate-error", "reject-truncated-wav", "honest-limit", () => {
   return `exit ${r.status}: ${r.stderr.split("\n")[0]}`;
 });
 
-testCase("fate-error", "reject-unsupported-codec", "honest-limit", () => {
+testCase("policy-error", "cli-policy", "reject-unsupported-codec", "honest limit", () => {
   const r = runCmd(BFFMPEG, ["-y", "-i", y4m420, "-c:v", "libx264", path.join(FATE_DIR, "nope.mp4")], true);
   if (r.status === 0) throw new Error("expected non-zero exit on unsupported libx264");
   if (!r.stderr.includes("Milestone 1")) throw new Error(`error missing honest Milestone 1 hint: ${r.stderr}`);
-  return `exit ${r.status}: ${r.stderr.split("\n")[0]}`;
+  return `exit ${r.status}: Milestone 1 limit stated`;
 });
 
-testCase("fate-error", "reject-unknown-flag", "honest-limit", () => {
+testCase("policy-error", "cli-policy", "reject-unsupported-framerate-r", "honest limit", () => {
+  const r = runCmd(BFFMPEG, ["-y", "-i", y4m420, "-r", "5", path.join(FATE_DIR, "nope.y4m")], true);
+  if (r.status === 0) throw new Error("expected non-zero exit on unsupported -r");
+  return `exit ${r.status}: -r refused cleanly`;
+});
+
+testCase("policy-error", "cli-policy", "reject-unknown-flag", "honest limit", () => {
   const r = runCmd(BFFMPEG, ["-i", wavStereo, "--definitely-not-a-flag", "-f", "null", "-"], true);
   if (r.status === 0) throw new Error("expected non-zero exit on unknown flag");
-  return `exit ${r.status}: ${r.stderr.split("\n")[0]}`;
+  return `exit ${r.status}: unknown flag rejected`;
 });
 
 const passed = results.filter((r) => r.pass).length;
 const failed = results.length - passed;
+const upstreamRefPassed = results.filter((r) => r.kind === "upstream-ref" && r.pass).length;
+const upstreamRefTotal = results.filter((r) => r.kind === "upstream-ref").length;
+const oraclePassed = results.filter((r) => r.kind === "ffmpeg-oracle" && r.pass).length;
+const oracleTotal = results.filter((r) => r.kind === "ffmpeg-oracle").length;
+const policyPassed = results.filter((r) => r.kind === "policy-error" && r.pass).length;
+const policyTotal = results.filter((r) => r.kind === "policy-error").length;
 const upstream = countUpstreamFateRefs();
 
 const report = {
@@ -521,6 +560,11 @@ const report = {
   coveredPassed: passed,
   coveredTotal: results.length,
   coveredPassRate: +((passed / results.length) * 100).toFixed(2),
+  breakdown: {
+    upstreamRef: { passed: upstreamRefPassed, total: upstreamRefTotal },
+    ffmpegOracle: { passed: oraclePassed, total: oracleTotal },
+    policyError: { passed: policyPassed, total: policyTotal },
+  },
   upstreamFateRefs: upstream.fateRefs,
   upstreamTotalRefs: upstream.totalRefs,
   upstreamSource: upstream.source,
@@ -531,15 +575,17 @@ if (!PLANT_DEFECT) {
   writeFileSync(path.join(ROOT, ".100x", "fate-report.json"), JSON.stringify(report, null, 2));
 }
 
-console.log(`\nBFFMPEG FATE CONFORMANCE SCOREBOARD (${PLANT_DEFECT ? "PLANTED-DEFECT MODE" : "MILESTONE 1"})`);
-console.log("=".repeat(84));
+console.log(`\nBFFMPEG CONFORMANCE SCOREBOARD (${PLANT_DEFECT ? "PLANTED-DEFECT MODE" : "MILESTONE 1"})`);
+console.log("=".repeat(96));
 for (const r of results) {
   const tag = r.pass ? "PASS" : "FAIL";
-  console.log(`${tag}  ${r.suite.padEnd(18)} ${r.name.padEnd(32)} ${String(r.ms).padStart(6)} ms  ${r.detail}`);
+  console.log(`${tag}  ${r.kind.padEnd(14)} ${r.suite.padEnd(16)} ${r.name.padEnd(32)} ${String(r.ms).padStart(6)} ms  ${r.detail}`);
 }
-console.log("=".repeat(84));
-console.log(`Milestone 1 covered suite: ${passed}/${results.length} passed (${report.coveredPassRate}%)`);
-console.log(`Upstream FFmpeg tests/ref/ denominator: ${upstream.totalRefs} total refs (${upstream.fateRefs} in tests/ref/fate/)`);
-console.log(`Honest parity progress: ${passed} covered Milestone 1 FATE cases verified; lossy codecs (H.264/HEVC/AV1/AAC/Opus) on Milestone 2+ roadmap.\n`);
+console.log("=".repeat(96));
+console.log(`Total: ${passed}/${results.length} passed (${report.coveredPassRate}%)`);
+console.log(`  - Upstream committed tests/ref/lavf/* exact hashes: ${upstreamRefPassed}/${upstreamRefTotal}`);
+console.log(`  - Live /usr/local/bin/ffmpeg bit-exact oracle cases: ${oraclePassed}/${oracleTotal}`);
+console.log(`  - CLI policy & malformed-input rejection cases:      ${policyPassed}/${policyTotal}`);
+console.log(`Upstream FFmpeg tests/ref/ denominator: ${upstream.totalRefs} total refs (${upstream.fateRefs} in tests/ref/fate/)\n`);
 
 process.exit(failed === 0 ? 0 : 1);

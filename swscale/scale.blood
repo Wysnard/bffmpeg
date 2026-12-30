@@ -290,19 +290,24 @@ pub fn convert_pix_fmt(
     let n = w * h
     let need = bffmpeg.avutil.frame.checked_video_bytes(frame.width, frame.height, dst_fmt)?
 
-    // Direct Y-plane extract for YUV -> Gray8 (exact, zero roundtrip).
+    // Direct Y-plane limited-range [16..235] -> full-range [0..255] Gray8 conversion (matching FFmpeg swscale).
     if dst_fmt == bffmpeg.avutil.frame.PixFmt.Gray8
         && (frame.fmt == bffmpeg.avutil.frame.PixFmt.Yuv420p
             || frame.fmt == bffmpeg.avutil.frame.PixFmt.Yuv422p
             || frame.fmt == bffmpeg.avutil.frame.PixFmt.Yuv444p)
     {
-        let y_only = frame.data.view_of()[0u64..n].to_vec()
+        let gray = Vec.with_capacity<u8>(n)
+        for i in 0u64..n {
+            let y = frame.data[i].to_i64()
+            let stretched = if y <= 16i64 { 0i64 } else { ((y - 16i64) * 255i64 + 109i64) / 219i64 }
+            gray.push(clamp_u8(stretched))
+        }
         return bffmpeg.avutil.frame.VideoFrame {
             width: frame.width
             height: frame.height
             fmt: dst_fmt
             pts: frame.pts
-            data: y_only
+            data: gray
         }
     }
 
