@@ -1,0 +1,246 @@
+namespace bffmpeg.cli.args
+
+// FFmpeg-compatible CLI argument parser.
+// Preserves FFmpeg's positional distinction between input options (before -i) and output options (after -i).
+
+@derive(Copy, Eq)
+pub enum CliMode {
+    Transcode
+    Probe
+    Version
+    Help
+    ListFormats
+    ListCodecs
+    ListFilters
+}
+
+pub struct CliOptions {
+    pub mode: CliMode
+    pub input_path: str
+    pub input_fmt: str
+    pub input_rate: u32
+    pub input_channels: u16
+    pub output_path: str
+    pub output_fmt: str
+    pub codec_all: str
+    pub codec_audio: str
+    pub codec_video: str
+    pub sample_rate: u32
+    pub channels: u16
+    pub pix_fmt: str
+    pub audio_filter: str
+    pub video_filter: str
+    pub ss_us: i64
+    pub duration_us: i64
+    pub max_frames: i64
+    pub overwrite: bool
+    pub never_overwrite: bool
+    pub hide_banner: bool
+    pub bitexact: bool
+    pub json_output: bool
+    pub loglevel: str
+}
+
+pub fn default_options() -> CliOptions {
+    CliOptions {
+        mode: CliMode.Transcode
+        input_path: ""
+        input_fmt: ""
+        input_rate: 0u32
+        input_channels: 0u16
+        output_path: ""
+        output_fmt: ""
+        codec_all: ""
+        codec_audio: ""
+        codec_video: ""
+        sample_rate: 0u32
+        channels: 0u16
+        pix_fmt: ""
+        audio_filter: ""
+        video_filter: ""
+        ss_us: 0i64
+        duration_us: -1i64
+        max_frames: -1i64
+        overwrite: false
+        never_overwrite: false
+        hide_banner: false
+        bitexact: false
+        json_output: false
+        loglevel: "info"
+    }
+}
+
+priv fn need_val(args: Vec<str>, i: u64, flag: str) -> str fails { bffmpeg.avutil.error.AvError } {
+    if i + 1u64 >= args.len() {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "missing value for option $flag" }
+    }
+    args[i + 1u64].clone()
+}
+
+priv fn parse_pos_u32(val: str, flag: str) -> u32 fails { bffmpeg.avutil.error.AvError } {
+    let v = std.num.parse_u64(val) catch {
+        std.Malformed { .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "invalid integer for $flag: $val" }
+        std.Overflow { .. } => fail bffmpeg.avutil.error.AvError.Overflow { msg: "overflow for $flag: $val" }
+    }
+    if v == 0u64 || v > 4294967295u64 {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "out of range for $flag: $val" }
+    }
+    v.to_u32()
+}
+
+pub fn parse(args: Vec<str>) -> CliOptions fails { bffmpeg.avutil.error.AvError } {
+    let opts = default_options()
+    if args.len() == 0u64 {
+        opts.mode = CliMode.Help
+        return opts
+    }
+
+    let seen_input = false
+    let i: u64 = 0u64
+    let n = args.len()
+
+    if args[0] == "probe" {
+        opts.mode = CliMode.Probe
+        i = 1u64
+    }
+
+    while i < n {
+        let a = args[i]
+        if a == "-version" || a == "--version" || a == "-V" {
+            opts.mode = CliMode.Version
+            return opts
+        } else if a == "-h" || a == "-help" || a == "--help" {
+            opts.mode = CliMode.Help
+            return opts
+        } else if a == "-formats" {
+            opts.mode = CliMode.ListFormats
+            return opts
+        } else if a == "-codecs" {
+            opts.mode = CliMode.ListCodecs
+            return opts
+        } else if a == "-filters" {
+            opts.mode = CliMode.ListFilters
+            return opts
+        } else if a == "-i" {
+            opts.input_path = need_val(args, i, a)?
+            seen_input = true
+            i += 2u64
+        } else if a == "-f" {
+            let v = need_val(args, i, a)?
+            if !seen_input {
+                opts.input_fmt = v
+            } else {
+                opts.output_fmt = v
+            }
+            i += 2u64
+        } else if a == "-c" {
+            opts.codec_all = need_val(args, i, a)?
+            i += 2u64
+        } else if a == "-c:a" || a == "-acodec" {
+            opts.codec_audio = need_val(args, i, a)?
+            i += 2u64
+        } else if a == "-c:v" || a == "-vcodec" {
+            opts.codec_video = need_val(args, i, a)?
+            i += 2u64
+        } else if a == "-ar" {
+            let v = parse_pos_u32(need_val(args, i, a)?, a)?
+            if !seen_input {
+                opts.input_rate = v
+            } else {
+                opts.sample_rate = v
+            }
+            i += 2u64
+        } else if a == "-ac" {
+            let v = parse_pos_u32(need_val(args, i, a)?, a)?
+            if v > 32u32 {
+                fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "channel count $v exceeds max 32" }
+            }
+            if !seen_input {
+                opts.input_channels = v.to_u16()
+            } else {
+                opts.channels = v.to_u16()
+            }
+            i += 2u64
+        } else if a == "-af" || a == "-filter:a" {
+            opts.audio_filter = need_val(args, i, a)?
+            i += 2u64
+        } else if a == "-vf" || a == "-filter:v" {
+            opts.video_filter = need_val(args, i, a)?
+            i += 2u64
+        } else if a == "-pix_fmt" {
+            opts.pix_fmt = need_val(args, i, a)?
+            i += 2u64
+        } else if a == "-s" {
+            let sz = need_val(args, i, a)?
+            let sc = "scale=$sz"
+            if opts.video_filter.is_empty() {
+                opts.video_filter = sc
+            } else {
+                opts.video_filter = "${opts.video_filter},$sc"
+            }
+            i += 2u64
+        } else if a == "-ss" {
+            opts.ss_us = bffmpeg.avutil.rational.parse_time_us(need_val(args, i, a)?)?
+            i += 2u64
+        } else if a == "-t" {
+            opts.duration_us = bffmpeg.avutil.rational.parse_time_us(need_val(args, i, a)?)?
+            i += 2u64
+        } else if a == "-to" {
+            let to_us = bffmpeg.avutil.rational.parse_time_us(need_val(args, i, a)?)?
+            if to_us < opts.ss_us {
+                fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "-to timestamp is before -ss" }
+            }
+            opts.duration_us = to_us - opts.ss_us
+            i += 2u64
+        } else if a == "-frames:v" || a == "-vframes" {
+            let f = parse_pos_u32(need_val(args, i, a)?, a)?
+            opts.max_frames = f.to_i64()
+            i += 2u64
+        } else if a == "-y" {
+            opts.overwrite = true
+            i += 1u64
+        } else if a == "-n" {
+            opts.never_overwrite = true
+            i += 1u64
+        } else if a == "-hide_banner" || a == "-nostats" || a == "-nostdin" {
+            opts.hide_banner = true
+            i += 1u64
+        } else if a == "-bitexact" {
+            opts.bitexact = true
+            i += 1u64
+        } else if a == "-flags" || a == "-fflags" {
+            let v = need_val(args, i, a)?
+            if v.contains("bitexact") {
+                opts.bitexact = true
+            }
+            i += 2u64
+        } else if a == "-loglevel" || a == "-v" {
+            opts.loglevel = need_val(args, i, a)?
+            i += 2u64
+        } else if a == "-map" || a == "-r" || a == "-threads" || a == "-strict" {
+            let _ = need_val(args, i, a)?
+            i += 2u64
+        } else if a == "-of" || a == "-print_format" {
+            let v = need_val(args, i, a)?
+            if v == "json" {
+                opts.json_output = true
+            }
+            i += 2u64
+        } else if a == "--json" {
+            opts.json_output = true
+            i += 1u64
+        } else if a.starts_with("-") && a != "-" {
+            fail bffmpeg.avutil.error.AvError.Unsupported { msg: "unrecognized option '$a' (run `bffmpeg -help` for supported Milestone 1 flags)" }
+        } else {
+            if opts.mode == CliMode.Probe && opts.input_path.is_empty() {
+                opts.input_path = a.clone()
+                seen_input = true
+            } else {
+                opts.output_path = a.clone()
+            }
+            i += 1u64
+        }
+    }
+
+    opts
+}

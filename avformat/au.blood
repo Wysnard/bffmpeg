@@ -1,0 +1,63 @@
+namespace bffmpeg.avformat.au
+
+// Pure-Blood Sun/NeXT AU (.au) demuxer & muxer (matches FFmpeg lavf-au).
+
+@derive(Copy)
+pub struct AuInfo {
+    pub data_offset: u64
+    pub data_size: u64
+    pub encoding: u32
+    pub sample_rate: u32
+    pub channels: u32
+}
+
+pub fn parse_with_file_size(data: [u8], file_size: u64) -> AuInfo fails { bffmpeg.avutil.error.AvError } {
+    if data.len() < 24u64 {
+        fail bffmpeg.avutil.error.AvError.Truncated { msg: "AU file shorter than 24-byte header" }
+    }
+    let r = std.bytes.Reader.new(data)
+    let magic = r.u32_be() ?? fail bffmpeg.avutil.error.AvError.Truncated { msg: "AU magic" }
+    if magic != 0x2e736e64u32 {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "missing .snd AU magic" }
+    }
+    let data_offset = (r.u32_be() ?? 0u32).to_u64()
+    let raw_size = (r.u32_be() ?? 0u32).to_u64()
+    let encoding = r.u32_be() ?? 0u32
+    let sample_rate = r.u32_be() ?? 0u32
+    let channels = r.u32_be() ?? 0u32
+
+    if data_offset < 24u64 || data_offset > file_size {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "invalid AU data_offset" }
+    }
+    if sample_rate == 0u32 || channels == 0u32 {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "zero sample_rate or channels in AU header" }
+    }
+    let avail = file_size - data_offset
+    let data_size = if raw_size == 0xffffffffu64 || raw_size > avail { avail } else { raw_size }
+
+    AuInfo { data_offset, data_size, encoding, sample_rate, channels }
+}
+
+pub fn sample_fmt_of_encoding(enc: u32) -> bffmpeg.avutil.frame.SampleFmt fails { bffmpeg.avutil.error.AvError } {
+    match enc {
+        3u32 => bffmpeg.avutil.frame.SampleFmt.S16be
+        5u32 => bffmpeg.avutil.frame.SampleFmt.S32be
+        6u32 => bffmpeg.avutil.frame.SampleFmt.F32be
+        _ => fail bffmpeg.avutil.error.AvError.Unsupported { msg: "AU encoding $enc (supported: 3=s16be, 5=s32be, 6=f32be)" }
+    }
+}
+
+pub fn write_header(
+    mut out: std.bytes.Bytes
+    encoding: u32
+    sample_rate: u32
+    channels: u32
+    data_size: u32
+) {
+    out.push_u32_be(0x2e736e64u32)
+    out.push_u32_be(24u32)
+    out.push_u32_be(data_size)
+    out.push_u32_be(encoding)
+    out.push_u32_be(sample_rate)
+    out.push_u32_be(channels)
+}

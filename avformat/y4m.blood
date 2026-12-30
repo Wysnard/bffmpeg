@@ -1,0 +1,154 @@
+namespace bffmpeg.avformat.y4m
+
+// Pure-Blood YUV4MPEG2 (yuv4mpegpipe) demuxer & muxer.
+// Matches FFmpeg lavf y4m / yuv422p.y4m / yuv444p.y4m / gray.y4m format byte-for-byte.
+
+@derive(Copy)
+pub struct Y4mHeader {
+    pub width: u32
+    pub height: u32
+    pub fps_num: i64
+    pub fps_den: i64
+    pub sar_num: i64
+    pub sar_den: i64
+    pub pix_fmt: bffmpeg.avutil.frame.PixFmt
+    pub header_end: u64
+    pub frame_bytes: u64
+}
+
+priv fn parse_u32_ascii(s: str) -> u32 fails { bffmpeg.avutil.error.AvError } {
+    let v = std.num.parse_u64(s) catch {
+        std.Malformed { .. } => fail bffmpeg.avutil.error.AvError.BadHeader { msg: "bad Y4M integer: $s" }
+        std.Overflow { .. } => fail bffmpeg.avutil.error.AvError.Overflow { msg: "Y4M integer overflow: $s" }
+    }
+    if v > 4294967295u64 {
+        fail bffmpeg.avutil.error.AvError.Overflow { msg: "Y4M u32 overflow: $s" }
+    }
+    v.to_u32()
+}
+
+priv fn parse_ratio(s: str) -> (i64, i64) fails { bffmpeg.avutil.error.AvError } {
+    let parts = s.split(":")
+    if parts.len() != 2u64 {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "bad Y4M ratio: $s" }
+    }
+    let n = std.num.parse_i64(parts[0]) catch {
+        std.Malformed { .. } => fail bffmpeg.avutil.error.AvError.BadHeader { msg: "bad Y4M ratio num: $s" }
+        std.Overflow { .. } => fail bffmpeg.avutil.error.AvError.Overflow { msg: "Y4M ratio overflow" }
+    }
+    let d = std.num.parse_i64(parts[1]) catch {
+        std.Malformed { .. } => fail bffmpeg.avutil.error.AvError.BadHeader { msg: "bad Y4M ratio den: $s" }
+        std.Overflow { .. } => fail bffmpeg.avutil.error.AvError.Overflow { msg: "Y4M ratio overflow" }
+    }
+    (n, d)
+}
+
+pub fn parse_header(data: [u8]) -> Y4mHeader fails { bffmpeg.avutil.error.AvError } {
+    let nl = std.bytes.find_byte(data, 0u64, data.len(), '\n')
+    if nl == data.len() {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "unterminated YUV4MPEG2 header" }
+    }
+    let line = std.text.from_utf8_slice(data[0u64..nl]) catch {
+        std.Malformed { .. } => fail bffmpeg.avutil.error.AvError.BadHeader { msg: "non-UTF8 Y4M header" }
+    }
+    if !line.starts_with("YUV4MPEG2 ") {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "missing YUV4MPEG2 magic" }
+    }
+
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    let fps_num: i64 = 25i64
+    let fps_den: i64 = 1i64
+    let sar_num: i64 = 0i64
+    let sar_den: i64 = 0i64
+    let pix_fmt = bffmpeg.avutil.frame.PixFmt.Yuv420p
+
+    let tokens = line.split(" ")
+    let i: u64 = 1u64
+    while i < tokens.len() {
+        let tok = tokens[i]
+        if tok.len() >= 2u64 {
+            let tag = tok.byte(0u64)
+            let rest = tok[1u64..tok.len()]
+            if tag == 'W' {
+                width = parse_u32_ascii(rest)?
+            } else if tag == 'H' {
+                height = parse_u32_ascii(rest)?
+            } else if tag == 'F' {
+                let (fn_, fd_) = parse_ratio(rest)?
+                if fd_ <= 0i64 {
+                    fail bffmpeg.avutil.error.AvError.BadHeader { msg: "invalid Y4M frame rate denominator" }
+                }
+                fps_num = fn_
+                fps_den = fd_
+            } else if tag == 'A' {
+                let (an, ad) = parse_ratio(rest)?
+                sar_num = an
+                sar_den = ad
+            } else if tag == 'C' {
+                if rest == "420" || rest == "420jpeg" || rest == "420mpeg2" || rest == "420paldv" {
+                    pix_fmt = bffmpeg.avutil.frame.PixFmt.Yuv420p
+                } else if rest == "422" {
+                    pix_fmt = bffmpeg.avutil.frame.PixFmt.Yuv422p
+                } else if rest == "444" {
+                    pix_fmt = bffmpeg.avutil.frame.PixFmt.Yuv444p
+                } else if rest == "mono" {
+                    pix_fmt = bffmpeg.avutil.frame.PixFmt.Gray8
+                } else {
+                    fail bffmpeg.avutil.error.AvError.Unsupported { msg: "unsupported Y4M colorspace C$rest" }
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    let frame_bytes = bffmpeg.avutil.frame.checked_video_bytes(width, height, pix_fmt)?
+    Y4mHeader {
+        width
+        height
+        fps_num
+        fps_den
+        sar_num
+        sar_den
+        pix_fmt
+        header_end: nl + 1u64
+        frame_bytes
+    }
+}
+
+pub fn write_header(
+    mut out: std.bytes.Bytes
+    width: u32
+    height: u32
+    fps_num: i64
+    fps_den: i64
+    sar_num: i64
+    sar_den: i64
+    pix_fmt: bffmpeg.avutil.frame.PixFmt
+) fails { bffmpeg.avutil.error.AvError } {
+    out.push_str("YUV4MPEG2 W")
+    out.push_u64(width.to_u64())
+    out.push_str(" H")
+    out.push_u64(height.to_u64())
+    out.push_str(" F")
+    out.push_i64(fps_num)
+    out.push_byte(':')
+    out.push_i64(fps_den)
+    out.push_str(" Ip A")
+    out.push_i64(sar_num)
+    out.push_byte(':')
+    out.push_i64(sar_den)
+    match pix_fmt {
+        bffmpeg.avutil.frame.PixFmt.Yuv420p => out.push_str(" C420jpeg")
+        bffmpeg.avutil.frame.PixFmt.Yuv422p => out.push_str(" C422")
+        bffmpeg.avutil.frame.PixFmt.Yuv444p => out.push_str(" C444")
+        bffmpeg.avutil.frame.PixFmt.Gray8 => out.push_str(" Cmono")
+        _ => fail bffmpeg.avutil.error.AvError.Unsupported { msg: "Y4M requires yuv420p/yuv422p/yuv444p/gray pixel format" }
+    }
+    out.push_byte('\n')
+}
+
+pub fn write_frame(mut out: std.bytes.Bytes, pixels: [u8]) {
+    out.push_bytes(b"FRAME\n")
+    out.push_bytes(pixels)
+}

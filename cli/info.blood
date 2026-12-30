@@ -1,0 +1,147 @@
+namespace bffmpeg.cli.info
+
+// Crisp broadcast-engineering CLI listings (-version, -help, -formats, -codecs, -filters)
+// and structured media inspector (`bffmpeg probe`).
+
+pub fn print_version() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let s = """
+bffmpeg version 0.1.0-milestone1 (pure Blood 0.0.28, zero C/libav* dependencies)
+built with Blood native backend (--opt 3 --lto thin)
+architecture: avutil | avcodec | avformat | avfilter | swscale | swresample | cli
+libavutil      59. 0.100 (pure Blood)
+libavcodec     61. 0.100 (pure Blood)
+libavformat    61. 0.100 (pure Blood)
+libavfilter    10. 0.100 (pure Blood)
+libswscale      8. 0.100 (pure Blood)
+libswresample   5. 0.100 (pure Blood)
+"""
+    std.sys.Stdio.write_out(s)?
+    std.sys.Stdio.write_out("\n")?
+}
+
+pub fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let s = """
+bffmpeg 0.1.0 — Pure-Blood FFmpeg Rewrite (Milestone 1)
+
+USAGE
+  bffmpeg [in-opts] -i <input> [out-opts] <output>
+  bffmpeg probe [--json | -of json] <input>
+  bffmpeg -version | -formats | -codecs | -filters | -help
+
+CORE OPTIONS (FFmpeg-compatible)
+  -i <path>          Input media file
+  -f <fmt>           Force input (before -i) or output (after -i) format
+  -c / -c:a / -c:v   Codec name or 'copy' for lossless stream copy
+  -ar <hz>           Audio sample rate (Hz)
+  -ac <n>            Audio channel count (1=mono, 2=stereo, ...)
+  -af <chain>        Audio filters: volume, atrim, anull, aresample, pan
+  -vf <chain>        Video filters: scale, crop, hflip, vflip, format, null
+  -pix_fmt <fmt>     Pixel format: rgb24, rgba, bgr24, gray, yuv420p, yuv422p, yuv444p
+  -ss <time>         Seek / start trim (seconds, ms, MM:SS, HH:MM:SS.ms)
+  -t / -to <time>    Duration or end trim timestamp
+  -frames:v <n>      Limit output video frame count
+  -bitexact          Omit software banner line in framecrc/framemd5 headers
+  -y / -n            Overwrite / never overwrite output file
+  -hide_banner       Suppress banner output
+  -loglevel <lvl>    Verbosity level
+
+HONEST MILESTONE 1 LIMITS
+  Implemented:  WAV, AIFF, AU, raw PCM, FLAC, MP4/MOV stream-copy remux/trim,
+                Y4M (yuv4mpegpipe), PNG, JPEG, BMP, GIF, WebP, QOI, PPM, PGM,
+                TGA, TIFF, FFV1 lossless video, crc/md5/framecrc/framemd5/null.
+  Not yet in M1: H.264/HEVC/VP9/AV1 encode/decode, AAC/MP3/Opus encode/decode,
+                Matroska/WebM mux, hardware acceleration, network protocols, ffplay.
+  Run `bffmpeg -codecs` or `bffmpeg -formats` for the full matrix.
+"""
+    std.sys.Stdio.write_out(s)?
+    std.sys.Stdio.write_out("\n")?
+}
+
+pub fn print_formats() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let s = """
+File formats (Milestone 1 — pure Blood):
+ D. = Demuxing supported
+ .E = Muxing supported
+ --
+ DE aiff            Audio IFF (big-endian PCM)
+ DE au              Sun AU (.snd)
+  E crc             CRC testing (FFmpeg Adler-32, init=1)
+ DE ffv1            Framed FFV1 lossless elementary stream (BFFV1)
+ DE flac            raw FLAC (RFC 9639)
+  E framecrc        framecrc testing (FFmpeg per-frame Adler-32, init=0)
+  E framemd5        Per-frame MD5 testing (FFmpeg v2 header)
+ DE image2          Image formats (PNG, JPEG, BMP, GIF, WebP, QOI, PPM, PGM, TGA, TIFF)
+  E md5             MD5 testing (RFC 1321)
+ DE mp4             MP4 / ISO BMFF (demux, probe, stream-copy remux & trim)
+  E null            raw null video/audio sink
+ DE s16le           PCM signed 16-bit little-endian
+ DE s16be           PCM signed 16-bit big-endian
+ DE s24le           PCM signed 24-bit little-endian
+ DE s32le           PCM signed 32-bit little-endian
+ DE f32le           PCM 32-bit floating-point little-endian
+ DE u8              PCM unsigned 8-bit
+ DE wav             WAV / WAVE (Waveform Audio)
+ DE yuv4mpegpipe    YUV4MPEG pipe (.y4m)
+"""
+    std.sys.Stdio.write_out(s)?
+    std.sys.Stdio.write_out("\n")?
+}
+
+pub fn print_codecs() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let s = """
+Codecs (Milestone 1 — pure Blood):
+ D..... = Decoding supported
+ .E.... = Encoding supported
+ ..V... = Video codec
+ ..A... = Audio codec
+ ...I.. = Intra frame-only codec
+ ....L. = Lossy compression
+ .....S = Lossless compression
+ -------
+ DEAI.S flac                 FLAC (Free Lossless Audio Codec, RFC 9639)
+ DEAI.S pcm_u8               PCM unsigned 8-bit
+ DEAI.S pcm_s16le            PCM signed 16-bit little-endian
+ DEAI.S pcm_s16be            PCM signed 16-bit big-endian
+ DEAI.S pcm_s24le            PCM signed 24-bit little-endian
+ DEAI.S pcm_s32le            PCM signed 32-bit little-endian
+ DEAI.S pcm_s32be            PCM signed 32-bit big-endian
+ DEAI.S pcm_f32le            PCM 32-bit floating-point little-endian
+ DEAI.S pcm_f32be            PCM 32-bit floating-point big-endian
+ DEV..S ffv1                 FFmpeg video codec #1 (lossless, RFC 9043)
+ DEVI.S rawvideo             raw video (rgb24, rgba, bgr24, gray, yuv420p/422p/444p)
+ DEVI.S png                  PNG (Portable Network Graphics)
+ DEVI.S bmp                  BMP (Windows and OS/2 bitmap)
+ DEVI.S ppm                  PPM (Portable PixelMap, P6)
+ DEVI.S pgm                  PGM (Portable GrayMap, P5)
+ DEVI.S qoi                  QOI (Quite OK Image)
+ DEVI.S targa                Truevision Targa image
+ DEVI.S tiff                 TIFF image
+ DEVI.L mjpeg                Motion JPEG / JPEG
+ DEVI.L gif                  CompuServe GIF
+ DEVI.L webp                 WebP image
+
+Roadmap (not yet implemented in Milestone 1):
+ ...... h264 / hevc / vp9 / av1 / aac / mp3 / opus / vorbis / prores
+"""
+    std.sys.Stdio.write_out(s)?
+    std.sys.Stdio.write_out("\n")?
+}
+
+pub fn print_filters() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let s = """
+Filters (Milestone 1 — pure Blood):
+ ... anull             A->A       Pass the audio source unchanged to the output.
+ ... aresample         A->A       Resample audio data to target sample rate.
+ ... atrim             A->A       Pick one continuous section from the audio input.
+ ... pan               A->A       Remix channels (mono / stereo / 1c / 2c).
+ ... volume            A->A       Change input volume (linear factor or dB).
+ ... crop              V->V       Crop the input video (W:H[:X:Y]).
+ ... format            V->V       Convert input video to specified pixel format.
+ ... hflip             V->V       Horizontally flip the input video.
+ ... null              V->V       Pass the video source unchanged to the output.
+ ... scale             V->V       Scale the input video size (bilinear, supports -1/-2).
+ ... vflip             V->V       Vertically flip the input video.
+"""
+    std.sys.Stdio.write_out(s)?
+    std.sys.Stdio.write_out("\n")?
+}

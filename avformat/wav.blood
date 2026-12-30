@@ -20,10 +20,6 @@ pub struct WavInfo {
     pub data_size: u64
 }
 
-pub fn parse(data: [u8]) -> WavInfo fails { WavError } {
-    parse_with_file_size(data, data.len())?
-}
-
 pub fn parse_with_file_size(data: [u8], file_size: u64) -> WavInfo fails { WavError } {
     if data.len() < 12u64 {
         fail WavError.Truncated { msg: "WAV file shorter than 12-byte RIFF header" }

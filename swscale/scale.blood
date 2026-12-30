@@ -1,0 +1,456 @@
+namespace bffmpeg.swscale.scale
+
+// Pure-Blood swscale: fast fixed-point bilinear image/video scaling and pixel format conversion
+// across rgb24, rgba, bgr24, gray, yuv420p, yuv422p, and yuv444p.
+
+@inline(always)
+priv fn clamp_u8(v: i64) -> u8 {
+    if v <= 0i64 { 0u8 } else if v >= 255i64 { 255u8 } else { v.to_u8() }
+}
+
+// Bilinear scale a single 8-bit plane (e.g. Y, U, V, or Gray8) with 16.16 fixed-point coordinates.
+@overflow(wrap)
+priv fn scale_plane_u8(
+    src: [u8]
+    src_off: u64
+    sw: u64
+    sh: u64
+    mut dst: Vec<u8>
+    dw: u64
+    dh: u64
+) {
+    if sw == dw && sh == dh {
+        let len = sw * sh
+        for i in 0u64..len {
+            dst.push(src[src_off + i])
+        }
+        return
+    }
+    let x_step: u64 = if dw > 1u64 { ((sw - 1u64) << 16u64) / (dw - 1u64) } else { 0u64 }
+    let y_step: u64 = if dh > 1u64 { ((sh - 1u64) << 16u64) / (dh - 1u64) } else { 0u64 }
+
+    for dy in 0u64..dh {
+        let fy = dy * y_step
+        let y0 = fy >> 16u64
+        let wy = fy & 0xffffu64
+        let iwy = 65536u64 - wy
+        let y1 = if y0 + 1u64 < sh { y0 + 1u64 } else { sh - 1u64 }
+        let row0 = src_off + y0 * sw
+        let row1 = src_off + y1 * sw
+
+        for dx in 0u64..dw {
+            let fx = dx * x_step
+            let x0 = fx >> 16u64
+            let wx = fx & 0xffffu64
+            let iwx = 65536u64 - wx
+            let x1 = if x0 + 1u64 < sw { x0 + 1u64 } else { sw - 1u64 }
+
+            let p00 = src[row0 + x0].to_u64()
+            let p10 = src[row0 + x1].to_u64()
+            let p01 = src[row1 + x0].to_u64()
+            let p11 = src[row1 + x1].to_u64()
+
+            let top = (p00 * iwx + p10 * wx) >> 16u64
+            let bot = (p01 * iwx + p11 * wx) >> 16u64
+            let val = (top * iwy + bot * wy + 32768u64) >> 16u64
+            dst.push(if val > 255u64 { 255u8 } else { val.to_u8() })
+        }
+    }
+}
+
+// Bilinear scale packed 3-byte or 4-byte interleaved pixels (rgb24, bgr24, rgba).
+@overflow(wrap)
+priv fn scale_packed(
+    src: [u8]
+    sw: u64
+    sh: u64
+    bpp: u64
+    mut dst: Vec<u8>
+    dw: u64
+    dh: u64
+) {
+    if sw == dw && sh == dh {
+        let len = sw * sh * bpp
+        for i in 0u64..len {
+            dst.push(src[i])
+        }
+        return
+    }
+    let x_step: u64 = if dw > 1u64 { ((sw - 1u64) << 16u64) / (dw - 1u64) } else { 0u64 }
+    let y_step: u64 = if dh > 1u64 { ((sh - 1u64) << 16u64) / (dh - 1u64) } else { 0u64 }
+
+    for dy in 0u64..dh {
+        let fy = dy * y_step
+        let y0 = fy >> 16u64
+        let wy = fy & 0xffffu64
+        let iwy = 65536u64 - wy
+        let y1 = if y0 + 1u64 < sh { y0 + 1u64 } else { sh - 1u64 }
+        let row0 = y0 * sw * bpp
+        let row1 = y1 * sw * bpp
+
+        for dx in 0u64..dw {
+            let fx = dx * x_step
+            let x0 = fx >> 16u64
+            let wx = fx & 0xffffu64
+            let iwx = 65536u64 - wx
+            let x1 = if x0 + 1u64 < sw { x0 + 1u64 } else { sw - 1u64 }
+
+            let c00 = row0 + x0 * bpp
+            let c10 = row0 + x1 * bpp
+            let c01 = row1 + x0 * bpp
+            let c11 = row1 + x1 * bpp
+
+            for ch in 0u64..bpp {
+                let p00 = src[c00 + ch].to_u64()
+                let p10 = src[c10 + ch].to_u64()
+                let p01 = src[c01 + ch].to_u64()
+                let p11 = src[c11 + ch].to_u64()
+                let top = (p00 * iwx + p10 * wx) >> 16u64
+                let bot = (p01 * iwx + p11 * wx) >> 16u64
+                let val = (top * iwy + bot * wy + 32768u64) >> 16u64
+                dst.push(if val > 255u64 { 255u8 } else { val.to_u8() })
+            }
+        }
+    }
+}
+
+pub fn scale_frame(
+    frame: bffmpeg.avutil.frame.VideoFrame
+    out_w: u32
+    out_h: u32
+) -> bffmpeg.avutil.frame.VideoFrame fails { bffmpeg.avutil.error.AvError } {
+    let need = bffmpeg.avutil.frame.checked_video_bytes(out_w, out_h, frame.fmt)?
+    if frame.width == out_w && frame.height == out_h {
+        return bffmpeg.avutil.frame.VideoFrame {
+            width: out_w
+            height: out_h
+            fmt: frame.fmt
+            pts: frame.pts
+            data: frame.data.clone()
+        }
+    }
+
+    let sw = frame.width.to_u64()
+    let sh = frame.height.to_u64()
+    let dw = out_w.to_u64()
+    let dh = out_h.to_u64()
+    let dst = Vec.with_capacity<u8>(need)
+    let src = frame.data.view_of()
+
+    match frame.fmt {
+        bffmpeg.avutil.frame.PixFmt.Gray8 => {
+            scale_plane_u8(src, 0u64, sw, sh, mut dst, dw, dh)
+        }
+        bffmpeg.avutil.frame.PixFmt.Rgb24 | bffmpeg.avutil.frame.PixFmt.Bgr24 => {
+            scale_packed(src, sw, sh, 3u64, mut dst, dw, dh)
+        }
+        bffmpeg.avutil.frame.PixFmt.Rgba => {
+            scale_packed(src, sw, sh, 4u64, mut dst, dw, dh)
+        }
+        bffmpeg.avutil.frame.PixFmt.Yuv420p => {
+            let scw = (sw + 1u64) / 2u64
+            let sch = (sh + 1u64) / 2u64
+            let dcw = (dw + 1u64) / 2u64
+            let dch = (dh + 1u64) / 2u64
+            let sy = sw * sh
+            let sc = scw * sch
+            scale_plane_u8(src, 0u64, sw, sh, mut dst, dw, dh)
+            scale_plane_u8(src, sy, scw, sch, mut dst, dcw, dch)
+            scale_plane_u8(src, sy + sc, scw, sch, mut dst, dcw, dch)
+        }
+        bffmpeg.avutil.frame.PixFmt.Yuv422p => {
+            let scw = (sw + 1u64) / 2u64
+            let dcw = (dw + 1u64) / 2u64
+            let sy = sw * sh
+            let sc = scw * sh
+            scale_plane_u8(src, 0u64, sw, sh, mut dst, dw, dh)
+            scale_plane_u8(src, sy, scw, sh, mut dst, dcw, dh)
+            scale_plane_u8(src, sy + sc, scw, sh, mut dst, dcw, dh)
+        }
+        bffmpeg.avutil.frame.PixFmt.Yuv444p => {
+            let sy = sw * sh
+            scale_plane_u8(src, 0u64, sw, sh, mut dst, dw, dh)
+            scale_plane_u8(src, sy, sw, sh, mut dst, dw, dh)
+            scale_plane_u8(src, sy * 2u64, sw, sh, mut dst, dw, dh)
+        }
+    }
+
+    bffmpeg.avutil.frame.VideoFrame {
+        width: out_w
+        height: out_h
+        fmt: frame.fmt
+        pts: frame.pts
+        data: dst
+    }
+}
+
+// Convert any supported frame to RGB24 canonical intermediate.
+priv fn to_rgb24(frame: bffmpeg.avutil.frame.VideoFrame) -> Vec<u8> {
+    let w = frame.width.to_u64()
+    let h = frame.height.to_u64()
+    let n = w * h
+    let src = frame.data.view_of()
+    let out = Vec.with_capacity<u8>(n * 3u64)
+
+    match frame.fmt {
+        bffmpeg.avutil.frame.PixFmt.Rgb24 => return frame.data.clone()
+        bffmpeg.avutil.frame.PixFmt.Bgr24 => {
+            for i in 0u64..n {
+                let off = i * 3u64
+                out.push(src[off + 2u64])
+                out.push(src[off + 1u64])
+                out.push(src[off])
+            }
+        }
+        bffmpeg.avutil.frame.PixFmt.Rgba => {
+            for i in 0u64..n {
+                let off = i * 4u64
+                out.push(src[off])
+                out.push(src[off + 1u64])
+                out.push(src[off + 2u64])
+            }
+        }
+        bffmpeg.avutil.frame.PixFmt.Gray8 => {
+            for i in 0u64..n {
+                let g = src[i]
+                out.push(g)
+                out.push(g)
+                out.push(g)
+            }
+        }
+        bffmpeg.avutil.frame.PixFmt.Yuv420p => {
+            let cw = (w + 1u64) / 2u64
+            let ch = (h + 1u64) / 2u64
+            let u_off = n
+            let v_off = n + cw * ch
+            for y in 0u64..h {
+                let cy = y / 2u64
+                for x in 0u64..w {
+                    let cx = x / 2u64
+                    let yy = src[y * w + x].to_i64() - 16i64
+                    let uu = src[u_off + cy * cw + cx].to_i64() - 128i64
+                    let vv = src[v_off + cy * cw + cx].to_i64() - 128i64
+                    let c = 298i64 * yy
+                    out.push(clamp_u8((c + 409i64 * vv + 128i64) >> 8i64))
+                    out.push(clamp_u8((c - 100i64 * uu - 208i64 * vv + 128i64) >> 8i64))
+                    out.push(clamp_u8((c + 516i64 * uu + 128i64) >> 8i64))
+                }
+            }
+        }
+        bffmpeg.avutil.frame.PixFmt.Yuv422p => {
+            let cw = (w + 1u64) / 2u64
+            let u_off = n
+            let v_off = n + cw * h
+            for y in 0u64..h {
+                for x in 0u64..w {
+                    let cx = x / 2u64
+                    let yy = src[y * w + x].to_i64() - 16i64
+                    let uu = src[u_off + y * cw + cx].to_i64() - 128i64
+                    let vv = src[v_off + y * cw + cx].to_i64() - 128i64
+                    let c = 298i64 * yy
+                    out.push(clamp_u8((c + 409i64 * vv + 128i64) >> 8i64))
+                    out.push(clamp_u8((c - 100i64 * uu - 208i64 * vv + 128i64) >> 8i64))
+                    out.push(clamp_u8((c + 516i64 * uu + 128i64) >> 8i64))
+                }
+            }
+        }
+        bffmpeg.avutil.frame.PixFmt.Yuv444p => {
+            let u_off = n
+            let v_off = n * 2u64
+            for i in 0u64..n {
+                let yy = src[i].to_i64() - 16i64
+                let uu = src[u_off + i].to_i64() - 128i64
+                let vv = src[v_off + i].to_i64() - 128i64
+                let c = 298i64 * yy
+                out.push(clamp_u8((c + 409i64 * vv + 128i64) >> 8i64))
+                out.push(clamp_u8((c - 100i64 * uu - 208i64 * vv + 128i64) >> 8i64))
+                out.push(clamp_u8((c + 516i64 * uu + 128i64) >> 8i64))
+            }
+        }
+    }
+    out
+}
+
+pub fn convert_pix_fmt(
+    frame: bffmpeg.avutil.frame.VideoFrame
+    dst_fmt: bffmpeg.avutil.frame.PixFmt
+) -> bffmpeg.avutil.frame.VideoFrame fails { bffmpeg.avutil.error.AvError } {
+    if frame.fmt == dst_fmt {
+        return bffmpeg.avutil.frame.VideoFrame {
+            width: frame.width
+            height: frame.height
+            fmt: frame.fmt
+            pts: frame.pts
+            data: frame.data.clone()
+        }
+    }
+
+    let w = frame.width.to_u64()
+    let h = frame.height.to_u64()
+    let n = w * h
+    let need = bffmpeg.avutil.frame.checked_video_bytes(frame.width, frame.height, dst_fmt)?
+
+    // Direct Y-plane extract for YUV -> Gray8 (exact, zero roundtrip).
+    if dst_fmt == bffmpeg.avutil.frame.PixFmt.Gray8
+        && (frame.fmt == bffmpeg.avutil.frame.PixFmt.Yuv420p
+            || frame.fmt == bffmpeg.avutil.frame.PixFmt.Yuv422p
+            || frame.fmt == bffmpeg.avutil.frame.PixFmt.Yuv444p)
+    {
+        let y_only = frame.data.view_of()[0u64..n].to_vec()
+        return bffmpeg.avutil.frame.VideoFrame {
+            width: frame.width
+            height: frame.height
+            fmt: dst_fmt
+            pts: frame.pts
+            data: y_only
+        }
+    }
+
+    let rgb = to_rgb24(frame)
+    let out = Vec.with_capacity<u8>(need)
+    match dst_fmt {
+        bffmpeg.avutil.frame.PixFmt.Rgb24 => {
+            return bffmpeg.avutil.frame.VideoFrame {
+                width: frame.width
+                height: frame.height
+                fmt: dst_fmt
+                pts: frame.pts
+                data: rgb
+            }
+        }
+        bffmpeg.avutil.frame.PixFmt.Bgr24 => {
+            for i in 0u64..n {
+                let off = i * 3u64
+                out.push(rgb[off + 2u64])
+                out.push(rgb[off + 1u64])
+                out.push(rgb[off])
+            }
+        }
+        bffmpeg.avutil.frame.PixFmt.Rgba => {
+            for i in 0u64..n {
+                let off = i * 3u64
+                out.push(rgb[off])
+                out.push(rgb[off + 1u64])
+                out.push(rgb[off + 2u64])
+                out.push(255u8)
+            }
+        }
+        bffmpeg.avutil.frame.PixFmt.Gray8 => {
+            for i in 0u64..n {
+                let off = i * 3u64
+                let r = rgb[off].to_i64()
+                let g = rgb[off + 1u64].to_i64()
+                let b = rgb[off + 2u64].to_i64()
+                out.push(clamp_u8((77i64 * r + 150i64 * g + 29i64 * b + 128i64) >> 8i64))
+            }
+        }
+        bffmpeg.avutil.frame.PixFmt.Yuv444p => {
+            for i in 0u64..n {
+                let off = i * 3u64
+                let r = rgb[off].to_i64()
+                let g = rgb[off + 1u64].to_i64()
+                let b = rgb[off + 2u64].to_i64()
+                out.push(clamp_u8(((66i64 * r + 129i64 * g + 25i64 * b + 128i64) >> 8i64) + 16i64))
+            }
+            for i in 0u64..n {
+                let off = i * 3u64
+                let r = rgb[off].to_i64()
+                let g = rgb[off + 1u64].to_i64()
+                let b = rgb[off + 2u64].to_i64()
+                out.push(clamp_u8(((-38i64 * r - 74i64 * g + 112i64 * b + 128i64) >> 8i64) + 128i64))
+            }
+            for i in 0u64..n {
+                let off = i * 3u64
+                let r = rgb[off].to_i64()
+                let g = rgb[off + 1u64].to_i64()
+                let b = rgb[off + 2u64].to_i64()
+                out.push(clamp_u8(((112i64 * r - 94i64 * g - 18i64 * b + 128i64) >> 8i64) + 128i64))
+            }
+        }
+        bffmpeg.avutil.frame.PixFmt.Yuv422p => {
+            let cw = (w + 1u64) / 2u64
+            for i in 0u64..n {
+                let off = i * 3u64
+                let r = rgb[off].to_i64()
+                let g = rgb[off + 1u64].to_i64()
+                let b = rgb[off + 2u64].to_i64()
+                out.push(clamp_u8(((66i64 * r + 129i64 * g + 25i64 * b + 128i64) >> 8i64) + 16i64))
+            }
+            for y in 0u64..h {
+                for cx in 0u64..cw {
+                    let x0 = cx * 2u64
+                    let x1 = if x0 + 1u64 < w { x0 + 1u64 } else { x0 }
+                    let o0 = (y * w + x0) * 3u64
+                    let o1 = (y * w + x1) * 3u64
+                    let r = (rgb[o0].to_i64() + rgb[o1].to_i64()) >> 1i64
+                    let g = (rgb[o0 + 1u64].to_i64() + rgb[o1 + 1u64].to_i64()) >> 1i64
+                    let b = (rgb[o0 + 2u64].to_i64() + rgb[o1 + 2u64].to_i64()) >> 1i64
+                    out.push(clamp_u8(((-38i64 * r - 74i64 * g + 112i64 * b + 128i64) >> 8i64) + 128i64))
+                }
+            }
+            for y in 0u64..h {
+                for cx in 0u64..cw {
+                    let x0 = cx * 2u64
+                    let x1 = if x0 + 1u64 < w { x0 + 1u64 } else { x0 }
+                    let o0 = (y * w + x0) * 3u64
+                    let o1 = (y * w + x1) * 3u64
+                    let r = (rgb[o0].to_i64() + rgb[o1].to_i64()) >> 1i64
+                    let g = (rgb[o0 + 1u64].to_i64() + rgb[o1 + 1u64].to_i64()) >> 1i64
+                    let b = (rgb[o0 + 2u64].to_i64() + rgb[o1 + 2u64].to_i64()) >> 1i64
+                    out.push(clamp_u8(((112i64 * r - 94i64 * g - 18i64 * b + 128i64) >> 8i64) + 128i64))
+                }
+            }
+        }
+        bffmpeg.avutil.frame.PixFmt.Yuv420p => {
+            let cw = (w + 1u64) / 2u64
+            let ch = (h + 1u64) / 2u64
+            for i in 0u64..n {
+                let off = i * 3u64
+                let r = rgb[off].to_i64()
+                let g = rgb[off + 1u64].to_i64()
+                let b = rgb[off + 2u64].to_i64()
+                out.push(clamp_u8(((66i64 * r + 129i64 * g + 25i64 * b + 128i64) >> 8i64) + 16i64))
+            }
+            for cy in 0u64..ch {
+                let y0 = cy * 2u64
+                let y1 = if y0 + 1u64 < h { y0 + 1u64 } else { y0 }
+                for cx in 0u64..cw {
+                    let x0 = cx * 2u64
+                    let x1 = if x0 + 1u64 < w { x0 + 1u64 } else { x0 }
+                    let o00 = (y0 * w + x0) * 3u64
+                    let o10 = (y0 * w + x1) * 3u64
+                    let o01 = (y1 * w + x0) * 3u64
+                    let o11 = (y1 * w + x1) * 3u64
+                    let r = (rgb[o00].to_i64() + rgb[o10].to_i64() + rgb[o01].to_i64() + rgb[o11].to_i64() + 2i64) >> 2i64
+                    let g = (rgb[o00 + 1u64].to_i64() + rgb[o10 + 1u64].to_i64() + rgb[o01 + 1u64].to_i64() + rgb[o11 + 1u64].to_i64() + 2i64) >> 2i64
+                    let b = (rgb[o00 + 2u64].to_i64() + rgb[o10 + 2u64].to_i64() + rgb[o01 + 2u64].to_i64() + rgb[o11 + 2u64].to_i64() + 2i64) >> 2i64
+                    out.push(clamp_u8(((-38i64 * r - 74i64 * g + 112i64 * b + 128i64) >> 8i64) + 128i64))
+                }
+            }
+            for cy in 0u64..ch {
+                let y0 = cy * 2u64
+                let y1 = if y0 + 1u64 < h { y0 + 1u64 } else { y0 }
+                for cx in 0u64..cw {
+                    let x0 = cx * 2u64
+                    let x1 = if x0 + 1u64 < w { x0 + 1u64 } else { x0 }
+                    let o00 = (y0 * w + x0) * 3u64
+                    let o10 = (y0 * w + x1) * 3u64
+                    let o01 = (y1 * w + x0) * 3u64
+                    let o11 = (y1 * w + x1) * 3u64
+                    let r = (rgb[o00].to_i64() + rgb[o10].to_i64() + rgb[o01].to_i64() + rgb[o11].to_i64() + 2i64) >> 2i64
+                    let g = (rgb[o00 + 1u64].to_i64() + rgb[o10 + 1u64].to_i64() + rgb[o01 + 1u64].to_i64() + rgb[o11 + 1u64].to_i64() + 2i64) >> 2i64
+                    let b = (rgb[o00 + 2u64].to_i64() + rgb[o10 + 2u64].to_i64() + rgb[o01 + 2u64].to_i64() + rgb[o11 + 2u64].to_i64() + 2i64) >> 2i64
+                    out.push(clamp_u8(((112i64 * r - 94i64 * g - 18i64 * b + 128i64) >> 8i64) + 128i64))
+                }
+            }
+        }
+    }
+
+    bffmpeg.avutil.frame.VideoFrame {
+        width: frame.width
+        height: frame.height
+        fmt: dst_fmt
+        pts: frame.pts
+        data: out
+    }
+}

@@ -1,0 +1,168 @@
+namespace bffmpeg.avutil.frame
+
+// Core FFmpeg-mirrored media types: SampleFmt, PixFmt, checked buffer math, and frame containers.
+
+pub const MAX_INPUT_BYTES: u64 = 536870912u64
+pub const MAX_VIDEO_DIM: u32 = 16384u32
+pub const MAX_AUDIO_CHANNELS: u16 = 32u16
+pub const MAX_SAMPLE_RATE: u32 = 768000u32
+
+@derive(Copy, Eq)
+pub enum SampleFmt {
+    U8
+    S16le
+    S16be
+    S24le
+    S32le
+    S32be
+    F32le
+    F32be
+}
+
+pub fn sample_bytes(fmt: SampleFmt) -> u64 {
+    match fmt {
+        SampleFmt.U8 => 1u64
+        SampleFmt.S16le => 2u64
+        SampleFmt.S16be => 2u64
+        SampleFmt.S24le => 3u64
+        SampleFmt.S32le => 4u64
+        SampleFmt.S32be => 4u64
+        SampleFmt.F32le => 4u64
+        SampleFmt.F32be => 4u64
+    }
+}
+
+pub fn sample_bits(fmt: SampleFmt) -> u16 {
+    (sample_bytes(fmt) * 8u64).to_u16()
+}
+
+pub fn sample_fmt_codec_name(fmt: SampleFmt) -> str {
+    match fmt {
+        SampleFmt.U8 => "pcm_u8"
+        SampleFmt.S16le => "pcm_s16le"
+        SampleFmt.S16be => "pcm_s16be"
+        SampleFmt.S24le => "pcm_s24le"
+        SampleFmt.S32le => "pcm_s32le"
+        SampleFmt.S32be => "pcm_s32be"
+        SampleFmt.F32le => "pcm_f32le"
+        SampleFmt.F32be => "pcm_f32be"
+    }
+}
+
+pub fn parse_pcm_codec(name: str) -> Option<SampleFmt> {
+    match name {
+        "pcm_u8" | "u8" => .Some(SampleFmt.U8)
+        "pcm_s16le" | "s16le" => .Some(SampleFmt.S16le)
+        "pcm_s16be" | "s16be" => .Some(SampleFmt.S16be)
+        "pcm_s24le" | "s24le" => .Some(SampleFmt.S24le)
+        "pcm_s32le" | "s32le" => .Some(SampleFmt.S32le)
+        "pcm_s32be" | "s32be" => .Some(SampleFmt.S32be)
+        "pcm_f32le" | "f32le" => .Some(SampleFmt.F32le)
+        "pcm_f32be" | "f32be" => .Some(SampleFmt.F32be)
+        _ => .None
+    }
+}
+
+pub fn channel_layout_name(channels: u16) -> str {
+    match channels {
+        1u16 => "mono"
+        2u16 => "stereo"
+        3u16 => "2.1"
+        4u16 => "4.0"
+        6u16 => "5.1"
+        8u16 => "7.1"
+        _ => "${channels} channels"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum PixFmt {
+    Rgb24
+    Rgba
+    Bgr24
+    Gray8
+    Yuv420p
+    Yuv422p
+    Yuv444p
+}
+
+pub fn pix_fmt_name(fmt: PixFmt) -> str {
+    match fmt {
+        PixFmt.Rgb24 => "rgb24"
+        PixFmt.Rgba => "rgba"
+        PixFmt.Bgr24 => "bgr24"
+        PixFmt.Gray8 => "gray"
+        PixFmt.Yuv420p => "yuv420p"
+        PixFmt.Yuv422p => "yuv422p"
+        PixFmt.Yuv444p => "yuv444p"
+    }
+}
+
+pub fn parse_pix_fmt(name: str) -> Option<PixFmt> {
+    match name {
+        "rgb24" => .Some(PixFmt.Rgb24)
+        "rgba" => .Some(PixFmt.Rgba)
+        "bgr24" => .Some(PixFmt.Bgr24)
+        "gray" | "gray8" => .Some(PixFmt.Gray8)
+        "yuv420p" => .Some(PixFmt.Yuv420p)
+        "yuv422p" => .Some(PixFmt.Yuv422p)
+        "yuv444p" => .Some(PixFmt.Yuv444p)
+        _ => .None
+    }
+}
+
+// Checked video frame byte length with explicit dimension/overflow guards.
+pub fn checked_video_bytes(width: u32, height: u32, fmt: PixFmt) -> u64 fails { bffmpeg.avutil.error.AvError } {
+    if width == 0u32 || height == 0u32 {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "video dimensions must be > 0" }
+    }
+    if width > MAX_VIDEO_DIM || height > MAX_VIDEO_DIM {
+        fail bffmpeg.avutil.error.AvError.Overflow { msg: "video dimensions exceed safety cap ($MAX_VIDEO_DIM)" }
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let pixels = w * h
+    match fmt {
+        PixFmt.Gray8 => pixels
+        PixFmt.Rgb24 => pixels * 3u64
+        PixFmt.Bgr24 => pixels * 3u64
+        PixFmt.Rgba => pixels * 4u64
+        PixFmt.Yuv420p => {
+            let cw = (w + 1u64) / 2u64
+            let ch = (h + 1u64) / 2u64
+            pixels + 2u64 * cw * ch
+        }
+        PixFmt.Yuv422p => {
+            let cw = (w + 1u64) / 2u64
+            pixels + 2u64 * cw * h
+        }
+        PixFmt.Yuv444p => pixels * 3u64
+    }
+}
+
+pub fn checked_audio_frame_stride(channels: u16, fmt: SampleFmt) -> u64 fails { bffmpeg.avutil.error.AvError } {
+    if channels == 0u16 || channels > MAX_AUDIO_CHANNELS {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "invalid channel count: $channels" }
+    }
+    channels.to_u64() * sample_bytes(fmt)
+}
+
+pub struct VideoFrame {
+    pub width: u32
+    pub height: u32
+    pub fmt: PixFmt
+    pub pts: i64
+    pub data: Vec<u8>
+}
+
+pub struct AudioStreamMeta {
+    pub format_name: str
+    pub codec_name: str
+    pub sample_fmt: SampleFmt
+    pub sample_rate: u32
+    pub channels: u16
+    pub total_samples: u64
+    pub bit_rate: u64
+    pub data_offset: u64
+    pub data_size: u64
+}

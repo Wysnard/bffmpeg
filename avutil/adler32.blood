@@ -52,12 +52,6 @@ pub fn update(adler: u32, data: [u8]) -> u32 {
     (s2 << 16u32) | s1
 }
 
-pub fn format_hex8(val: u32) -> str {
-    let b = std.bytes.Bytes.with_capacity(8u64)
-    push_hex8(mut b, val)
-    b.to_str() catch { std.Malformed { .. } => "00000000" }
-}
-
 pub fn push_hex8(mut out: std.bytes.Bytes, val: u32) {
     let hex: [u8; 16] = b"0123456789abcdef"
     out.push_byte(hex[((val >> 28u32) & 0xfu32).to_u64()])

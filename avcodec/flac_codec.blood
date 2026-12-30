@@ -1,0 +1,45 @@
+namespace bffmpeg.avcodec.flac_codec
+
+// Pure-Blood FLAC codec adapter wrapping Blood's RFC 9639 `flac` package.
+
+pub fn probe_header(data: [u8]) -> flac.Info fails { bffmpeg.avutil.error.AvError } {
+    if data.len() < 42u64 {
+        fail bffmpeg.avutil.error.AvError.Truncated { msg: "FLAC file shorter than 42-byte STREAMINFO header" }
+    }
+    if data[0] != 'f' || data[1] != 'L' || data[2] != 'a' || data[3] != 'C' {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "missing fLaC magic" }
+    }
+    let block_type = data[4] & 0x7fu8
+    if block_type != 0u8 {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "first FLAC metadata block is not STREAMINFO" }
+    }
+    let block_len: u32 = (data[5].to_u32() << 16u32) | (data[6].to_u32() << 8u32) | data[7].to_u32()
+    if block_len != 34u32 {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "invalid FLAC STREAMINFO length: $block_len" }
+    }
+    let dec = flac.Decoder.from_streaminfo(data[8u64..42u64]) catch {
+        e => fail bffmpeg.avutil.error.AvError.BadHeader { msg: "FLAC STREAMINFO: $e" }
+    }
+    dec.info()
+}
+
+pub fn decode_all(data: [u8], max_bytes: u64, mut pcm_le: Vec<u8>) -> flac.Format fails { bffmpeg.avutil.error.AvError } {
+    pcm_le.clear()
+    let fmt = flac.decode_into(data, max_bytes, mut pcm_le) catch {
+        e => fail bffmpeg.avutil.error.AvError.BadHeader { msg: "FLAC decode: $e" }
+    }
+    fmt
+}
+
+pub fn encode_all(
+    sample_rate: u32
+    channels: u8
+    bits_per_sample: u8
+    pcm_le: [u8]
+) -> Vec<u8> fails { bffmpeg.avutil.error.AvError } {
+    let fmt = flac.Format { sample_rate, channels, bits_per_sample }
+    let encoded = flac.encode(fmt, pcm_le) catch {
+        e => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "FLAC encode: $e" }
+    }
+    encoded
+}

@@ -1,0 +1,159 @@
+namespace bffmpeg.avformat.aiff
+
+// Pure-Blood AIFF (Audio Interchange File Format) demuxer & muxer.
+// Matches FFmpeg lavf-aiff big-endian PCM layout and IEEE 754 80-bit extended sample rate.
+
+@derive(Copy)
+pub struct AiffInfo {
+    pub channels: u16
+    pub num_frames: u32
+    pub bits_per_sample: u16
+    pub sample_rate: u32
+    pub data_offset: u64
+    pub data_size: u64
+}
+
+// Decode 80-bit IEEE-754 big-endian extended float (used in AIFF COMM chunk) to u32 Hz.
+@overflow(wrap)
+priv fn read_extended_u32(b: [u8]) -> u32 {
+    if b.len() < 10u64 {
+        return 0u32
+    }
+    let exp_raw = ((b[0].to_u32() & 0x7fu32) << 8u32) | b[1].to_u32()
+    let hi: u64 = (b[2].to_u64() << 24u64)
+        | (b[3].to_u64() << 16u64)
+        | (b[4].to_u64() << 8u64)
+        | b[5].to_u64()
+    if exp_raw == 0u32 || hi == 0u64 {
+        return 0u32
+    }
+    let exp = exp_raw.to_i64() - 16383i64
+    if exp < 0i64 || exp > 31i64 {
+        return 0u32
+    }
+    let shift = (31i64 - exp).to_u64()
+    (hi >> shift).to_u32()
+}
+
+// Encode u32 Hz into 80-bit IEEE-754 big-endian extended float.
+@overflow(wrap)
+priv fn write_extended_u32(mut out: std.bytes.Bytes, rate: u32) {
+    if rate == 0u32 {
+        for _ in 0u64..10u64 {
+            out.push_byte(0u8)
+        }
+        return
+    }
+    let v = rate
+    let exp: u32 = 16383u32 + 31u32
+    while (v & 0x80000000u32) == 0u32 {
+        v = v << 1u32
+        exp -= 1u32
+    }
+    out.push_u16_be(exp.to_u16())
+    out.push_u32_be(v)
+    out.push_u32_be(0u32)
+}
+
+pub fn parse_with_file_size(data: [u8], file_size: u64) -> AiffInfo fails { bffmpeg.avutil.error.AvError } {
+    if data.len() < 12u64 {
+        fail bffmpeg.avutil.error.AvError.Truncated { msg: "AIFF file shorter than 12 bytes" }
+    }
+    let r = std.bytes.Reader.new(data)
+    let form = r.take(4u64) ?? fail bffmpeg.avutil.error.AvError.Truncated { msg: "missing FORM" }
+    if form[0] != 'F' || form[1] != 'O' || form[2] != 'R' || form[3] != 'M' {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "missing FORM magic" }
+    }
+    let _form_sz = r.u32_be() ?? fail bffmpeg.avutil.error.AvError.Truncated { msg: "missing FORM size" }
+    let kind = r.take(4u64) ?? fail bffmpeg.avutil.error.AvError.Truncated { msg: "missing AIFF type" }
+    if kind[0] != 'A' || kind[1] != 'I' || kind[2] != 'F' || (kind[3] != 'F' && kind[3] != 'C') {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "not AIFF/AIFC" }
+    }
+
+    let got_comm = false
+    let channels: u16 = 0u16
+    let num_frames: u32 = 0u32
+    let bits_per_sample: u16 = 0u16
+    let sample_rate: u32 = 0u32
+
+    while r.remaining() >= 8u64 {
+        let id = r.take(4u64) ?? break
+        let sz = (r.u32_be() ?? break).to_u64()
+        let start = r.pos()
+
+        if id[0] == 'C' && id[1] == 'O' && id[2] == 'M' && id[3] == 'M' {
+            if sz < 18u64 || r.remaining() < 18u64 {
+                fail bffmpeg.avutil.error.AvError.BadHeader { msg: "truncated AIFF COMM chunk" }
+            }
+            channels = r.u16_be() ?? fail bffmpeg.avutil.error.AvError.Truncated { msg: "COMM" }
+            num_frames = r.u32_be() ?? fail bffmpeg.avutil.error.AvError.Truncated { msg: "COMM" }
+            bits_per_sample = r.u16_be() ?? fail bffmpeg.avutil.error.AvError.Truncated { msg: "COMM" }
+            let sr_bytes = r.take(10u64) ?? fail bffmpeg.avutil.error.AvError.Truncated { msg: "COMM sr" }
+            sample_rate = read_extended_u32(sr_bytes)
+            if channels == 0u16 || sample_rate == 0u32 {
+                fail bffmpeg.avutil.error.AvError.BadHeader { msg: "zero channels or sample_rate in AIFF COMM" }
+            }
+            got_comm = true
+            let consumed = r.pos() - start
+            let pad = sz & 1u64
+            let skip = if sz + pad > consumed { sz + pad - consumed } else { 0u64 }
+            if skip > 0u64 {
+                let _ = r.skip(if skip > r.remaining() { r.remaining() } else { skip })
+            }
+        } else if id[0] == 'S' && id[1] == 'S' && id[2] == 'N' && id[3] == 'D' {
+            if !got_comm {
+                fail bffmpeg.avutil.error.AvError.BadHeader { msg: "AIFF SSND before COMM" }
+            }
+            if r.remaining() < 8u64 || sz < 8u64 {
+                fail bffmpeg.avutil.error.AvError.BadHeader { msg: "truncated AIFF SSND chunk" }
+            }
+            let ssnd_off = (r.u32_be() ?? 0u32).to_u64()
+            let _blk = r.u32_be() ?? 0u32
+            let data_off = r.pos() + ssnd_off
+            let avail = if file_size > data_off { file_size - data_off } else { 0u64 }
+            let raw_sz = if sz > 8u64 + ssnd_off { sz - 8u64 - ssnd_off } else { 0u64 }
+            let actual_sz = if raw_sz > avail { avail } else { raw_sz }
+            return AiffInfo {
+                channels
+                num_frames
+                bits_per_sample
+                sample_rate
+                data_offset: data_off
+                data_size: actual_sz
+            }
+        } else {
+            let total = sz + (sz & 1u64)
+            if total > r.remaining() { break }
+            let _ = r.skip(total)
+        }
+    }
+
+    fail bffmpeg.avutil.error.AvError.BadHeader { msg: "missing AIFF COMM or SSND chunk" }
+}
+
+pub fn write_header(
+    mut out: std.bytes.Bytes
+    channels: u16
+    sample_rate: u32
+    bits_per_sample: u16
+    data_size: u32
+) {
+    let bytes_per_frame = channels.to_u32() * (bits_per_sample.to_u32() / 8u32)
+    let num_frames = if bytes_per_frame > 0u32 { data_size / bytes_per_frame } else { 0u32 }
+    let pad = data_size & 1u32
+    let form_size: u32 = 4u32 + 26u32 + 16u32 + data_size + pad
+
+    out.push_bytes(b"FORM")
+    out.push_u32_be(form_size)
+    out.push_bytes(b"AIFF")
+    out.push_bytes(b"COMM")
+    out.push_u32_be(18u32)
+    out.push_u16_be(channels)
+    out.push_u32_be(num_frames)
+    out.push_u16_be(bits_per_sample)
+    write_extended_u32(mut out, sample_rate)
+    out.push_bytes(b"SSND")
+    out.push_u32_be(data_size + 8u32)
+    out.push_u32_be(0u32)
+    out.push_u32_be(0u32)
+}

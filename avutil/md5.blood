@@ -241,15 +241,6 @@ pub fn finish(mut st: Md5) -> [u8; 16] {
     out
 }
 
-pub fn hex_of(data: [u8]) -> str {
-    let st = new()
-    update(mut st, data)
-    let digest = finish(mut st)
-    let out = std.bytes.Bytes.with_capacity(32u64)
-    push_hex(mut out, digest)
-    out.to_str() catch { std.Malformed { .. } => "" }
-}
-
 pub fn push_hex(mut out: std.bytes.Bytes, digest: [u8; 16]) {
     let hex: [u8; 16] = b"0123456789abcdef"
     for i in 0u64..16u64 {

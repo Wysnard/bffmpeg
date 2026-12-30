@@ -1,0 +1,172 @@
+namespace bffmpeg.avformat.hash_muxer
+
+// Byte-exact FFmpeg `-f crc`, `-f md5`, `-f framecrc`, and `-f framemd5` muxers
+// matching libavformat/crcenc.c, hashenc.c, framehash.c, and framecrcenc.c.
+
+priv fn push_padded_i64(mut out: std.bytes.Bytes, val: i64, width: u64) {
+    let tmp = std.bytes.Bytes.with_capacity(24u64)
+    tmp.push_i64(val)
+    let len = tmp.len()
+    if len < width {
+        let pad = width - len
+        for _ in 0u64..pad {
+            out.push_byte(' ')
+        }
+    }
+    out.push_bytes(tmp.view_of())
+}
+
+priv fn push_padded_u64(mut out: std.bytes.Bytes, val: u64, width: u64) {
+    let tmp = std.bytes.Bytes.with_capacity(24u64)
+    tmp.push_u64(val)
+    let len = tmp.len()
+    if len < width {
+        let pad = width - len
+        for _ in 0u64..pad {
+            out.push_byte(' ')
+        }
+    }
+    out.push_bytes(tmp.view_of())
+}
+
+pub fn format_crc_line(mut out: std.bytes.Bytes, crc: u32) {
+    out.push_str("CRC=0x")
+    bffmpeg.avutil.adler32.push_hex8(mut out, crc)
+    out.push_byte('\n')
+}
+
+pub fn format_md5_line(mut out: std.bytes.Bytes, digest: [u8; 16]) {
+    out.push_str("MD5=")
+    bffmpeg.avutil.md5.push_hex(mut out, digest)
+    out.push_byte('\n')
+}
+
+@derive(Copy, Eq)
+pub enum FrameHashKind {
+    FrameCrc
+    FrameMd5
+}
+
+pub fn write_framehash_video_header(
+    mut out: std.bytes.Bytes
+    kind: FrameHashKind
+    bitexact: bool
+    tb_num: i64
+    tb_den: i64
+    codec_id: str
+    width: u32
+    height: u32
+    sar_num: i64
+    sar_den: i64
+) {
+    let is_md5 = kind == FrameHashKind.FrameMd5
+    if is_md5 {
+        out.push_str("#format: frame checksums\n")
+        out.push_str("#version: 2\n")
+        out.push_str("#hash: MD5\n")
+    }
+    if !bitexact {
+        out.push_str("#software: bffmpeg-0.1.0\n")
+    }
+    out.push_str("#tb 0: ")
+    out.push_i64(tb_num)
+    out.push_byte('/')
+    out.push_i64(tb_den)
+    out.push_str("\n#media_type 0: video\n#codec_id 0: ")
+    out.push_str(codec_id)
+    out.push_str("\n#dimensions 0: ")
+    out.push_u64(width.to_u64())
+    out.push_byte('x')
+    out.push_u64(height.to_u64())
+    out.push_str("\n#sar 0: ")
+    out.push_i64(sar_num)
+    out.push_byte('/')
+    out.push_i64(sar_den)
+    out.push_byte('\n')
+    if is_md5 {
+        out.push_str("#stream#, dts,        pts, duration,     size, hash\n")
+    }
+}
+
+pub fn write_framehash_audio_header(
+    mut out: std.bytes.Bytes
+    kind: FrameHashKind
+    bitexact: bool
+    tb_num: i64
+    tb_den: i64
+    codec_id: str
+    sample_rate: u32
+    channels: u16
+) {
+    let is_md5 = kind == FrameHashKind.FrameMd5
+    if is_md5 {
+        out.push_str("#format: frame checksums\n")
+        out.push_str("#version: 2\n")
+        out.push_str("#hash: MD5\n")
+    }
+    if !bitexact {
+        out.push_str("#software: bffmpeg-0.1.0\n")
+    }
+    out.push_str("#tb 0: ")
+    out.push_i64(tb_num)
+    out.push_byte('/')
+    out.push_i64(tb_den)
+    out.push_str("\n#media_type 0: audio\n#codec_id 0: ")
+    out.push_str(codec_id)
+    out.push_str("\n#sample_rate 0: ")
+    out.push_u64(sample_rate.to_u64())
+    out.push_str("\n#channel_layout_name 0: ")
+    out.push_str(bffmpeg.avutil.frame.channel_layout_name(channels))
+    out.push_byte('\n')
+    if is_md5 {
+        out.push_str("#stream#, dts,        pts, duration,     size, hash\n")
+    }
+}
+
+pub fn write_framecrc_packet(
+    mut out: std.bytes.Bytes
+    stream_idx: u64
+    dts: i64
+    pts: i64
+    duration: i64
+    data: [u8]
+) {
+    let crc = bffmpeg.avutil.adler32.update(0u32, data)
+    out.push_u64(stream_idx)
+    out.push_str(", ")
+    push_padded_i64(mut out, dts, 10u64)
+    out.push_str(", ")
+    push_padded_i64(mut out, pts, 10u64)
+    out.push_str(", ")
+    push_padded_i64(mut out, duration, 8u64)
+    out.push_str(", ")
+    push_padded_u64(mut out, data.len(), 8u64)
+    out.push_str(", 0x")
+    bffmpeg.avutil.adler32.push_hex8(mut out, crc)
+    out.push_byte('\n')
+}
+
+pub fn write_framemd5_packet(
+    mut out: std.bytes.Bytes
+    stream_idx: u64
+    dts: i64
+    pts: i64
+    duration: i64
+    data: [u8]
+) {
+    let st = bffmpeg.avutil.md5.new()
+    bffmpeg.avutil.md5.update(mut st, data)
+    let digest = bffmpeg.avutil.md5.finish(mut st)
+    out.push_u64(stream_idx)
+    out.push_str(", ")
+    push_padded_i64(mut out, dts, 10u64)
+    out.push_str(", ")
+    push_padded_i64(mut out, pts, 10u64)
+    out.push_str(", ")
+    push_padded_i64(mut out, duration, 8u64)
+    out.push_str(", ")
+    push_padded_u64(mut out, data.len(), 8u64)
+    out.push_str(", ")
+    bffmpeg.avutil.md5.push_hex(mut out, digest)
+    out.push_byte('\n')
+}

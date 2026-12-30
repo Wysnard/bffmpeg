@@ -1,0 +1,160 @@
+namespace bffmpeg.tests
+
+priv fn md5_hex_test(data: [u8]) -> str fails { std.Malformed } {
+    let st = bffmpeg.avutil.md5.new()
+    bffmpeg.avutil.md5.update(mut st, data)
+    let d = bffmpeg.avutil.md5.finish(mut st)
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    bffmpeg.avutil.md5.push_hex(mut out, d)
+    out.to_str()?
+}
+
+test "adler32 matches FFmpeg RFC 1950 and empty seed" {
+    std.test.assert_eq("empty", bffmpeg.avutil.adler32.update(1u32, b""), 1u32)
+    std.test.assert_eq("wikipedia", bffmpeg.avutil.adler32.update(1u32, b"Wikipedia"), 0x11e60398u32)
+    let b = std.bytes.Bytes.with_capacity(8u64)
+    bffmpeg.avutil.adler32.push_hex8(mut b, 0x00000001u32)
+    std.test.assert_eq_str("hex8", b.to_str()?, "00000001")
+}
+
+test "md5 matches RFC 1321 test vectors" {
+    std.test.assert_eq_str("empty", md5_hex_test(b"")?, "d41d8cd98f00b204e9800998ecf8427e")
+    std.test.assert_eq_str("abc", md5_hex_test(b"abc")?, "900150983cd24fb0d6963f7d28e17f72")
+    std.test.assert_eq_str("msg", md5_hex_test(b"message digest")?, "f96b697d7cb7938d525a2f31aaf161d0")
+    std.test.assert_eq_str(
+        "alpha"
+        md5_hex_test(b"abcdefghijklmnopqrstuvwxyz")?
+        "c3fcd3d76192e4007dfb496cca67e13b"
+    )
+}
+
+test "rational reduction, rescale_q, and timestamp parsing" {
+    let r = bffmpeg.avutil.rational.make(30000i64, 1001i64)?
+    std.test.assert_eq("num", r.num, 30000i64)
+    std.test.assert_eq("den", r.den, 1001i64)
+    let r2 = bffmpeg.avutil.rational.make(-6i64, -9i64)?
+    std.test.assert_eq("reduced num", r2.num, 2i64)
+    std.test.assert_eq("reduced den", r2.den, 3i64)
+
+    let zero_den = try bffmpeg.avutil.rational.make(1i64, 0i64)
+    std.test.assert_msg(zero_den.is_err(), "zero den fails")
+
+    let tb_in = bffmpeg.avutil.rational.make(1i64, 1000i64)?
+    let tb_out = bffmpeg.avutil.rational.make(1i64, 48000i64)?
+    let scaled = bffmpeg.avutil.rational.rescale_q(500i64, tb_in, tb_out)?
+    std.test.assert_eq("rescale", scaled, 24000i64)
+
+    std.test.assert_eq("1.5s", bffmpeg.avutil.rational.parse_time_us("1.5")?, 1500000i64)
+    std.test.assert_eq("500ms", bffmpeg.avutil.rational.parse_time_us("500ms")?, 500000i64)
+    std.test.assert_eq("mm:ss", bffmpeg.avutil.rational.parse_time_us("01:02.5")?, 62500000i64)
+    std.test.assert_eq("hh:mm:ss", bffmpeg.avutil.rational.parse_time_us("01:00:00")?, 3600000000i64)
+
+    let neg_ts = try bffmpeg.avutil.rational.parse_time_us("-1.0")
+    std.test.assert_msg(neg_ts.is_err(), "negative timestamp fails")
+}
+
+test "compute_sample_window invariants and bounds" {
+    let w = bffmpeg.avutil.rational.compute_sample_window(44100u64, 44100u32, 250000i64, 500000i64)?
+    std.test.assert_eq("start", w.start, 11025u64)
+    std.test.assert_eq("end", w.end, 33075u64)
+
+    let w_clamped = bffmpeg.avutil.rational.compute_sample_window(1000u64, 44100u32, 5000000i64, 1000000i64)?
+    std.test.assert_eq("clamped start", w_clamped.start, 1000u64)
+    std.test.assert_eq("clamped end", w_clamped.end, 1000u64)
+
+    let bad_sr = try bffmpeg.avutil.rational.compute_sample_window(100u64, 0u32, 0i64, -1i64)
+    std.test.assert_msg(bad_sr.is_err(), "zero sample_rate fails")
+}
+
+test "checked_video_bytes rejects zero and oversized dimensions" {
+    let b420 = bffmpeg.avutil.frame.checked_video_bytes(320u32, 240u32, bffmpeg.avutil.frame.PixFmt.Yuv420p)?
+    std.test.assert_eq("yuv420p bytes", b420, 115200u64)
+    let bad0 = try bffmpeg.avutil.frame.checked_video_bytes(0u32, 240u32, bffmpeg.avutil.frame.PixFmt.Rgb24)
+    std.test.assert_msg(bad0.is_err(), "zero width fails")
+    let bad_huge = try bffmpeg.avutil.frame.checked_video_bytes(30000u32, 30000u32, bffmpeg.avutil.frame.PixFmt.Rgba)
+    std.test.assert_msg(bad_huge.is_err(), "oversized fails")
+}
+
+test "wav header roundtrip and malformed rejection" {
+    let buf = std.bytes.Bytes.new()
+    bffmpeg.avformat.wav.write_header(mut buf, 1u16, 2u16, 48000u32, 16u16, 8u32)
+    buf.push_bytes(b"\x00\x01\x02\x03\x04\x05\x06\x07")
+    let info = bffmpeg.avformat.wav.parse_with_file_size(buf.view_of(), buf.len())?
+    std.test.assert_eq("ch", info.channels, 2u16)
+    std.test.assert_eq("sr", info.sample_rate, 48000u32)
+    std.test.assert_eq("bps", info.bits_per_sample, 16u16)
+    std.test.assert_eq("off", info.data_offset, 44u64)
+    std.test.assert_eq("sz", info.data_size, 8u64)
+
+    let bad = try bffmpeg.avformat.wav.parse_with_file_size(b"NOT_A_WAV_FILE", 14u64)
+    std.test.assert_msg(bad.is_err(), "invalid WAV rejected")
+}
+
+test "aiff and au header roundtrip" {
+    let aiff = std.bytes.Bytes.new()
+    bffmpeg.avformat.aiff.write_header(mut aiff, 2u16, 44100u32, 16u16, 4u32)
+    aiff.push_bytes(b"\x00\x10\x00\x20")
+    let ai = bffmpeg.avformat.aiff.parse_with_file_size(aiff.view_of(), aiff.len())?
+    std.test.assert_eq("aiff ch", ai.channels, 2u16)
+    std.test.assert_eq("aiff sr", ai.sample_rate, 44100u32)
+    std.test.assert_eq("aiff sz", ai.data_size, 4u64)
+
+    let au = std.bytes.Bytes.new()
+    bffmpeg.avformat.au.write_header(mut au, 3u32, 44100u32, 2u32, 4u32)
+    au.push_bytes(b"\x00\x10\x00\x20")
+    let aui = bffmpeg.avformat.au.parse_with_file_size(au.view_of(), au.len())?
+    std.test.assert_eq("au sr", aui.sample_rate, 44100u32)
+    std.test.assert_eq("au ch", aui.channels, 2u32)
+    std.test.assert_eq("au sz", aui.data_size, 4u64)
+}
+
+test "y4m header parse and write roundtrip" {
+    let out = std.bytes.Bytes.new()
+    bffmpeg.avformat.y4m.write_header(mut out, 160u32, 120u32, 25i64, 1i64, 1i64, 1i64, bffmpeg.avutil.frame.PixFmt.Yuv420p)?
+    let hdr = bffmpeg.avformat.y4m.parse_header(out.view_of())?
+    std.test.assert_eq("y4m w", hdr.width, 160u32)
+    std.test.assert_eq("y4m h", hdr.height, 120u32)
+    std.test.assert_eq("y4m fps", hdr.fps_num, 25i64)
+    std.test.assert_eq("y4m bytes", hdr.frame_bytes, 28800u64)
+}
+
+test "pcm s16le <-> s16be byte-swap is bit-exact involution" {
+    let src: [u8; 8] = [0x12u8, 0x34u8, 0xffu8, 0x7fu8, 0x00u8, 0x80u8, 0xabu8, 0xcdu8]
+    let be = std.bytes.Bytes.new()
+    let back = std.bytes.Bytes.new()
+    std.test.assert_msg(bffmpeg.avcodec.pcm.convert_direct(src, bffmpeg.avutil.frame.SampleFmt.S16le, bffmpeg.avutil.frame.SampleFmt.S16be, mut be), "le->be")
+    std.test.assert_msg(bffmpeg.avcodec.pcm.convert_direct(be.view_of(), bffmpeg.avutil.frame.SampleFmt.S16be, bffmpeg.avutil.frame.SampleFmt.S16le, mut back), "be->le")
+    std.test.assert_eq("len", back.len(), 8u64)
+    for i in 0u64..8u64 {
+        std.test.assert_eq("byte", back.view_of()[i], src[i])
+    }
+}
+
+test "video filters scale, crop, hflip, vflip, and format" {
+    let data = Vec.filled(4u64 * 4u64 * 3u64, 100u8)
+    data[0] = 250u8
+    let frame = bffmpeg.avutil.frame.VideoFrame {
+        width: 4u32
+        height: 4u32
+        fmt: bffmpeg.avutil.frame.PixFmt.Rgb24
+        pts: 0i64
+        data
+    }
+    let chain = bffmpeg.avfilter.video.parse_chain("hflip,vflip,crop=2:2:0:0,scale=4:4,format=gray")?
+    let res = bffmpeg.avfilter.video.apply_chain(chain, move frame)?
+    std.test.assert_eq("w", res.width, 4u32)
+    std.test.assert_eq("h", res.height, 4u32)
+    std.test.assert_eq("fmt", res.fmt, bffmpeg.avutil.frame.PixFmt.Gray8)
+    std.test.assert_eq("len", res.data.len(), 16u64)
+}
+
+test "cli parser distinguishes input and output -f flags and rejects unknown flags" {
+    let opts = bffmpeg.cli.args.parse(["-f", "s16le", "-ar", "48000", "-i", "in.pcm", "-f", "wav", "-y", "out.wav"])?
+    std.test.assert_eq_str("in fmt", opts.input_fmt, "s16le")
+    std.test.assert_eq("in rate", opts.input_rate, 48000u32)
+    std.test.assert_eq_str("out fmt", opts.output_fmt, "wav")
+    std.test.assert_msg(opts.overwrite, "overwrite")
+
+    let bad = try bffmpeg.cli.args.parse(["-i", "in.wav", "--nonexistent-flag", "out.wav"])
+    std.test.assert_msg(bad.is_err(), "unknown flag rejected")
+}

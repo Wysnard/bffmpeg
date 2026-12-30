@@ -1,0 +1,264 @@
+namespace bffmpeg.avcodec.image_codec
+
+// Pure-Blood image codec layer:
+// - Native exact PPM (P6 -> rgb24) & PGM (P5 -> gray) for 100% FFmpeg rawvideo/CRC parity.
+// - Pure-Blood `image` package for PNG, JPEG, BMP, GIF, WebP, QOI, TGA, TIFF.
+
+priv fn skip_pnm_ws(data: [u8], mut pos: u64) {
+    let n = data.len()
+    while pos < n {
+        let c = data[pos]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            pos += 1u64
+        } else if c == '#' {
+            while pos < n && data[pos] != '\n' {
+                pos += 1u64
+            }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn read_pnm_u32(data: [u8], mut pos: u64) -> u32 fails { bffmpeg.avutil.error.AvError } {
+    skip_pnm_ws(data, mut pos)
+    let start = pos
+    let val: u64 = 0u64
+    while pos < data.len() {
+        let c = data[pos]
+        if c >= '0' && c <= '9' {
+            val = val * 10u64 + (c - '0').to_u64()
+            if val > 65535u64 {
+                fail bffmpeg.avutil.error.AvError.Overflow { msg: "PNM header value too large" }
+            }
+            pos += 1u64
+        } else {
+            break
+        }
+    }
+    if pos == start {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "expected integer in PNM header" }
+    }
+    val.to_u32()
+}
+
+pub fn is_pnm(data: [u8]) -> bool {
+    data.len() >= 3u64 && data[0] == 'P' && (data[1] == '5' || data[1] == '6')
+}
+
+pub fn decode_pnm(data: [u8]) -> bffmpeg.avutil.frame.VideoFrame fails { bffmpeg.avutil.error.AvError } {
+    if data.len() < 7u64 || data[0] != 'P' || (data[1] != '5' && data[1] != '6') {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "not binary P5 PGM or P6 PPM" }
+    }
+    let is_gray = data[1] == '5'
+    let pos: u64 = 2u64
+    let w = read_pnm_u32(data, mut pos)?
+    let h = read_pnm_u32(data, mut pos)?
+    let maxval = read_pnm_u32(data, mut pos)?
+    if maxval != 255u32 {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "PNM maxval $maxval (only 8-bit 255 supported)" }
+    }
+    if pos >= data.len() {
+        fail bffmpeg.avutil.error.AvError.Truncated { msg: "truncated PNM header" }
+    }
+    // Consume single whitespace delimiter after maxval.
+    pos += 1u64
+    let fmt = if is_gray { bffmpeg.avutil.frame.PixFmt.Gray8 } else { bffmpeg.avutil.frame.PixFmt.Rgb24 }
+    let need = bffmpeg.avutil.frame.checked_video_bytes(w, h, fmt)?
+    if data.len() - pos < need {
+        fail bffmpeg.avutil.error.AvError.Truncated { msg: "PNM pixel data shorter than ${need} bytes" }
+    }
+    let pixels = data[pos..(pos + need)].to_vec()
+    bffmpeg.avutil.frame.VideoFrame { width: w, height: h, fmt, pts: 0i64, data: pixels }
+}
+
+pub fn encode_ppm(frame: bffmpeg.avutil.frame.VideoFrame) -> Vec<u8> fails { bffmpeg.avutil.error.AvError } {
+    if frame.fmt != bffmpeg.avutil.frame.PixFmt.Rgb24 {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "encode_ppm requires rgb24 frame" }
+    }
+    let out = std.bytes.Bytes.with_capacity(24u64 + frame.data.len())
+    out.push_str("P6\n")
+    out.push_u64(frame.width.to_u64())
+    out.push_byte(' ')
+    out.push_u64(frame.height.to_u64())
+    out.push_str("\n255\n")
+    out.push_bytes(frame.data.view_of())
+    out.into_vec()
+}
+
+pub fn encode_pgm(frame: bffmpeg.avutil.frame.VideoFrame) -> Vec<u8> fails { bffmpeg.avutil.error.AvError } {
+    if frame.fmt != bffmpeg.avutil.frame.PixFmt.Gray8 {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "encode_pgm requires gray frame" }
+    }
+    let out = std.bytes.Bytes.with_capacity(24u64 + frame.data.len())
+    out.push_str("P5\n")
+    out.push_u64(frame.width.to_u64())
+    out.push_byte(' ')
+    out.push_u64(frame.height.to_u64())
+    out.push_str("\n255\n")
+    out.push_bytes(frame.data.view_of())
+    out.into_vec()
+}
+
+// Decode any image supported by Blood's `image` package or PNM into exact FFmpeg-convention VideoFrame.
+// PNG/BMP/JPEG/WebP/QOI/TGA/TIFF without alpha decode to `rgb24` (matching FFmpeg); with alpha to `rgba`; 1-ch PNG/PGM to `gray`.
+pub fn decode_any(data: [u8]) -> (bffmpeg.avutil.frame.VideoFrame, str) fails { bffmpeg.avutil.error.AvError } {
+    if is_pnm(data) {
+        let f = decode_pnm(data)?
+        let cname = if f.fmt == bffmpeg.avutil.frame.PixFmt.Gray8 { "pgm" } else { "ppm" }
+        return (f, cname)
+    }
+
+    let caps = image.Caps {}
+    let rgba_buf: Vec<u8> = []
+    let hdr = image.decode_into(data, caps, mut rgba_buf) catch {
+        e => fail bffmpeg.avutil.error.AvError.BadHeader { msg: "image decode: $e" }
+    }
+    let cname = match hdr.format {
+        image.Format.Png => "png"
+        image.Format.Jpeg => "mjpeg"
+        image.Format.Gif => "gif"
+        image.Format.Webp => "webp"
+        image.Format.Bmp => "bmp"
+        image.Format.Qoi => "qoi"
+        image.Format.Ppm => "ppm"
+        image.Format.Tga => "targa"
+        image.Format.Tiff => "tiff"
+    }
+
+    let w = hdr.w
+    let h = hdr.h
+    let npix = w.to_u64() * h.to_u64()
+
+    // BMP in FFmpeg defaults to bgr24 when 24-bit; PNG/JPEG/PPM without alpha default to rgb24; 1-ch gray to gray.
+    if hdr.has_alpha {
+        return (bffmpeg.avutil.frame.VideoFrame { width: w, height: h, fmt: bffmpeg.avutil.frame.PixFmt.Rgba, pts: 0i64, data: rgba_buf }, cname)
+    }
+    if hdr.channels == 1u8 && !hdr.has_alpha && hdr.format == image.Format.Png {
+        let gray = Vec.with_capacity<u8>(npix)
+        for i in 0u64..npix {
+            gray.push(rgba_buf[i * 4u64])
+        }
+        return (bffmpeg.avutil.frame.VideoFrame { width: w, height: h, fmt: bffmpeg.avutil.frame.PixFmt.Gray8, pts: 0i64, data: gray }, cname)
+    }
+    if hdr.format == image.Format.Bmp {
+        // FFmpeg BMP decoder outputs bgr24 for 24-bit BMPs!
+        let bgr = Vec.with_capacity<u8>(npix * 3u64)
+        for i in 0u64..npix {
+            let off = i * 4u64
+            bgr.push(rgba_buf[off + 2u64])
+            bgr.push(rgba_buf[off + 1u64])
+            bgr.push(rgba_buf[off])
+        }
+        return (bffmpeg.avutil.frame.VideoFrame { width: w, height: h, fmt: bffmpeg.avutil.frame.PixFmt.Bgr24, pts: 0i64, data: bgr }, cname)
+    }
+
+    let rgb = Vec.with_capacity<u8>(npix * 3u64)
+    for i in 0u64..npix {
+        let off = i * 4u64
+        rgb.push(rgba_buf[off])
+        rgb.push(rgba_buf[off + 1u64])
+        rgb.push(rgba_buf[off + 2u64])
+    }
+    (bffmpeg.avutil.frame.VideoFrame { width: w, height: h, fmt: bffmpeg.avutil.frame.PixFmt.Rgb24, pts: 0i64, data: rgb }, cname)
+}
+
+pub fn probe_image(data: [u8]) -> Option<(str, u32, u32, bffmpeg.avutil.frame.PixFmt)> {
+    if is_pnm(data) {
+        let f = decode_pnm(data) catch {
+            bffmpeg.avutil.error.AvError.BadHeader { .. }
+            | bffmpeg.avutil.error.AvError.Truncated { .. }
+            | bffmpeg.avutil.error.AvError.Unsupported { .. }
+            | bffmpeg.avutil.error.AvError.Overflow { .. }
+            | bffmpeg.avutil.error.AvError.InvalidArg { .. }
+            | bffmpeg.avutil.error.AvError.Io { .. } => return .None
+        }
+        let name = if f.fmt == bffmpeg.avutil.frame.PixFmt.Gray8 { "pgm" } else { "ppm" }
+        return .Some((name, f.width, f.height, f.fmt))
+    }
+    let caps = image.Caps {}
+    let .Some(hdr) = image.probe(data, caps) else { return .None }
+    let name = match hdr.format {
+        image.Format.Png => "png"
+        image.Format.Jpeg => "mjpeg"
+        image.Format.Gif => "gif"
+        image.Format.Webp => "webp"
+        image.Format.Bmp => "bmp"
+        image.Format.Qoi => "qoi"
+        image.Format.Ppm => "ppm"
+        image.Format.Tga => "targa"
+        image.Format.Tiff => "tiff"
+    }
+    let pf = if hdr.has_alpha {
+        bffmpeg.avutil.frame.PixFmt.Rgba
+    } else if hdr.channels == 1u8 && hdr.format == image.Format.Png {
+        bffmpeg.avutil.frame.PixFmt.Gray8
+    } else if hdr.format == image.Format.Bmp {
+        bffmpeg.avutil.frame.PixFmt.Bgr24
+    } else {
+        bffmpeg.avutil.frame.PixFmt.Rgb24
+    }
+    .Some((name, hdr.w, hdr.h, pf))
+}
+
+priv fn to_rgba_image(frame: bffmpeg.avutil.frame.VideoFrame) -> image.Image fails { bffmpeg.avutil.error.AvError } {
+    let w = frame.width
+    let h = frame.height
+    let npix = w.to_u64() * h.to_u64()
+    if frame.fmt == bffmpeg.avutil.frame.PixFmt.Rgba {
+        return image.Image { w, h, pixels: frame.data.clone() }
+    }
+    let rgba = Vec.with_capacity<u8>(npix * 4u64)
+    match frame.fmt {
+        bffmpeg.avutil.frame.PixFmt.Rgb24 => {
+            for i in 0u64..npix {
+                let off = i * 3u64
+                rgba.push(frame.data[off])
+                rgba.push(frame.data[off + 1u64])
+                rgba.push(frame.data[off + 2u64])
+                rgba.push(255u8)
+            }
+        }
+        bffmpeg.avutil.frame.PixFmt.Bgr24 => {
+            for i in 0u64..npix {
+                let off = i * 3u64
+                rgba.push(frame.data[off + 2u64])
+                rgba.push(frame.data[off + 1u64])
+                rgba.push(frame.data[off])
+                rgba.push(255u8)
+            }
+        }
+        bffmpeg.avutil.frame.PixFmt.Gray8 => {
+            for i in 0u64..npix {
+                let g = frame.data[i]
+                rgba.push(g)
+                rgba.push(g)
+                rgba.push(g)
+                rgba.push(255u8)
+            }
+        }
+        _ => fail bffmpeg.avutil.error.AvError.Unsupported { msg: "convert frame to RGB/RGBA before encoding image" }
+    }
+    image.Image { w, h, pixels: rgba }
+}
+
+pub fn encode_by_ext(frame: bffmpeg.avutil.frame.VideoFrame, format_hint: str) -> Vec<u8> fails { bffmpeg.avutil.error.AvError } {
+    if format_hint == "ppm" {
+        return encode_ppm(frame)?
+    }
+    if format_hint == "pgm" {
+        return encode_pgm(frame)?
+    }
+    let img = to_rgba_image(frame)?
+    match format_hint {
+        "png" => image.png_encode(img) catch { e => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "PNG encode: $e" } }
+        "bmp" => image.bmp_encode(img) catch { e => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "BMP encode: $e" } }
+        "jpg" | "jpeg" | "mjpeg" => image.jpeg_encode(img, 90u32) catch { e => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "JPEG encode: $e" } }
+        "gif" => image.gif_encode(img) catch { e => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "GIF encode: $e" } }
+        "webp" => image.webp_encode(img) catch { e => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "WebP encode: $e" } }
+        "qoi" => image.qoi_encode(img) catch { e => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "QOI encode: $e" } }
+        "tga" | "targa" => image.tga_encode(img) catch { e => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "TGA encode: $e" } }
+        "tif" | "tiff" => image.tiff_encode(img) catch { e => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "TIFF encode: $e" } }
+        _ => fail bffmpeg.avutil.error.AvError.Unsupported { msg: "unsupported image output format: $format_hint" }
+    }
+}

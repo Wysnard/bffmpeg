@@ -1,0 +1,145 @@
+namespace bffmpeg.avutil.rational
+
+// Exact AVRational arithmetic and FFmpeg timestamp/trim window math.
+// Invariant: den > 0 for every valid Rational returned by `make` / `reduce`.
+
+@derive(Copy, Eq)
+pub struct Rational {
+    pub num: i64
+    pub den: i64
+}
+
+pub fn abs_i64(x: i64) -> i64 {
+    if x < 0i64 { 0i64 - x } else { x }
+}
+
+pub fn gcd_i64(a: i64, b: i64) -> i64 {
+    let x = abs_i64(a)
+    let y = abs_i64(b)
+    while y != 0i64 {
+        let t = x % y
+        x = y
+        y = t
+    }
+    if x == 0i64 { 1i64 } else { x }
+}
+
+pub fn make(num: i64, den: i64) -> Rational fails { bffmpeg.avutil.error.AvError } {
+    if den == 0i64 {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "rational denominator cannot be zero" }
+    }
+    if num == 0i64 {
+        return Rational { num: 0i64, den: 1i64 }
+    }
+    let n = if den < 0i64 { 0i64 - num } else { num }
+    let d = if den < 0i64 { 0i64 - den } else { den }
+    let g = gcd_i64(n, d)
+    Rational { num: n / g, den: d / g }
+}
+
+// Convert timestamp in `src` timebase to `dst` timebase (floor rounding, safe against overflow via i128-free decomposition).
+pub fn rescale_q(a: i64, src: Rational, dst: Rational) -> i64 fails { bffmpeg.avutil.error.AvError } {
+    if src.den <= 0i64 || dst.den <= 0i64 || dst.num <= 0i64 {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "invalid timebase for rescale_q" }
+    }
+    if a == 0i64 || src.num == 0i64 {
+        return 0i64
+    }
+    // Compute floor(a * (src.num * dst.den) / (src.den * dst.num)) safely.
+    let b = src.num * dst.den
+    let c = src.den * dst.num
+    let g = gcd_i64(b, c)
+    let bn = b / g
+    let cn = c / g
+    let q = a / cn
+    let r = a % cn
+    q * bn + (r * bn) / cn
+}
+
+// Parse FFmpeg duration/timestamp string ("1.5", "00:01:30.250", "500ms") into microseconds.
+pub fn parse_time_us(s: str) -> i64 fails { bffmpeg.avutil.error.AvError } {
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "empty timestamp" }
+    }
+    if trimmed.starts_with("-") {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "negative timestamp not allowed: $trimmed" }
+    }
+
+    if trimmed.ends_with("ms") {
+        let core = trimmed[0u64..(trimmed.len() - 2u64)]
+        let f = std.num.parse_f64(core) catch {
+            std.Malformed { .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "bad ms timestamp: $trimmed" }
+        }
+        if f < 0.0 {
+            fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "negative timestamp: $trimmed" }
+        }
+        return (f * 1000.0 + 0.5).to_i64()
+    }
+
+    if trimmed.contains(":") {
+        let parts = trimmed.split(":")
+        if parts.len() == 2u64 {
+            let mins = std.num.parse_f64(parts[0]) catch {
+                std.Malformed { .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "bad MM:SS: $trimmed" }
+            }
+            let secs = std.num.parse_f64(parts[1]) catch {
+                std.Malformed { .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "bad MM:SS: $trimmed" }
+            }
+            return ((mins * 60.0 + secs) * 1000000.0 + 0.5).to_i64()
+        } else if parts.len() == 3u64 {
+            let hrs = std.num.parse_f64(parts[0]) catch {
+                std.Malformed { .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "bad HH:MM:SS: $trimmed" }
+            }
+            let mins = std.num.parse_f64(parts[1]) catch {
+                std.Malformed { .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "bad HH:MM:SS: $trimmed" }
+            }
+            let secs = std.num.parse_f64(parts[2]) catch {
+                std.Malformed { .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "bad HH:MM:SS: $trimmed" }
+            }
+            return ((hrs * 3600.0 + mins * 60.0 + secs) * 1000000.0 + 0.5).to_i64()
+        }
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "invalid colon timestamp: $trimmed" }
+    }
+
+    let secs = std.num.parse_f64(trimmed) catch {
+        std.Malformed { .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "bad timestamp: $trimmed" }
+    }
+    if secs < 0.0 {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "negative timestamp: $trimmed" }
+    }
+    (secs * 1000000.0 + 0.5).to_i64()
+}
+
+// Compute exact [start_sample, end_sample) slice for a stream of `total_samples` at `sample_rate`.
+// Guarantees: 0 <= start_sample <= end_sample <= total_samples.
+@derive(Copy, Eq)
+pub struct SampleWindow {
+    pub start: u64
+    pub end: u64
+}
+
+pub fn compute_sample_window(
+    total_samples: u64
+    sample_rate: u32
+    ss_us: i64
+    duration_us: i64
+) -> SampleWindow fails { bffmpeg.avutil.error.AvError } {
+    if sample_rate == 0u32 {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "sample_rate must be > 0" }
+    }
+    if ss_us < 0i64 {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "start time cannot be negative" }
+    }
+    let sr = sample_rate.to_u64()
+    let raw_start = (ss_us.to_u64() * sr) / 1000000u64
+    let start = if raw_start > total_samples { total_samples } else { raw_start }
+    let end = if duration_us < 0i64 {
+        total_samples
+    } else {
+        let count = (duration_us.to_u64() * sr) / 1000000u64
+        let cand = start + count
+        if cand > total_samples { total_samples } else { cand }
+    }
+    SampleWindow { start, end }
+}

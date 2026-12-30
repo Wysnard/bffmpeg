@@ -1,0 +1,265 @@
+namespace bffmpeg.avfilter.video
+
+// Pure-Blood video filter graph parser & executor:
+// Supports: scale=W:H, crop=W:H[:X:Y], hflip, vflip, format=<pix_fmt>, null.
+
+@derive(Copy)
+pub enum VideoFilter {
+    Null
+    Scale { w: i32, h: i32 }
+    Crop { w: u32, h: u32, x: i32, y: i32 }
+    Hflip
+    Vflip
+    Format { fmt: bffmpeg.avutil.frame.PixFmt }
+}
+
+priv fn parse_i32_str(s: str) -> i32 fails { bffmpeg.avutil.error.AvError } {
+    let v = std.num.parse_i64(s.trim()) catch {
+        std.Malformed { .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "bad filter integer: $s" }
+        std.Overflow { .. } => fail bffmpeg.avutil.error.AvError.Overflow { msg: "filter integer overflow: $s" }
+    }
+    v.to_i32()
+}
+
+pub fn parse_chain(spec: str) -> Vec<VideoFilter> fails { bffmpeg.avutil.error.AvError } {
+    let out: Vec<VideoFilter> = []
+    let trimmed = spec.trim()
+    if trimmed.is_empty() {
+        return out
+    }
+    let parts = trimmed.split(",")
+    for raw in parts {
+        let item = raw.trim()
+        if item.is_empty() || item == "null" {
+            out.push(VideoFilter.Null)
+        } else if item == "hflip" {
+            out.push(VideoFilter.Hflip)
+        } else if item == "vflip" {
+            out.push(VideoFilter.Vflip)
+        } else if item.starts_with("scale=") {
+            let rest = item[6u64..item.len()].clone()
+            let dims = if rest.contains(":") { rest.split(":") } else { rest.split("x") }
+            if dims.len() < 2u64 {
+                fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "scale expects W:H, got '$rest'" }
+            }
+            let w = parse_i32_str(dims[0])?
+            let h = parse_i32_str(dims[1])?
+            out.push(VideoFilter.Scale { w, h })
+        } else if item.starts_with("crop=") {
+            let crop_arg = item[5u64..item.len()].clone()
+            let dims = crop_arg.split(":")
+            if dims.len() < 2u64 {
+                fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "crop expects W:H[:X:Y]" }
+            }
+            let w = parse_i32_str(dims[0])?
+            let h = parse_i32_str(dims[1])?
+            if w <= 0i32 || h <= 0i32 {
+                fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "crop dimensions must be positive" }
+            }
+            let x = if dims.len() >= 3u64 { parse_i32_str(dims[2])? } else { -1i32 }
+            let y = if dims.len() >= 4u64 { parse_i32_str(dims[3])? } else { -1i32 }
+            out.push(VideoFilter.Crop { w: w.to_u32(), h: h.to_u32(), x, y })
+        } else if item.starts_with("format=") {
+            let pf_name = item[7u64..item.len()].trim()
+            let .Some(fmt) = bffmpeg.avutil.frame.parse_pix_fmt(pf_name) else {
+                fail bffmpeg.avutil.error.AvError.Unsupported { msg: "unsupported pixel format '$pf_name'" }
+            }
+            out.push(VideoFilter.Format { fmt })
+        } else {
+            fail bffmpeg.avutil.error.AvError.Unsupported { msg: "unknown video filter '$item' (supported: scale, crop, hflip, vflip, format, null)" }
+        }
+    }
+    out
+}
+
+priv fn flip_plane_h(src: [u8], off: u64, w: u64, h: u64, bpp: u64, mut dst: Vec<u8>) {
+    for y in 0u64..h {
+        let row = off + y * w * bpp
+        let x: u64 = 0u64
+        while x < w {
+            let sx = w - 1u64 - x
+            let p = row + sx * bpp
+            for c in 0u64..bpp {
+                dst.push(src[p + c])
+            }
+            x += 1u64
+        }
+    }
+}
+
+priv fn flip_plane_v(src: [u8], off: u64, w: u64, h: u64, bpp: u64, mut dst: Vec<u8>) {
+    let row_bytes = w * bpp
+    let y: u64 = 0u64
+    while y < h {
+        let sy = h - 1u64 - y
+        let row = off + sy * row_bytes
+        for i in 0u64..row_bytes {
+            dst.push(src[row + i])
+        }
+        y += 1u64
+    }
+}
+
+priv fn crop_plane(src: [u8], off: u64, sw: u64, x0: u64, y0: u64, cw: u64, ch: u64, bpp: u64, mut dst: Vec<u8>) {
+    for y in 0u64..ch {
+        let row = off + ((y0 + y) * sw + x0) * bpp
+        let len = cw * bpp
+        for i in 0u64..len {
+            dst.push(src[row + i])
+        }
+    }
+}
+
+priv fn apply_hflip(frame: bffmpeg.avutil.frame.VideoFrame) -> bffmpeg.avutil.frame.VideoFrame {
+    let w = frame.width.to_u64()
+    let h = frame.height.to_u64()
+    let src = frame.data.view_of()
+    let dst = Vec.with_capacity<u8>(src.len())
+    match frame.fmt {
+        bffmpeg.avutil.frame.PixFmt.Gray8 => flip_plane_h(src, 0u64, w, h, 1u64, mut dst)
+        bffmpeg.avutil.frame.PixFmt.Rgb24 | bffmpeg.avutil.frame.PixFmt.Bgr24 => flip_plane_h(src, 0u64, w, h, 3u64, mut dst)
+        bffmpeg.avutil.frame.PixFmt.Rgba => flip_plane_h(src, 0u64, w, h, 4u64, mut dst)
+        bffmpeg.avutil.frame.PixFmt.Yuv420p => {
+            let cw = (w + 1u64) / 2u64
+            let ch = (h + 1u64) / 2u64
+            flip_plane_h(src, 0u64, w, h, 1u64, mut dst)
+            flip_plane_h(src, w * h, cw, ch, 1u64, mut dst)
+            flip_plane_h(src, w * h + cw * ch, cw, ch, 1u64, mut dst)
+        }
+        bffmpeg.avutil.frame.PixFmt.Yuv422p => {
+            let cw = (w + 1u64) / 2u64
+            flip_plane_h(src, 0u64, w, h, 1u64, mut dst)
+            flip_plane_h(src, w * h, cw, h, 1u64, mut dst)
+            flip_plane_h(src, w * h + cw * h, cw, h, 1u64, mut dst)
+        }
+        bffmpeg.avutil.frame.PixFmt.Yuv444p => {
+            flip_plane_h(src, 0u64, w, h, 1u64, mut dst)
+            flip_plane_h(src, w * h, w, h, 1u64, mut dst)
+            flip_plane_h(src, w * h * 2u64, w, h, 1u64, mut dst)
+        }
+    }
+    bffmpeg.avutil.frame.VideoFrame { width: frame.width, height: frame.height, fmt: frame.fmt, pts: frame.pts, data: dst }
+}
+
+priv fn apply_vflip(frame: bffmpeg.avutil.frame.VideoFrame) -> bffmpeg.avutil.frame.VideoFrame {
+    let w = frame.width.to_u64()
+    let h = frame.height.to_u64()
+    let src = frame.data.view_of()
+    let dst = Vec.with_capacity<u8>(src.len())
+    match frame.fmt {
+        bffmpeg.avutil.frame.PixFmt.Gray8 => flip_plane_v(src, 0u64, w, h, 1u64, mut dst)
+        bffmpeg.avutil.frame.PixFmt.Rgb24 | bffmpeg.avutil.frame.PixFmt.Bgr24 => flip_plane_v(src, 0u64, w, h, 3u64, mut dst)
+        bffmpeg.avutil.frame.PixFmt.Rgba => flip_plane_v(src, 0u64, w, h, 4u64, mut dst)
+        bffmpeg.avutil.frame.PixFmt.Yuv420p => {
+            let cw = (w + 1u64) / 2u64
+            let ch = (h + 1u64) / 2u64
+            flip_plane_v(src, 0u64, w, h, 1u64, mut dst)
+            flip_plane_v(src, w * h, cw, ch, 1u64, mut dst)
+            flip_plane_v(src, w * h + cw * ch, cw, ch, 1u64, mut dst)
+        }
+        bffmpeg.avutil.frame.PixFmt.Yuv422p => {
+            let cw = (w + 1u64) / 2u64
+            flip_plane_v(src, 0u64, w, h, 1u64, mut dst)
+            flip_plane_v(src, w * h, cw, h, 1u64, mut dst)
+            flip_plane_v(src, w * h + cw * h, cw, h, 1u64, mut dst)
+        }
+        bffmpeg.avutil.frame.PixFmt.Yuv444p => {
+            flip_plane_v(src, 0u64, w, h, 1u64, mut dst)
+            flip_plane_v(src, w * h, w, h, 1u64, mut dst)
+            flip_plane_v(src, w * h * 2u64, w, h, 1u64, mut dst)
+        }
+    }
+    bffmpeg.avutil.frame.VideoFrame { width: frame.width, height: frame.height, fmt: frame.fmt, pts: frame.pts, data: dst }
+}
+
+priv fn apply_crop(
+    frame: bffmpeg.avutil.frame.VideoFrame
+    cw_u32: u32
+    ch_u32: u32
+    rx: i32
+    ry: i32
+) -> bffmpeg.avutil.frame.VideoFrame fails { bffmpeg.avutil.error.AvError } {
+    if cw_u32 > frame.width || ch_u32 > frame.height {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "crop ${cw_u32}x${ch_u32} exceeds input ${frame.width}x${frame.height}" }
+    }
+    let x0 = if rx < 0i32 { (frame.width - cw_u32) / 2u32 } else { rx.to_u32() }
+    let y0 = if ry < 0i32 { (frame.height - ch_u32) / 2u32 } else { ry.to_u32() }
+    if x0 + cw_u32 > frame.width || y0 + ch_u32 > frame.height {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "crop region (${x0},${y0}) ${cw_u32}x${ch_u32} out of bounds" }
+    }
+    let need = bffmpeg.avutil.frame.checked_video_bytes(cw_u32, ch_u32, frame.fmt)?
+    let dst = Vec.with_capacity<u8>(need)
+    let src = frame.data.view_of()
+    let sw = frame.width.to_u64()
+    let sh = frame.height.to_u64()
+    let cw = cw_u32.to_u64()
+    let ch = ch_u32.to_u64()
+    let ux = x0.to_u64()
+    let uy = y0.to_u64()
+
+    match frame.fmt {
+        bffmpeg.avutil.frame.PixFmt.Gray8 => crop_plane(src, 0u64, sw, ux, uy, cw, ch, 1u64, mut dst)
+        bffmpeg.avutil.frame.PixFmt.Rgb24 | bffmpeg.avutil.frame.PixFmt.Bgr24 => crop_plane(src, 0u64, sw, ux, uy, cw, ch, 3u64, mut dst)
+        bffmpeg.avutil.frame.PixFmt.Rgba => crop_plane(src, 0u64, sw, ux, uy, cw, ch, 4u64, mut dst)
+        bffmpeg.avutil.frame.PixFmt.Yuv420p => {
+            let scw = (sw + 1u64) / 2u64
+            let sch = (sh + 1u64) / 2u64
+            let dcw = (cw + 1u64) / 2u64
+            let dch = (ch + 1u64) / 2u64
+            crop_plane(src, 0u64, sw, ux, uy, cw, ch, 1u64, mut dst)
+            crop_plane(src, sw * sh, scw, ux / 2u64, uy / 2u64, dcw, dch, 1u64, mut dst)
+            crop_plane(src, sw * sh + scw * sch, scw, ux / 2u64, uy / 2u64, dcw, dch, 1u64, mut dst)
+        }
+        bffmpeg.avutil.frame.PixFmt.Yuv422p => {
+            let scw = (sw + 1u64) / 2u64
+            let dcw = (cw + 1u64) / 2u64
+            crop_plane(src, 0u64, sw, ux, uy, cw, ch, 1u64, mut dst)
+            crop_plane(src, sw * sh, scw, ux / 2u64, uy, dcw, ch, 1u64, mut dst)
+            crop_plane(src, sw * sh + scw * sh, scw, ux / 2u64, uy, dcw, ch, 1u64, mut dst)
+        }
+        bffmpeg.avutil.frame.PixFmt.Yuv444p => {
+            crop_plane(src, 0u64, sw, ux, uy, cw, ch, 1u64, mut dst)
+            crop_plane(src, sw * sh, sw, ux, uy, cw, ch, 1u64, mut dst)
+            crop_plane(src, sw * sh * 2u64, sw, ux, uy, cw, ch, 1u64, mut dst)
+        }
+    }
+    bffmpeg.avutil.frame.VideoFrame { width: cw_u32, height: ch_u32, fmt: frame.fmt, pts: frame.pts, data: dst }
+}
+
+pub fn apply_chain(
+    filters: Vec<VideoFilter>
+    move frame: bffmpeg.avutil.frame.VideoFrame
+) -> bffmpeg.avutil.frame.VideoFrame fails { bffmpeg.avutil.error.AvError } {
+    let cur = frame
+    for f in filters {
+        cur = match f {
+            VideoFilter.Null => cur
+            VideoFilter.Hflip => apply_hflip(cur)
+            VideoFilter.Vflip => apply_vflip(cur)
+            VideoFilter.Format { fmt } => bffmpeg.swscale.scale.convert_pix_fmt(cur, fmt)?
+            VideoFilter.Crop { w, h, x, y } => apply_crop(cur, w, h, x, y)?
+            VideoFilter.Scale { w, h } => {
+                let tw: u32 = if w <= 0i32 && h > 0i32 {
+                    let computed = (cur.width.to_u64() * h.to_u64()) / cur.height.to_u64()
+                    let aligned = if w == -2i32 { computed & 0xfffffffffffffffeu64 } else { computed }
+                    if aligned < 2u64 { 2u32 } else { aligned.to_u32() }
+                } else if w > 0i32 {
+                    w.to_u32()
+                } else {
+                    cur.width
+                }
+                let th: u32 = if h <= 0i32 && w > 0i32 {
+                    let computed = (cur.height.to_u64() * w.to_u64()) / cur.width.to_u64()
+                    let aligned = if h == -2i32 { computed & 0xfffffffffffffffeu64 } else { computed }
+                    if aligned < 2u64 { 2u32 } else { aligned.to_u32() }
+                } else if h > 0i32 {
+                    h.to_u32()
+                } else {
+                    cur.height
+                }
+                bffmpeg.swscale.scale.scale_frame(cur, tw, th)?
+            }
+        }
+    }
+    cur
+}

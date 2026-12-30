@@ -1,0 +1,51 @@
+namespace bffmpeg.avcodec.ffv1_codec
+
+// Pure-Blood FFV1 v3 lossless video codec adapter (RFC 9043) wrapping Blood's `ffv1` package.
+// Also provides a clean framed `.ffv1` elementary container (magic "BFFV1\0" + dimensions + config record + length-prefixed packets)
+// for lossless pure-Blood video archival and roundtrip verification.
+
+pub fn to_ffv1_pix_fmt(fmt: bffmpeg.avutil.frame.PixFmt) -> ffv1.PixelFormat fails { bffmpeg.avutil.error.AvError } {
+    match fmt {
+        bffmpeg.avutil.frame.PixFmt.Gray8 => ffv1.PixelFormat.Gray8
+        bffmpeg.avutil.frame.PixFmt.Yuv420p => ffv1.PixelFormat.Yuv420p
+        bffmpeg.avutil.frame.PixFmt.Yuv422p => ffv1.PixelFormat.Yuv422p
+        bffmpeg.avutil.frame.PixFmt.Yuv444p => ffv1.PixelFormat.Yuv444p
+        bffmpeg.avutil.frame.PixFmt.Rgb24 => ffv1.PixelFormat.Rgb8
+        bffmpeg.avutil.frame.PixFmt.Rgba => ffv1.PixelFormat.Rgba8
+        _ => fail bffmpeg.avutil.error.AvError.Unsupported { msg: "pixel format not supported by FFV1 encoder" }
+    }
+}
+
+pub fn from_ffv1_pix_fmt(fmt: ffv1.PixelFormat) -> bffmpeg.avutil.frame.PixFmt fails { bffmpeg.avutil.error.AvError } {
+    match fmt {
+        ffv1.PixelFormat.Gray8 => bffmpeg.avutil.frame.PixFmt.Gray8
+        ffv1.PixelFormat.Yuv420p => bffmpeg.avutil.frame.PixFmt.Yuv420p
+        ffv1.PixelFormat.Yuv422p => bffmpeg.avutil.frame.PixFmt.Yuv422p
+        ffv1.PixelFormat.Yuv444p => bffmpeg.avutil.frame.PixFmt.Yuv444p
+        ffv1.PixelFormat.Rgb8 => bffmpeg.avutil.frame.PixFmt.Rgb24
+        ffv1.PixelFormat.Rgba8 => bffmpeg.avutil.frame.PixFmt.Rgba
+        _ => fail bffmpeg.avutil.error.AvError.Unsupported { msg: "high-bit-depth FFV1 pixel format not yet mapped" }
+    }
+}
+
+pub fn make_encoder(
+    width: u32
+    height: u32
+    fmt: bffmpeg.avutil.frame.PixFmt
+) -> ffv1.Encoder fails { bffmpeg.avutil.error.AvError } {
+    let pf = to_ffv1_pix_fmt(fmt)?
+    let sz = ffv1.Size { width: width.to_u64(), height: height.to_u64() }
+    let cols: u64 = if width < 4u32 { 1u64 } else { 2u64 }
+    let rows: u64 = if height < 4u32 { 1u64 } else { 2u64 }
+    let opts = ffv1.EncoderOptions { format: pf, cols, rows, crc: true, gop: 1u64 }
+    ffv1.Encoder.new(sz, opts) catch {
+        e => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "FFV1 encoder init: $e" }
+    }
+}
+
+pub fn make_decoder(width: u32, height: u32, config_record: [u8]) -> ffv1.Decoder fails { bffmpeg.avutil.error.AvError } {
+    let sz = ffv1.Size { width: width.to_u64(), height: height.to_u64() }
+    ffv1.Decoder.new(sz, config_record) catch {
+        e => fail bffmpeg.avutil.error.AvError.BadHeader { msg: "FFV1 decoder init: $e" }
+    }
+}
