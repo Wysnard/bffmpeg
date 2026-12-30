@@ -1313,6 +1313,190 @@ testCase("policy-error", "cli-policy", "cli-devnull-stdout-compat-flags-odd-ffv1
   return "/dev/null, /dev/stdout, -codec:a/-codec:v/-sn/-movflags +faststart & odd FFV1 error verified";
 });
 
+// --- 10. ROUND 5 REGRESSION SUITE (F1-F4, F6-F7, F9-F10) ---
+testCase("ffmpeg-oracle", "mp4-remux", "mp4-trim-delayed-track-elst-sync", "round 5 F1 delayed-track MP4 trim", () => {
+  const vSrc = path.join(FATE_DIR, "r5_v.mp4");
+  const aSrc = path.join(FATE_DIR, "r5_a.m4a");
+  const dA = path.join(FATE_DIR, "r5_delay_a.mp4");
+  const dV = path.join(FATE_DIR, "r5_delay_v.mp4");
+  runCmd(FFMPEG, [
+    "-v", "error", "-y", "-f", "lavfi", "-i",
+    "color=c=black:s=64x64:r=25:d=8,geq=lum='if(lt(mod(N,25),1),255,0)':cb=128:cr=128",
+    "-c:v", "libx264", "-g", "25", "-pix_fmt", "yuv420p", vSrc,
+  ]);
+  runCmd(FFMPEG, [
+    "-v", "error", "-y", "-f", "lavfi", "-i",
+    "aevalsrc='if(lt(mod(t,1),0.04),0.8*sin(2*PI*1000*t),0)':s=48000:d=8",
+    "-c:a", "aac", "-b:a", "128k", aSrc,
+  ]);
+  runCmd(FFMPEG, ["-v", "error", "-y", "-i", vSrc, "-itsoffset", "0.5", "-i", aSrc, "-c", "copy", dA]);
+  runCmd(FFMPEG, ["-v", "error", "-y", "-itsoffset", "0.5", "-i", vSrc, "-i", aSrc, "-c", "copy", dV]);
+
+  const probeStarts = (f) => {
+    const j = JSON.parse(runCmd(FFPROBE, ["-v", "error", "-show_streams", "-of", "json", f]).stdout);
+    return j.streams.map((s) => [s.codec_type, Number(s.start_time || 0)]);
+  };
+  for (const [tag, src, args] of [
+    ["delayA -ss 0 -t 3", dA, ["-ss", "0", "-t", "3"]],
+    ["delayA -ss 3.3 -t 3", dA, ["-ss", "3.3", "-t", "3"]],
+    ["delayV -ss 3.3 -t 3", dV, ["-ss", "3.3", "-t", "3"]],
+  ]) {
+    const oFf = path.join(FATE_DIR, `r5_ff_${tag.replace(/[^a-z0-9]/gi, "_")}.mp4`);
+    const oBf = path.join(FATE_DIR, `r5_bf_${tag.replace(/[^a-z0-9]/gi, "_")}.mp4`);
+    runCmd(FFMPEG, ["-v", "error", "-y", ...args, "-i", src, "-c", "copy", oFf]);
+    runCmd(BFFMPEG, ["-y", "-loglevel", "error", ...args, "-i", src, "-c", "copy", oBf]);
+    const stFf = probeStarts(oFf);
+    const stBf = probeStarts(oBf);
+    if (stFf.length !== stBf.length) throw new Error(`${tag}: stream count mismatch`);
+    for (let i = 0; i < stFf.length; i++) {
+      if (Math.abs(stFf[i][1] - stBf[i][1]) > 0.025) {
+        throw new Error(`${tag} stream ${i} start_time mismatch: ff=${stFf[i][1]} bf=${stBf[i][1]}`);
+      }
+    }
+    const vPktsFf = runCmd(FFPROBE, ["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time", "-of", "csv=p=0", oFf]).stdout.trim().split("\n").slice(0, 6);
+    const vPktsBf = runCmd(FFPROBE, ["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time", "-of", "csv=p=0", oBf]).stdout.trim().split("\n").slice(0, 6);
+    assertEq(vPktsBf.join(","), vPktsFf.join(","), `${tag} first 6 video packet PTS`);
+  }
+  return "delayed audio & delayed video MP4 trims (-ss 0/-ss 3.3) match ffmpeg elst & packet PTS";
+});
+
+testCase("ffmpeg-oracle", "filter-video", "vf-crop-preserves-sar-framemd5", "round 5 F2 crop SAR", () => {
+  const hd = path.join(FATE_DIR, "r5_hd.y4m");
+  const outAvi = path.join(FATE_DIR, "r5_crop720.avi");
+  const outY4m = path.join(FATE_DIR, "r5_crop720.y4m");
+  runCmd(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=10:d=0.3", "-pix_fmt", "yuv420p", hd]);
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", hd, "-vf", "crop=720:720", "-c:v", "ffv1", outAvi]);
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", hd, "-vf", "crop=720:720", outY4m]);
+  const sarAvi = runCmd(FFPROBE, ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=sample_aspect_ratio", "-of", "csv=p=0", outAvi]).stdout.trim();
+  const sarY4m = runCmd(FFPROBE, ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=sample_aspect_ratio", "-of", "csv=p=0", outY4m]).stdout.trim();
+  if (sarAvi !== "1:1" && sarAvi !== "N/A") throw new Error(`cropped AVI SAR stretched: '${sarAvi}'`);
+  if (sarY4m !== "1:1" && sarY4m !== "N/A") throw new Error(`cropped Y4M SAR stretched: '${sarY4m}'`);
+  const want = runCmd(FFMPEG, ["-v", "error", "-i", hd, "-vf", "crop=720:720", "-bitexact", "-f", "framemd5", "-"]).stdout.trim();
+  const got = runCmd(BFFMPEG, ["-loglevel", "error", "-i", hd, "-vf", "crop=720:720", "-bitexact", "-f", "framemd5", "-"]).stdout.trim();
+  assertEq(got, want, "crop=720:720 framemd5");
+  return `1280x720 -> crop=720:720 SAR=${sarAvi}/${sarY4m} & framemd5 bit-exact`;
+});
+
+testCase("ffmpeg-oracle", "image-codec", "png-opaque-palette-preserves-color", "round 5 F3 palette PNG", () => {
+  const pal = path.join(FATE_DIR, "r5_palette.png");
+  const outBf = path.join(FATE_DIR, "r5_palette_bf.png");
+  runCmd(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=64x48:d=0.1", "-frames:v", "1", "-pix_fmt", "pal8", pal]);
+  const prb = runCmd(BFFMPEG, ["probe", pal]).stdout;
+  if (!prb.includes("rgb24")) throw new Error(`probe misclassified opaque palette PNG: ${prb}`);
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", pal, outBf]);
+  const want = runCmd(FFMPEG, ["-v", "error", "-i", pal, "-pix_fmt", "rgb24", "-f", "md5", "-"]).stdout.trim();
+  const got = runCmd(FFMPEG, ["-v", "error", "-i", outBf, "-pix_fmt", "rgb24", "-f", "md5", "-"]).stdout.trim();
+  assertEq(got, want, "opaque palette PNG rgb24 md5");
+  return `pal8 PNG probed as rgb24 & roundtrip ${got} bit-exact`;
+});
+
+testCase("ffmpeg-oracle", "filter-audio", "aresample-downsample-ratio-scaled-stopband", "round 5 F4 ratio-scaled sinc", () => {
+  const readData = (p) => {
+    const b = readFileSync(p);
+    let pos = 12;
+    while (pos + 8 <= b.length) {
+      const id = b.subarray(pos, pos + 4).toString("ascii");
+      const sz = b.readUInt32LE(pos + 4);
+      if (id === "data") return b.subarray(pos + 8, pos + 8 + sz);
+      pos += 8 + sz + (sz & 1);
+    }
+    throw new Error("no WAV data chunk");
+  };
+  const rmsDb = (raw) => {
+    const n = Math.floor(raw.length / 2);
+    const s0 = Math.floor(n * 0.15);
+    const s1 = Math.floor(n * 0.85);
+    let ss = 0;
+    for (let i = s0; i < s1; i++) {
+      const v = raw.readInt16LE(i * 2) / 32768;
+      ss += v * v;
+    }
+    return 20 * Math.log10(Math.sqrt(ss / Math.max(s1 - s0, 1)) + 1e-12);
+  };
+  const checks = [
+    ["alias5k", 5000, 44100, 8000, true],
+    ["alias9k", 9000, 44100, 16000, true],
+    ["alias25k", 25000, 96000, 44100, true],
+    ["pass3k", 3000, 44100, 8000, false],
+    ["pass7k", 7000, 44100, 16000, false],
+  ];
+  const reportParts = [];
+  for (const [name, freq, ir, or, isAlias] of checks) {
+    const src = path.join(FATE_DIR, `r5_${name}_src.wav`);
+    const outBf = path.join(FATE_DIR, `r5_${name}_bf.wav`);
+    const outFf = path.join(FATE_DIR, `r5_${name}_ff.wav`);
+    runCmd(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", `sine=frequency=${freq}:sample_rate=${ir}:duration=0.4`, "-af", "volume=-6dB", "-c:a", "pcm_s16le", src]);
+    runCmd(FFMPEG, ["-v", "error", "-y", "-i", src, "-ar", String(or), outFf]);
+    runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", src, "-ar", String(or), outBf]);
+    const bfDb = rmsDb(readData(outBf));
+    const ffDb = rmsDb(readData(outFf));
+    if (isAlias && bfDb > -70) throw new Error(`${name} alias too loud: bf=${bfDb.toFixed(1)}dB (ff=${ffDb.toFixed(1)}dB, want < -70dB)`);
+    if (!isAlias && Math.abs(bfDb - ffDb) > 1.2) throw new Error(`${name} passband dulled: bf=${bfDb.toFixed(1)}dB vs ff=${ffDb.toFixed(1)}dB`);
+    reportParts.push(`${name}=${bfDb.toFixed(1)}dB(ff ${ffDb.toFixed(1)})`);
+  }
+  return reportParts.join(", ");
+});
+
+testCase("ffmpeg-oracle", "flac", "flac-cover-art-map-0a-and-hash-note", "round 5 F6 FLAC cover art hash", () => {
+  const flc = path.join(FATE_DIR, "cov_r4.flac");
+  const ffMap = runCmd(FFMPEG, ["-v", "error", "-i", flc, "-map", "0:a", "-f", "md5", "-"]).stdout.trim();
+  const bfMap = runCmd(BFFMPEG, ["-loglevel", "error", "-i", flc, "-map", "0:a", "-f", "md5", "-"]).stdout.trim();
+  assertEq(bfMap, ffMap, "FLAC cover art -map 0:a md5");
+  const rNote = runCmd(BFFMPEG, ["-i", flc, "-f", "md5", "-"], true);
+  if (rNote.status !== 0 || !rNote.stderr.includes("embedded picture")) {
+    throw new Error(`expected cover art hash note on stderr, got: ${rNote.stderr}`);
+  }
+  return `-map 0:a ${bfMap} bit-exact; default hash emits cover-art note`;
+});
+
+testCase("ffmpeg-oracle", "mp4-remux", "mp4-language-preserved-and-map-0a1", "round 5 F7 MP4 language & -map 0:a:N", () => {
+  const bi = path.join(FATE_DIR, "r5_bilingual.mp4");
+  const biAll = path.join(FATE_DIR, "r5_bilingual_all.mp4");
+  const biFra = path.join(FATE_DIR, "r5_bilingual_fra.mp4");
+  runCmd(FFMPEG, [
+    "-v", "error", "-y",
+    "-f", "lavfi", "-i", "testsrc2=s=64x48:r=10:d=1",
+    "-f", "lavfi", "-i", "sine=frequency=440:d=1",
+    "-f", "lavfi", "-i", "sine=frequency=880:d=1",
+    "-map", "0:v", "-map", "1:a", "-map", "2:a",
+    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+    "-metadata:s:a:0", "language=eng", "-metadata:s:a:1", "language=fra", bi,
+  ]);
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", bi, "-c", "copy", biAll]);
+  const fpAll = JSON.parse(runCmd(FFPROBE, ["-v", "error", "-show_streams", "-of", "json", biAll]).stdout);
+  const langs = fpAll.streams.filter((s) => s.codec_type === "audio").map((s) => s.tags?.language);
+  assertEq(langs.join(","), "eng,fra", "MP4 audio languages");
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", bi, "-map", "0:a:1", "-c", "copy", biFra]);
+  const fpFra = JSON.parse(runCmd(FFPROBE, ["-v", "error", "-show_streams", "-of", "json", biFra]).stdout);
+  assertEq(fpFra.streams.length, 1, "-map 0:a:1 stream count");
+  assertEq(fpFra.streams[0].tags?.language, "fra", "-map 0:a:1 language");
+  return "audio languages eng,fra preserved; -map 0:a:1 picks fra track";
+});
+
+testCase("ffmpeg-oracle", "cli-io", "probe-raw-pcm-s24le-s32le-duration", "round 5 F9 raw PCM probe duration", () => {
+  for (const [fmt, codec] of [["s24le", "pcm_s24le"], ["s32le", "pcm_s32le"]]) {
+    const raw = path.join(FATE_DIR, `r5_2s.${fmt}`);
+    runCmd(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=2", "-ac", "2", "-f", fmt, "-c:a", codec, raw]);
+    const prb = runCmd(BFFMPEG, ["-f", fmt, "-ar", "44100", "-ac", "2", "probe", raw]).stdout;
+    if (!prb.includes("2.00 s")) throw new Error(`raw ${fmt} probe wrong duration: ${prb}`);
+  }
+  return "raw s24le & s32le probe report exact 2.00 s duration";
+});
+
+testCase("ffmpeg-oracle", "filter-video", "vf-scale-neg2-named-and-crop-iw-ih", "round 5 F10 scale=-2 / named / iw,ih", () => {
+  const outNeg = path.join(FATE_DIR, "r5_neg2.y4m");
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", y4m420, "-vf", "scale=-2:120", outNeg]);
+  const jNeg = JSON.parse(runCmd(FFPROBE, ["-v", "error", "-show_streams", "-of", "json", outNeg]).stdout);
+  assertEq(`${jNeg.streams[0].width}x${jNeg.streams[0].height}`, "160x120", "scale=-2:120 dimensions");
+  const outNamed = path.join(FATE_DIR, "r5_named.y4m");
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", y4m420, "-vf", "scale=w=160:h=120", outNamed]);
+  assertEq(readFileSync(outNamed).equals(readFileSync(outNeg)), true, "scale=w=160:h=120 matches scale=-2:120");
+  const wantCrop = runCmd(FFMPEG, ["-v", "error", "-i", y4m420, "-vf", "crop=iw/2:ih/2", "-bitexact", "-f", "framemd5", "-"]).stdout.trim();
+  const gotCrop = runCmd(BFFMPEG, ["-loglevel", "error", "-i", y4m420, "-vf", "crop=iw/2:ih/2", "-bitexact", "-f", "framemd5", "-"]).stdout.trim();
+  assertEq(gotCrop, wantCrop, "crop=iw/2:ih/2 framemd5");
+  return "scale=-2:120, scale=w=160:h=120 & crop=iw/2:ih/2 exact";
+});
+
 const passed = results.filter((r) => r.pass).length;
 const failed = results.length - passed;
 const upstreamRefPassed = results.filter((r) => r.kind === "upstream-ref" && r.pass).length;

@@ -1,13 +1,22 @@
 namespace bffmpeg.avfilter.video
 
 // Pure-Blood video filter graph parser & executor:
-// Supports: scale=W:H, crop=W:H[:X:Y], hflip, vflip, format=<pix_fmt>, null.
+// Supports: scale=W:H (and w=W:h=H, -1/-2, iw/ih expressions), crop=W:H[:X:Y] (and w=/h=/x=/y=, iw/ih),
+// hflip, vflip, format=<pix_fmt>, null.
+
+@derive(Copy)
+pub struct DimExpr {
+    pub val: i32
+    pub base: u8   // 0=literal, 1=iw, 2=ih
+    pub mul: i32
+    pub div: i32
+}
 
 @derive(Copy)
 pub enum VideoFilter {
     Null
-    Scale { w: i32, h: i32 }
-    Crop { w: u32, h: u32, x: i32, y: i32 }
+    Scale { w: DimExpr, h: DimExpr }
+    Crop { w: DimExpr, h: DimExpr, x: DimExpr, y: DimExpr, has_x: bool, has_y: bool }
     Hflip
     Vflip
     Format { fmt: bffmpeg.avutil.frame.PixFmt }
@@ -15,10 +24,81 @@ pub enum VideoFilter {
 
 priv fn parse_i32_str(s: str) -> i32 fails { bffmpeg.avutil.error.AvError } {
     let v = std.num.parse_i64(s.trim()) catch {
-        std.Malformed { .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "bad filter integer: $s" }
+        std.Malformed { .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "unsupported filter expression '$s' (supported: integers, -1, -2, iw, ih, iw/N, ih/N)" }
         std.Overflow { .. } => fail bffmpeg.avutil.error.AvError.Overflow { msg: "filter integer overflow: $s" }
     }
     v.to_i32()
+}
+
+priv fn parse_dim_expr(raw: str) -> DimExpr fails { bffmpeg.avutil.error.AvError } {
+    let s = raw.trim()
+    let low = std.text.ascii_lower_str(s)
+    if low == "iw" || low == "in_w" {
+        return DimExpr { val: 0i32, base: 1u8, mul: 1i32, div: 1i32 }
+    }
+    if low == "ih" || low == "in_h" {
+        return DimExpr { val: 0i32, base: 2u8, mul: 1i32, div: 1i32 }
+    }
+    if low.starts_with("iw/") || low.starts_with("in_w/") {
+        let off: u64 = if low.starts_with("iw/") { 3u64 } else { 5u64 }
+        let d = parse_i32_str(s[off..s.len()].clone())?
+        if d <= 0i32 { fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "filter divisor must be positive in '$s'" } }
+        return DimExpr { val: 0i32, base: 1u8, mul: 1i32, div: d }
+    }
+    if low.starts_with("ih/") || low.starts_with("in_h/") {
+        let off: u64 = if low.starts_with("ih/") { 3u64 } else { 5u64 }
+        let d = parse_i32_str(s[off..s.len()].clone())?
+        if d <= 0i32 { fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "filter divisor must be positive in '$s'" } }
+        return DimExpr { val: 0i32, base: 2u8, mul: 1i32, div: d }
+    }
+    if low.starts_with("iw*") || low.starts_with("in_w*") {
+        let off: u64 = if low.starts_with("iw*") { 3u64 } else { 5u64 }
+        let m = parse_i32_str(s[off..s.len()].clone())?
+        if m <= 0i32 { fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "filter multiplier must be positive in '$s'" } }
+        return DimExpr { val: 0i32, base: 1u8, mul: m, div: 1i32 }
+    }
+    if low.starts_with("ih*") || low.starts_with("in_h*") {
+        let off: u64 = if low.starts_with("ih*") { 3u64 } else { 5u64 }
+        let m = parse_i32_str(s[off..s.len()].clone())?
+        if m <= 0i32 { fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "filter multiplier must be positive in '$s'" } }
+        return DimExpr { val: 0i32, base: 2u8, mul: m, div: 1i32 }
+    }
+    let v = parse_i32_str(s)?
+    DimExpr { val: v, base: 0u8, mul: 1i32, div: 1i32 }
+}
+
+priv fn eval_dim_expr(e: DimExpr, iw: u32, ih: u32) -> i32 {
+    if e.base == 1u8 {
+        return ((iw.to_i64() * e.mul.to_i64()) / e.div.to_i64()).to_i32()
+    }
+    if e.base == 2u8 {
+        return ((ih.to_i64() * e.mul.to_i64()) / e.div.to_i64()).to_i32()
+    }
+    e.val
+}
+
+priv fn resolve_scale_dims(ew: DimExpr, eh: DimExpr, cur_w: u32, cur_h: u32) -> (u32, u32) {
+    let w = eval_dim_expr(ew, cur_w, cur_h)
+    let h = eval_dim_expr(eh, cur_w, cur_h)
+    let tw: u32 = if w <= 0i32 && h > 0i32 {
+        let computed = (cur_w.to_u64() * h.to_u64() + cur_h.to_u64() / 2u64) / cur_h.to_u64()
+        let aligned = if w == -2i32 { ((computed + 1u64) / 2u64) * 2u64 } else { computed }
+        if aligned < 2u64 { 2u32 } else { aligned.to_u32() }
+    } else if w > 0i32 {
+        w.to_u32()
+    } else {
+        cur_w
+    }
+    let th: u32 = if h <= 0i32 && w > 0i32 {
+        let computed = (cur_h.to_u64() * w.to_u64() + cur_w.to_u64() / 2u64) / cur_w.to_u64()
+        let aligned = if h == -2i32 { ((computed + 1u64) / 2u64) * 2u64 } else { computed }
+        if aligned < 2u64 { 2u32 } else { aligned.to_u32() }
+    } else if h > 0i32 {
+        h.to_u32()
+    } else {
+        cur_h
+    }
+    (tw, th)
 }
 
 pub fn parse_chain(spec: str) -> Vec<VideoFilter> fails { bffmpeg.avutil.error.AvError } {
@@ -42,26 +122,102 @@ pub fn parse_chain(spec: str) -> Vec<VideoFilter> fails { bffmpeg.avutil.error.A
             if dims.len() < 2u64 {
                 fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "scale expects W:H, got '$rest'" }
             }
-            if dims.len() > 2u64 {
-                fail bffmpeg.avutil.error.AvError.Unsupported { msg: "scale parameter '${dims[2]}' is not supported in Milestone 1 (uses fixed area-box downscale / bilinear upscale)" }
+            let w_expr = DimExpr { val: 0i32, base: 1u8, mul: 1i32, div: 1i32 }
+            let h_expr = DimExpr { val: 0i32, base: 2u8, mul: 1i32, div: 1i32 }
+            let got_w = false
+            let got_h = false
+            for idx in 0u64..dims.len() {
+                let tok = dims[idx].trim()
+                if tok.contains("=") {
+                    let kv = tok.split("=")
+                    if kv.len() != 2u64 {
+                        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "invalid scale parameter '$tok'" }
+                    }
+                    let k = std.text.ascii_lower_str(kv[0].trim())
+                    if k == "w" || k == "width" {
+                        w_expr = parse_dim_expr(kv[1])?
+                        got_w = true
+                    } else if k == "h" || k == "height" {
+                        h_expr = parse_dim_expr(kv[1])?
+                        got_h = true
+                    } else {
+                        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "scale parameter '$tok' is not supported in Milestone 1 (uses fixed area-box downscale / bilinear upscale)" }
+                    }
+                } else if idx == 0u64 {
+                    w_expr = parse_dim_expr(tok)?
+                    got_w = true
+                } else if idx == 1u64 {
+                    h_expr = parse_dim_expr(tok)?
+                    got_h = true
+                } else {
+                    fail bffmpeg.avutil.error.AvError.Unsupported { msg: "scale parameter '$tok' is not supported in Milestone 1 (uses fixed area-box downscale / bilinear upscale)" }
+                }
             }
-            let w = parse_i32_str(dims[0])?
-            let h = parse_i32_str(dims[1])?
-            out.push(VideoFilter.Scale { w, h })
+            if !got_w || !got_h {
+                fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "scale requires both width and height, got '$rest'" }
+            }
+            out.push(VideoFilter.Scale { w: w_expr, h: h_expr })
         } else if item.starts_with("crop=") {
             let crop_arg = item[5u64..item.len()].clone()
             let dims = crop_arg.split(":")
             if dims.len() < 2u64 {
                 fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "crop expects W:H[:X:Y]" }
             }
-            let w = parse_i32_str(dims[0])?
-            let h = parse_i32_str(dims[1])?
-            if w <= 0i32 || h <= 0i32 {
+            let w_expr = DimExpr { val: 0i32, base: 1u8, mul: 1i32, div: 1i32 }
+            let h_expr = DimExpr { val: 0i32, base: 2u8, mul: 1i32, div: 1i32 }
+            let x_expr = DimExpr { val: -1i32, base: 0u8, mul: 1i32, div: 1i32 }
+            let y_expr = DimExpr { val: -1i32, base: 0u8, mul: 1i32, div: 1i32 }
+            let got_w = false
+            let got_h = false
+            let has_x = false
+            let has_y = false
+            for idx in 0u64..dims.len() {
+                let tok = dims[idx].trim()
+                if tok.contains("=") {
+                    let kv = tok.split("=")
+                    if kv.len() != 2u64 {
+                        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "invalid crop parameter '$tok'" }
+                    }
+                    let k = std.text.ascii_lower_str(kv[0].trim())
+                    if k == "w" || k == "out_w" {
+                        w_expr = parse_dim_expr(kv[1])?
+                        got_w = true
+                    } else if k == "h" || k == "out_h" {
+                        h_expr = parse_dim_expr(kv[1])?
+                        got_h = true
+                    } else if k == "x" {
+                        x_expr = parse_dim_expr(kv[1])?
+                        has_x = true
+                    } else if k == "y" {
+                        y_expr = parse_dim_expr(kv[1])?
+                        has_y = true
+                    } else {
+                        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "crop parameter '$tok' is not supported in Milestone 1" }
+                    }
+                } else if idx == 0u64 {
+                    w_expr = parse_dim_expr(tok)?
+                    got_w = true
+                } else if idx == 1u64 {
+                    h_expr = parse_dim_expr(tok)?
+                    got_h = true
+                } else if idx == 2u64 {
+                    x_expr = parse_dim_expr(tok)?
+                    has_x = true
+                } else if idx == 3u64 {
+                    y_expr = parse_dim_expr(tok)?
+                    has_y = true
+                }
+            }
+            if !got_w || !got_h {
+                fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "crop requires width and height" }
+            }
+            if w_expr.base == 0u8 && w_expr.val <= 0i32 {
                 fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "crop dimensions must be positive" }
             }
-            let x = if dims.len() >= 3u64 { parse_i32_str(dims[2])? } else { -1i32 }
-            let y = if dims.len() >= 4u64 { parse_i32_str(dims[3])? } else { -1i32 }
-            out.push(VideoFilter.Crop { w: w.to_u32(), h: h.to_u32(), x, y })
+            if h_expr.base == 0u8 && h_expr.val <= 0i32 {
+                fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "crop dimensions must be positive" }
+            }
+            out.push(VideoFilter.Crop { w: w_expr, h: h_expr, x: x_expr, y: y_expr, has_x, has_y })
         } else if item.starts_with("format=") {
             let pf_name = item[7u64..item.len()].trim()
             let .Some(fmt) = bffmpeg.avutil.frame.parse_pix_fmt(pf_name) else {
@@ -281,6 +437,66 @@ priv fn apply_crop(
     bffmpeg.avutil.frame.VideoFrame { width: cw_u32, height: ch_u32, fmt: frame.fmt, pts: frame.pts, data: dst }
 }
 
+// Compute output pixel aspect ratio (SAR) through a video filter chain.
+// Matches FFmpeg: `crop` preserves SAR untouched; `scale` adjusts SAR to preserve display aspect ratio.
+pub fn compute_chain_sar(
+    filters: Vec<VideoFilter>
+    src_w: u32
+    src_h: u32
+    src_fmt: bffmpeg.avutil.frame.PixFmt
+    in_sar_num: i64
+    in_sar_den: i64
+) -> (i64, i64) {
+    let cur_w = src_w
+    let cur_h = src_h
+    let cur_fmt = src_fmt
+    let sn = if in_sar_num <= 0i64 { 0i64 } else { in_sar_num }
+    let sd = if in_sar_den <= 0i64 { 1i64 } else { in_sar_den }
+    for f in filters {
+        match f {
+            VideoFilter.Null | VideoFilter.Hflip | VideoFilter.Vflip => {}
+            VideoFilter.Format { fmt } => { cur_fmt = fmt }
+            VideoFilter.Crop { w, h, .. } => {
+                let cw_i = eval_dim_expr(w, cur_w, cur_h)
+                let ch_i = eval_dim_expr(h, cur_w, cur_h)
+                if cw_i > 0i32 && ch_i > 0i32 {
+                    let cw = cw_i.to_u32()
+                    let ch = ch_i.to_u32()
+                    cur_w = if cur_fmt == bffmpeg.avutil.frame.PixFmt.Yuv420p || cur_fmt == bffmpeg.avutil.frame.PixFmt.Yuv422p {
+                        cw & 0xfffffffeu32
+                    } else { cw }
+                    cur_h = if cur_fmt == bffmpeg.avutil.frame.PixFmt.Yuv420p {
+                        ch & 0xfffffffeu32
+                    } else { ch }
+                }
+                // Cropping NEVER changes pixel shape (SAR)!
+            }
+            VideoFilter.Scale { w, h } => {
+                let (tw, th) = resolve_scale_dims(w, h, cur_w, cur_h)
+                if tw != cur_w || th != cur_h {
+                    let sn0 = if sn <= 0i64 { 1i64 } else { sn }
+                    let sd0 = if sd <= 0i64 { 1i64 } else { sd }
+                    let num = sn0 * cur_w.to_i64() * th.to_i64()
+                    let den = sd0 * cur_h.to_i64() * tw.to_i64()
+                    let a = if num < 0i64 { 0i64 - num } else { num }
+                    let b = if den < 0i64 { 0i64 - den } else { den }
+                    while b != 0i64 {
+                        let t = a % b
+                        a = b
+                        b = t
+                    }
+                    let g = if a == 0i64 { 1i64 } else { a }
+                    sn = num / g
+                    sd = den / g
+                }
+                cur_w = tw
+                cur_h = th
+            }
+        }
+    }
+    (sn, sd)
+}
+
 pub fn apply_chain(
     filters: Vec<VideoFilter>
     move frame: bffmpeg.avutil.frame.VideoFrame
@@ -292,26 +508,18 @@ pub fn apply_chain(
             VideoFilter.Hflip => apply_hflip(move cur)
             VideoFilter.Vflip => apply_vflip(cur)
             VideoFilter.Format { fmt } => bffmpeg.swscale.scale.convert_pix_fmt(cur, fmt)?
-            VideoFilter.Crop { w, h, x, y } => apply_crop(cur, w, h, x, y)?
+            VideoFilter.Crop { w, h, x, y, has_x, has_y } => {
+                let cw_i = eval_dim_expr(w, cur.width, cur.height)
+                let ch_i = eval_dim_expr(h, cur.width, cur.height)
+                if cw_i <= 0i32 || ch_i <= 0i32 {
+                    fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "crop dimensions must be positive" }
+                }
+                let rx = if has_x { eval_dim_expr(x, cur.width, cur.height) } else { -1i32 }
+                let ry = if has_y { eval_dim_expr(y, cur.width, cur.height) } else { -1i32 }
+                apply_crop(cur, cw_i.to_u32(), ch_i.to_u32(), rx, ry)?
+            }
             VideoFilter.Scale { w, h } => {
-                let tw: u32 = if w <= 0i32 && h > 0i32 {
-                    let computed = (cur.width.to_u64() * h.to_u64()) / cur.height.to_u64()
-                    let aligned = if w == -2i32 { computed & 0xfffffffffffffffeu64 } else { computed }
-                    if aligned < 2u64 { 2u32 } else { aligned.to_u32() }
-                } else if w > 0i32 {
-                    w.to_u32()
-                } else {
-                    cur.width
-                }
-                let th: u32 = if h <= 0i32 && w > 0i32 {
-                    let computed = (cur.height.to_u64() * w.to_u64()) / cur.width.to_u64()
-                    let aligned = if h == -2i32 { computed & 0xfffffffffffffffeu64 } else { computed }
-                    if aligned < 2u64 { 2u32 } else { aligned.to_u32() }
-                } else if h > 0i32 {
-                    h.to_u32()
-                } else {
-                    cur.height
-                }
+                let (tw, th) = resolve_scale_dims(w, h, cur.width, cur.height)
                 bffmpeg.swscale.scale.scale_frame(cur, tw, th)?
             }
         }

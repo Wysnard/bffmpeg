@@ -238,6 +238,12 @@ Time:    ${race.bffmpegMs.toFixed(1)} ms vs ${race.ffmpegMs.toFixed(1)} ms (${ra
 Memory:  ${race.bffmpegRssMb.toFixed(2)} MB vs ${race.ffmpegRssMb.toFixed(2)} MB peak RSS (${race.memRatio.toFixed(2)}× less RAM)`
   : "";
 
+function shortFfmpegVer(v) {
+  const m = String(v || "").match(/ffmpeg\s+version\s+([^\s]+)/i);
+  return m ? `ffmpeg ${m[1]}` : String(v || "").split("Copyright")[0].trim();
+}
+const shortFfVer = shortFfmpegVer(fate.ffmpegVersion);
+
 const html = `<!doctype html>
 <html lang="en">
 <head>
@@ -601,7 +607,7 @@ const html = `<!doctype html>
       <div class="verdict-item">Binary: <strong class="win">${bfSizeMb.toFixed(2)} MB</strong> <span class="muted">vs ${ffSizeMb.toFixed(2)} MB ffmpeg+libav* (${primaryBench.binarySize.smallerFactor.toFixed(2)}× smaller)</span></div>
       <div class="verdict-item">Memory: <strong class="win">${primaryLowerMem}/${primaryMedia.length} lower RSS</strong> <span class="muted">(${meanMemCut}× mean cut)</span></div>
       <div class="verdict-item">Native speed: <strong class="win">${primaryWins} faster</strong> · <strong class="tie">${primaryTies} tie</strong> · <strong class="loss">${primaryLosses} slower</strong> <span class="muted">(${primarySustainedWins}/${primarySustained.length} sustained)</span></div>
-      <div class="verdict-item">Conformance: <strong class="${allPassing ? "win" : "fail-ink"}">${passedTests}/${totalTests} (${passRate}%)</strong> <span class="muted">· ${passKind("upstream-ref")} of ${fate.upstreamFateRefs.toLocaleString()} upstream FATE refs · ${esc(fate.ffmpegVersion || "")}</span></div>
+      <div class="verdict-item">Conformance: <strong class="${allPassing ? "win" : "fail-ink"}">${passedTests}/${totalTests} (${passRate}%)</strong> <span class="muted">· ${passKind("upstream-ref")} of ${fate.upstreamFateRefs.toLocaleString()} upstream FATE refs${shortFfVer ? ` · ${esc(shortFfVer)}` : ""}</span></div>
     </div>
   </header>
 
@@ -857,7 +863,7 @@ ${hiRows}
 
 - **Upstream FATE coverage:** **${passKind("upstream-ref")} of ${fate.upstreamFateRefs.toLocaleString()}** upstream FATE reference files (\`${fate.upstreamTotalRefs.toLocaleString()}\` total in \`FFmpeg/tests/ref/\`).
 - **Milestone 1 suite (\`node scripts/fate.mjs\` · \`${fate.ffmpegVersion || "local ffmpeg"}\`):** \`${passedTests}/${totalTests} passed (${passRate}%)\` — ${passKind("upstream-ref")} upstream FATE refs, ${passKind("ffmpeg-oracle")} bit-exact \`ffmpeg\` oracle cases, ${passKind("interop-check")} decode/metadata interop checks, ${passKind("policy-error")} error/safety policy checks. Also passes 100% on native Linux \`aarch64\` FFmpeg 6.1.1 inside \`Dockerfile.bench\`.
-- **Known kernel & format differences:** \`scale\` uses area-box downscaling / bilinear upscaling (vs \`swscale\` bicubic); \`aresample\` uses a 32-tap polyphase Blackman-windowed sinc filter in both directions (attenuates aliasing/imaging below -58 dB, differs bit-for-bit from \`swresample\` Kaiser); \`-ac 1\` stereo-to-mono downmix and FFmpeg 6.1 \`volume\` can differ by up to ±1 LSB on half-integer ties; \`format=rgb24\`/\`yuv444p\` use integer BT.601 (\`format=gray\` is 0-diff); FLAC Vorbis comment tags and embedded cover art (\`PICTURE\`) are preserved on FLAC->FLAC (and warned when converting to WAV/AIFF/AU); WAV/AIFF metadata tags warn when not copied; FFV1 supports RFC 9043 v3 (\`-level 3\`) only and preserves \`vprp\` SAR; \`framemd5\` emits FFmpeg 6+ \`#channel_layout_name\` (omitting FFmpeg 5's legacy \`#channel_layout\` hex line); \`verify/\` runs bounded state-space tests over fixed fixtures.
+- **Known kernel & format differences:** \`scale\` uses area-box downscaling / bilinear upscaling (vs \`swscale\` bicubic); \`aresample\` uses a ratio-scaled polyphase Blackman-windowed sinc filter (32 taps for upsampling, up to 256 taps proportional to \`in_rate/out_rate\` for downsampling, attenuating out-of-band aliasing/imaging below -70 dB across tested ratios, differing bit-for-bit from \`swresample\` Kaiser); \`-ac 1\` stereo-to-mono downmix and FFmpeg 6.1 \`volume\` can differ by up to ±1 LSB on half-integer ties; \`format=rgb24\`/\`yuv444p\` use integer BT.601 (\`format=gray\` is 0-diff); 24-bit and float WAV -> WAV preserve input bit depth by default (whereas \`ffmpeg\` defaults to 16-bit \`pcm_s16le\`); MP4 \`-c copy\` preserves all streams by default (whereas \`ffmpeg\` selects one per type unless \`-map 0\` is passed) and refuses \`-f framecrc\`/\`-f framemd5\` (use \`-c copy -f crc\` or \`-f md5\` for exact packet hashes); FLAC Vorbis comment tags and embedded cover art (\`PICTURE\`) are preserved on FLAC->FLAC (warned when converting to WAV/AIFF/AU, and FLAC hashing inspects audio only — pass \`-map 0:a\` to match \`ffmpeg\`, which hashes attached cover art too); WAV/AIFF metadata tags warn when not copied; FFV1 supports RFC 9043 v3 (\`-level 3\`) only and preserves \`vprp\` SAR; \`framemd5\` emits FFmpeg 6+ \`#channel_layout_name\` (omitting FFmpeg 5's legacy \`#channel_layout\` hex line); \`verify/\` runs bounded state-space tests over fixed fixtures.
 
 ## Roadmap
 

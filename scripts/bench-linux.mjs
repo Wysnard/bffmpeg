@@ -310,6 +310,17 @@ const workloads = [
     },
   },
   {
+    id: "y4m-720p-150f-upscale-1080p",
+    category: "sustained",
+    label: "720p (150f) scale=1920:1080",
+    ffArgs: ["-v", "error", "-i", y4m720, "-vf", "scale=1920:1080", "-f", "crc", "-"],
+    bfArgs: ["-i", y4m720, "-vf", "scale=1920:1080", "-f", "crc", "-"],
+    checkParity: (a, b) => {
+      if (!a.startsWith("CRC=") || !b.startsWith("CRC=")) throw new Error(`upscale CRC failed: ${a} vs ${b}`);
+      return `bilinear kernel (${b}; differs from swscale bicubic)`;
+    },
+  },
+  {
     id: "y4m-720p-150f-ffv1-enc",
     category: "sustained",
     label: "720p (150f) -> FFV1 AVI",

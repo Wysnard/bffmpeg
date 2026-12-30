@@ -42,6 +42,7 @@ pub struct Mp4Track {
     pub height: u32
     pub sample_rate: u32
     pub channels: u16
+    pub language: u16
     pub tkhd_matrix: Vec<u8>
     pub src_elst: Vec<u8>
     pub stsd_payload: Vec<u8>
@@ -443,6 +444,7 @@ priv fn parse_trak(d: [u8], start: u64, end: u64, file_size: u64) -> Mp4Track fa
     let height: u32 = 0u32
     let sample_rate: u32 = 0u32
     let channels: u16 = 0u16
+    let language: u16 = 0x55c4u16
     let tkhd_matrix: Vec<u8> = []
     let src_elst: Vec<u8> = []
     let stsd_payload: Vec<u8> = []
@@ -487,9 +489,14 @@ priv fn parse_trak(d: [u8], start: u64, end: u64, file_size: u64) -> Mp4Track fa
                 let .Some(mb) = next_box(d, mp, be) else { break }
                 if eq_fourcc(d, mb.kind_off, 'm', 'd', 'h', 'd') {
                     let ver = d[mb.body_start]
-                    if ver == 1u8 && mb.box_end - mb.body_start >= 32u64 {
+                    if ver == 1u8 && mb.box_end - mb.body_start >= 34u64 {
                         timescale = u32_be_at(d, mb.body_start + 20u64)
                         duration = u64_be_at(d, mb.body_start + 24u64)
+                        language = u16_be_at(d, mb.body_start + 32u64)
+                    } else if mb.box_end - mb.body_start >= 22u64 {
+                        timescale = u32_be_at(d, mb.body_start + 12u64)
+                        duration = u32_be_at(d, mb.body_start + 16u64).to_u64()
+                        language = u16_be_at(d, mb.body_start + 20u64)
                     } else if mb.box_end - mb.body_start >= 20u64 {
                         timescale = u32_be_at(d, mb.body_start + 12u64)
                         duration = u32_be_at(d, mb.body_start + 16u64).to_u64()
@@ -544,6 +551,7 @@ priv fn parse_trak(d: [u8], start: u64, end: u64, file_size: u64) -> Mp4Track fa
         height
         sample_rate
         channels
+        language
         tkhd_matrix
         src_elst
         stsd_payload
@@ -666,12 +674,50 @@ priv fn write_fourcc_str(mut out: std.bytes.Bytes, s: str) {
 
 // Build `moov` box for filtered track sample slices using provided chunk offsets (one chunk per track).
 // `preroll_media` holds per-track pre-roll media time to skip via `edts`/`elst` when trimming snapped to an earlier keyframe.
+priv fn parse_elst_offsets(src_elst: [u8]) -> (i64, i64) {
+    if src_elst.len() < 8u64 { return (0i64, 0i64) }
+    let ver = src_elst[0]
+    let cnt = u32_be_at(src_elst, 4u64).to_u64()
+    let off: u64 = 8u64
+    let empty_mov: i64 = 0i64
+    let media_skip: i64 = 0i64
+    for _ in 0u64..cnt {
+        if ver == 1u8 {
+            if off + 20u64 > src_elst.len() { break }
+            let seg = u64_be_at(src_elst, off).to_i64()
+            let mt = u64_be_at(src_elst, off + 8u64).to_i64()
+            if mt == -1i64 {
+                empty_mov += seg
+            } else {
+                media_skip = if mt > 0i64 { mt } else { 0i64 }
+                break
+            }
+            off += 20u64
+        } else {
+            if off + 12u64 > src_elst.len() { break }
+            let seg = u32_be_at(src_elst, off).to_i64()
+            let mt_u = u32_be_at(src_elst, off + 4u64)
+            let mt = if mt_u >= 0x80000000u32 { mt_u.to_i64() - 4294967296i64 } else { mt_u.to_i64() }
+            if mt == -1i64 {
+                empty_mov += seg
+            } else {
+                media_skip = if mt > 0i64 { mt } else { 0i64 }
+                break
+            }
+            off += 12u64
+        }
+    }
+    (empty_mov, media_skip)
+}
+
 priv fn build_moov(
     movie_ts: u32
     udta_payload: [u8]
     tracks: Vec<Mp4Track>
     ranges: Vec<(u64, u64)>
-    preroll_media: Vec<i64>
+    out_empty_mov: Vec<i64>
+    out_media_skip: Vec<i64>
+    out_play_dur_mov: Vec<i64>
     preserve_src_elst: bool
     mdat_track_offsets: Vec<u64>
     mut out: std.bytes.Bytes
@@ -679,7 +725,7 @@ priv fn build_moov(
     out.clear()
     let moov_at = begin_box(mut out, b"moov")
 
-    // Compute per-track raw media duration and visible movie duration (accounting for keyframe pre-roll skip).
+    // Compute per-track raw media duration and visible movie duration (accounting for empty delay & media skip).
     let max_movie_dur: u64 = 0u64
     let track_durs: Vec<u64> = []
     let track_movie_durs: Vec<u64> = []
@@ -690,13 +736,17 @@ priv fn build_moov(
             td += tracks[ti].samples[si].duration.to_u64()
         }
         track_durs.push(td)
-        let pr = if preroll_media[ti] > 0i64 { preroll_media[ti].to_u64() } else { 0u64 }
+        let pr = if out_media_skip[ti] > 0i64 { out_media_skip[ti].to_u64() } else { 0u64 }
         let vis_td = if td > pr { td - pr } else { td }
-        let md = if tracks[ti].timescale > 0u32 {
+        let md_play = if out_play_dur_mov[ti] > 0i64 {
+            out_play_dur_mov[ti].to_u64()
+        } else if tracks[ti].timescale > 0u32 {
             (vis_td * movie_ts.to_u64()) / tracks[ti].timescale.to_u64()
         } else {
             vis_td
         }
+        let emp_u = if out_empty_mov[ti] > 0i64 { out_empty_mov[ti].to_u64() } else { 0u64 }
+        let md = emp_u + md_play
         track_movie_durs.push(md)
         if md > max_movie_dur {
             max_movie_dur = md
@@ -773,24 +823,31 @@ priv fn build_moov(
         out.push_u32_be(tracks[ti].height << 16u32)
         end_box(mut out, tkhd_at)
 
-        // Preserve source edts/elst verbatim on untrimmed remux (keeps audio delay & AAC priming trim),
-        // or emit a synthetic edts/elst for keyframe pre-roll skip / B-frame initial CTS offset.
-        let first_cts = tracks[ti].samples[s0].cts_offset.to_i64()
-        let pr = preroll_media[ti]
+        // Preserve source edts/elst verbatim on untrimmed remux,
+        // or write exact edit list preserving delayed start (empty edit) + media skip (keyframe pre-roll / AAC priming / B-frames).
+        let emp = out_empty_mov[ti]
+        let mskip = out_media_skip[ti]
+        let pdur = if out_play_dur_mov[ti] > 0i64 { out_play_dur_mov[ti].to_u64() } else { m_dur }
         if preserve_src_elst && tracks[ti].src_elst.len() >= 8u64 {
             let edts_at = begin_box(mut out, b"edts")
             let elst_at = begin_box(mut out, b"elst")
             out.push_bytes(tracks[ti].src_elst.view_of())
             end_box(mut out, elst_at)
             end_box(mut out, edts_at)
-        } else if pr > 0i64 || first_cts > 0i64 {
-            let media_time = if pr > 0i64 { pr + first_cts } else { first_cts }
+        } else if emp > 0i64 || mskip > 0i64 {
             let edts_at = begin_box(mut out, b"edts")
             let elst_at = begin_box(mut out, b"elst")
+            let n_ent: u32 = if emp > 0i64 { 2u32 } else { 1u32 }
             out.push_u32_be(0u32)
-            out.push_u32_be(1u32)
-            out.push_u32_be(m_dur.to_u32())
-            out.push_u32_be(media_time.to_u32())
+            out.push_u32_be(n_ent)
+            if emp > 0i64 {
+                out.push_u32_be(emp.to_u32())
+                out.push_u32_be(0xffffffffu32)
+                out.push_u16_be(1u16)
+                out.push_u16_be(0u16)
+            }
+            out.push_u32_be(pdur.to_u32())
+            out.push_u32_be(mskip.to_u32())
             out.push_u16_be(1u16)
             out.push_u16_be(0u16)
             end_box(mut out, elst_at)
@@ -805,7 +862,7 @@ priv fn build_moov(
         out.push_u32_be(0u32)
         out.push_u32_be(tracks[ti].timescale)
         out.push_u32_be(td.to_u32())
-        out.push_u16_be(0x55c4u16)
+        out.push_u16_be(tracks[ti].language)
         out.push_u16_be(0u16)
         end_box(mut out, mdhd_at)
 
@@ -968,8 +1025,24 @@ priv fn build_moov(
     end_box(mut out, moov_at)
 }
 
+priv fn remove_tmp_quiet_mp4(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn should_use_atomic_mp4(path: str) -> bool needs { std.sys.Fs } {
+    let lst = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { .. } => return true
+    }
+    match lst.kind {
+        std.sys.FileKind.File => true
+        _ => false
+    }
+}
+
 // Stream-copy MP4 remux + optional trim (`ss_us`, `duration_us` < 0 means to end) + optional `-map` track filter.
-// Validates non-empty packet selection before opening `out_path` and streams `mdat` packets in 64 KB chunks.
+// Honors per-track source edit lists (empty-edit delays, AAC priming, B-frame CTS shift), checks SIGINT/SIGTERM,
+// and writes atomically via temporary file + rename for regular files.
 pub fn remux_stream_copy(
     in_fd: std.os.Fd
     mp4: Mp4File
@@ -978,7 +1051,8 @@ pub fn remux_stream_copy(
     duration_us: i64
     max_video_frames: i64
     out_path: str
-) needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    sig_w: std.sys.SignalWatcher
+) needs { std.sys.Fs, std.sys.Signals } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
     let active_tracks: Vec<Mp4Track> = []
     for idx in selected_tracks {
         if idx < mp4.tracks.len() {
@@ -993,6 +1067,7 @@ pub fn remux_stream_copy(
                 height: src.height
                 sample_rate: src.sample_rate
                 channels: src.channels
+                language: src.language
                 tkhd_matrix: src.tkhd_matrix.clone()
                 src_elst: src.src_elst.clone()
                 stsd_payload: src.stsd_payload.clone()
@@ -1006,54 +1081,135 @@ pub fn remux_stream_copy(
 
     let is_trimmed = ss_us > 0i64 || duration_us >= 0i64 || max_video_frames >= 0i64
     let ranges: Vec<(u64, u64)> = []
-    let preroll_media: Vec<i64> = []
+    let out_empty_mov: Vec<i64> = []
+    let out_media_skip: Vec<i64> = []
+    let out_play_dur_mov: Vec<i64> = []
     let track_payload_sizes: Vec<u64> = []
     let total_mdat_payload: u64 = 0u64
     let total_selected_packets: u64 = 0u64
 
+    let mts = if mp4.timescale > 0u32 { mp4.timescale.to_i64() } else { 1000i64 }
     let us_tb = bffmpeg.avutil.rational.make(1i64, 1000000i64)?
+    let mov_tb = bffmpeg.avutil.rational.make(1i64, mts)?
+
     for ti in 0u64..active_tracks.len() {
         let ts = active_tracks[ti].timescale.to_i64()
         let tr_tb = bffmpeg.avutil.rational.make(1i64, ts)?
-        let start_ts: i64 = if ss_us > 0i64 { bffmpeg.avutil.rational.rescale_q(ss_us, us_tb, tr_tb)? } else { 0i64 }
+        let (src_empty_mov, src_media_skip) = parse_elst_offsets(active_tracks[ti].src_elst.view_of())
+        let empty_delay_us = if src_empty_mov > 0i64 { bffmpeg.avutil.rational.rescale_q(src_empty_mov, mov_tb, us_tb)? } else { 0i64 }
         let has_end = duration_us >= 0i64
-        let end_ts: i64 = if has_end { bffmpeg.avutil.rational.rescale_q(ss_us + duration_us, us_tb, tr_tb)? } else { 0i64 }
+        let n = active_tracks[ti].samples.len()
 
         let s0: u64 = 0u64
-        let n = active_tracks[ti].samples.len()
-        while s0 < n && active_tracks[ti].samples[s0].dts < start_ts {
-            s0 += 1u64
-        }
-        let target_s0 = s0
-        // For video tracks, snap start back to nearest preceding keyframe when trimming,
-        // and record exact pre-roll offset for the ISO 14496-12 edts/elst skip entry!
-        let pr: i64 = 0i64
-        if s0 > 0u64 && s0 < n && active_tracks[ti].handler_type == "vide" {
-            let k = s0
-            while k > 0u64 && !active_tracks[ti].samples[k].is_sync {
-                k -= 1u64
-            }
-            if active_tracks[ti].samples[k].is_sync {
-                s0 = k
-                if start_ts > active_tracks[ti].samples[s0].dts {
-                    pr = start_ts - active_tracks[ti].samples[s0].dts
+        let s1: u64 = n
+        let emp_mov: i64 = 0i64
+        let mskip: i64 = src_media_skip
+        let play_dur_mov: i64 = 0i64
+
+        if !is_trimmed {
+            s0 = 0u64
+            s1 = n
+            emp_mov = src_empty_mov
+            mskip = src_media_skip
+        } else if ss_us < empty_delay_us {
+            // Trim window starts BEFORE this delayed track begins: keep remaining empty-edit delay and start at sample 0.
+            let rem_delay_us = empty_delay_us - ss_us
+            emp_mov = bffmpeg.avutil.rational.rescale_q(rem_delay_us, us_tb, mov_tb)?
+            s0 = 0u64
+            mskip = src_media_skip
+            if has_end {
+                let win_end_us = ss_us + duration_us
+                if win_end_us <= empty_delay_us {
+                    s1 = 0u64
+                } else {
+                    let play_us = win_end_us - empty_delay_us
+                    let end_media_ts = src_media_skip + bffmpeg.avutil.rational.rescale_q(play_us, us_tb, tr_tb)?
+                    s1 = 0u64
+                    while s1 < n && active_tracks[ti].samples[s1].dts < end_media_ts {
+                        s1 += 1u64
+                    }
+                    play_dur_mov = bffmpeg.avutil.rational.rescale_q(play_us, us_tb, mov_tb)?
                 }
             }
-        }
-        let s1 = n
-        if has_end {
-            s1 = target_s0
-            while s1 < n && active_tracks[ti].samples[s1].dts < end_ts {
-                s1 += 1u64
+            if max_video_frames >= 0i64 && active_tracks[ti].handler_type == "vide" {
+                let cap = max_video_frames.to_u64()
+                if cap < s1 { s1 = cap }
+            }
+        } else {
+            // Trim window starts AT OR AFTER this track begins: convert (ss_us - empty_delay_us) into track media time.
+            let rel_ss_us = ss_us - empty_delay_us
+            let target_media_ts = src_media_skip + bffmpeg.avutil.rational.rescale_q(rel_ss_us, us_tb, tr_tb)?
+            if rel_ss_us == 0i64 {
+                s0 = 0u64
+                mskip = src_media_skip
+            } else {
+                let target_s0: u64 = 0u64
+                while target_s0 < n && active_tracks[ti].samples[target_s0].dts < target_media_ts {
+                    target_s0 += 1u64
+                }
+                if active_tracks[ti].handler_type == "vide" {
+                    let k = if target_s0 < n { target_s0 } else if n > 0u64 { n - 1u64 } else { 0u64 }
+                    while k > 0u64 && !active_tracks[ti].samples[k].is_sync {
+                        k -= 1u64
+                    }
+                    s0 = k
+                    if s0 < n {
+                        let skip_raw = target_media_ts - active_tracks[ti].samples[s0].dts
+                        mskip = if skip_raw > 0i64 { skip_raw } else { 0i64 }
+                    }
+                } else {
+                    if target_s0 > 0u64 && target_s0 <= n {
+                        let prev = active_tracks[ti].samples[target_s0 - 1u64]
+                        if prev.dts + prev.duration.to_i64() > target_media_ts {
+                            s0 = target_s0 - 1u64
+                        } else {
+                            s0 = target_s0
+                        }
+                    } else {
+                        s0 = target_s0
+                    }
+                    if s0 < n {
+                        let skip_raw = target_media_ts - active_tracks[ti].samples[s0].dts
+                        mskip = if skip_raw > 0i64 { skip_raw } else { 0i64 }
+                    }
+                }
+            }
+            if has_end {
+                let end_media_ts = src_media_skip + bffmpeg.avutil.rational.rescale_q((ss_us + duration_us) - empty_delay_us, us_tb, tr_tb)?
+                s1 = s0
+                while s1 < n && active_tracks[ti].samples[s1].dts < end_media_ts {
+                    s1 += 1u64
+                }
+                play_dur_mov = bffmpeg.avutil.rational.rescale_q(duration_us, us_tb, mov_tb)?
+            } else {
+                s1 = n
+            }
+            if max_video_frames >= 0i64 && active_tracks[ti].handler_type == "vide" {
+                let base_idx = s0
+                if rel_ss_us > 0i64 {
+                    while base_idx < s1 && active_tracks[ti].samples[base_idx].dts + active_tracks[ti].samples[base_idx].cts_offset.to_i64() < target_media_ts {
+                        base_idx += 1u64
+                    }
+                }
+                let cap = base_idx + max_video_frames.to_u64()
+                if cap < s1 { s1 = cap }
             }
         }
-        if max_video_frames >= 0i64 && active_tracks[ti].handler_type == "vide" {
-            let cap = target_s0 + max_video_frames.to_u64()
-            if cap < s1 { s1 = cap }
-        }
+
         if s1 < s0 { s1 = s0 }
+        if s1 > s0 {
+            let td: u64 = 0u64
+            for si in s0..s1 { td += active_tracks[ti].samples[si].duration.to_u64() }
+            let avail_tr = if td.to_i64() > mskip { td.to_i64() - mskip } else { td.to_i64() }
+            let avail_mov = bffmpeg.avutil.rational.rescale_q(avail_tr, tr_tb, mov_tb)?
+            if play_dur_mov <= 0i64 || avail_mov < play_dur_mov {
+                play_dur_mov = avail_mov
+            }
+        }
         ranges.push((s0, s1))
-        preroll_media.push(pr)
+        out_empty_mov.push(emp_mov)
+        out_media_skip.push(mskip)
+        out_play_dur_mov.push(play_dur_mov)
         total_selected_packets += s1 - s0
         let sz: u64 = 0u64
         for si in s0..s1 {
@@ -1066,9 +1222,6 @@ pub fn remux_stream_copy(
     if total_selected_packets == 0u64 {
         fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "MP4 remux selected 0 packets (empty trim window or no samples in tracks)" }
     }
-
-    let out_fd = std.sys.Fs.open(out_path, std.sys.OpenHow.Truncate)?
-    defer std.sys.Fs.close_quiet(move out_fd)
 
     // Build ftyp box (24 bytes)
     let ftyp = std.bytes.Bytes.with_capacity(24u64)
@@ -1083,7 +1236,7 @@ pub fn remux_stream_copy(
     // Pass 1: compute exact moov size with dummy offsets
     let dummy_offs: Vec<u64> = Vec.filled(active_tracks.len(), 0u64)
     let moov = std.bytes.Bytes.with_capacity(4096u64)
-    build_moov(mp4.timescale, mp4.udta_payload.view_of(), active_tracks, ranges, preroll_media, !is_trimmed, dummy_offs, mut moov)
+    build_moov(mp4.timescale, mp4.udta_payload.view_of(), active_tracks, ranges, out_empty_mov, out_media_skip, out_play_dur_mov, !is_trimmed, dummy_offs, mut moov)
 
     // Pass 2: fill exact mdat offsets (ftyp + moov + 16-byte mdat64 header)
     let mdat_hdr_len: u64 = 16u64
@@ -1093,37 +1246,60 @@ pub fn remux_stream_copy(
         real_offs.push(cursor)
         cursor += track_payload_sizes[ti]
     }
-    build_moov(mp4.timescale, mp4.udta_payload.view_of(), active_tracks, ranges, preroll_media, !is_trimmed, real_offs, mut moov)
+    build_moov(mp4.timescale, mp4.udta_payload.view_of(), active_tracks, ranges, out_empty_mov, out_media_skip, out_play_dur_mov, !is_trimmed, real_offs, mut moov)
 
-    // Write ftyp + moov + mdat header
-    std.sys.Fs.write_all(out_fd, ftyp.view_of())?
-    std.sys.Fs.write_all(out_fd, moov.view_of())?
+    let use_tmp = should_use_atomic_mp4(out_path)
+    let write_path = if use_tmp { "${out_path}.bffmpeg.tmp" } else { out_path.clone() }
+    let committed = !use_tmp
+    defer {
+        if !committed { let _ = remove_tmp_quiet_mp4(write_path) }
+    }
+    {
+        let out_fd = std.sys.Fs.open(write_path, std.sys.OpenHow.Truncate) catch {
+            std.sys.IoError { kind: io_kind, .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "cannot write output '${out_path}': $io_kind" }
+        }
+        defer std.sys.Fs.close_quiet(move out_fd)
 
-    let mdat_hdr = std.bytes.Bytes.with_capacity(16u64)
-    mdat_hdr.push_u32_be(1u32)
-    mdat_hdr.push_bytes(b"mdat")
-    mdat_hdr.push_u64_be(mdat_hdr_len + total_mdat_payload)
-    std.sys.Fs.write_all(out_fd, mdat_hdr.view_of())?
+        std.sys.Fs.write_all(out_fd, ftyp.view_of())?
+        std.sys.Fs.write_all(out_fd, moov.view_of())?
 
-    // Stream each track's selected samples directly from in_fd to out_fd in 64KB chunks!
-    let chunk_buf = std.bytes.Bytes.with_capacity(65536u64)
-    for ti in 0u64..active_tracks.len() {
-        let (s0, s1) = ranges[ti]
-        for si in s0..s1 {
-            let smp = active_tracks[ti].samples[si]
-            let rem = smp.size.to_u64()
-            let off = smp.offset
-            while rem > 0u64 {
-                let take = if rem > 65536u64 { 65536u64 } else { rem }
-                chunk_buf.clear()
-                let n = std.sys.Fs.read_at(in_fd, off, take, mut chunk_buf)?
-                if n == 0u64 {
-                    fail bffmpeg.avutil.error.AvError.Truncated { msg: "unexpected EOF while copying MP4 mdat sample" }
+        let mdat_hdr = std.bytes.Bytes.with_capacity(16u64)
+        mdat_hdr.push_u32_be(1u32)
+        mdat_hdr.push_bytes(b"mdat")
+        mdat_hdr.push_u64_be(mdat_hdr_len + total_mdat_payload)
+        std.sys.Fs.write_all(out_fd, mdat_hdr.view_of())?
+
+        let chunk_buf = std.bytes.Bytes.with_capacity(65536u64)
+        for ti in 0u64..active_tracks.len() {
+            let (s0, s1) = ranges[ti]
+            for si in s0..s1 {
+                let sig = std.sys.Signals.try_recv(sig_w) catch { std.sys.IoError { .. } => .None }
+                if sig is .Some(_) {
+                    fail bffmpeg.avutil.error.AvError.Interrupted { msg: "stopped by signal" }
                 }
-                std.sys.Fs.write_all(out_fd, chunk_buf.view_of())?
-                off += n
-                rem -= n
+                let smp = active_tracks[ti].samples[si]
+                let rem = smp.size.to_u64()
+                let off = smp.offset
+                while rem > 0u64 {
+                    let sig2 = std.sys.Signals.try_recv(sig_w) catch { std.sys.IoError { .. } => .None }
+                    if sig2 is .Some(_) {
+                        fail bffmpeg.avutil.error.AvError.Interrupted { msg: "stopped by signal" }
+                    }
+                    let take = if rem > 65536u64 { 65536u64 } else { rem }
+                    chunk_buf.clear()
+                    let n = std.sys.Fs.read_at(in_fd, off, take, mut chunk_buf)?
+                    if n == 0u64 {
+                        fail bffmpeg.avutil.error.AvError.Truncated { msg: "unexpected EOF while copying MP4 mdat sample" }
+                    }
+                    std.sys.Fs.write_all(out_fd, chunk_buf.view_of())?
+                    off += n
+                    rem -= n
+                }
             }
         }
+    }
+    if use_tmp {
+        std.sys.Fs.rename(write_path, out_path)?
+        committed = true
     }
 }

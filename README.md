@@ -2,7 +2,7 @@
 
 # bffmpeg
 
-**Pure-Blood rewrite of FFmpeg (Milestone 1)** — standalone 1.9 MB binary with zero C/`libav*` dependencies, constant O(1) streaming memory, and bit-exact verification against upstream `ffmpeg`.
+**Pure-Blood rewrite of FFmpeg (Milestone 1)** — standalone ~2.0 MB binary with zero C/`libav*` dependencies, constant O(1) streaming memory, and bit-exact verification against upstream `ffmpeg`.
 
 ## Works Today vs Not Yet
 
@@ -18,7 +18,7 @@
 **Requirements:** Build from source today with [Blood](https://blood-lang.org) `0.0.28` and Clang 16+ (prebuilt macOS/Linux release binaries with SHA-256 checksums are planned for the public release tag). For the conformance and benchmark scripts, Node 22+ and `ffmpeg`/`ffprobe` on `PATH` (or set `FFMPEG=/path/to/ffmpeg`; e.g. `brew install ffmpeg` or `apt install ffmpeg`).
 
 ```sh
-# 1. Build standalone pure-Blood binary (~1.9 MB, zero C/libav* deps)
+# 1. Build standalone pure-Blood binary (~2.0 MB, zero C/libav* deps)
 BLOOD_CPU=native blood build --opt 3 --lto thin -o bffmpeg && strip bffmpeg
 
 # 2. One-command proof on your own file (or built-in 10s WAV): locks identical MD5 + size, time & RSS
@@ -101,7 +101,7 @@ avutil/       error, rational (AVRational + trim math), adler32, md5, frame (che
 avcodec/      pcm (u8/s8/s16/s24/s32/f32), flac_codec (RFC 9639 streaming), image_codec (10 formats), ffv1_codec (RFC 9043 v3)
 avformat/     wav, aiff (AIFF/AIFC), au, avi (RIFF/AVI FFV1 + vprp SAR), y4m, mp4 (streaming ISOBMFF + edts/udta/-map), hash_muxer
 avfilter/     audio (volume, atrim, anull, aresample, pan), video (scale, crop, hflip, vflip, format, null)
-swresample/   PCM conversion, channel remix, 32-tap polyphase Blackman-windowed sinc resampling (up & down)
+swresample/   PCM conversion, channel remix, ratio-scaled polyphase Blackman-windowed sinc resampling (up & down)
 swscale/      area-averaged box downscaling / bilinear upscaling & BT.601 pixel format conversion
 cli/          args (FFmpeg CLI grammar), info (-version/-formats/-codecs/-filters/-pix_fmts), pipeline
 scripts/      find-ffmpeg.mjs, race.mjs (1-cmd proof), fate.mjs, bench-docker.mjs / bench-linux.mjs, bench.mjs, report.mjs

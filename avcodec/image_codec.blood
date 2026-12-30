@@ -100,6 +100,11 @@ pub fn encode_pgm(frame: bffmpeg.avutil.frame.VideoFrame) -> Vec<u8> fails { bff
     out.into_vec()
 }
 
+priv fn is_png_true_grayscale(data: [u8]) -> bool {
+    // PNG IHDR byte 25 is color_type: 0=Grayscale, 2=RGB, 3=Indexed Palette (color!), 4=Gray+Alpha, 6=RGBA.
+    data.len() >= 26u64 && data[0] == 0x89u8 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G' && data[25] == 0u8
+}
+
 // Decode any image supported by Blood's `image` package or PNM into exact FFmpeg-convention VideoFrame.
 // PNG/BMP/JPEG/WebP/QOI/TGA/TIFF without alpha decode to `rgb24` (matching FFmpeg); with alpha to `rgba`; 1-ch PNG/PGM to `gray`.
 pub fn decode_any(data: [u8]) -> (bffmpeg.avutil.frame.VideoFrame, str) fails { bffmpeg.avutil.error.AvError } {
@@ -134,7 +139,7 @@ pub fn decode_any(data: [u8]) -> (bffmpeg.avutil.frame.VideoFrame, str) fails { 
     if hdr.has_alpha {
         return (bffmpeg.avutil.frame.VideoFrame { width: w, height: h, fmt: bffmpeg.avutil.frame.PixFmt.Rgba, pts: 0i64, data: rgba_buf }, cname)
     }
-    if hdr.channels == 1u8 && !hdr.has_alpha && hdr.format == image.Format.Png {
+    if hdr.channels == 1u8 && !hdr.has_alpha && is_png_true_grayscale(data) {
         let gray = Vec.with_capacity<u8>(npix)
         for i in 0u64..npix {
             gray.push(rgba_buf[i * 4u64])
@@ -192,7 +197,7 @@ pub fn probe_image(data: [u8]) -> Option<(str, u32, u32, bffmpeg.avutil.frame.Pi
     }
     let pf = if hdr.has_alpha {
         bffmpeg.avutil.frame.PixFmt.Rgba
-    } else if hdr.channels == 1u8 && hdr.format == image.Format.Png {
+    } else if hdr.channels == 1u8 && is_png_true_grayscale(data) {
         bffmpeg.avutil.frame.PixFmt.Gray8
     } else if hdr.format == image.Format.Bmp {
         bffmpeg.avutil.frame.PixFmt.Bgr24

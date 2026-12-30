@@ -741,8 +741,10 @@ pub fn run_probe(opts: bffmpeg.cli.args.CliOptions) needs { std.sys.Fs, std.sys.
         InputKind.RawPcm => {
             let sr = if opts.input_rate > 0u32 { opts.input_rate } else { 44100u32 }
             let ch = if opts.input_channels > 0u16 { opts.input_channels } else { 2u16 }
-            let cname = if !opts.input_fmt.is_empty() { opts.input_fmt.clone() } else { "pcm_s16le" }
-            let samples = file_size / (ch.to_u64() * 2u64)
+            let pf = if bffmpeg.avutil.frame.parse_pcm_codec(opts.input_fmt) is .Some(f) { f } else { bffmpeg.avutil.frame.SampleFmt.S16le }
+            let cname = bffmpeg.avutil.frame.sample_fmt_codec_name(pf)
+            let stride = ch.to_u64() * bffmpeg.avutil.frame.sample_bytes(pf)
+            let samples = if stride > 0u64 { file_size / stride } else { 0u64 }
             let dur_ms = if sr > 0u32 { (samples * 1000u64) / sr.to_u64() } else { 0u64 }
             format_probe_audio(mut out, opts.json_output, opts.input_path, "raw", cname, sr, ch, samples, dur_ms, file_size)
         }
@@ -1047,7 +1049,6 @@ priv struct AudioPlan {
 }
 
 priv const SINC_HALF: u64 = 16u64
-priv const SINC_TAPS: u64 = 32u64
 priv const SINC_PHASES: u64 = 1024u64
 
 priv fn trig_sin_cos(x_in: f64) -> (f64, f64) {
@@ -1078,6 +1079,8 @@ priv struct StreamResampler {
     pub in_rate: u32
     pub out_rate: u32
     pub channels: u16
+    pub half_taps: u64
+    pub taps: u64
     pub in_base_frame: u64
     pub out_frame_idx: u64
     pub history: Vec<f64>
@@ -1085,29 +1088,41 @@ priv struct StreamResampler {
     pub table: Vec<f64>
 }
 
-// Precompute 1024-phase x 32-tap Blackman-windowed sinc FIR table ONCE per stream.
-// Runs identically for both upsampling (anti-imaging) and downsampling (anti-aliasing),
-// eliminating per-sample trig calls (~25-40x speedup over on-the-fly sinc evaluation).
-priv fn build_polyphase_sinc_table(in_rate: u32, out_rate: u32) -> Vec<f64> {
+// Compute ratio-scaled filter half-width: always 16 output-Nyquist lobes so downsampling by R
+// (e.g. 44.1->8 kHz, R=5.51) keeps a sharp transition band and deep stopband attenuation!
+priv fn compute_sinc_half_taps(in_rate: u32, out_rate: u32) -> u64 {
+    if in_rate == 0u32 || out_rate == 0u32 || out_rate >= in_rate {
+        return SINC_HALF
+    }
+    let ratio = in_rate.to_f64() / out_rate.to_f64()
+    let h = (SINC_HALF.to_f64() * ratio + 0.999999).to_u64()
+    if h < SINC_HALF { SINC_HALF } else if h > 128u64 { 128u64 } else { h }
+}
+
+// Precompute 1024-phase x (2*half_taps) Blackman-windowed sinc FIR table ONCE per stream.
+// Runs identically for both upsampling (anti-imaging) and downsampling (anti-aliasing) with
+// ratio-scaled support width so high-ratio downsampling preserves passband and suppresses aliases.
+priv fn build_polyphase_sinc_table(in_rate: u32, out_rate: u32, half_taps: u64) -> Vec<f64> {
     let table: Vec<f64> = []
     if in_rate == 0u32 || out_rate == 0u32 || in_rate == out_rate {
         return table
     }
+    let taps = half_taps * 2u64
+    let left_off = (half_taps - 1u64).to_i64()
     let pi = 3.141592653589793
-    let half_f = SINC_HALF.to_f64()
+    let half_f = half_taps.to_f64()
     let cutoff = if out_rate < in_rate {
-        0.92 * (out_rate.to_f64() / in_rate.to_f64())
+        0.935 * (out_rate.to_f64() / in_rate.to_f64())
     } else {
         0.94
     }
-    table.reserve(SINC_PHASES * SINC_TAPS)
-    let tmp: Vec<f64> = Vec.filled(SINC_TAPS, 0.0)
+    table.reserve(SINC_PHASES * taps)
+    let tmp: Vec<f64> = Vec.filled(taps, 0.0)
     for ph in 0u64..SINC_PHASES {
         let frac = ph.to_f64() / SINC_PHASES.to_f64()
         let wsum = 0.0
-        for t in 0u64..SINC_TAPS {
-            // Tap t corresponds to integer offset k = t - 15 in [-15..+16] around floor(pos).
-            let k_f = t.to_i64() - 15i64
+        for t in 0u64..taps {
+            let k_f = t.to_i64() - left_off
             let dx = frac - k_f.to_f64()
             let ax = if dx < 0.0 { 0.0 - dx } else { dx }
             let w = if ax >= half_f {
@@ -1129,7 +1144,7 @@ priv fn build_polyphase_sinc_table(in_rate: u32, out_rate: u32) -> Vec<f64> {
             wsum += w
         }
         let inv = if wsum > 1.0e-12 { 1.0 / wsum } else { 0.0 }
-        for t in 0u64..SINC_TAPS {
+        for t in 0u64..taps {
             table.push(tmp[t] * inv)
         }
     }
@@ -1137,15 +1152,19 @@ priv fn build_polyphase_sinc_table(in_rate: u32, out_rate: u32) -> Vec<f64> {
 }
 
 priv fn new_stream_resampler(in_rate: u32, out_rate: u32, channels: u16) -> StreamResampler {
+    let half_taps = compute_sinc_half_taps(in_rate, out_rate)
+    let taps = half_taps * 2u64
     StreamResampler {
         in_rate
         out_rate
         channels
+        half_taps
+        taps
         in_base_frame: 0u64
         out_frame_idx: 0u64
         history: []
         hist_frames: 0u64
-        table: build_polyphase_sinc_table(in_rate, out_rate)
+        table: build_polyphase_sinc_table(in_rate, out_rate, half_taps)
     }
 }
 
@@ -1178,6 +1197,9 @@ priv fn resample_feed(mut st: StreamResampler, src: [f64], mut dst: Vec<f64>) {
     let ratio = st.in_rate.to_f64() / st.out_rate.to_f64()
     let phases_f = SINC_PHASES.to_f64()
     let tbl = st.table.view_of()
+    let taps = st.taps
+    let half_taps = st.half_taps
+    let left_u = half_taps - 1u64
 
     while true {
         let pos = st.out_frame_idx.to_f64() * ratio
@@ -1188,17 +1210,17 @@ priv fn resample_feed(mut st: StreamResampler, src: [f64], mut dst: Vec<f64>) {
             ph = 0u64
             center += 1u64
         }
-        if center + 16u64 > max_avail {
+        if center + half_taps > max_avail {
             break
         }
-        let w_base = ph * SINC_TAPS
-        let fast_ok = center >= st.in_base_frame + 15u64
+        let w_base = ph * taps
+        let fast_ok = center >= st.in_base_frame + left_u
         if fast_ok && ch == 2u64 {
-            let s0 = (center - st.in_base_frame - 15u64) * 2u64
+            let s0 = (center - st.in_base_frame - left_u) * 2u64
             let acc0 = 0.0
             let acc1 = 0.0
             let t: u64 = 0u64
-            while t < SINC_TAPS {
+            while t < taps {
                 let w = tbl[w_base + t]
                 let si = s0 + t * 2u64
                 acc0 += src[si] * w
@@ -1208,31 +1230,31 @@ priv fn resample_feed(mut st: StreamResampler, src: [f64], mut dst: Vec<f64>) {
             dst.push(acc0)
             dst.push(acc1)
         } else if fast_ok && ch == 1u64 {
-            let s0 = center - st.in_base_frame - 15u64
+            let s0 = center - st.in_base_frame - left_u
             let acc0 = 0.0
             let t: u64 = 0u64
-            while t < SINC_TAPS {
+            while t < taps {
                 acc0 += src[s0 + t] * tbl[w_base + t]
                 t += 1u64
             }
             dst.push(acc0)
         } else if fast_ok {
-            let s0 = center - st.in_base_frame - 15u64
+            let s0 = center - st.in_base_frame - left_u
             for c in 0u64..ch {
                 let acc = 0.0
                 let t: u64 = 0u64
-                while t < SINC_TAPS {
+                while t < taps {
                     acc += src[(s0 + t) * ch + c] * tbl[w_base + t]
                     t += 1u64
                 }
                 dst.push(acc)
             }
         } else {
-            let c0 = center.to_i64() - 15i64
+            let c0 = center.to_i64() - left_u.to_i64()
             for c in 0u64..ch {
                 let acc = 0.0
                 let t: u64 = 0u64
-                while t < SINC_TAPS {
+                while t < taps {
                     acc += resampler_sample_at(st, src, c0 + t.to_i64(), c, ch) * tbl[w_base + t]
                     t += 1u64
                 }
@@ -1242,8 +1264,8 @@ priv fn resample_feed(mut st: StreamResampler, src: [f64], mut dst: Vec<f64>) {
         st.out_frame_idx += 1u64
     }
 
-    // Keep last 34 frames in history for next block overlap.
-    let keep_n = SINC_TAPS + 2u64
+    // Keep last taps + 2 frames in history for next block overlap.
+    let keep_n = taps + 2u64
     let new_hist: Vec<f64> = []
     let total_avail = st.hist_frames + blk_frames
     let take_total = if total_avail > keep_n { keep_n } else { total_avail }
@@ -1275,6 +1297,8 @@ priv fn resample_flush(mut st: StreamResampler, mut dst: Vec<f64>) {
     let last_off = (st.hist_frames - 1u64) * ch
     let empty: [f64] = []
     let tbl = st.table.view_of()
+    let taps = st.taps
+    let left_i = (st.half_taps - 1u64).to_i64()
     while st.out_frame_idx < total_out {
         let pos = st.out_frame_idx.to_f64() * ratio
         let center = pos.to_u64()
@@ -1284,12 +1308,12 @@ priv fn resample_flush(mut st: StreamResampler, mut dst: Vec<f64>) {
             ph = 0u64
             center += 1u64
         }
-        let w_base = ph * SINC_TAPS
-        let c0 = center.to_i64() - 15i64
+        let w_base = ph * taps
+        let c0 = center.to_i64() - left_i
         for c in 0u64..ch {
             let acc = 0.0
             let t: u64 = 0u64
-            while t < SINC_TAPS {
+            while t < taps {
                 let gf = c0 + t.to_i64()
                 let s = if gf >= st.in_base_frame.to_i64() {
                     st.history[last_off + c]
@@ -2446,6 +2470,9 @@ priv fn run_audio_flac_source(
         || plan.out_fmt_str == "null"
 
     if is_hash {
+        if sinfo.pictures.len() > 0u64 && opts.map_specs.len() == 0u64 && plan.out_fmt_str != "null" && opts.log_level >= 24i32 {
+            std.sys.Stdio.eprintln("bffmpeg: note: FLAC has ${sinfo.pictures.len()} embedded picture stream(s); hashing audio stream only (pass -map 0:a to match ffmpeg)")
+        }
         let hs = new_audio_hash_sink(plan, opts.bitexact)
         let got_any = false
         let per_block_hash = (plan.out_fmt_str == "framemd5" || plan.out_fmt_str == "framecrc") && plan.out_rate == plan.in_rate
@@ -2669,20 +2696,58 @@ priv fn resolve_mp4_map_tracks(
                     raw_sel.push(ti)
                     matched = true
                 }
-            } else if spec == "0:v" || spec == "0:v:0" {
+            } else if spec == "0:v" || spec.starts_with("0:v:") {
+                let want_n: Option<u64> = if spec == "0:v" {
+                    .None
+                } else {
+                    let ns = spec[4u64..spec.len()].clone()
+                    let parsed = std.num.parse_u64(ns) catch {
+                        std.Malformed { .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "invalid video stream map '$spec'" }
+                        std.Overflow { .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "invalid video stream map '$spec'" }
+                    }
+                    .Some(parsed)
+                }
+                let seen_v: u64 = 0u64
                 for ti in 0u64..mp4.tracks.len() {
                     if mp4.tracks[ti].handler_type == "vide" {
-                        raw_sel.push(ti)
-                        matched = true
-                        if spec == "0:v:0" { break }
+                        if want_n is .Some(w) {
+                            if seen_v == w {
+                                raw_sel.push(ti)
+                                matched = true
+                                break
+                            }
+                        } else {
+                            raw_sel.push(ti)
+                            matched = true
+                        }
+                        seen_v += 1u64
                     }
                 }
-            } else if spec == "0:a" || spec == "0:a:0" {
+            } else if spec == "0:a" || spec.starts_with("0:a:") {
+                let want_n: Option<u64> = if spec == "0:a" {
+                    .None
+                } else {
+                    let ns = spec[4u64..spec.len()].clone()
+                    let parsed = std.num.parse_u64(ns) catch {
+                        std.Malformed { .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "invalid audio stream map '$spec'" }
+                        std.Overflow { .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "invalid audio stream map '$spec'" }
+                    }
+                    .Some(parsed)
+                }
+                let seen_a: u64 = 0u64
                 for ti in 0u64..mp4.tracks.len() {
                     if mp4.tracks[ti].handler_type == "soun" {
-                        raw_sel.push(ti)
-                        matched = true
-                        if spec == "0:a:0" { break }
+                        if want_n is .Some(w) {
+                            if seen_a == w {
+                                raw_sel.push(ti)
+                                matched = true
+                                break
+                            }
+                        } else {
+                            raw_sel.push(ti)
+                            matched = true
+                        }
+                        seen_a += 1u64
                     }
                 }
             } else if spec.starts_with("0:") {
@@ -2799,7 +2864,7 @@ priv fn run_mp4_source(
         if opts.codec_all.is_empty() && opts.codec_video.is_empty() && opts.codec_audio.is_empty() && opts.log_level >= 24i32 {
             std.sys.Stdio.eprintln("bffmpeg: note: no codec specified for MP4 output; stream-copying packets (-c copy)")
         }
-        bffmpeg.avformat.mp4.remux_stream_copy(fd, mp4, selected, opts.ss_us, opts.duration_us, opts.max_frames, opts.output_path)?
+        bffmpeg.avformat.mp4.remux_stream_copy(fd, mp4, selected, opts.ss_us, opts.duration_us, opts.max_frames, opts.output_path, sig_w)?
         return
     }
 
@@ -2990,34 +3055,6 @@ priv fn compute_video_trim(
     (start_frame, emit_limit, first_out_pts)
 }
 
-priv fn compute_output_sar(
-    src_w: u32
-    src_h: u32
-    dst_w: u32
-    dst_h: u32
-    in_sar_num: i64
-    in_sar_den: i64
-) -> (i64, i64) {
-    if src_w == dst_w && src_h == dst_h {
-        let sn = if in_sar_num == 0i64 { 0i64 } else { in_sar_num }
-        let sd = if in_sar_den == 0i64 { 1i64 } else { in_sar_den }
-        return (sn, sd)
-    }
-    let sn0 = if in_sar_num <= 0i64 { 1i64 } else { in_sar_num }
-    let sd0 = if in_sar_den <= 0i64 { 1i64 } else { in_sar_den }
-    let num = sn0 * src_w.to_i64() * dst_h.to_i64()
-    let den = sd0 * src_h.to_i64() * dst_w.to_i64()
-    let a = if num < 0i64 { 0i64 - num } else { num }
-    let b = if den < 0i64 { 0i64 - den } else { den }
-    while b != 0i64 {
-        let t = a % b
-        a = b
-        b = t
-    }
-    let g = if a == 0i64 { 1i64 } else { a }
-    (num / g, den / g)
-}
-
 priv fn run_y4m_source(
     fd: std.os.Fd
     file_size: u64
@@ -3172,7 +3209,7 @@ priv fn run_y4m_source(
             let is_md5 = out_fmt_str == "framemd5"
             let hkind = if is_md5 { bffmpeg.avformat.hash_muxer.FrameHashKind.FrameMd5 } else { bffmpeg.avformat.hash_muxer.FrameHashKind.FrameCrc }
             if !wrote_hdr {
-                let (out_sn, out_sd) = compute_output_sar(hdr.width, hdr.height, final_frame.width, final_frame.height, hdr.sar_num, hdr.sar_den)
+                let (out_sn, out_sd) = bffmpeg.avfilter.video.compute_chain_sar(filters, hdr.width, hdr.height, hdr.pix_fmt, hdr.sar_num, hdr.sar_den)
                 bffmpeg.avformat.hash_muxer.write_framehash_video_header(
                     mut text_out
                     hkind
@@ -3284,7 +3321,7 @@ priv fn stream_y4m_to_stdout(
         }
         if out_fmt_str == "y4m" || out_fmt_str == "yuv4mpegpipe" {
             if !wrote_hdr {
-                let (out_sn, out_sd) = compute_output_sar(hdr.width, hdr.height, final_frame.width, final_frame.height, hdr.sar_num, hdr.sar_den)
+                let (out_sn, out_sd) = bffmpeg.avfilter.video.compute_chain_sar(filters, hdr.width, hdr.height, hdr.pix_fmt, hdr.sar_num, hdr.sar_den)
                 let y4m_hdr = std.bytes.Bytes.with_capacity(64u64)
                 bffmpeg.avformat.y4m.write_header(mut y4m_hdr, final_frame.width, final_frame.height, hdr.fps_num, hdr.fps_den, out_sn, out_sd, final_frame.fmt)?
                 std.sys.Stdio.write_out(y4m_hdr.view_of())?
@@ -3385,7 +3422,7 @@ priv fn stream_y4m_to_fd(
 
         if out_fmt_str == "y4m" || out_fmt_str == "yuv4mpegpipe" {
             if !wrote_hdr {
-                let (out_sn, out_sd) = compute_output_sar(hdr.width, hdr.height, final_frame.width, final_frame.height, hdr.sar_num, hdr.sar_den)
+                let (out_sn, out_sd) = bffmpeg.avfilter.video.compute_chain_sar(filters, hdr.width, hdr.height, hdr.pix_fmt, hdr.sar_num, hdr.sar_den)
                 let y4m_hdr = std.bytes.Bytes.with_capacity(64u64)
                 bffmpeg.avformat.y4m.write_header(mut y4m_hdr, final_frame.width, final_frame.height, hdr.fps_num, hdr.fps_den, out_sn, out_sd, final_frame.fmt)?
                 std.sys.Fs.write_all(out_fd, y4m_hdr.view_of())?
@@ -3399,7 +3436,7 @@ priv fn stream_y4m_to_fd(
                 avi_extradata = enc.configuration()
                 avi_w = final_frame.width
                 avi_h = final_frame.height
-                let (osn, osd) = compute_output_sar(hdr.width, hdr.height, avi_w, avi_h, hdr.sar_num, hdr.sar_den)
+                let (osn, osd) = bffmpeg.avfilter.video.compute_chain_sar(filters, hdr.width, hdr.height, hdr.pix_fmt, hdr.sar_num, hdr.sar_den)
                 avi_sar_num = osn
                 avi_sar_den = osd
                 let top = bffmpeg.avformat.avi.build_ffv1_avi_header(
@@ -3562,7 +3599,7 @@ priv fn run_avi_source(
                 let final_frame = if target_pix is .Some(tpf) { bffmpeg.swscale.scale.convert_pix_fmt(filtered, tpf)? } else { filtered }
                 if out_fmt_str == "y4m" || out_fmt_str == "yuv4mpegpipe" {
                     if !wrote_hdr {
-                        let (osn, osd) = compute_output_sar(info.width, info.height, final_frame.width, final_frame.height, info.sar_num, info.sar_den)
+                        let (osn, osd) = bffmpeg.avfilter.video.compute_chain_sar(filters, info.width, info.height, pix_fmt, info.sar_num, info.sar_den)
                         let y4m_hdr = std.bytes.Bytes.with_capacity(64u64)
                         bffmpeg.avformat.y4m.write_header(mut y4m_hdr, final_frame.width, final_frame.height, fps_num, fps_den, osn, osd, final_frame.fmt)?
                         std.sys.Stdio.write_out(y4m_hdr.view_of())?
@@ -3619,7 +3656,7 @@ priv fn run_avi_source(
             let final_frame = if target_pix is .Some(tpf) { bffmpeg.swscale.scale.convert_pix_fmt(filtered, tpf)? } else { filtered }
             if out_fmt_str == "y4m" || out_fmt_str == "yuv4mpegpipe" {
                 if !wrote_hdr {
-                    let (osn, osd) = compute_output_sar(info.width, info.height, final_frame.width, final_frame.height, info.sar_num, info.sar_den)
+                    let (osn, osd) = bffmpeg.avfilter.video.compute_chain_sar(filters, info.width, info.height, pix_fmt, info.sar_num, info.sar_den)
                     let y4m_hdr = std.bytes.Bytes.with_capacity(64u64)
                     bffmpeg.avformat.y4m.write_header(mut y4m_hdr, final_frame.width, final_frame.height, fps_num, fps_den, osn, osd, final_frame.fmt)?
                     std.sys.Fs.write_all(out_fd, y4m_hdr.view_of())?
@@ -3633,7 +3670,7 @@ priv fn run_avi_source(
                     avi_extradata = enc.configuration()
                     avi_w = final_frame.width
                     avi_h = final_frame.height
-                    let (osn, osd) = compute_output_sar(info.width, info.height, avi_w, avi_h, info.sar_num, info.sar_den)
+                    let (osn, osd) = bffmpeg.avfilter.video.compute_chain_sar(filters, info.width, info.height, pix_fmt, info.sar_num, info.sar_den)
                     avi_sar_num = osn
                     avi_sar_den = osd
                     let top = bffmpeg.avformat.avi.build_ffv1_avi_header(avi_w, avi_h, info.fps_num, info.fps_den, avi_sar_num, avi_sar_den, avi_extradata.view_of(), 0u32, 0u32, 4u64, 0u64)
@@ -3705,7 +3742,7 @@ priv fn run_avi_source(
             let is_md5 = out_fmt_str == "framemd5"
             let hkind = if is_md5 { bffmpeg.avformat.hash_muxer.FrameHashKind.FrameMd5 } else { bffmpeg.avformat.hash_muxer.FrameHashKind.FrameCrc }
             if !wrote_hdr {
-                let (out_sn, out_sd) = compute_output_sar(info.width, info.height, final_frame.width, final_frame.height, info.sar_num, info.sar_den)
+                let (out_sn, out_sd) = bffmpeg.avfilter.video.compute_chain_sar(filters, info.width, info.height, pix_fmt, info.sar_num, info.sar_den)
                 bffmpeg.avformat.hash_muxer.write_framehash_video_header(mut text_out, hkind, opts.bitexact, fps_den, fps_num, "rawvideo", final_frame.width, final_frame.height, out_sn, out_sd)
                 wrote_hdr = true
             }

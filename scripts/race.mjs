@@ -44,6 +44,7 @@ function runSafe(bin, args) {
 
 const ext = path.extname(inputPath).toLowerCase();
 const isMp4 = ext === ".mp4" || ext === ".mov" || ext === ".m4a";
+const isAudio = [".flac", ".wav", ".aiff", ".aif", ".aifc", ".au"].includes(ext);
 const isLosslessImg = [".png", ".bmp", ".ppm", ".pgm", ".qoi", ".tga", ".tif", ".tiff"].includes(ext);
 const isLossyImg = [".jpg", ".jpeg", ".webp", ".gif"].includes(ext);
 
@@ -68,6 +69,10 @@ if (isMp4) {
   streamDesc = "video (rgb24 decoded frame)";
   ffArgs = ["-v", "error", "-i", inputPath, "-pix_fmt", "rgb24", "-f", "md5", "-"];
   bfArgs = ["-loglevel", "error", "-i", inputPath, "-pix_fmt", "rgb24", "-f", "md5", "-"];
+} else if (isAudio) {
+  streamDesc = "audio stream (-map 0:a)";
+  ffArgs = ["-v", "error", "-i", inputPath, "-map", "0:a", "-f", "md5", "-"];
+  bfArgs = ["-loglevel", "error", "-i", inputPath, "-map", "0:a", "-f", "md5", "-"];
 } else {
   streamDesc = "decoded media stream";
   ffArgs = ["-v", "error", "-i", inputPath, "-f", "md5", "-"];
