@@ -54,6 +54,8 @@ pub fn build_ffv1_avi_header(
     height: u32
     fps_num: u32
     fps_den: u32
+    sar_num: i64
+    sar_den: i64
     extradata: [u8]
     nb_frames: u32
     max_pkt: u32
@@ -105,12 +107,59 @@ pub fn build_ffv1_avi_header(
     strh.push_u16_le(width.to_u16())
     strh.push_u16_le(height.to_u16())
 
-    let strl = std.bytes.Bytes.with_capacity(16u64 + strh.len() + strf.len())
+    // OpenDML Video Properties Header (`vprp`) when non-square pixel aspect ratio (SAR) is present.
+    // Matches FFmpeg libavformat/avienc.c:515-563 byte-for-byte.
+    let vprp = std.bytes.Bytes.with_capacity(76u64)
+    if sar_num > 0i64 && sar_den > 0i64 && sar_num != sar_den {
+        let dar_n = sar_num * width.to_i64()
+        let dar_d = sar_den * height.to_i64()
+        let ga = dar_n
+        let gb = dar_d
+        while gb != 0i64 {
+            let t = ga % gb
+            ga = gb
+            gb = t
+        }
+        let rn = if ga > 0i64 { dar_n / ga } else { dar_n }
+        let rd = if ga > 0i64 { dar_d / ga } else { dar_d }
+        while rn > 65535i64 || rd > 65535i64 {
+            rn = rn / 2i64
+            rd = rd / 2i64
+        }
+        if rn > 0i64 && rd > 0i64 {
+            let vrefresh = ((2u64 * rate.to_u64() + scale.to_u64() - 1u64) / (2u64 * scale.to_u64())).to_u32()
+            vprp.push_bytes(b"vprp")
+            vprp.push_u32_le(68u32)
+            vprp.push_u32_le(0u32)
+            vprp.push_u32_le(0u32)
+            vprp.push_u32_le(vrefresh)
+            vprp.push_u32_le(width)
+            vprp.push_u32_le(height)
+            vprp.push_u16_le(rd.to_u16())
+            vprp.push_u16_le(rn.to_u16())
+            vprp.push_u32_le(width)
+            vprp.push_u32_le(height)
+            vprp.push_u32_le(1u32)
+            vprp.push_u32_le(height)
+            vprp.push_u32_le(width)
+            vprp.push_u32_le(height)
+            vprp.push_u32_le(width)
+            vprp.push_u32_le(0u32)
+            vprp.push_u32_le(0u32)
+            vprp.push_u32_le(0u32)
+            vprp.push_u32_le(0u32)
+        }
+    }
+
+    let strl = std.bytes.Bytes.with_capacity(16u64 + strh.len() + strf.len() + vprp.len())
     strl.push_bytes(b"LIST")
-    strl.push_u32_le((4u64 + strh.len() + strf.len()).to_u32())
+    strl.push_u32_le((4u64 + strh.len() + strf.len() + vprp.len()).to_u32())
     strl.push_bytes(b"strl")
     strl.push_bytes(strh.view_of())
     strl.push_bytes(strf.view_of())
+    if vprp.len() > 0u64 {
+        strl.push_bytes(vprp.view_of())
+    }
 
     let avih = std.bytes.Bytes.with_capacity(64u64)
     avih.push_bytes(b"avih")
@@ -180,6 +229,8 @@ pub fn finish_streaming_ffv1_avi(
     height: u32
     fps_num: u32
     fps_den: u32
+    sar_num: i64
+    sar_den: i64
     extradata: [u8]
     max_pkt: u32
     movi_body_len: u64
@@ -202,6 +253,8 @@ pub fn finish_streaming_ffv1_avi(
         height
         fps_num
         fps_den
+        sar_num
+        sar_den
         extradata
         idx1_entries.len().to_u32()
         max_pkt
@@ -221,7 +274,7 @@ pub fn write_ffv1_avi(
     extradata: [u8]
     packets: Vec<Vec<u8>>
 ) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let top = build_ffv1_avi_header(width, height, fps_num, fps_den, extradata, 0u32, 0u32, 4u64, 0u64)
+    let top = build_ffv1_avi_header(width, height, fps_num, fps_den, 0i64, 1i64, extradata, 0u32, 0u32, 4u64, 0u64)
     std.sys.Fs.write_all(out_fd, top.view_of())?
     let rel_off: u32 = 4u32
     let max_pkt: u32 = 0u32
@@ -229,7 +282,7 @@ pub fn write_ffv1_avi(
     for p in packets {
         write_streaming_packet(out_fd, p.view_of(), mut rel_off, mut max_pkt, mut idx1_entries)?
     }
-    finish_streaming_ffv1_avi(out_fd, width, height, fps_num, fps_den, extradata, max_pkt, rel_off.to_u64(), idx1_entries)?
+    finish_streaming_ffv1_avi(out_fd, width, height, fps_num, fps_den, 0i64, 1i64, extradata, max_pkt, rel_off.to_u64(), idx1_entries)?
 }
 
 // Parse standard RIFF/AVI file from Fd (header + movi frame offsets, zero full-file video payload copy).

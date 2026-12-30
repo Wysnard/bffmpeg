@@ -10,7 +10,7 @@
 |---|---|
 | **Audio:** WAV, AIFF/AIFC (`sowt`/`twos`/`s8`/`s24be`), AU, raw PCM, streaming 16/24-bit FLAC encode & decode | **Lossy audio decode/encode:** AAC, MP3, Opus, Vorbis |
 | **Video & Containers:** MP4/MOV lossless `-c copy` remux/trim/`-map` (preserves rotation, tags & `edts` sync), Y4M, standard RIFF/AVI + FFV1 v3 (`-level 3`) | **Lossy video decode/encode:** H.264, HEVC, VP9, AV1, ProRes; Matroska/WebM/Ogg containers; FFV1 v0/v1 |
-| **Images:** PNG, PPM, PGM, BMP, QOI, TGA, TIFF, JPEG, WebP (read/write); GIF (decode-only) | **Multi-file & capture:** multiple `-i` inputs, `%03d` image sequences, `-r` fps conversion, HTTP/HLS, hardware accel, `ffplay` |
+| **Images:** PNG, PPM, PGM, BMP, QOI, TGA, TIFF, JPEG, WebP (read/write); GIF (single-frame decode; animated refused unless `-frames:v 1`) | **Multi-file & capture:** multiple `-i` inputs, `%03d` image sequences, `-r` fps conversion, HTTP/HLS, hardware accel, `ffplay` |
 | **Filters & Hashing:** `volume`, `atrim`, `pan`, `aresample` (windowed-sinc), `crop`, `scale` (box/bilinear), `hflip`, `vflip`, `format`, `probe`, exact `crc`/`md5`/`framecrc`/`framemd5` | **Drop-in re-encoding:** transcoding an MP4 H.264/AAC file to another codec |
 
 ## Build & 60-Second Side-by-Side Proof
@@ -101,7 +101,7 @@ avutil/       error, rational (AVRational + trim math), adler32, md5, frame (che
 avcodec/      pcm (u8/s8/s16/s24/s32/f32), flac_codec (RFC 9639 streaming), image_codec (10 formats), ffv1_codec (RFC 9043 v3)
 avformat/     wav, aiff (AIFF/AIFC), au, avi (RIFF/AVI FFV1 + vprp SAR), y4m, mp4 (streaming ISOBMFF + edts/udta/-map), hash_muxer
 avfilter/     audio (volume, atrim, anull, aresample, pan), video (scale, crop, hflip, vflip, format, null)
-swresample/   PCM conversion, channel remix, 33-tap Hann-windowed sinc resampling
+swresample/   PCM conversion, channel remix, 32-tap polyphase Blackman-windowed sinc resampling (up & down)
 swscale/      area-averaged box downscaling / bilinear upscaling & BT.601 pixel format conversion
 cli/          args (FFmpeg CLI grammar), info (-version/-formats/-codecs/-filters/-pix_fmts), pipeline
 scripts/      find-ffmpeg.mjs, race.mjs (1-cmd proof), fate.mjs, bench-docker.mjs / bench-linux.mjs, bench.mjs, report.mjs

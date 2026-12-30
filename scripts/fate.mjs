@@ -6,7 +6,7 @@
 //   - interop-check: structural/decode interop with live ffmpeg (non-bitexact kernel/trim)
 //   - policy-error:  honest error handling, overwrite/same-file refusal, unsupported flag/codec exits
 
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -133,17 +133,18 @@ function generateAudiogenSw(outPath, sampleRate = 44100, nbChannels = 2, initSee
 }
 
 function runCmd(bin, args, allowFail = false) {
-  try {
-    const stdout = execFileSync(bin, args, { encoding: "utf8", timeout: 30000, stdio: ["ignore", "pipe", "pipe"] });
-    return { status: 0, stdout: stdout.trim(), stderr: "" };
-  } catch (err) {
-    if (!allowFail) throw err;
-    return {
-      status: typeof err.status === "number" ? err.status : 1,
-      stdout: (err.stdout || "").toString().trim(),
-      stderr: (err.stderr || "").toString().trim(),
-    };
+  const r = spawnSync(bin, args, { encoding: "utf8", timeout: 30000, maxBuffer: 32 * 1024 * 1024 });
+  if (r.error) {
+    if (!allowFail) throw r.error;
+    return { status: 1, stdout: "", stderr: r.error.message };
   }
+  const status = typeof r.status === "number" ? r.status : 1;
+  const stdout = (r.stdout || "").trim();
+  const stderr = (r.stderr || "").trim();
+  if (status !== 0 && !allowFail) {
+    throw new Error(`${path.basename(bin)} exited ${status}: ${stderr || stdout}`);
+  }
+  return { status, stdout, stderr };
 }
 
 function countUpstreamFateRefs() {
@@ -1133,6 +1134,183 @@ testCase("policy-error", "cli-policy", "reject-image-sequence-pattern", "honest 
   if (r.status === 0) throw new Error("expected %03d image sequence refusal");
   if (existsSync(pat)) throw new Error("created literal seq_%03d.png file");
   return `exit ${r.status}: %03d image sequence refused cleanly`;
+});
+
+testCase("ffmpeg-oracle", "filter-audio", "aresample-upsample-15khz-quality", "round 4 F1 polyphase sinc", () => {
+  const t15 = path.join(FATE_DIR, "tone_15k_441.wav");
+  const ff48 = path.join(FATE_DIR, "tone_15k_48_ff.wav");
+  const bf48 = path.join(FATE_DIR, "tone_15k_48_bf.wav");
+  runCmd(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=15000:sample_rate=44100:duration=0.4", "-af", "volume=-9dB", "-c:a", "pcm_s16le", t15]);
+  runCmd(FFMPEG, ["-v", "error", "-y", "-i", t15, "-ar", "48000", ff48]);
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", t15, "-ar", "48000", bf48]);
+  const readData = (p) => {
+    const b = readFileSync(p);
+    let pos = 12;
+    while (pos + 8 <= b.length) {
+      const id = b.subarray(pos, pos + 4).toString("ascii");
+      const sz = b.readUInt32LE(pos + 4);
+      if (id === "data") return b.subarray(pos + 8, pos + 8 + sz);
+      pos += 8 + sz + (sz & 1);
+    }
+    throw new Error("no WAV data chunk");
+  };
+  const dftDb = (raw, freq) => {
+    const n = Math.min(4000, Math.floor(raw.length / 2) - 2000);
+    const w = (2 * Math.PI * freq) / 48000;
+    let re = 0, im = 0;
+    for (let i = 0; i < n; i++) {
+      const x = raw.readInt16LE((2000 + i) * 2) / 32768;
+      re += x * Math.cos(w * i);
+      im += x * Math.sin(w * i);
+    }
+    return 20 * Math.log10(Math.max((2 * Math.hypot(re, im)) / n, 1e-12));
+  };
+  const rawFf = readData(ff48);
+  const rawBf = readData(bf48);
+  const toneFf = dftDb(rawFf, 15000);
+  const toneBf = dftDb(rawBf, 15000);
+  const spurBf = Math.max(...[3000, 6000, 9000, 12000, 18000, 21000].map((f) => dftDb(rawBf, f)));
+  if (Math.abs(toneBf - toneFf) > 0.3) throw new Error(`15kHz upsample attenuated: ff=${toneFf.toFixed(2)}dB bf=${toneBf.toFixed(2)}dB`);
+  if (spurBf > -55) throw new Error(`15kHz upsample spurious image tone too loud: ${spurBf.toFixed(1)}dB`);
+  return `44.1->48k 15kHz tone=${toneBf.toFixed(2)}dB (ff ${toneFf.toFixed(2)}dB), spur=${spurBf.toFixed(1)}dB`;
+});
+
+testCase("policy-error", "image-gif", "animated-gif-probe-and-guard", "round 4 F3 animated GIF", () => {
+  const gif = path.join(FATE_DIR, "anim_10f.gif");
+  const outBad = path.join(FATE_DIR, "anim_bad.y4m");
+  const out1 = path.join(FATE_DIR, "anim_1f.y4m");
+  if (existsSync(outBad)) unlinkSync(outBad);
+  runCmd(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=s=32x32:r=5:d=2", gif]);
+  const pr = runCmd(BFFMPEG, ["probe", gif]);
+  if (!pr.stdout.includes("10 frames")) throw new Error(`probe missed GIF frame count: ${pr.stdout}`);
+  const rBad = runCmd(BFFMPEG, ["-y", "-i", gif, outBad], true);
+  if (rBad.status === 0 || existsSync(outBad)) throw new Error("animated GIF should refuse without -frames:v 1");
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", gif, "-frames:v", "1", out1]);
+  return "probe reports 10 frames; refuses without -frames:v 1; -frames:v 1 succeeds";
+});
+
+testCase("ffmpeg-oracle", "flac", "flac-cover-art-copy-and-wav-tag-warn", "round 4 F4 tags & cover art", () => {
+  const tw = path.join(FATE_DIR, "tagged_r4.wav");
+  const cov = path.join(FATE_DIR, "cov_r4.png");
+  const flc = path.join(FATE_DIR, "cov_r4.flac");
+  const flcRe = path.join(FATE_DIR, "cov_r4_re.flac");
+  const flcCp = path.join(FATE_DIR, "cov_r4_cp.flac");
+  const twOut = path.join(FATE_DIR, "tagged_r4_out.flac");
+  runCmd(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.2", "-metadata", "title=MySong", "-metadata", "artist=Me", tw]);
+  runCmd(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "color=red:s=16x16:d=0.1", "-frames:v", "1", cov]);
+  runCmd(FFMPEG, ["-v", "error", "-y", "-i", tw, "-i", cov, "-map", "0:a", "-map", "1:v", "-c:a", "flac", "-c:v", "png", "-disposition:v:0", "attached_pic", "-metadata", "title=CoverSong", flc]);
+  const rTw = runCmd(BFFMPEG, ["-y", "-i", tw, twOut], true);
+  if (rTw.status !== 0 || !rTw.stderr.includes("warning:")) throw new Error(`expected WAV tag warning, got: ${rTw.stderr}`);
+  const pr = runCmd(BFFMPEG, ["probe", flc]);
+  if (!pr.stdout.includes("attached pic")) throw new Error(`probe missed FLAC attached pic: ${pr.stdout}`);
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", flc, flcRe]);
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", flc, "-c", "copy", flcCp]);
+  const fpRe = runCmd(FFPROBE, ["-v", "error", "-show_streams", "-show_format", flcRe]).stdout;
+  if (!fpRe.includes("attached_pic=1") || !fpRe.includes("CoverSong")) throw new Error("FLAC->FLAC dropped cover art or tag");
+  if (!readFileSync(flc).equals(readFileSync(flcCp))) throw new Error("FLAC -c copy was not byte-identical");
+  return "WAV tag warns; FLAC probe lists pic; FLAC->FLAC preserves tag+pic; -c copy exact";
+});
+
+testCase("ffmpeg-oracle", "lavf-video", "y4m-trim-after-input-half-frame", "round 4 F6 after -i trims", () => {
+  const y25 = path.join(FATE_DIR, "y25_r4.y4m");
+  runCmd(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=64x48:r=25:d=4", "-pix_fmt", "yuv420p", y25]);
+  const cases = [
+    ["-i", y25, "-ss", "1.1", "-t", "1"],
+    ["-i", y25, "-ss", "0.5", "-t", "1"],
+    ["-i", y25, "-ss", "0.7", "-t", "1"],
+    ["-i", y25, "-ss", "0.1", "-t", "0.3"],
+    ["-i", y25, "-ss", "0.5", "-t", "0.5"],
+    ["-ss", "1.1", "-t", "1", "-i", y25],
+  ];
+  for (const args of cases) {
+    const ff = runCmd(FFMPEG, ["-v", "error", ...args, "-bitexact", "-f", "framemd5", "-"]).stdout.trim();
+    const bf = runCmd(BFFMPEG, ["-loglevel", "error", ...args, "-bitexact", "-f", "framemd5", "-"]).stdout.trim();
+    if (ff !== bf) throw new Error(`trim mismatch for ${args.join(" ")}`);
+  }
+  return "6/6 after/before -i half-frame 25fps trims bit-exact (including pts=[1..24])";
+});
+
+testCase("ffmpeg-oracle", "mp4-remux", "mp4-multistream-interleaved-md5-crc", "round 4 F7 MP4 V+A hash", () => {
+  const ffMd5 = runCmd(FFMPEG, ["-v", "error", "-i", mp4Ref, "-c", "copy", "-f", "md5", "-"]).stdout.trim();
+  const bfMd5 = runCmd(BFFMPEG, ["-loglevel", "error", "-i", mp4Ref, "-c", "copy", "-f", "md5", "-"]).stdout.trim();
+  if (ffMd5 !== bfMd5) throw new Error(`MP4 V+A md5 mismatch: ff=${ffMd5} bf=${bfMd5}`);
+  const ffCrc = runCmd(FFMPEG, ["-v", "error", "-i", mp4Ref, "-c", "copy", "-f", "crc", "-"]).stdout.trim();
+  const bfCrc = runCmd(BFFMPEG, ["-loglevel", "error", "-i", mp4Ref, "-c", "copy", "-f", "crc", "-"]).stdout.trim();
+  if (ffCrc !== bfCrc) throw new Error(`MP4 V+A crc mismatch: ff=${ffCrc} bf=${bfCrc}`);
+  return `V+A interleaved ${bfMd5} & ${bfCrc} bit-exact`;
+});
+
+testCase("ffmpeg-oracle", "pcm", "pcm-f32-and-s32-bitexact-conversions", "round 4 F8 float ties-to-even & int trunc", () => {
+  const f32 = path.join(FATE_DIR, "f32_r4.wav");
+  const s32 = path.join(FATE_DIR, "s32_r4.wav");
+  runCmd(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=0.5", "-ac", "2", "-c:a", "pcm_f32le", f32]);
+  runCmd(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=0.5", "-ac", "2", "-c:a", "pcm_s32le", s32]);
+  for (const [src, args] of [
+    [f32, ["-f", "md5", "-"]],
+    [f32, ["-c:a", "pcm_s24le", "-f", "md5", "-"]],
+    [s32, ["-c:a", "pcm_s24le", "-f", "md5", "-"]],
+    [s32, ["-c:a", "pcm_s16le", "-f", "md5", "-"]],
+    [s32, ["-c:a", "pcm_u8", "-f", "md5", "-"]],
+  ]) {
+    const ff = runCmd(FFMPEG, ["-v", "error", "-i", src, ...args]).stdout.trim();
+    const bf = runCmd(BFFMPEG, ["-loglevel", "error", "-i", src, ...args]).stdout.trim();
+    if (ff !== bf) throw new Error(`PCM mismatch for ${path.basename(src)} ${args.join(" ")}: ff=${ff} bf=${bf}`);
+  }
+  return "f32->s16/s24 (ties-to-even) & s32->s24/s16/u8 (top-bit trunc) 5/5 bit-exact";
+});
+
+testCase("ffmpeg-oracle", "filter-audio", "mono-to-stereo-power-preserving-level", "round 4 F9 mono->stereo -3dB", () => {
+  const m = path.join(FATE_DIR, "mono_r4.wav");
+  const sf = path.join(FATE_DIR, "st_ff_r4.wav");
+  const sb = path.join(FATE_DIR, "st_bf_r4.wav");
+  runCmd(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.5", "-ac", "1", "-c:a", "pcm_s16le", m]);
+  runCmd(FFMPEG, ["-v", "error", "-y", "-i", m, "-ac", "2", sf]);
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", m, "-ac", "2", sb]);
+  const a = execFileSync(FFMPEG, ["-v", "error", "-i", sf, "-f", "s16le", "-"], { maxBuffer: 16 * 1024 * 1024 });
+  const b = execFileSync(FFMPEG, ["-v", "error", "-i", sb, "-f", "s16le", "-"], { maxBuffer: 16 * 1024 * 1024 });
+  if (a.length !== b.length) throw new Error(`mono->stereo len mismatch`);
+  let maxDiff = 0;
+  for (let i = 0; i + 1 < a.length; i += 2) {
+    const d = Math.abs(a.readInt16LE(i) - b.readInt16LE(i));
+    if (d > maxDiff) maxDiff = d;
+  }
+  if (maxDiff > 1) throw new Error(`mono->stereo maxDiff=${maxDiff} LSB (expected <=1 with M_SQRT1_2)`);
+  return `mono->stereo matches M_SQRT1_2 (-3.01 dB) within ${maxDiff} LSB`;
+});
+
+testCase("ffmpeg-oracle", "ffv1-avi", "avi-vprp-sar-preserved", "round 4 F10 AVI vprp SAR", () => {
+  const y43 = path.join(FATE_DIR, "y43_r4.y4m");
+  const a43 = path.join(FATE_DIR, "a43_r4.avi");
+  runCmd(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=64x48:r=25:d=0.4", "-vf", "setsar=4/3", "-pix_fmt", "yuv420p", y43]);
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", y43, "-c:v", "ffv1", a43]);
+  const sar = runCmd(FFPROBE, ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=sample_aspect_ratio", "-of", "csv=p=0", a43]).stdout.trim();
+  if (sar !== "4:3") throw new Error(`expected ffprobe SAR 4:3, got '${sar}'`);
+  return "Y4M 4:3 SAR -> FFV1 AVI vprp -> ffprobe sample_aspect_ratio=4:3";
+});
+
+testCase("ffmpeg-oracle", "flac", "flac-trimmed-framemd5-block-sizes", "round 4 F13 trimmed FLAC framemd5", () => {
+  const fl3 = path.join(FATE_DIR, "fl3_r4.flac");
+  runCmd(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=4", "-ac", "2", fl3]);
+  const pktLines = (s) => s.split("\n").filter((l) => l.startsWith("0,"));
+  const ff = pktLines(runCmd(FFMPEG, ["-v", "error", "-ss", "1.3", "-i", fl3, "-t", "2", "-bitexact", "-f", "framemd5", "-"]).stdout);
+  const bf = pktLines(runCmd(BFFMPEG, ["-loglevel", "error", "-ss", "1.3", "-i", fl3, "-t", "2", "-bitexact", "-f", "framemd5", "-"]).stdout);
+  if (ff.length !== bf.length || ff.some((l, i) => l !== bf[i])) {
+    throw new Error(`trimmed FLAC framemd5 mismatch: ff=${ff.length} lines vs bf=${bf.length} lines`);
+  }
+  return `${bf.length} trimmed FLAC frame packets match bit-exact`;
+});
+
+testCase("policy-error", "cli-policy", "cli-devnull-stdout-compat-flags-odd-ffv1", "round 4 F11 & F14", () => {
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", wavStereo, "-f", "wav", "/dev/null"]);
+  const outBuf = execFileSync(BFFMPEG, ["-y", "-loglevel", "error", "-i", wavStereo, "-f", "wav", "/dev/stdout"], { maxBuffer: 16 * 1024 * 1024 });
+  if (outBuf.length < 44) throw new Error(`/dev/stdout WAV too short: ${outBuf.length}`);
+  const fsMp4 = path.join(FATE_DIR, "faststart_r4.mp4");
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", mp4Ref, "-codec:v", "copy", "-codec:a", "copy", "-sn", "-movflags", "+faststart", fsMp4]);
+  const rOdd = runCmd(BFFMPEG, ["-y", "-i", y4m420, "-vf", "scale=65:49", path.join(FATE_DIR, "odd_r4.avi")], true);
+  if (rOdd.status === 0 || !rOdd.stderr.includes("even width and height")) {
+    throw new Error(`expected clear odd-dimension FFV1 message, got: ${rOdd.stderr}`);
+  }
+  return "/dev/null, /dev/stdout, -codec:a/-codec:v/-sn/-movflags +faststart & odd FFV1 error verified";
 });
 
 const passed = results.filter((r) => r.pass).length;

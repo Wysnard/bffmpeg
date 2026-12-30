@@ -9,6 +9,7 @@ pub enum AvError {
     Overflow { msg: str }
     InvalidArg { msg: str }
     Io { msg: str }
+    Interrupted { msg: str }
 }
 
 pub fn describe(e: AvError) -> str {
@@ -19,5 +20,6 @@ pub fn describe(e: AvError) -> str {
         AvError.Overflow { msg } => "numeric overflow: $msg"
         AvError.InvalidArg { msg } => "invalid argument: $msg"
         AvError.Io { msg } => "I/O error: $msg"
+        AvError.Interrupted { msg } => "interrupted: $msg"
     }
 }

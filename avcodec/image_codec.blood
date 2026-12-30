@@ -171,7 +171,8 @@ pub fn probe_image(data: [u8]) -> Option<(str, u32, u32, bffmpeg.avutil.frame.Pi
             | bffmpeg.avutil.error.AvError.Unsupported { .. }
             | bffmpeg.avutil.error.AvError.Overflow { .. }
             | bffmpeg.avutil.error.AvError.InvalidArg { .. }
-            | bffmpeg.avutil.error.AvError.Io { .. } => return .None
+            | bffmpeg.avutil.error.AvError.Io { .. }
+            | bffmpeg.avutil.error.AvError.Interrupted { .. } => return .None
         }
         let name = if f.fmt == bffmpeg.avutil.frame.PixFmt.Gray8 { "pgm" } else { "ppm" }
         return .Some((name, f.width, f.height, f.fmt))

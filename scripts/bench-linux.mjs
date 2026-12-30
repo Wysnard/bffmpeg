@@ -101,6 +101,8 @@ const monoFfWav = path.join(BENCH_DIR, "mono_ff.wav");
 const monoBfWav = path.join(BENCH_DIR, "mono_bf.wav");
 const decFfWav = path.join(BENCH_DIR, "dec_ff.wav");
 const decBfWav = path.join(BENCH_DIR, "dec_bf.wav");
+const resFfWav = path.join(BENCH_DIR, "res_48k_ff.wav");
+const resBfWav = path.join(BENCH_DIR, "res_48k_bf.wav");
 const encFfFlac = path.join(BENCH_DIR, "enc_ff.flac");
 const encBfFlac = path.join(BENCH_DIR, "enc_bf.flac");
 const remuxFfMp4 = path.join(BENCH_DIR, "remux_ff.mp4");
@@ -223,6 +225,19 @@ const workloads = [
     },
   },
   {
+    id: "wav-300s-resample-48k",
+    category: "sustained",
+    label: "300s WAV -> 48 kHz sinc",
+    ffArgs: ["-v", "error", "-y", "-i", wav300s, "-ar", "48000", resFfWav],
+    bfArgs: ["-y", "-i", wav300s, "-ar", "48000", resBfWav],
+    checkParity: () => {
+      const ffSz = statSync(resFfWav).size;
+      const bfSz = statSync(resBfWav).size;
+      if (Math.abs(ffSz - bfSz) > 4096) throw new Error(`48k WAV size mismatch: ff=${ffSz} bf=${bfSz}`);
+      return `32-tap polyphase sinc (valid 48 kHz, ${(bfSz / (1024 * 1024)).toFixed(1)}MB)`;
+    },
+  },
+  {
     id: "wav-300s-to-flac",
     category: "sustained",
     label: "300s WAV -> FLAC encode",
@@ -281,6 +296,17 @@ const workloads = [
     checkParity: (a, b) => {
       if (a !== b) throw new Error(`hflip CRC mismatch: ${a} vs ${b}`);
       return `bit-exact (${b})`;
+    },
+  },
+  {
+    id: "y4m-720p-150f-scale",
+    category: "sustained",
+    label: "720p (150f) scale=640:360",
+    ffArgs: ["-v", "error", "-i", y4m720, "-vf", "scale=640:360", "-f", "crc", "-"],
+    bfArgs: ["-i", y4m720, "-vf", "scale=640:360", "-f", "crc", "-"],
+    checkParity: (a, b) => {
+      if (!a.startsWith("CRC=") || !b.startsWith("CRC=")) throw new Error(`scale CRC failed: ${a} vs ${b}`);
+      return `area-box kernel (${b}; differs from swscale bicubic)`;
     },
   },
   {

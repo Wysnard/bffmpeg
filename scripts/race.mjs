@@ -52,7 +52,7 @@ if (isLossyImg) {
   process.exit(1);
 }
 
-let ffArgs, bfArgs;
+let ffArgs, bfArgs, streamDesc;
 if (isMp4) {
   const probeR = runSafe(BFFMPEG, ["probe", "--json", inputPath]);
   if (!probeR.ok) {
@@ -60,15 +60,16 @@ if (isMp4) {
     process.exit(1);
   }
   const p = JSON.parse(probeR.stdout);
-  const hasVideo = (p.streams || []).some((s) => s.codec_type === "video");
-  const hasAudio = (p.streams || []).some((s) => s.codec_type === "audio");
-  const mapSpec = hasVideo ? "0:v" : hasAudio ? "0:a" : "0:0";
-  ffArgs = ["-v", "error", "-i", inputPath, "-map", mapSpec, "-c", "copy", "-f", "md5", "-"];
-  bfArgs = ["-loglevel", "error", "-i", inputPath, "-map", mapSpec, "-c", "copy", "-f", "md5", "-"];
+  const kinds = (p.streams || []).map((s) => s.codec_type);
+  streamDesc = `${kinds.join(" + ") || "all"} (stream-copy packets)`;
+  ffArgs = ["-v", "error", "-i", inputPath, "-c", "copy", "-f", "md5", "-"];
+  bfArgs = ["-loglevel", "error", "-i", inputPath, "-c", "copy", "-f", "md5", "-"];
 } else if (isLosslessImg) {
+  streamDesc = "video (rgb24 decoded frame)";
   ffArgs = ["-v", "error", "-i", inputPath, "-pix_fmt", "rgb24", "-f", "md5", "-"];
   bfArgs = ["-loglevel", "error", "-i", inputPath, "-pix_fmt", "rgb24", "-f", "md5", "-"];
 } else {
+  streamDesc = "decoded media stream";
   ffArgs = ["-v", "error", "-i", inputPath, "-f", "md5", "-"];
   bfArgs = ["-loglevel", "error", "-i", inputPath, "-f", "md5", "-"];
 }
@@ -211,7 +212,7 @@ mkdirSync(path.join(ROOT, ".100x"), { recursive: true });
 writeFileSync(path.join(ROOT, ".100x", "race-latest.json"), JSON.stringify(summary, null, 2));
 
 console.log(`bffmpeg vs ffmpeg — side-by-side proof`);
-console.log(`Input:   ${relInput} (${inputMb} MB)`);
+console.log(`Input:   ${relInput} (${inputMb} MB) · ${streamDesc}`);
 console.log(`ffmpeg:  ${ffHash}`);
 console.log(`bffmpeg: ${bfHash}  [${matched ? "IDENTICAL · BIT-EXACT" : "MISMATCH"}]`);
 if (hasSharedLibs) {

@@ -690,7 +690,7 @@ const html = `<!doctype html>
   <h2>Conformance suite (${passedTests}/${totalTests} passed · ${passKind("upstream-ref")} of ${fate.upstreamFateRefs.toLocaleString()} upstream FATE refs)</h2>
   <p class="section-note">
     ${allPassing
-      ? `All ${totalTests} Milestone 1 checks pass against upstream FFmpeg reference hashes and local ffmpeg/ffprobe.`
+      ? `All ${totalTests} Milestone 1 checks pass (${totalTests - countKind("policy-error")} compared against upstream FFmpeg hashes and local ffmpeg/ffprobe, plus ${countKind("policy-error")} CLI error &amp; safety checks).`
       : `<strong class="fail-ink">${failedTests} of ${totalTests} checks failed.</strong> Failing rows are listed first below.`}
   </p>
   <div class="suites" aria-label="Pass counts by suite">${suiteBadgesHtml}</div>
@@ -745,9 +745,9 @@ ${esc(probeOut)}</pre></div>
 
   <h2>Reproduce every number</h2>
   <div class="terminal"><pre><span class="cmd-line">$ BLOOD_CPU=native blood build --opt 3 --lto thin -o bffmpeg &amp;&amp; strip bffmpeg</span>
-<span class="cmd-line">$ node scripts/race.mjs [your-file.wav]   # side-by-side hash, size, time &amp; RSS proof</span>
+<span class="cmd-line">$ node scripts/race.mjs [your-file.wav]</span>
 <span class="cmd-line">$ blood check &amp;&amp; blood lint &amp;&amp; blood test &amp;&amp; node scripts/fate.mjs</span>
-<span class="cmd-line">$ node scripts/bench-docker.mjs           # native linux/arm64 container benchmark</span>
+<span class="cmd-line">$ node scripts/bench-docker.mjs</span>
 <span class="cmd-line">$ node scripts/bench.mjs &amp;&amp; node scripts/report.mjs</span></pre></div>
 </div>
 <script>
@@ -841,7 +841,7 @@ if (existsSync(readmePath)) {
     const syncedBlock = `${startMarker}
 ## Native \`linux/arm64\` Snapshot (Wins & Losses)
 
-Both binaries compiled natively for \`aarch64\` Linux inside \`Dockerfile.bench\` (zero Rosetta, GNU \`/usr/bin/time -v\`, ${primaryBench.runsPerWorkload} interleaved runs, commit \`${primaryBench.gitCommit || "head"}\`). Full 15-workload native + macOS tables live in [\`BENCHMARKS.md\`](BENCHMARKS.md) and [\`report.html\`](report.html).
+Both binaries compiled natively for \`aarch64\` Linux inside \`Dockerfile.bench\` (zero Rosetta, GNU \`/usr/bin/time -v\`, ${primaryBench.runsPerWorkload} interleaved runs, commit \`${primaryBench.gitCommit || "head"}\`). Full ${primaryBench.workloads.length}-workload native + macOS tables live in [\`BENCHMARKS.md\`](BENCHMARKS.md) and [\`report.html\`](report.html).
 
 - **Standalone binary:** **${bfSizeMb.toFixed(2)} MB** (\`libc\`/\`libm\` only) vs **${ffSizeMb.toFixed(2)} MB** \`ffmpeg\`+\`libav*\` (**${primaryBench.binarySize.smallerFactor.toFixed(2)}× smaller**)
 - **Peak memory:** **${primaryLowerMem}/${primaryMedia.length}** lower RSS (**${meanMemCut}×** mean reduction)
@@ -857,7 +857,7 @@ ${hiRows}
 
 - **Upstream FATE coverage:** **${passKind("upstream-ref")} of ${fate.upstreamFateRefs.toLocaleString()}** upstream FATE reference files (\`${fate.upstreamTotalRefs.toLocaleString()}\` total in \`FFmpeg/tests/ref/\`).
 - **Milestone 1 suite (\`node scripts/fate.mjs\` · \`${fate.ffmpegVersion || "local ffmpeg"}\`):** \`${passedTests}/${totalTests} passed (${passRate}%)\` — ${passKind("upstream-ref")} upstream FATE refs, ${passKind("ffmpeg-oracle")} bit-exact \`ffmpeg\` oracle cases, ${passKind("interop-check")} decode/metadata interop checks, ${passKind("policy-error")} error/safety policy checks. Also passes 100% on native Linux \`aarch64\` FFmpeg 6.1.1 inside \`Dockerfile.bench\`.
-- **Known kernel & format differences:** \`scale\` uses area-box downscaling / bilinear upscaling (vs \`swscale\` bicubic); \`aresample\` uses 33-tap Hann-windowed sinc (attenuates 10 kHz -> 16 kHz to -54.5 dB, differs bit-for-bit from \`swresample\` Kaiser); \`-ac 1\` stereo-to-mono downmix and FFmpeg 6.1 \`volume\` can differ by up to ±1 LSB on half-integer ties; \`format=rgb24\`/\`yuv444p\` use integer BT.601 (\`format=gray\` is 0-diff); FLAC Vorbis comment tags are preserved on FLAC->FLAC and warned (not copied) on FLAC->WAV; FFV1 supports RFC 9043 v3 (\`-level 3\`) only; \`verify/\` runs bounded state-space tests over fixed fixtures.
+- **Known kernel & format differences:** \`scale\` uses area-box downscaling / bilinear upscaling (vs \`swscale\` bicubic); \`aresample\` uses a 32-tap polyphase Blackman-windowed sinc filter in both directions (attenuates aliasing/imaging below -58 dB, differs bit-for-bit from \`swresample\` Kaiser); \`-ac 1\` stereo-to-mono downmix and FFmpeg 6.1 \`volume\` can differ by up to ±1 LSB on half-integer ties; \`format=rgb24\`/\`yuv444p\` use integer BT.601 (\`format=gray\` is 0-diff); FLAC Vorbis comment tags and embedded cover art (\`PICTURE\`) are preserved on FLAC->FLAC (and warned when converting to WAV/AIFF/AU); WAV/AIFF metadata tags warn when not copied; FFV1 supports RFC 9043 v3 (\`-level 3\`) only and preserves \`vprp\` SAR; \`framemd5\` emits FFmpeg 6+ \`#channel_layout_name\` (omitting FFmpeg 5's legacy \`#channel_layout\` hex line); \`verify/\` runs bounded state-space tests over fixed fixtures.
 
 ## Roadmap
 

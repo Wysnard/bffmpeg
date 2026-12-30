@@ -33,13 +33,19 @@ pub fn make_encoder(
     height: u32
     fmt: bffmpeg.avutil.frame.PixFmt
 ) -> ffv1.Encoder fails { bffmpeg.avutil.error.AvError } {
+    if fmt == bffmpeg.avutil.frame.PixFmt.Yuv420p && ((width & 1u32) != 0u32 || (height & 1u32) != 0u32) {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "FFV1 yuv420p requires even width and height (got ${width}x${height}); use -vf crop or -vf scale to make dimensions even" }
+    }
+    if fmt == bffmpeg.avutil.frame.PixFmt.Yuv422p && (width & 1u32) != 0u32 {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "FFV1 yuv422p requires even width (got ${width}x${height}); use -vf crop or -vf scale" }
+    }
     let pf = to_ffv1_pix_fmt(fmt)?
     let sz = ffv1.Size { width: width.to_u64(), height: height.to_u64() }
     let cols: u64 = if width < 4u32 { 1u64 } else { 2u64 }
     let rows: u64 = if height < 4u32 { 1u64 } else { 2u64 }
     let opts = ffv1.EncoderOptions { format: pf, cols, rows, crc: true, gop: 1u64 }
     ffv1.Encoder.new(sz, opts) catch {
-        e => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "FFV1 encoder init: $e" }
+        e => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "FFV1 encoder init (${width}x${height}): $e" }
     }
 }
 

@@ -189,6 +189,7 @@ pub fn decode_to_f64(src: [u8], fmt: bffmpeg.avutil.frame.SampleFmt, mut out: Ve
 }
 
 // Encode normalized f64 samples into target PCM byte format (appending to cleared `out`).
+// Matches FFmpeg libswresample lrintf/llrintf round-to-nearest-even semantics on float -> int.
 @overflow(wrap)
 pub fn encode_from_f64(samples: [f64], fmt: bffmpeg.avutil.frame.SampleFmt, mut out: std.bytes.Bytes) {
     out.clear()
@@ -198,8 +199,9 @@ pub fn encode_from_f64(samples: [f64], fmt: bffmpeg.avutil.frame.SampleFmt, mut 
     match fmt {
         bffmpeg.avutil.frame.SampleFmt.U8 => {
             while i < n {
-                let scaled = samples[i] * 128.0 + 128.0
-                let v = clamp_i32((if scaled >= 0.0 { scaled + 0.5 } else { scaled - 0.5 }).to_i64(), 0i64, 255i64)
+                let scaled = samples[i] * 128.0
+                let cf = if scaled >= 127.0 { 127.0 } else if scaled <= -128.0 { -128.0 } else { scaled }
+                let v = clamp_i32(round_ties_even(cf) + 128i64, 0i64, 255i64)
                 out.push_byte(v.to_u8())
                 i += 1u64
             }
@@ -207,8 +209,8 @@ pub fn encode_from_f64(samples: [f64], fmt: bffmpeg.avutil.frame.SampleFmt, mut 
         bffmpeg.avutil.frame.SampleFmt.S8 => {
             while i < n {
                 let scaled = samples[i] * 128.0
-                let rounded = if scaled >= 0.0 { (scaled + 0.5).to_i64() } else { (scaled - 0.5).to_i64() }
-                let v = clamp_i32(rounded, -128i64, 127i64)
+                let cf = if scaled >= 127.0 { 127.0 } else if scaled <= -128.0 { -128.0 } else { scaled }
+                let v = clamp_i32(round_ties_even(cf), -128i64, 127i64)
                 out.push_byte((v & 0xffi64).to_u8())
                 i += 1u64
             }
@@ -216,8 +218,8 @@ pub fn encode_from_f64(samples: [f64], fmt: bffmpeg.avutil.frame.SampleFmt, mut 
         bffmpeg.avutil.frame.SampleFmt.S16le => {
             while i < n {
                 let scaled = samples[i] * 32768.0
-                let rounded = if scaled >= 0.0 { (scaled + 0.5).to_i64() } else { (scaled - 0.5).to_i64() }
-                let v = clamp_i32(rounded, -32768i64, 32767i64)
+                let cf = if scaled >= 32767.0 { 32767.0 } else if scaled <= -32768.0 { -32768.0 } else { scaled }
+                let v = clamp_i32(round_ties_even(cf), -32768i64, 32767i64)
                 let u = (v & 0xffffi64).to_u16()
                 out.push_u16_le(u)
                 i += 1u64
@@ -226,42 +228,43 @@ pub fn encode_from_f64(samples: [f64], fmt: bffmpeg.avutil.frame.SampleFmt, mut 
         bffmpeg.avutil.frame.SampleFmt.S16be => {
             while i < n {
                 let scaled = samples[i] * 32768.0
-                let rounded = if scaled >= 0.0 { (scaled + 0.5).to_i64() } else { (scaled - 0.5).to_i64() }
-                let v = clamp_i32(rounded, -32768i64, 32767i64)
+                let cf = if scaled >= 32767.0 { 32767.0 } else if scaled <= -32768.0 { -32768.0 } else { scaled }
+                let v = clamp_i32(round_ties_even(cf), -32768i64, 32767i64)
                 let u = (v & 0xffffi64).to_u16()
                 out.push_u16_be(u)
                 i += 1u64
             }
         }
         bffmpeg.avutil.frame.SampleFmt.S24le => {
+            // Matches FFmpeg libswresample (FLT -> S32 via llrintf, then pcm_s24le encoder >> 8).
             while i < n {
-                let scaled = samples[i] * 8388608.0
-                let rounded = if scaled >= 0.0 { (scaled + 0.5).to_i64() } else { (scaled - 0.5).to_i64() }
-                let v = clamp_i32(rounded, -8388608i64, 8388607i64)
-                let u = (v & 0xffffffi64).to_u32()
-                out.push_byte((u & 0xffu32).to_u8())
-                out.push_byte(((u >> 8u32) & 0xffu32).to_u8())
-                out.push_byte(((u >> 16u32) & 0xffu32).to_u8())
+                let scaled = samples[i] * 2147483648.0
+                let cf = if scaled >= 2147483647.0 { 2147483647.0 } else if scaled <= -2147483648.0 { -2147483648.0 } else { scaled }
+                let v32 = clamp_i32(round_ties_even(cf), -2147483648i64, 2147483647i64)
+                let u32v = (v32 & 0xffffffffi64).to_u32()
+                out.push_byte(((u32v >> 8u32) & 0xffu32).to_u8())
+                out.push_byte(((u32v >> 16u32) & 0xffu32).to_u8())
+                out.push_byte(((u32v >> 24u32) & 0xffu32).to_u8())
                 i += 1u64
             }
         }
         bffmpeg.avutil.frame.SampleFmt.S24be => {
             while i < n {
-                let scaled = samples[i] * 8388608.0
-                let rounded = if scaled >= 0.0 { (scaled + 0.5).to_i64() } else { (scaled - 0.5).to_i64() }
-                let v = clamp_i32(rounded, -8388608i64, 8388607i64)
-                let u = (v & 0xffffffi64).to_u32()
-                out.push_byte(((u >> 16u32) & 0xffu32).to_u8())
-                out.push_byte(((u >> 8u32) & 0xffu32).to_u8())
-                out.push_byte((u & 0xffu32).to_u8())
+                let scaled = samples[i] * 2147483648.0
+                let cf = if scaled >= 2147483647.0 { 2147483647.0 } else if scaled <= -2147483648.0 { -2147483648.0 } else { scaled }
+                let v32 = clamp_i32(round_ties_even(cf), -2147483648i64, 2147483647i64)
+                let u32v = (v32 & 0xffffffffi64).to_u32()
+                out.push_byte(((u32v >> 24u32) & 0xffu32).to_u8())
+                out.push_byte(((u32v >> 16u32) & 0xffu32).to_u8())
+                out.push_byte(((u32v >> 8u32) & 0xffu32).to_u8())
                 i += 1u64
             }
         }
         bffmpeg.avutil.frame.SampleFmt.S32le => {
             while i < n {
                 let scaled = samples[i] * 2147483648.0
-                let rounded = if scaled >= 0.0 { (scaled + 0.5).to_i64() } else { (scaled - 0.5).to_i64() }
-                let v = clamp_i32(rounded, -2147483648i64, 2147483647i64)
+                let cf = if scaled >= 2147483647.0 { 2147483647.0 } else if scaled <= -2147483648.0 { -2147483648.0 } else { scaled }
+                let v = clamp_i32(round_ties_even(cf), -2147483648i64, 2147483647i64)
                 out.push_u32_le((v & 0xffffffffi64).to_u32())
                 i += 1u64
             }
@@ -269,8 +272,8 @@ pub fn encode_from_f64(samples: [f64], fmt: bffmpeg.avutil.frame.SampleFmt, mut 
         bffmpeg.avutil.frame.SampleFmt.S32be => {
             while i < n {
                 let scaled = samples[i] * 2147483648.0
-                let rounded = if scaled >= 0.0 { (scaled + 0.5).to_i64() } else { (scaled - 0.5).to_i64() }
-                let v = clamp_i32(rounded, -2147483648i64, 2147483647i64)
+                let cf = if scaled >= 2147483647.0 { 2147483647.0 } else if scaled <= -2147483648.0 { -2147483648.0 } else { scaled }
+                let v = clamp_i32(round_ties_even(cf), -2147483648i64, 2147483647i64)
                 out.push_u32_be((v & 0xffffffffi64).to_u32())
                 i += 1u64
             }
@@ -397,6 +400,305 @@ pub fn convert_direct(
             out.push_byte(src[i + 2u64])
             out.push_byte(src[i + 3u64])
             i += 4u64
+        }
+        return true
+    }
+    if src_fmt == bffmpeg.avutil.frame.SampleFmt.S32le && dst_fmt == bffmpeg.avutil.frame.SampleFmt.S24le {
+        // Matches FFmpeg libswresample/audioconvert.c: s32 >> 8 (top 24 bits, truncating low byte)
+        out.clear()
+        let n = src.len() & 0xfffffffffffffffcu64
+        let i: u64 = 0u64
+        while i < n {
+            out.push_byte(src[i + 1u64])
+            out.push_byte(src[i + 2u64])
+            out.push_byte(src[i + 3u64])
+            i += 4u64
+        }
+        return true
+    }
+    if src_fmt == bffmpeg.avutil.frame.SampleFmt.S32le && dst_fmt == bffmpeg.avutil.frame.SampleFmt.S24be {
+        out.clear()
+        let n = src.len() & 0xfffffffffffffffcu64
+        let i: u64 = 0u64
+        while i < n {
+            out.push_byte(src[i + 3u64])
+            out.push_byte(src[i + 2u64])
+            out.push_byte(src[i + 1u64])
+            i += 4u64
+        }
+        return true
+    }
+    if src_fmt == bffmpeg.avutil.frame.SampleFmt.S32le && dst_fmt == bffmpeg.avutil.frame.SampleFmt.S16be {
+        out.clear()
+        let n = src.len() & 0xfffffffffffffffcu64
+        let i: u64 = 0u64
+        while i < n {
+            out.push_byte(src[i + 3u64])
+            out.push_byte(src[i + 2u64])
+            i += 4u64
+        }
+        return true
+    }
+    if src_fmt == bffmpeg.avutil.frame.SampleFmt.S32le && dst_fmt == bffmpeg.avutil.frame.SampleFmt.U8 {
+        out.clear()
+        let n = src.len() & 0xfffffffffffffffcu64
+        let i: u64 = 0u64
+        while i < n {
+            out.push_byte(src[i + 3u64] ^ 0x80u8)
+            i += 4u64
+        }
+        return true
+    }
+    if (src_fmt == bffmpeg.avutil.frame.SampleFmt.S32le && dst_fmt == bffmpeg.avutil.frame.SampleFmt.S32be)
+        || (src_fmt == bffmpeg.avutil.frame.SampleFmt.S32be && dst_fmt == bffmpeg.avutil.frame.SampleFmt.S32le)
+    {
+        out.clear()
+        let n = src.len() & 0xfffffffffffffffcu64
+        let i: u64 = 0u64
+        while i < n {
+            out.push_byte(src[i + 3u64])
+            out.push_byte(src[i + 2u64])
+            out.push_byte(src[i + 1u64])
+            out.push_byte(src[i])
+            i += 4u64
+        }
+        return true
+    }
+    if src_fmt == bffmpeg.avutil.frame.SampleFmt.S32be && dst_fmt == bffmpeg.avutil.frame.SampleFmt.S24le {
+        out.clear()
+        let n = src.len() & 0xfffffffffffffffcu64
+        let i: u64 = 0u64
+        while i < n {
+            out.push_byte(src[i + 2u64])
+            out.push_byte(src[i + 1u64])
+            out.push_byte(src[i])
+            i += 4u64
+        }
+        return true
+    }
+    if src_fmt == bffmpeg.avutil.frame.SampleFmt.S32be && dst_fmt == bffmpeg.avutil.frame.SampleFmt.S24be {
+        out.clear()
+        let n = src.len() & 0xfffffffffffffffcu64
+        let i: u64 = 0u64
+        while i < n {
+            out.push_byte(src[i])
+            out.push_byte(src[i + 1u64])
+            out.push_byte(src[i + 2u64])
+            i += 4u64
+        }
+        return true
+    }
+    if src_fmt == bffmpeg.avutil.frame.SampleFmt.S32be && dst_fmt == bffmpeg.avutil.frame.SampleFmt.S16le {
+        out.clear()
+        let n = src.len() & 0xfffffffffffffffcu64
+        let i: u64 = 0u64
+        while i < n {
+            out.push_byte(src[i + 1u64])
+            out.push_byte(src[i])
+            i += 4u64
+        }
+        return true
+    }
+    if src_fmt == bffmpeg.avutil.frame.SampleFmt.S32be && dst_fmt == bffmpeg.avutil.frame.SampleFmt.S16be {
+        out.clear()
+        let n = src.len() & 0xfffffffffffffffcu64
+        let i: u64 = 0u64
+        while i < n {
+            out.push_byte(src[i])
+            out.push_byte(src[i + 1u64])
+            i += 4u64
+        }
+        return true
+    }
+    if src_fmt == bffmpeg.avutil.frame.SampleFmt.S32be && dst_fmt == bffmpeg.avutil.frame.SampleFmt.U8 {
+        out.clear()
+        let n = src.len() & 0xfffffffffffffffcu64
+        let i: u64 = 0u64
+        while i < n {
+            out.push_byte(src[i] ^ 0x80u8)
+            i += 4u64
+        }
+        return true
+    }
+    if src_fmt == bffmpeg.avutil.frame.SampleFmt.S24le && dst_fmt == bffmpeg.avutil.frame.SampleFmt.S16be {
+        out.clear()
+        let n = (src.len() / 3u64) * 3u64
+        let i: u64 = 0u64
+        while i < n {
+            out.push_byte(src[i + 2u64])
+            out.push_byte(src[i + 1u64])
+            i += 3u64
+        }
+        return true
+    }
+    if src_fmt == bffmpeg.avutil.frame.SampleFmt.S24le && dst_fmt == bffmpeg.avutil.frame.SampleFmt.U8 {
+        out.clear()
+        let n = (src.len() / 3u64) * 3u64
+        let i: u64 = 0u64
+        while i < n {
+            out.push_byte(src[i + 2u64] ^ 0x80u8)
+            i += 3u64
+        }
+        return true
+    }
+    if src_fmt == bffmpeg.avutil.frame.SampleFmt.S24le && dst_fmt == bffmpeg.avutil.frame.SampleFmt.S32le {
+        out.clear()
+        let n = (src.len() / 3u64) * 3u64
+        let i: u64 = 0u64
+        while i < n {
+            out.push_byte(0u8)
+            out.push_byte(src[i])
+            out.push_byte(src[i + 1u64])
+            out.push_byte(src[i + 2u64])
+            i += 3u64
+        }
+        return true
+    }
+    if src_fmt == bffmpeg.avutil.frame.SampleFmt.S24be && dst_fmt == bffmpeg.avutil.frame.SampleFmt.S16be {
+        out.clear()
+        let n = (src.len() / 3u64) * 3u64
+        let i: u64 = 0u64
+        while i < n {
+            out.push_byte(src[i])
+            out.push_byte(src[i + 1u64])
+            i += 3u64
+        }
+        return true
+    }
+    if src_fmt == bffmpeg.avutil.frame.SampleFmt.S24be && dst_fmt == bffmpeg.avutil.frame.SampleFmt.U8 {
+        out.clear()
+        let n = (src.len() / 3u64) * 3u64
+        let i: u64 = 0u64
+        while i < n {
+            out.push_byte(src[i] ^ 0x80u8)
+            i += 3u64
+        }
+        return true
+    }
+    if src_fmt == bffmpeg.avutil.frame.SampleFmt.S24be && dst_fmt == bffmpeg.avutil.frame.SampleFmt.S32le {
+        out.clear()
+        let n = (src.len() / 3u64) * 3u64
+        let i: u64 = 0u64
+        while i < n {
+            out.push_byte(0u8)
+            out.push_byte(src[i + 2u64])
+            out.push_byte(src[i + 1u64])
+            out.push_byte(src[i])
+            i += 3u64
+        }
+        return true
+    }
+    if src_fmt == bffmpeg.avutil.frame.SampleFmt.S16be && dst_fmt == bffmpeg.avutil.frame.SampleFmt.U8 {
+        out.clear()
+        let n = src.len() & 0xfffffffffffffffeu64
+        let i: u64 = 0u64
+        while i < n {
+            out.push_byte(src[i] ^ 0x80u8)
+            i += 2u64
+        }
+        return true
+    }
+    if src_fmt == bffmpeg.avutil.frame.SampleFmt.S16le && dst_fmt == bffmpeg.avutil.frame.SampleFmt.S24le {
+        out.clear()
+        let n = src.len() & 0xfffffffffffffffeu64
+        let i: u64 = 0u64
+        while i < n {
+            out.push_byte(0u8)
+            out.push_byte(src[i])
+            out.push_byte(src[i + 1u64])
+            i += 2u64
+        }
+        return true
+    }
+    if src_fmt == bffmpeg.avutil.frame.SampleFmt.S16le && dst_fmt == bffmpeg.avutil.frame.SampleFmt.S24be {
+        out.clear()
+        let n = src.len() & 0xfffffffffffffffeu64
+        let i: u64 = 0u64
+        while i < n {
+            out.push_byte(src[i + 1u64])
+            out.push_byte(src[i])
+            out.push_byte(0u8)
+            i += 2u64
+        }
+        return true
+    }
+    if src_fmt == bffmpeg.avutil.frame.SampleFmt.S16be && dst_fmt == bffmpeg.avutil.frame.SampleFmt.S24le {
+        out.clear()
+        let n = src.len() & 0xfffffffffffffffeu64
+        let i: u64 = 0u64
+        while i < n {
+            out.push_byte(0u8)
+            out.push_byte(src[i + 1u64])
+            out.push_byte(src[i])
+            i += 2u64
+        }
+        return true
+    }
+    if src_fmt == bffmpeg.avutil.frame.SampleFmt.S16be && dst_fmt == bffmpeg.avutil.frame.SampleFmt.S24be {
+        out.clear()
+        let n = src.len() & 0xfffffffffffffffeu64
+        let i: u64 = 0u64
+        while i < n {
+            out.push_byte(src[i])
+            out.push_byte(src[i + 1u64])
+            out.push_byte(0u8)
+            i += 2u64
+        }
+        return true
+    }
+    if src_fmt == bffmpeg.avutil.frame.SampleFmt.S16be && dst_fmt == bffmpeg.avutil.frame.SampleFmt.S32le {
+        out.clear()
+        let n = src.len() & 0xfffffffffffffffeu64
+        let i: u64 = 0u64
+        while i < n {
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(src[i + 1u64])
+            out.push_byte(src[i])
+            i += 2u64
+        }
+        return true
+    }
+    if src_fmt == bffmpeg.avutil.frame.SampleFmt.U8 && dst_fmt == bffmpeg.avutil.frame.SampleFmt.S16le {
+        out.clear()
+        let i: u64 = 0u64
+        while i < src.len() {
+            out.push_byte(0u8)
+            out.push_byte(src[i] ^ 0x80u8)
+            i += 1u64
+        }
+        return true
+    }
+    if src_fmt == bffmpeg.avutil.frame.SampleFmt.U8 && dst_fmt == bffmpeg.avutil.frame.SampleFmt.S16be {
+        out.clear()
+        let i: u64 = 0u64
+        while i < src.len() {
+            out.push_byte(src[i] ^ 0x80u8)
+            out.push_byte(0u8)
+            i += 1u64
+        }
+        return true
+    }
+    if src_fmt == bffmpeg.avutil.frame.SampleFmt.U8 && dst_fmt == bffmpeg.avutil.frame.SampleFmt.S24le {
+        out.clear()
+        let i: u64 = 0u64
+        while i < src.len() {
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(src[i] ^ 0x80u8)
+            i += 1u64
+        }
+        return true
+    }
+    if src_fmt == bffmpeg.avutil.frame.SampleFmt.U8 && dst_fmt == bffmpeg.avutil.frame.SampleFmt.S32le {
+        out.clear()
+        let i: u64 = 0u64
+        while i < src.len() {
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(src[i] ^ 0x80u8)
+            i += 1u64
         }
         return true
     }

@@ -18,6 +18,25 @@ pub struct WavInfo {
     pub bits_per_sample: u16
     pub data_offset: u64
     pub data_size: u64
+    pub has_tags: bool
+}
+
+priv fn wav_list_has_user_tags(body: [u8]) -> bool {
+    if body.len() < 12u64 || body[0] != 'I' || body[1] != 'N' || body[2] != 'F' || body[3] != 'O' {
+        return false
+    }
+    let pos: u64 = 4u64
+    while pos + 8u64 <= body.len() {
+        let is_isft = body[pos] == 'I' && body[pos + 1u64] == 'S' && body[pos + 2u64] == 'F' && body[pos + 3u64] == 'T'
+        let csz = u32_le_buf(body, pos + 4u64).to_u64()
+        if !is_isft && csz > 0u64 {
+            return true
+        }
+        let step = 8u64 + csz + (csz & 1u64)
+        if step > body.len() - pos { break }
+        pos += step
+    }
+    false
 }
 
 pub fn parse_with_file_size(data: [u8], file_size: u64) -> WavInfo fails { WavError } {
@@ -36,12 +55,16 @@ pub fn parse_with_file_size(data: [u8], file_size: u64) -> WavInfo fails { WavEr
     }
 
     let got_fmt = false
+    let got_data = false
     let audio_format: u16 = 0u16
     let channels: u16 = 0u16
     let sample_rate: u32 = 0u32
     let byte_rate: u32 = 0u32
     let block_align: u16 = 0u16
     let bits_per_sample: u16 = 0u16
+    let data_offset: u64 = 0u64
+    let data_size: u64 = 0u64
+    let has_tags = false
 
     while r.remaining() >= 8u64 {
         let id = r.take(4u64) ?? break
@@ -81,23 +104,43 @@ pub fn parse_with_file_size(data: [u8], file_size: u64) -> WavInfo fails { WavEr
             }
             let avail = if file_size > chunk_start { file_size - chunk_start } else { 0u64 }
             let actual_sz = if sz == 0xffffffffu64 || sz > avail { avail } else { sz }
-            return WavInfo {
-                audio_format
-                channels
-                sample_rate
-                byte_rate
-                block_align
-                bits_per_sample
-                data_offset: chunk_start
-                data_size: actual_sz
-            }
+            data_offset = chunk_start
+            data_size = actual_sz
+            got_data = true
+            let total_skip = sz + (sz & 1u64)
+            if total_skip > r.remaining() { break }
+            let _ = r.skip(total_skip)
         } else {
+            let is_list = id[0] == 'L' && id[1] == 'I' && id[2] == 'S' && id[3] == 'T'
+            let is_id3 = (id[0] == 'i' && id[1] == 'd' && id[2] == '3' && id[3] == ' ')
+                || (id[0] == 'I' && id[1] == 'D' && id[2] == '3' && id[3] == ' ')
+            if is_id3 && sz > 0u64 {
+                has_tags = true
+            } else if is_list && sz >= 12u64 && sz <= r.remaining() {
+                if wav_list_has_user_tags(data[chunk_start..(chunk_start + sz)]) {
+                    has_tags = true
+                }
+            }
             let pad = sz & 1u64
             let total_skip = sz + pad
             if total_skip > r.remaining() {
                 break
             }
             let _ = r.skip(total_skip)
+        }
+    }
+
+    if got_fmt && got_data {
+        return WavInfo {
+            audio_format
+            channels
+            sample_rate
+            byte_rate
+            block_align
+            bits_per_sample
+            data_offset
+            data_size
+            has_tags
         }
     }
 
@@ -137,12 +180,16 @@ pub fn parse_from_fd(fd: std.os.Fd, file_size: u64) -> WavInfo needs { std.sys.F
     }
 
     let got_fmt = false
+    let got_data = false
     let audio_format: u16 = 0u16
     let channels: u16 = 0u16
     let sample_rate: u32 = 0u32
     let byte_rate: u32 = 0u32
     let block_align: u16 = 0u16
     let bits_per_sample: u16 = 0u16
+    let data_offset: u64 = 0u64
+    let data_size: u64 = 0u64
+    let has_tags = false
 
     let chdr = std.bytes.Bytes.with_capacity(8u64)
     let fbuf = std.bytes.Bytes.with_capacity(40u64)
@@ -183,20 +230,37 @@ pub fn parse_from_fd(fd: std.os.Fd, file_size: u64) -> WavInfo needs { std.sys.F
             }
             let avail = if file_size > body { file_size - body } else { 0u64 }
             let actual = if sz == 0xffffffffu64 || sz > avail { avail } else { sz }
-            return WavInfo {
-                audio_format
-                channels
-                sample_rate
-                byte_rate
-                block_align
-                bits_per_sample
-                data_offset: body
-                data_size: actual
+            data_offset = body
+            data_size = actual
+            got_data = true
+        } else if (cb[0] == 'i' && cb[1] == 'd' && cb[2] == '3' && cb[3] == ' ')
+            || (cb[0] == 'I' && cb[1] == 'D' && cb[2] == '3' && cb[3] == ' ')
+        {
+            if sz > 0u64 { has_tags = true }
+        } else if cb[0] == 'L' && cb[1] == 'I' && cb[2] == 'S' && cb[3] == 'T' && sz >= 12u64 && sz <= 65536u64 && body + sz <= file_size {
+            let lbuf = std.bytes.Bytes.with_capacity(sz)
+            let ln = std.sys.Fs.read_at(fd, body, sz, mut lbuf)?
+            if ln == sz && wav_list_has_user_tags(lbuf.view_of()) {
+                has_tags = true
             }
         }
         let step = sz + (sz & 1u64)
         if step > file_size - body { break }
         pos = body + step
+    }
+
+    if got_fmt && got_data {
+        return WavInfo {
+            audio_format
+            channels
+            sample_rate
+            byte_rate
+            block_align
+            bits_per_sample
+            data_offset
+            data_size
+            has_tags
+        }
     }
 
     fail WavError.BadHeader { msg: "missing WAV fmt or data chunk" }

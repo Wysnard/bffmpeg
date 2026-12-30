@@ -14,6 +14,8 @@ pub struct FlacStreamInfo {
     pub streaminfo: [u8; 34]
     pub vorbis_comment: Vec<u8>
     pub has_user_tags: bool
+    pub pictures: Vec<Vec<u8>>
+    pub picture_mimes: Vec<str>
 }
 
 // RFC 9639 §9.1.8 CRC-16 (polynomial 0x8005, init 0) with 256-entry lookup table.
@@ -123,12 +125,14 @@ pub fn open_stream_from_fd(fd: std.os.Fd, file_size: u64) -> FlacStreamInfo need
         | (si[16].to_u64() << 8u64)
         | si[17].to_u64()
 
-    // Walk remaining metadata blocks: capture VORBIS_COMMENT (type 4) for tag preservation/warning, skip others.
+    // Walk remaining metadata blocks: capture VORBIS_COMMENT (type 4) and PICTURE (type 6) for preservation/probe.
     let pos: u64 = 42u64
     let is_last = (first_hdr & 0x80u8) != 0u8
     let mb_hdr = std.bytes.Bytes.with_capacity(4u64)
     let vorbis_comment: Vec<u8> = []
     let has_user_tags = false
+    let pictures: Vec<Vec<u8>> = []
+    let picture_mimes: Vec<str> = []
     while !is_last && pos + 4u64 <= file_size {
         mb_hdr.clear()
         let n = std.sys.Fs.read_at(fd, pos, 4u64, mut mb_hdr)?
@@ -151,6 +155,22 @@ pub fn open_stream_from_fd(fd: std.os.Fd, file_size: u64) -> FlacStreamInfo need
                         vorbis_comment = vb.to_vec()
                     }
                 }
+            }
+        } else if mtype == 6u8 && mlen >= 32u64 && mlen <= 16777216u64 && pos + 4u64 + mlen <= file_size {
+            let pbuf = std.bytes.Bytes.with_capacity(mlen)
+            let pn = std.sys.Fs.read_at(fd, pos + 4u64, mlen, mut pbuf)?
+            if pn == mlen {
+                let pb = pbuf.view_of()
+                let mime_len = (pb[4].to_u64() << 24u64) | (pb[5].to_u64() << 16u64) | (pb[6].to_u64() << 8u64) | pb[7].to_u64()
+                let mime = if 8u64 + mime_len <= mlen && mime_len <= 128u64 {
+                    let mb2 = std.bytes.Bytes.with_capacity(mime_len)
+                    mb2.push_bytes(pb[8u64..(8u64 + mime_len)])
+                    mb2.to_str() catch { std.Malformed { .. } => "image/unknown" }
+                } else {
+                    "image/unknown"
+                }
+                picture_mimes.push(mime)
+                pictures.push(pb.to_vec())
             }
         }
         pos = pos + 4u64 + mlen
@@ -181,6 +201,8 @@ pub fn open_stream_from_fd(fd: std.os.Fd, file_size: u64) -> FlacStreamInfo need
         streaminfo: si
         vorbis_comment
         has_user_tags
+        pictures
+        picture_mimes
     }
 }
 

@@ -34,6 +34,10 @@ pub struct CliOptions {
     pub video_filter: str
     pub ss_us: i64
     pub duration_us: i64
+    pub in_ss_us: i64
+    pub in_dur_us: i64
+    pub out_ss_us: i64
+    pub out_dur_us: i64
     pub max_frames: i64
     pub overwrite: bool
     pub never_overwrite: bool
@@ -46,6 +50,8 @@ pub struct CliOptions {
     pub map_specs: Vec<str>
     pub disable_audio: bool
     pub disable_video: bool
+    pub disable_subtitles: bool
+    pub faststart: bool
 }
 
 pub fn default_options() -> CliOptions {
@@ -67,6 +73,10 @@ pub fn default_options() -> CliOptions {
         video_filter: ""
         ss_us: 0i64
         duration_us: -1i64
+        in_ss_us: 0i64
+        in_dur_us: -1i64
+        out_ss_us: 0i64
+        out_dur_us: -1i64
         max_frames: -1i64
         overwrite: false
         never_overwrite: false
@@ -79,6 +89,8 @@ pub fn default_options() -> CliOptions {
         map_specs: []
         disable_audio: false
         disable_video: false
+        disable_subtitles: false
+        faststart: false
     }
 }
 
@@ -169,13 +181,13 @@ pub fn parse(args: Vec<str>) -> CliOptions fails { bffmpeg.avutil.error.AvError 
                 opts.output_fmt = v
             }
             i += 2u64
-        } else if a == "-c" {
+        } else if a == "-c" || a == "-codec" {
             opts.codec_all = need_val(args, i, a)?
             i += 2u64
-        } else if a == "-c:a" || a == "-acodec" {
+        } else if a == "-c:a" || a == "-acodec" || a == "-codec:a" {
             opts.codec_audio = need_val(args, i, a)?
             i += 2u64
-        } else if a == "-c:v" || a == "-vcodec" {
+        } else if a == "-c:v" || a == "-vcodec" || a == "-codec:v" {
             opts.codec_video = need_val(args, i, a)?
             i += 2u64
         } else if a == "-ar" {
@@ -237,6 +249,17 @@ pub fn parse(args: Vec<str>) -> CliOptions fails { bffmpeg.avutil.error.AvError 
         } else if a == "-vn" {
             opts.disable_video = true
             i += 1u64
+        } else if a == "-sn" {
+            opts.disable_subtitles = true
+            i += 1u64
+        } else if a == "-movflags" {
+            let v = std.text.ascii_lower_str(need_val(args, i, a)?)
+            if v == "+faststart" || v == "faststart" {
+                opts.faststart = true
+            } else {
+                fail bffmpeg.avutil.error.AvError.Unsupported { msg: "movflags '$v' is not implemented in Milestone 1 (supported: +faststart)" }
+            }
+            i += 2u64
         } else if a == "-y" {
             opts.overwrite = true
             i += 1u64
@@ -326,6 +349,10 @@ pub fn parse(args: Vec<str>) -> CliOptions fails { bffmpeg.avutil.error.AvError 
         let d = out_to_us - out_ss_us
         if eff_out_dur < 0i64 || d < eff_out_dur { eff_out_dur = d }
     }
+    opts.in_ss_us = in_ss_us
+    opts.in_dur_us = eff_in_dur
+    opts.out_ss_us = out_ss_us
+    opts.out_dur_us = eff_out_dur
     opts.ss_us = in_ss_us + out_ss_us
     if eff_in_dur >= 0i64 {
         let rem_after_out_ss = if eff_in_dur > out_ss_us { eff_in_dur - out_ss_us } else { 0i64 }

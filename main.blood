@@ -33,13 +33,16 @@ pub fn main() -> u8 {
                     let msg = bffmpeg.avutil.error.describe(e)
                     std.sys.Stdio.eprintln("bffmpeg: $msg")
                 }
-                1u8
+                match e {
+                    bffmpeg.avutil.error.AvError.Interrupted { .. } => 130u8
+                    _ => 1u8
+                }
             }
         }
     }
 }
 
-priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, bffmpeg.avutil.error.AvError } {
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, bffmpeg.avutil.error.AvError } {
     let opts = bffmpeg.cli.args.parse(args)?
 
     match opts.mode {

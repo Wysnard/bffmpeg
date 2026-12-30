@@ -58,9 +58,10 @@ pub fn remix_channels(
     }
 
     if in_ch == 1u16 && out_ch == 2u16 {
-        // Upmix mono -> stereo (duplicate).
+        // Upmix mono -> stereo with FFmpeg libswresample power-preserving M_SQRT1_2 (-3.01 dB) factor.
+        let gain = 0.7071067811865475
         for f in 0u64..frames {
-            let s = src[f]
+            let s = src[f] * gain
             dst.push(s)
             dst.push(s)
         }

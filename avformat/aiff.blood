@@ -13,6 +13,15 @@ pub struct AiffInfo {
     pub data_size: u64
     pub is_little_endian: bool
     pub is_float: bool
+    pub has_tags: bool
+}
+
+priv fn is_aiff_tag_chunk(a: u8, b: u8, c: u8, d: u8) -> bool {
+    (a == 'N' && b == 'A' && c == 'M' && d == 'E')
+        || (a == 'A' && b == 'U' && c == 'T' && d == 'H')
+        || (a == '(' && b == 'c' && c == ')' && d == ' ')
+        || (a == 'A' && b == 'N' && c == 'N' && d == 'O')
+        || (a == 'I' && b == 'D' && c == '3' && d == ' ')
 }
 
 priv fn u32_be_buf(d: [u8], off: u64) -> u32 {
@@ -116,12 +125,16 @@ pub fn parse_with_file_size(data: [u8], file_size: u64) -> AiffInfo fails { bffm
 
     let is_aifc = kind[3] == 'C'
     let got_comm = false
+    let got_ssnd = false
     let channels: u16 = 0u16
     let num_frames: u32 = 0u32
     let bits_per_sample: u16 = 0u16
     let sample_rate: u32 = 0u32
     let is_little_endian = false
     let is_float = false
+    let data_offset: u64 = 0u64
+    let data_size: u64 = 0u64
+    let has_tags = false
 
     while r.remaining() >= 8u64 {
         let id = r.take(4u64) ?? break
@@ -163,21 +176,35 @@ pub fn parse_with_file_size(data: [u8], file_size: u64) -> AiffInfo fails { bffm
             let data_off = r.pos() + ssnd_off
             let avail = if file_size > data_off { file_size - data_off } else { 0u64 }
             let raw_sz = if sz > 8u64 + ssnd_off { sz - 8u64 - ssnd_off } else { 0u64 }
-            let actual_sz = if raw_sz > avail { avail } else { raw_sz }
-            return AiffInfo {
-                channels
-                num_frames
-                bits_per_sample
-                sample_rate
-                data_offset: data_off
-                data_size: actual_sz
-                is_little_endian
-                is_float
-            }
+            data_offset = data_off
+            data_size = if raw_sz > avail { avail } else { raw_sz }
+            got_ssnd = true
+            let consumed = r.pos() - start
+            let total = sz + (sz & 1u64)
+            let skip = if total > consumed { total - consumed } else { 0u64 }
+            if skip > r.remaining() { break }
+            let _ = r.skip(skip)
         } else {
+            if is_aiff_tag_chunk(id[0], id[1], id[2], id[3]) && sz > 0u64 {
+                has_tags = true
+            }
             let total = sz + (sz & 1u64)
             if total > r.remaining() { break }
             let _ = r.skip(total)
+        }
+    }
+
+    if got_comm && got_ssnd {
+        return AiffInfo {
+            channels
+            num_frames
+            bits_per_sample
+            sample_rate
+            data_offset
+            data_size
+            is_little_endian
+            is_float
+            has_tags
         }
     }
 
@@ -207,12 +234,16 @@ pub fn parse_from_fd(fd: std.os.Fd, file_size: u64) -> AiffInfo needs { std.sys.
     let is_aifc = hb[11] == 'C'
 
     let got_comm = false
+    let got_ssnd = false
     let channels: u16 = 0u16
     let num_frames: u32 = 0u32
     let bits_per_sample: u16 = 0u16
     let sample_rate: u32 = 0u32
     let is_little_endian = false
     let is_float = false
+    let data_offset: u64 = 0u64
+    let data_size: u64 = 0u64
+    let has_tags = false
 
     let chdr = std.bytes.Bytes.with_capacity(8u64)
     let cbuf = std.bytes.Bytes.with_capacity(32u64)
@@ -259,21 +290,29 @@ pub fn parse_from_fd(fd: std.os.Fd, file_size: u64) -> AiffInfo needs { std.sys.
             let data_off = body + 8u64 + ssnd_off
             let avail = if file_size > data_off { file_size - data_off } else { 0u64 }
             let raw_sz = if sz > 8u64 + ssnd_off { sz - 8u64 - ssnd_off } else { 0u64 }
-            let actual_sz = if raw_sz > avail { avail } else { raw_sz }
-            return AiffInfo {
-                channels
-                num_frames
-                bits_per_sample
-                sample_rate
-                data_offset: data_off
-                data_size: actual_sz
-                is_little_endian
-                is_float
-            }
+            data_offset = data_off
+            data_size = if raw_sz > avail { avail } else { raw_sz }
+            got_ssnd = true
+        } else if is_aiff_tag_chunk(cb[0], cb[1], cb[2], cb[3]) && sz > 0u64 {
+            has_tags = true
         }
         let step = sz + (sz & 1u64)
         if step > file_size - body { break }
         pos = body + step
+    }
+
+    if got_comm && got_ssnd {
+        return AiffInfo {
+            channels
+            num_frames
+            bits_per_sample
+            sample_rate
+            data_offset
+            data_size
+            is_little_endian
+            is_float
+            has_tags
+        }
     }
 
     fail bffmpeg.avutil.error.AvError.BadHeader { msg: "missing AIFF COMM or SSND chunk" }

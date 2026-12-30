@@ -30,14 +30,15 @@ USAGE
 CORE OPTIONS (FFmpeg-compatible)
   -i <path>          Input media file (omit output to inspect media)
   -f <fmt>           Force input (before -i) or output (after -i) format
-  -c / -c:a / -c:v   Codec name or 'copy' for lossless stream copy
+  -c / -c:a / -c:v   Codec name or 'copy' (aliases: -codec, -codec:a, -codec:v)
   -ar <hz>           Audio sample rate (Hz)
-  -ac <n>            Audio channel count (1=mono, 2=stereo, ...)
+  -ac <n>            Audio channel count (1=mono, 2=stereo; surround downmix refused)
   -af <chain>        Audio filters: volume, atrim, anull, aresample, pan
   -vf <chain>        Video filters: scale, crop, hflip, vflip, format, null
   -pix_fmt <fmt>     Pixel format: rgb24, rgba, bgr24, gray, yuv420p, yuv422p, yuv444p
   -map <spec>        Select streams (e.g. 0:v, 0:a, 0:0, 0:1 for MP4 remux/hash)
-  -an / -vn          Disable audio / video stream in output
+  -an / -vn / -sn    Disable audio / video / subtitle stream in output
+  -movflags +faststart  Write MP4 moov before mdat (enabled by default in Milestone 1)
   -ss <time>         Seek / start trim (seconds, ms, MM:SS, HH:MM:SS.ms)
   -t / -to <time>    Duration or end trim timestamp
   -frames:v <n>      Limit output video frame count
@@ -137,7 +138,7 @@ pub fn print_filters() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let s = """
 Filters (Milestone 1 — pure Blood):
  ... anull             A->A       Pass the audio source unchanged to the output.
- ... aresample         A->A       Resample audio (33-tap Hann windowed-sinc; differs from swresample Kaiser).
+ ... aresample         A->A       Resample audio (32-tap polyphase Blackman-windowed sinc, up & down; differs from swresample Kaiser).
  ... atrim             A->A       Pick one continuous section from the audio input (named or start[:end]).
  ... pan               A->A       Remix or map channels (mono|stereo|1c|2c[|c0=cM|c1=cN]).
  ... volume            A->A       Change input volume (linear factor or dB, matches ffmpeg float precision).
