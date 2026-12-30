@@ -981,7 +981,11 @@ priv fn run_audio_flac_source(
     let out_fmt_str = resolve_output_fmt(opts)
 
     let raw = read_bounded(fd, file_size)?
-    let pcm_vec: Vec<u8> = []
+    let flac_info = bffmpeg.avcodec.flac_codec.probe_header(raw.view_of())?
+    let est_bps: u64 = ((flac_info.format.bits_per_sample.to_u64() + 7u64) / 8u64)
+    let est_bytes = flac_info.samples_per_channel * flac_info.format.channels.to_u64() * est_bps
+    let prealloc = if est_bytes > 0u64 && est_bytes <= bffmpeg.avutil.frame.MAX_INPUT_BYTES { est_bytes } else { 0u64 }
+    let pcm_vec = Vec.with_capacity<u8>(prealloc)
     let flac_fmt = bffmpeg.avcodec.flac_codec.decode_all(raw.view_of(), bffmpeg.avutil.frame.MAX_INPUT_BYTES, mut pcm_vec)?
 
     let in_fmt = match flac_fmt.bits_per_sample {

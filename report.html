@@ -6,196 +6,277 @@
 <title>bffmpeg — Pure-Blood FFmpeg Rewrite Report</title>
 <style>
   :root {
-    --bg: #0f172a; --panel: #1e293b; --line: #334155; --ink: #f8fafc;
-    --muted: #94a3b8; --pass: #10b981; --fail: #ef4444; --amber: #f59e0b;
+    --bg: #0b1120; --surface: #131c2e; --panel: #1a263b; --line: #2a3a54;
+    --ink: #f8fafc; --muted: #94a3b8; --pass: #10b981; --fail: #ef4444;
+    --amber: #f59e0b; --cyan: #38bdf8;
+    --sp-1: 4px; --sp-2: 8px; --sp-3: 12px; --sp-4: 16px; --sp-5: 24px; --sp-6: 32px;
+    --t-xs: 12px; --t-sm: 13px; --t-md: 15px; --t-lg: 22px; --t-xl: 28px;
+    --rad: 8px;
   }
   * { box-sizing: border-box; }
-  body { margin: 0; padding: 32px 24px 64px; background: var(--bg); color: var(--ink);
-         font: 14px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif; }
-  .wrap { max-width: 1160px; margin: 0 auto; }
-  header { border-bottom: 1px solid var(--line); padding-bottom: 20px; margin-bottom: 24px; }
-  h1 { margin: 0 0 6px; font-size: 28px; letter-spacing: -0.02em; }
-  .sub { color: var(--muted); margin: 0; }
-  .caveat { margin-top: 12px; padding: 10px 14px; background: rgba(245,158,11,0.1); border-left: 3px solid var(--amber); color: #fde68a; font-size: 13px; }
-  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; margin-bottom: 28px; }
-  .kpi { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 16px; }
-  .kpi .lbl { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; }
-  .kpi .val { font-size: 28px; font-weight: 700; margin: 4px 0; font-variant-numeric: tabular-nums; }
+  body {
+    margin: 0; padding: var(--sp-5) var(--sp-4) 56px;
+    background: var(--bg); color: var(--ink);
+    font: var(--t-sm)/1.55 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+  }
+  .wrap { max-width: 1180px; margin: 0 auto; }
+  header { border-bottom: 1px solid var(--line); padding-bottom: var(--sp-4); margin-bottom: var(--sp-5); }
+  .head-row { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--sp-3); }
+  h1 { margin: 0; font-size: var(--t-xl); letter-spacing: -0.02em; line-height: 1.2; }
+  .badge-zero {
+    display: inline-block; padding: var(--sp-1) var(--sp-3); border-radius: 999px;
+    background: rgba(16,185,129,0.14); border: 1px solid rgba(16,185,129,0.35);
+    color: var(--pass); font: 600 var(--t-xs) ui-monospace, "SF Mono", Menlo, monospace;
+  }
+  .sub { color: var(--muted); margin: var(--sp-2) 0 0; font-size: var(--t-md); }
+  .caveat {
+    margin-top: var(--sp-3); padding: var(--sp-3) var(--sp-4);
+    background: rgba(245,158,11,0.09); border-left: 3px solid var(--amber);
+    border-radius: 0 var(--rad) var(--rad) 0; color: #fde68a; font-size: var(--t-sm);
+  }
+  .kpis {
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: var(--sp-3); margin-bottom: var(--sp-5);
+  }
+  @media (max-width: 900px) { .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 480px) { .kpis { grid-template-columns: 1fr; } }
+  .kpi {
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: var(--rad); padding: var(--sp-4);
+  }
+  .kpi .lbl { color: var(--muted); font-size: var(--t-xs); text-transform: uppercase; letter-spacing: 0.06em; font-weight: 600; }
+  .kpi .val { font-size: var(--t-xl); font-weight: 700; margin: var(--sp-1) 0; font-variant-numeric: tabular-nums; line-height: 1.15; }
   .kpi .val.win { color: var(--pass); }
-  .kpi .note { color: var(--muted); font-size: 12px; }
-  h2 { font-size: 16px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin: 28px 0 12px; }
-  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; overflow-x: auto; }
-  table { width: 100%; border-collapse: collapse; font-size: 13px; }
-  th, td { padding: 9px 12px; border-bottom: 1px solid var(--line); text-align: left; }
-  th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; }
+  .kpi .note { color: var(--muted); font-size: var(--t-xs); }
+  h2 {
+    font-size: var(--t-sm); text-transform: uppercase; letter-spacing: 0.08em;
+    color: var(--muted); margin: var(--sp-5) 0 var(--sp-3); font-weight: 600;
+  }
+  .terminal {
+    background: var(--surface); border: 1px solid var(--line); border-radius: var(--rad);
+    padding: var(--sp-4); margin-bottom: var(--sp-5); overflow-x: auto;
+  }
+  .terminal pre {
+    margin: 0; font: var(--t-xs)/1.5 ui-monospace, "SF Mono", Menlo, monospace;
+    color: #e2e8f0; white-space: pre;
+  }
+  .cmd-line { color: var(--cyan); font-weight: 600; }
+  .card {
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: var(--rad); overflow-x: auto; margin-bottom: var(--sp-5);
+  }
+  table { width: 100%; border-collapse: collapse; font-size: var(--t-sm); }
+  th, td { padding: 10px var(--sp-3); border-bottom: 1px solid var(--line); text-align: left; }
+  th {
+    color: var(--muted); font-weight: 600; font-size: var(--t-xs);
+    text-transform: uppercase; letter-spacing: 0.05em; white-space: nowrap;
+  }
   tr:last-child td { border-bottom: none; }
-  .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; }
-  .num { text-align: right; font-family: ui-monospace, "SF Mono", Menlo, monospace; font-variant-numeric: tabular-nums; }
-  .accent { color: #38bdf8; }
+  .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: var(--t-xs); }
+  .num { text-align: right; font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: var(--t-xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .accent { color: var(--cyan); }
   .win { color: var(--pass); font-weight: 600; }
   .muted { color: var(--muted); }
-  .bar-track { width: 88px; height: 8px; background: #0f172a; border-radius: 4px; overflow: hidden; }
+  .bar-cell { width: 96px; }
+  .bar-track { width: 84px; height: 8px; background: var(--bg); border-radius: 4px; overflow: hidden; }
   .bar-fill { height: 100%; background: var(--pass); border-radius: 4px; }
-  .bar-fill.mem { background: #38bdf8; }
-  .pill { display: inline-block; padding: 2px 7px; border-radius: 4px; font: 700 11px ui-monospace, monospace; }
+  .bar-fill.mem { background: var(--cyan); }
+  .suites { display: flex; flex-wrap: wrap; gap: var(--sp-2); margin-bottom: var(--sp-3); }
+  .suite-chip {
+    display: inline-flex; align-items: center; gap: var(--sp-2);
+    padding: var(--sp-1) var(--sp-3); border-radius: var(--rad);
+    background: var(--panel); border: 1px solid var(--line); font-size: var(--t-xs);
+  }
+  .pill {
+    display: inline-block; padding: 2px 8px; border-radius: 4px;
+    font: 700 var(--t-xs) ui-monospace, "SF Mono", Menlo, monospace;
+  }
   .pill.pass { background: rgba(16,185,129,0.18); color: var(--pass); }
   .pill.fail { background: rgba(239,68,68,0.18); color: var(--fail); }
+  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-4); }
+  @media (max-width: 820px) { .grid-2 { grid-template-columns: 1fr; } }
 </style>
 </head>
 <body>
 <div class="wrap">
   <header>
-    <h1>bffmpeg — Pure-Blood FFmpeg Rewrite</h1>
-    <p class="sub">Milestone 1 Instrumented Verification &amp; 3-Way Benchmark Report · Zero C/libav* dependencies (<code>libSystem.B.dylib</code> only)</p>
+    <div class="head-row">
+      <h1>bffmpeg — Pure-Blood FFmpeg Rewrite</h1>
+      <span class="badge-zero">ZERO C / LIBAV* DEPS · LIBSYSTEM ONLY</span>
+    </div>
+    <p class="sub">Milestone 1 verification &amp; 3-way comparison (standalone binary size, speed, peak RSS) against upstream FFmpeg.</p>
     <div class="caveat"><strong>Architecture disclosure:</strong> Installed /usr/local/bin/ffmpeg is x86_64 (running via Rosetta 2 on arm64 Apple Silicon), while ./bffmpeg is a native arm64 Blood binary. Disclosed explicitly for honest comparison.</div>
   </header>
 
   <section class="kpis">
     <div class="kpi">
-      <div class="lbl">Standalone Binary Size</div>
+      <div class="lbl">Standalone Binary</div>
       <div class="val win">1.83 MB</div>
-      <div class="note">9.74× smaller than ffmpeg + libav* (17.84 MB)</div>
+      <div class="note">9.74x smaller than ffmpeg+libav* (17.84 MB)</div>
     </div>
     <div class="kpi">
-      <div class="lbl">Mean Speedup (10 runs)</div>
-      <div class="val win">5.92×</div>
-      <div class="note">10/10 workloads faster than host ffmpeg</div>
+      <div class="lbl">Mean Speedup</div>
+      <div class="val win">6.02x</div>
+      <div class="note">10/10 faster across 10 interleaved runs</div>
     </div>
     <div class="kpi">
-      <div class="lbl">Mean Peak RSS Reduction</div>
-      <div class="val win">6.51×</div>
-      <div class="note">10/10 workloads lower peak RSS</div>
+      <div class="lbl">Mean Peak RSS Cut</div>
+      <div class="val win">6.60x</div>
+      <div class="note">10/10 lower RSS via /usr/bin/time -l</div>
     </div>
     <div class="kpi">
       <div class="lbl">FATE Covered Suite</div>
       <div class="val win">40/40</div>
-      <div class="note">100% pass rate · Upstream denominator: 6,954 refs</div>
+      <div class="note">100% pass · 6,954 upstream refs total</div>
     </div>
   </section>
+
+  <h2>Live CLI Capture (Real Output)</h2>
+  <div class="grid-2">
+    <div class="terminal"><pre><span class="cmd-line">$ ./bffmpeg -version</span>
+bffmpeg version 0.1.0-milestone1 (pure Blood 0.0.28, zero C/libav* dependencies)
+built with Blood native backend (--opt 3 --lto thin)
+architecture: avutil | avcodec | avformat | avfilter | swscale | swresample | cli
+libavutil      59. 0.100 (pure Blood)
+libavcodec     61. 0.100 (pure Blood)
+libavformat    61. 0.100 (pure Blood)
+libavfilter    10. 0.100 (pure Blood)
+libswscale      8. 0.100 (pure Blood)
+libswresample   5. 0.100 (pure Blood)</pre></div>
+    <div class="terminal"><pre><span class="cmd-line">$ otool -L ./bffmpeg</span>
+/Users/vincentlay/.t3/projects/bffmpeg/bffmpeg:
+	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)
+
+<span class="cmd-line">$ ./bffmpeg probe .tmp/fate/ref.mp4</span>
+Input #0, mov,mp4,m4a (brand=isom), from '/Users/vincentlay/.t3/projects/bffmpeg/.tmp/fate/ref.mp4':
+  Stream #0:0: Video: avc1, 320x240, 30 packets
+  Stream #0:1: Audio: mp4a, 44100 Hz, 2 ch, 88 packets</pre></div>
+  </div>
 
   <h2>3-Way Head-to-Head Benchmark (Size, Speed, Peak RSS)</h2>
   <div class="card">
     <table>
       <thead>
         <tr>
-          <th>Workload</th><th class="num">ffmpeg ms</th><th class="num">bffmpeg ms</th><th class="num">Speedup</th><th>Ratio</th>
-          <th class="num">ffmpeg RSS</th><th class="num">bffmpeg RSS</th><th class="num">Mem X</th><th>Ratio</th>
+          <th>Workload</th><th class="num">ffmpeg ms</th><th class="num">bffmpeg ms</th><th class="num">Speedup</th><th>Time Ratio</th>
+          <th class="num">ffmpeg RSS</th><th class="num">bffmpeg RSS</th><th class="num">Mem Cut</th><th>RSS Ratio</th>
         </tr>
       </thead>
       <tbody><tr>
-      <td class="mono">20 MB WAV -> CRC</td>
-      <td class="num">102.2 ms</td>
-      <td class="num accent">13.4 ms</td>
-      <td class="num win">7.63×</td>
-      <td><div class="bar-track"><div class="bar-fill" style="width:13%"></div></div></td>
+      <td class="mono">20 MB WAV -&gt; CRC</td>
+      <td class="num">101.5 ms</td>
+      <td class="num accent">13.2 ms</td>
+      <td class="num win">7.69x</td>
+      <td class="bar-cell"><div class="bar-track" title="bffmpeg / ffmpeg runtime ratio"><div class="bar-fill" style="width:13%"></div></div></td>
       <td class="num">16.66 MB</td>
-      <td class="num accent">2.17 MB</td>
-      <td class="num win">7.68×</td>
-      <td><div class="bar-track"><div class="bar-fill mem" style="width:13%"></div></div></td>
+      <td class="num accent">2.16 MB</td>
+      <td class="num win">7.71x</td>
+      <td class="bar-cell"><div class="bar-track" title="bffmpeg / ffmpeg RSS ratio"><div class="bar-fill mem" style="width:13%"></div></div></td>
     </tr>
 <tr>
-      <td class="mono">20 MB WAV -> MD5</td>
-      <td class="num">132.5 ms</td>
-      <td class="num accent">32.3 ms</td>
-      <td class="num win">4.1×</td>
-      <td><div class="bar-track"><div class="bar-fill" style="width:24%"></div></div></td>
-      <td class="num">16.70 MB</td>
-      <td class="num accent">2.16 MB</td>
-      <td class="num win">7.73×</td>
-      <td><div class="bar-track"><div class="bar-fill mem" style="width:13%"></div></div></td>
+      <td class="mono">20 MB WAV -&gt; MD5</td>
+      <td class="num">132.0 ms</td>
+      <td class="num accent">32.2 ms</td>
+      <td class="num win">4.1x</td>
+      <td class="bar-cell"><div class="bar-track" title="bffmpeg / ffmpeg runtime ratio"><div class="bar-fill" style="width:24%"></div></div></td>
+      <td class="num">16.63 MB</td>
+      <td class="num accent">2.14 MB</td>
+      <td class="num win">7.77x</td>
+      <td class="bar-cell"><div class="bar-track" title="bffmpeg / ffmpeg RSS ratio"><div class="bar-fill mem" style="width:13%"></div></div></td>
     </tr>
 <tr>
       <td class="mono">20 MB WAV stream copy</td>
-      <td class="num">88.0 ms</td>
+      <td class="num">87.5 ms</td>
       <td class="num accent">10.2 ms</td>
-      <td class="num win">8.63×</td>
-      <td><div class="bar-track"><div class="bar-fill" style="width:12%"></div></div></td>
-      <td class="num">16.33 MB</td>
-      <td class="num accent">2.09 MB</td>
-      <td class="num win">7.81×</td>
-      <td><div class="bar-track"><div class="bar-fill mem" style="width:13%"></div></div></td>
+      <td class="num win">8.58x</td>
+      <td class="bar-cell"><div class="bar-track" title="bffmpeg / ffmpeg runtime ratio"><div class="bar-fill" style="width:12%"></div></div></td>
+      <td class="num">16.35 MB</td>
+      <td class="num accent">2.08 MB</td>
+      <td class="num win">7.86x</td>
+      <td class="bar-cell"><div class="bar-track" title="bffmpeg / ffmpeg RSS ratio"><div class="bar-fill mem" style="width:13%"></div></div></td>
     </tr>
 <tr>
       <td class="mono">20 MB WAV -af volume=0.5</td>
-      <td class="num">114.1 ms</td>
-      <td class="num accent">18.8 ms</td>
-      <td class="num win">6.07×</td>
-      <td><div class="bar-track"><div class="bar-fill" style="width:16%"></div></div></td>
-      <td class="num">17.28 MB</td>
-      <td class="num accent">2.23 MB</td>
-      <td class="num win">7.75×</td>
-      <td><div class="bar-track"><div class="bar-fill mem" style="width:13%"></div></div></td>
+      <td class="num">114.0 ms</td>
+      <td class="num accent">18.9 ms</td>
+      <td class="num win">6.03x</td>
+      <td class="bar-cell"><div class="bar-track" title="bffmpeg / ffmpeg runtime ratio"><div class="bar-fill" style="width:17%"></div></div></td>
+      <td class="num">17.27 MB</td>
+      <td class="num accent">2.22 MB</td>
+      <td class="num win">7.78x</td>
+      <td class="bar-cell"><div class="bar-track" title="bffmpeg / ffmpeg RSS ratio"><div class="bar-fill mem" style="width:13%"></div></div></td>
     </tr>
 <tr>
-      <td class="mono">5 MB WAV -> FLAC encode</td>
-      <td class="num">106.0 ms</td>
-      <td class="num accent">29.2 ms</td>
-      <td class="num win">3.63×</td>
-      <td><div class="bar-track"><div class="bar-fill" style="width:28%"></div></div></td>
-      <td class="num">23.59 MB</td>
+      <td class="mono">5 MB WAV -&gt; FLAC encode</td>
+      <td class="num">105.2 ms</td>
+      <td class="num accent">29.3 ms</td>
+      <td class="num win">3.59x</td>
+      <td class="bar-cell"><div class="bar-track" title="bffmpeg / ffmpeg runtime ratio"><div class="bar-fill" style="width:28%"></div></div></td>
+      <td class="num">23.61 MB</td>
       <td class="num accent">2.39 MB</td>
-      <td class="num win">9.87×</td>
-      <td><div class="bar-track"><div class="bar-fill mem" style="width:10%"></div></div></td>
+      <td class="num win">9.88x</td>
+      <td class="bar-cell"><div class="bar-track" title="bffmpeg / ffmpeg RSS ratio"><div class="bar-fill mem" style="width:10%"></div></div></td>
     </tr>
 <tr>
-      <td class="mono">FLAC decode -> CRC</td>
-      <td class="num">76.5 ms</td>
-      <td class="num accent">21.0 ms</td>
-      <td class="num win">3.64×</td>
-      <td><div class="bar-track"><div class="bar-fill" style="width:27%"></div></div></td>
-      <td class="num">17.74 MB</td>
-      <td class="num accent">15.31 MB</td>
-      <td class="num win">1.16×</td>
-      <td><div class="bar-track"><div class="bar-fill mem" style="width:86%"></div></div></td>
+      <td class="mono">FLAC decode -&gt; CRC</td>
+      <td class="num">81.9 ms</td>
+      <td class="num accent">20.9 ms</td>
+      <td class="num win">3.92x</td>
+      <td class="bar-cell"><div class="bar-track" title="bffmpeg / ffmpeg runtime ratio"><div class="bar-fill" style="width:26%"></div></div></td>
+      <td class="num">17.82 MB</td>
+      <td class="num accent">7.31 MB</td>
+      <td class="num win">2.44x</td>
+      <td class="bar-cell"><div class="bar-track" title="bffmpeg / ffmpeg RSS ratio"><div class="bar-fill mem" style="width:41%"></div></div></td>
     </tr>
 <tr>
       <td class="mono">MP4 H.264+AAC -c copy remux</td>
-      <td class="num">70.2 ms</td>
-      <td class="num accent">7.2 ms</td>
-      <td class="num win">9.75×</td>
-      <td><div class="bar-track"><div class="bar-fill" style="width:10%"></div></div></td>
-      <td class="num">19.69 MB</td>
+      <td class="num">81.8 ms</td>
+      <td class="num accent">8.1 ms</td>
+      <td class="num win">10.1x</td>
+      <td class="bar-cell"><div class="bar-track" title="bffmpeg / ffmpeg runtime ratio"><div class="bar-fill" style="width:10%"></div></div></td>
+      <td class="num">19.78 MB</td>
       <td class="num accent">2.16 MB</td>
-      <td class="num win">9.12×</td>
-      <td><div class="bar-track"><div class="bar-fill mem" style="width:11%"></div></div></td>
+      <td class="num win">9.16x</td>
+      <td class="bar-cell"><div class="bar-track" title="bffmpeg / ffmpeg RSS ratio"><div class="bar-fill mem" style="width:11%"></div></div></td>
     </tr>
 <tr>
-      <td class="mono">720p Y4M (15f, 20MB) -> CRC</td>
-      <td class="num">75.9 ms</td>
-      <td class="num accent">14.6 ms</td>
-      <td class="num win">5.2×</td>
-      <td><div class="bar-track"><div class="bar-fill" style="width:19%"></div></div></td>
-      <td class="num">28.36 MB</td>
-      <td class="num accent">4.77 MB</td>
-      <td class="num win">5.95×</td>
-      <td><div class="bar-track"><div class="bar-fill mem" style="width:17%"></div></div></td>
+      <td class="mono">720p Y4M (15f, 20MB) -&gt; CRC</td>
+      <td class="num">77.4 ms</td>
+      <td class="num accent">13.6 ms</td>
+      <td class="num win">5.69x</td>
+      <td class="bar-cell"><div class="bar-track" title="bffmpeg / ffmpeg runtime ratio"><div class="bar-fill" style="width:18%"></div></div></td>
+      <td class="num">25.71 MB</td>
+      <td class="num accent">4.75 MB</td>
+      <td class="num win">5.41x</td>
+      <td class="bar-cell"><div class="bar-track" title="bffmpeg / ffmpeg RSS ratio"><div class="bar-fill mem" style="width:18%"></div></div></td>
     </tr>
 <tr>
       <td class="mono">720p Y4M -vf scale=640:360</td>
-      <td class="num">89.2 ms</td>
-      <td class="num accent">24.8 ms</td>
-      <td class="num win">3.6×</td>
-      <td><div class="bar-track"><div class="bar-fill" style="width:28%"></div></div></td>
-      <td class="num">30.55 MB</td>
-      <td class="num accent">5.16 MB</td>
-      <td class="num win">5.92×</td>
-      <td><div class="bar-track"><div class="bar-fill mem" style="width:17%"></div></div></td>
+      <td class="num">90.4 ms</td>
+      <td class="num accent">24.9 ms</td>
+      <td class="num win">3.63x</td>
+      <td class="bar-cell"><div class="bar-track" title="bffmpeg / ffmpeg runtime ratio"><div class="bar-fill" style="width:28%"></div></div></td>
+      <td class="num">30.79 MB</td>
+      <td class="num accent">5.14 MB</td>
+      <td class="num win">5.99x</td>
+      <td class="bar-cell"><div class="bar-track" title="bffmpeg / ffmpeg RSS ratio"><div class="bar-fill mem" style="width:17%"></div></div></td>
     </tr>
 <tr>
-      <td class="mono">1080p PNG decode -> CRC</td>
-      <td class="num">83.6 ms</td>
-      <td class="num accent">12.0 ms</td>
-      <td class="num win">6.97×</td>
-      <td><div class="bar-track"><div class="bar-fill" style="width:14%"></div></div></td>
-      <td class="num">34.77 MB</td>
-      <td class="num accent">16.28 MB</td>
-      <td class="num win">2.14×</td>
-      <td><div class="bar-track"><div class="bar-fill mem" style="width:47%"></div></div></td>
+      <td class="mono">1080p PNG decode -&gt; CRC</td>
+      <td class="num">86.2 ms</td>
+      <td class="num accent">12.6 ms</td>
+      <td class="num win">6.84x</td>
+      <td class="bar-cell"><div class="bar-track" title="bffmpeg / ffmpeg runtime ratio"><div class="bar-fill" style="width:15%"></div></div></td>
+      <td class="num">31.83 MB</td>
+      <td class="num accent">16.27 MB</td>
+      <td class="num win">1.96x</td>
+      <td class="bar-cell"><div class="bar-track" title="bffmpeg / ffmpeg RSS ratio"><div class="bar-fill mem" style="width:51%"></div></div></td>
     </tr></tbody>
     </table>
   </div>
 
   <h2>FFmpeg FATE Conformance Scoreboard (40/40 Covered)</h2>
+  <div class="suites"><div class="suite-chip"><span class="mono">fate-lavf-audio</span><span class="win mono">3/3</span></div><div class="suite-chip"><span class="mono">fate-pcm</span><span class="win mono">8/8</span></div><div class="suite-chip"><span class="mono">fate-flac</span><span class="win mono">4/4</span></div><div class="suite-chip"><span class="mono">fate-lavf-video</span><span class="win mono">6/6</span></div><div class="suite-chip"><span class="mono">fate-lavf-image</span><span class="win mono">6/6</span></div><div class="suite-chip"><span class="mono">fate-ffv1</span><span class="win mono">2/2</span></div><div class="suite-chip"><span class="mono">fate-mov</span><span class="win mono">3/3</span></div><div class="suite-chip"><span class="mono">fate-filter-audio</span><span class="win mono">3/3</span></div><div class="suite-chip"><span class="mono">fate-filter-video</span><span class="win mono">2/2</span></div><div class="suite-chip"><span class="mono">fate-error</span><span class="win mono">3/3</span></div></div>
   <div class="card">
     <table>
       <thead>
@@ -521,6 +602,21 @@
       <td class="num">1.7 ms</td>
       <td class="mono">exit 1: bffmpeg: unsupported: unrecognized option '--definitely-not-a-flag' (run `bffmpeg -help` for supported Milestone 1 flags)</td>
     </tr></tbody>
+    </table>
+  </div>
+
+  <h2>Honest Milestone Roadmap to Full FFmpeg Parity</h2>
+  <div class="card">
+    <table>
+      <thead>
+        <tr><th>Milestone</th><th>Scope</th><th>Status</th></tr>
+      </thead>
+      <tbody>
+        <tr><td class="mono">Milestone 1</td><td>Modular 7-lib core, WAV/AIFF/AU/PCM, FLAC, MP4 stream-copy remux &amp; trim, Y4M, FFV1, 10 image formats, audio/video filters, probe, FATE &amp; bench</td><td><span class="pill pass">SHIPPED</span></td></tr>
+        <tr><td class="mono">Milestone 2</td><td>Matroska/WebM/Ogg containers, streaming frame-by-frame FLAC decode, windowed-sinc resampler</td><td class="muted mono">Planned</td></tr>
+        <tr><td class="mono">Milestone 3</td><td>Pure-Blood lossy audio codecs (AAC-LC, Opus, MP3, Vorbis) + FATE audio suites</td><td class="muted mono">Planned</td></tr>
+        <tr><td class="mono">Milestone 4</td><td>Pure-Blood lossy video codecs (H.264/AVC, VP9, AV1) with std.simd + FATE video suites</td><td class="muted mono">Planned</td></tr>
+      </tbody>
     </table>
   </div>
 </div>
