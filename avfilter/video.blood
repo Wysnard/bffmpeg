@@ -205,17 +205,30 @@ priv fn apply_vflip(frame: bffmpeg.avutil.frame.VideoFrame) -> bffmpeg.avutil.fr
 
 priv fn apply_crop(
     frame: bffmpeg.avutil.frame.VideoFrame
-    cw_u32: u32
-    ch_u32: u32
+    raw_cw: u32
+    raw_ch: u32
     rx: i32
     ry: i32
 ) -> bffmpeg.avutil.frame.VideoFrame fails { bffmpeg.avutil.error.AvError } {
+    // Align crop width/height and origin to chroma subsampling grid (matches FFmpeg vf_crop.c hsub/vsub alignment).
+    let cw_u32 = if frame.fmt == bffmpeg.avutil.frame.PixFmt.Yuv420p || frame.fmt == bffmpeg.avutil.frame.PixFmt.Yuv422p {
+        raw_cw & 0xfffffffeu32
+    } else {
+        raw_cw
+    }
+    let ch_u32 = if frame.fmt == bffmpeg.avutil.frame.PixFmt.Yuv420p {
+        raw_ch & 0xfffffffeu32
+    } else {
+        raw_ch
+    }
+    if cw_u32 == 0u32 || ch_u32 == 0u32 {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "crop dimensions too small after chroma alignment" }
+    }
     if cw_u32 > frame.width || ch_u32 > frame.height {
         fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "crop ${cw_u32}x${ch_u32} exceeds input ${frame.width}x${frame.height}" }
     }
     let raw_x0 = if rx < 0i32 { (frame.width - cw_u32) / 2u32 } else { rx.to_u32() }
     let raw_y0 = if ry < 0i32 { (frame.height - ch_u32) / 2u32 } else { ry.to_u32() }
-    // Align crop origin to chroma subsampling grid (matches FFmpeg vf_crop.c hsub/vsub alignment).
     let x0 = if frame.fmt == bffmpeg.avutil.frame.PixFmt.Yuv420p || frame.fmt == bffmpeg.avutil.frame.PixFmt.Yuv422p {
         raw_x0 & 0xfffffffeu32
     } else {

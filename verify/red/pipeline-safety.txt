@@ -1,30 +1,30 @@
 # made by 100x verify mutate
 # command: node verify/check-system.mjs
-# defect: cli/args.blood:191 edit: weaken -ac upper bound guard from 32 to 100 channels
+# defect: cli/args.blood:97 edit: allow zero value for positive CLI options such as -ac 0
 # exit: 1
-# digest: 719b79909a2280bf
-FAIL  pipeline-safety. a planted defect made the check fail at cli/args.blood:191: edit: weaken -ac upper bound guard from 32 to 100 channels (exit 1)
-Model bffmpeg system pipeline (channels, overwrite/same-file safety, WAV framing, hash determinism). 14 states, 19 transitions, deepest path 3.
+# digest: ec89b66ee4adfa86
+FAIL  pipeline-safety. a planted defect made the check fail at cli/args.blood:97: edit: allow zero value for positive CLI options such as -ac 0 (exit 1)
+Model bffmpeg system pipeline (channels, overwrite/same-file safety, WAV framing, hash determinism). 11 states, 15 transitions, deepest path 3.
 Exhaustive. Every reachable state was visited, so a pass is a proof for this model and these bounds.
   assumes bounded test over a single 256-sample 44100Hz 16-bit stereo WAV fixture processed sequentially
   assumes CLI allows channels in [1,32]; bounded model probes [-1, 0, 0.5, 1, 2, 33] covering invalid bounds and stereo/mono output
   assumes strong fairness: every enabled pipeline step is eventually taken
-FAIL  inv:channels-in-bounds. channels out of bounds (and 2 more). Steps: !configure_channels(33).
-pass  inv:stride-exact. 14 states checked, exhaustive
-pass  inv:verified-requires-output. 14 states checked, exhaustive
-FAIL  guard:configure_channels. the model forbids configure_channels(33) but the implementation accepted it and changed the state to {"phase":"configured","channels":33,"outBytes":16896,"outExists":false,"overwriteFlag":false,"crcMatch":false}. Steps: configure_channels(33).
+pass  inv:channels-in-bounds. 11 states checked, exhaustive
+pass  inv:stride-exact. 11 states checked, exhaustive
+pass  inv:verified-requires-output. 11 states checked, exhaustive
+FAIL  guard:configure_channels. the model forbids configure_channels(0) but the implementation accepted it and changed the state to {"phase":"configured","channels":2,"outBytes":1024,"outExists":false,"overwriteFlag":false,"crcMatch":false}. Steps: configure_channels(0).
 pass  post:configure_channels. 2 transitions checked, exhaustive
 pass  pinned:configure_channels. phase, channels, outBytes pinned. Each was asked against up to 9 other values, a sample and not a proof
 pass  values:configure_channels. tried [-1,0,0.5,1,2,33]
-pass  guard:write_output. 98 enabled and refused cases agree with the implementation, every refusal an error, exhaustive
-pass  post:write_output. 12 transitions checked, exhaustive
+pass  guard:write_output. 77 enabled and refused cases agree with the implementation, every refusal an error, exhaustive
+pass  post:write_output. 8 transitions checked, exhaustive
 pass  pinned:write_output. phase, outExists, overwriteFlag pinned. Each was asked against up to 11 other values, a sample and not a proof
 pass  values:write_output. tried ["new:no","new:yes","existing:no","existing:yes","same:no","same:yes","same-sym:yes"]. They are not all numbers, so zero, a negative and a fraction are not asked for
-FAIL  guard:verify_hash. the model allows verify_hash but the implementation refused it: bffmpeg: invalid argument: invalid channel count: 33 (and 1 more). Steps: !configure_channels(33), write_output("new:no"), verify_hash.
+pass  guard:verify_hash. 11 enabled and refused cases agree with the implementation, every refusal an error, exhaustive
 pass  post:verify_hash. 4 transitions checked, exhaustive
 pass  pinned:verify_hash. phase, crcMatch pinned. Each was asked against up to 8 other values, a sample and not a proof
 pass  pure. no apply changed its input
 pass  deadlock. every state has a step or is a stopping point, exhaustive
 pass  coverage. every step was possible somewhere, 3 of 3
-FAIL  live:idle-reaches-verified. from {"phase":"idle","channels":2,"outBytes":0,"outExists":false,"overwriteFlag":false,"crcMatch":false} the run can stay away from to forever. It gets stuck at {"phase":"written","channels":33,"outBytes":16896,"outExists":true,"overwriteFlag":true,"crcMatch":false}. Steps: !configure_channels(33), write_output("new:yes").
-FAIL  live:configured-reaches-verified. from {"phase":"configured","channels":33,"outBytes":16896,"outExists":false,"overwriteFlag":false,"crcMatch":false} the run can stay away from to forever. It gets stuck at {"phase":"written","channels":33,"outBytes":16896,"outExists":true,"overwriteFlag":true,"crcMatch":false}. Steps: !configure_channels(33), write_output("new:yes").
+pass  live:idle-reaches-verified. holds from 1 states under strong fairness, exhaustive
+pass  live:configured-reaches-verified. holds from 2 states under strong fairness, exhaustive

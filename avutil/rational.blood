@@ -119,6 +119,11 @@ pub struct SampleWindow {
     pub end: u64
 }
 
+// Overflow-safe round-to-nearest-sample conversion of microseconds at `sample_rate` (matches FFmpeg audio trims).
+pub fn us_to_samples_round(us: u64, sr: u64) -> u64 {
+    (us / 1000000u64) * sr + ((us % 1000000u64) * sr + 500000u64) / 1000000u64
+}
+
 pub fn compute_sample_window(
     total_samples: u64
     sample_rate: u32
@@ -132,13 +137,12 @@ pub fn compute_sample_window(
         fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "start time cannot be negative" }
     }
     let sr = sample_rate.to_u64()
-    let raw_start = (ss_us.to_u64() / 1000000u64) * sr + ((ss_us.to_u64() % 1000000u64) * sr) / 1000000u64
+    let raw_start = us_to_samples_round(ss_us.to_u64(), sr)
     let start = if raw_start > total_samples { total_samples } else { raw_start }
     let end = if duration_us < 0i64 {
         total_samples
     } else {
-        let du = duration_us.to_u64()
-        let count = (du / 1000000u64) * sr + ((du % 1000000u64) * sr) / 1000000u64
+        let count = us_to_samples_round(duration_us.to_u64(), sr)
         if count > total_samples - start { total_samples } else { start + count }
     }
     SampleWindow { start, end }

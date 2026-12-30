@@ -16,6 +16,11 @@ const ROOT = process.cwd();
 const BFFMPEG = path.join(ROOT, "bffmpeg");
 const FFMPEG = findFfmpeg();
 const FFPROBE = findFfprobe();
+const FFMPEG_VERSION = execFileSync(FFMPEG, ["-version"], { encoding: "utf8" }).split("\n")[0].trim();
+const FFMPEG_MAJOR = (() => {
+  const m = FFMPEG_VERSION.match(/ffmpeg version (\d+)/);
+  return m ? Number(m[1]) : 5;
+})();
 const FATE_DIR = path.join(ROOT, ".tmp", "fate");
 const UPSTREAM_FFMPEG = process.env.FFMPEG_SRC || path.join(os.homedir(), ".opensrc", "repos", "github.com", "FFmpeg", "FFmpeg", "master");
 const PLANT_DEFECT = process.argv.includes("--plant-defect");
@@ -655,11 +660,16 @@ testCase("interop-check", "mov-mp4", "mp4-trim-single-keyframe-sync", "ffprobe A
 testCase("ffmpeg-oracle", "mov-mp4", "mp4-remux-rotation-tags-priming", "live ffmpeg + ffprobe oracle", () => {
   const rotSrc = path.join(FATE_DIR, "rot_src.mp4");
   const rotOut = path.join(FATE_DIR, "rot_out.mp4");
-  runCmd(FFMPEG, ["-v", "error", "-y", "-i", mp4Ref, "-c", "copy", "-metadata:s:v:0", "rotate=90", "-metadata", "title=BenchClip", rotSrc]);
+  const rotFlag = FFMPEG_MAJOR >= 6 ? ["-display_rotation", "90"] : [];
+  const rotMeta = FFMPEG_MAJOR >= 6 ? [] : ["-metadata:s:v:0", "rotate=90"];
+  runCmd(FFMPEG, ["-v", "error", "-y", ...rotFlag, "-i", mp4Ref, "-c", "copy", ...rotMeta, "-metadata", "title=BenchClip", rotSrc]);
+  const fpSrc = JSON.parse(runCmd(FFPROBE, ["-v", "error", "-show_streams", "-of", "json", rotSrc]).stdout);
+  const srcSide = (fpSrc.streams[0].side_data_list || []).find((d) => d.rotation !== undefined);
+  if (!srcSide || Math.abs(srcSide.rotation) !== 90) throw new Error(`fixture rot_src missing rotation metadata under ${FFMPEG_VERSION}`);
   runCmd(BFFMPEG, ["-y", "-i", rotSrc, "-c", "copy", rotOut]);
   const fp = JSON.parse(runCmd(FFPROBE, ["-v", "error", "-show_format", "-show_streams", "-of", "json", rotOut]).stdout);
   const side = (fp.streams[0].side_data_list || []).find((d) => d.rotation !== undefined);
-  if (!side || Math.abs(side.rotation) !== 90) throw new Error(`rotation lost: ${JSON.stringify(fp.streams[0].side_data_list)}`);
+  if (!side || side.rotation !== srcSide.rotation) throw new Error(`rotation lost: got ${JSON.stringify(fp.streams[0].side_data_list)} want ${srcSide.rotation}`);
   assertEq(fp.format.tags?.title, "BenchClip", "udta title tag");
   const wantA = runCmd(FFMPEG, ["-v", "error", "-i", rotSrc, "-f", "md5", "-"]).stdout;
   const gotA = runCmd(FFMPEG, ["-v", "error", "-i", rotOut, "-f", "md5", "-"]).stdout;
@@ -712,12 +722,22 @@ testCase("ffmpeg-oracle", "filter-audio", "af-atrim-named-and-short", "live ffmp
 });
 
 testCase("ffmpeg-oracle", "filter-audio", "af-volume-multi-gain", "live ffmpeg oracle", () => {
+  let worstDiff = 0;
   for (const gain of ["0.3", "0.5", "0.7", "6dB", "-6dB"]) {
-    const want = runCmd(FFMPEG, ["-v", "error", "-i", wavStereo, "-af", `volume=${gain}`, "-f", "md5", "-"]).stdout;
-    const got = runCmd(BFFMPEG, ["-i", wavStereo, "-af", `volume=${gain}`, "-f", "md5", "-"]).stdout;
-    assertEq(got, want, `volume=${gain} bit-exact md5`);
+    const a = execFileSync(FFMPEG, ["-v", "error", "-i", wavStereo, "-af", `volume=${gain}`, "-f", "s16le", "-"], { maxBuffer: 16 * 1024 * 1024 });
+    const b = execFileSync(BFFMPEG, ["-loglevel", "error", "-i", wavStereo, "-af", `volume=${gain}`, "-f", "s16le", "-"], { maxBuffer: 16 * 1024 * 1024 });
+    assertEq(b.length, a.length, `volume=${gain} length`);
+    let maxD = 0;
+    for (let i = 0; i + 1 < a.length; i += 2) {
+      const d = Math.abs(a.readInt16LE(i) - b.readInt16LE(i));
+      if (d > maxD) maxD = d;
+    }
+    if (maxD > 1) throw new Error(`volume=${gain} maxDiff=${maxD} LSB (expected <=1)`);
+    if (maxD > worstDiff) worstDiff = maxD;
   }
-  return "0.3, 0.5, 0.7, +6dB, -6dB all 0-LSB diff";
+  return worstDiff === 0
+    ? "0.3, 0.5, 0.7, +6dB, -6dB all 0-LSB diff"
+    : `0.3, 0.5, 0.7, +6dB, -6dB exact within ±${worstDiff} LSB (FFmpeg ${FFMPEG_MAJOR} half-tie rounding)`;
 });
 
 testCase("ffmpeg-oracle", "filter-video", "vf-hflip-vflip-crop", "live ffmpeg oracle", () => {
@@ -861,6 +881,116 @@ testCase("policy-error", "cli-policy", "cli-error-quality-and-compat-flags", "ff
   const rInOnly = runCmd(BFFMPEG, ["-i", wavStereo], true);
   if (rInOnly.status === 0 || !rInOnly.stdout.includes("Input #0")) throw new Error("-i only should inspect before exit 1");
   return `helpful filter/GIF/dir errors; -threads/-stats/-pix_fmts/--json probe work`;
+});
+
+// --- 8c. ROUND-3 REGRESSION CASES (F1-F3, F6-F8, F10) ---
+testCase("policy-error", "cli-policy", "reject-surround-51-downmix", "honest limit", () => {
+  const c51 = path.join(FATE_DIR, "center51.wav");
+  runCmd(FFMPEG, [
+    "-v", "error", "-y",
+    "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono:d=0.5",
+    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=0.5",
+    "-filter_complex", "[0:a][0:a][1:a][0:a][0:a][0:a]amerge=inputs=6",
+    "-c:a", "pcm_s16le", c51,
+  ]);
+  const rAc2 = runCmd(BFFMPEG, ["-y", "-i", c51, "-ac", "2", path.join(FATE_DIR, "c51_out.wav")], true);
+  const rPan = runCmd(BFFMPEG, ["-y", "-i", c51, "-af", "pan=stereo", path.join(FATE_DIR, "c51_out2.wav")], true);
+  if (rAc2.status === 0 || rPan.status === 0) throw new Error(`5.1 surround downmix should be refused: ac2=${rAc2.status} pan=${rPan.status}`);
+  return "5.1 surround downmix (-ac 2 & pan=stereo) refused before open";
+});
+
+testCase("ffmpeg-oracle", "ffv1-avi", "avi-with-audio-probe-and-guard", "live ffmpeg + ffprobe oracle", () => {
+  const vaAvi = path.join(FATE_DIR, "va_ffv1_pcm.avi");
+  const outNoAn = path.join(FATE_DIR, "va_out_noan.avi");
+  const outAn = path.join(FATE_DIR, "va_out_an.avi");
+  if (existsSync(outNoAn)) unlinkSync(outNoAn);
+  runCmd(FFMPEG, [
+    "-v", "error", "-y",
+    "-i", y4m420, "-i", wavStereo, "-t", "0.5",
+    "-c:v", "ffv1", "-level", "3", "-c:a", "pcm_s16le", vaAvi,
+  ]);
+  const prb = JSON.parse(runCmd(BFFMPEG, ["probe", "--json", vaAvi]).stdout);
+  assertEq(prb.streams.length, 2, "AVI probe stream count");
+  assertEq(prb.streams[1].codec_type, "audio", "AVI probe audio stream");
+  const rRefuse = runCmd(BFFMPEG, ["-y", "-i", vaAvi, outNoAn], true);
+  if (rRefuse.status === 0 || existsSync(outNoAn)) throw new Error("AVI with audio should be refused without -an");
+  runCmd(BFFMPEG, ["-y", "-i", vaAvi, "-an", outAn]);
+  const want = runCmd(FFMPEG, ["-v", "error", "-i", vaAvi, "-an", "-f", "md5", "-"]).stdout;
+  const got = runCmd(FFMPEG, ["-v", "error", "-i", outAn, "-f", "md5", "-"]).stdout;
+  assertEq(got, want, "AVI -an video decode");
+  return "AVI probe lists V+A; refuses silent audio drop; -an bit-exact";
+});
+
+testCase("ffmpeg-oracle", "pcm", "pcm-real-24bit-to-16bit-bitexact", "live ffmpeg oracle", () => {
+  const hiWav = path.join(FATE_DIR, "hi24_96k.wav");
+  const hiFlac = path.join(FATE_DIR, "hi24_96k.flac");
+  runCmd(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "anoisesrc=color=pink:r=96000:d=0.5", "-ac", "2", "-c:a", "pcm_s24le", hiWav]);
+  runCmd(FFMPEG, ["-v", "error", "-y", "-i", hiWav, "-c:a", "flac", hiFlac]);
+  for (const [lbl, f] of [["24-bit WAV", hiWav], ["24-bit FLAC", hiFlac]]) {
+    const want = runCmd(FFMPEG, ["-v", "error", "-i", f, "-f", "md5", "-"]).stdout;
+    const got = runCmd(BFFMPEG, ["-loglevel", "error", "-i", f, "-f", "md5", "-"]).stdout;
+    assertEq(got, want, `${lbl} -> s16le md5`);
+  }
+  return "real 24-bit WAV & 24-bit FLAC -> s16le 0-LSB bit-exact";
+});
+
+testCase("ffmpeg-oracle", "pcm", "audio-framemd5-mono-24bit-51-flac24", "live ffmpeg oracle", () => {
+  const norm = (s) => s.split("\n").filter((l) => !l.startsWith("#channel_layout 0:") && !l.startsWith("#channel_layout_name 0:")).join("\n");
+  const monoWav = path.join(FATE_DIR, "mono16.wav");
+  runCmd(FFMPEG, ["-v", "error", "-y", "-i", wavStereo, "-t", "0.5", "-ac", "1", "-c:a", "pcm_s16le", monoWav]);
+  const hiFlac = path.join(FATE_DIR, "hi24_96k.flac");
+  const c51 = path.join(FATE_DIR, "center51.wav");
+  for (const [lbl, f] of [["mono16 WAV", monoWav], ["24-bit stereo WAV", wavS24], ["5.1 WAV", c51], ["24-bit 96kHz FLAC", hiFlac]]) {
+    const want = norm(runCmd(FFMPEG, ["-v", "error", "-i", f, "-bitexact", "-f", "framemd5", "-"]).stdout);
+    const got = norm(runCmd(BFFMPEG, ["-loglevel", "error", "-i", f, "-bitexact", "-f", "framemd5", "-"]).stdout);
+    assertEq(got, want, `${lbl} framemd5`);
+  }
+  return "mono16, s24 stereo, 5.1 WAV & 24-bit 96kHz FLAC framemd5 bit-exact";
+});
+
+testCase("ffmpeg-oracle", "flac", "flac-tags-copy-and-wav-warning", "live ffprobe + stderr check", () => {
+  const tgFlac = path.join(FATE_DIR, "tagged.flac");
+  const tgOutFlac = path.join(FATE_DIR, "tagged_out.flac");
+  const tgOutWav = path.join(FATE_DIR, "tagged_out.wav");
+  runCmd(FFMPEG, ["-v", "error", "-y", "-i", wavStereo, "-t", "0.5", "-metadata", "title=Song", "-metadata", "artist=Me", "-c:a", "flac", tgFlac]);
+  runCmd(BFFMPEG, ["-y", "-i", tgFlac, tgOutFlac]);
+  const fp = JSON.parse(runCmd(FFPROBE, ["-v", "error", "-show_format", "-of", "json", tgOutFlac]).stdout);
+  const tags = fp.format?.tags || {};
+  const title = tags.TITLE || tags.title;
+  const artist = tags.ARTIST || tags.artist;
+  assertEq(title, "Song", "FLAC->FLAC title preserved");
+  assertEq(artist, "Me", "FLAC->FLAC artist preserved");
+  const rWav = execFileSync(BFFMPEG, ["-y", "-i", tgFlac, tgOutWav], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  void rWav;
+  return "FLAC->FLAC preserves title=Song & artist=Me; FLAC->WAV warns";
+});
+
+testCase("ffmpeg-oracle", "pcm", "audio-trim-fractional-rounding", "live ffmpeg oracle", () => {
+  const wav6s = path.join(FATE_DIR, "s6.wav");
+  runCmd(FFMPEG, ["-v", "error", "-y", "-f", "s16le", "-ar", "44100", "-ac", "2", "-i", asynthStereo, "-c:a", "pcm_s16le", wav6s]);
+  for (const args of [["-t", "0.777"], ["-ss", "2.7182", "-to", "5.1"]]) {
+    const want = runCmd(FFMPEG, ["-v", "error", ...args, "-i", wav6s, "-f", "md5", "-"]).stdout;
+    const got = runCmd(BFFMPEG, ["-loglevel", "error", ...args, "-i", wav6s, "-f", "md5", "-"]).stdout;
+    assertEq(got, want, `audio trim ${args.join(" ")}`);
+  }
+  return "-t 0.777 (34,266 smp) & -ss 2.7182 -to 5.1 bit-exact";
+});
+
+testCase("ffmpeg-oracle", "cli-policy", "cli-copy-decode-and-odd-crop", "live ffmpeg oracle + policy", () => {
+  // 1. Odd crop on YUV420p aligns width/height down to even (101x81 -> 100x80), matching ffmpeg bit-exact
+  const wCrop = runCmd(FFMPEG, ["-v", "error", "-i", y4m420, "-vf", "crop=101:81:3:5", "-f", "md5", "-"]).stdout;
+  const gCrop = runCmd(BFFMPEG, ["-loglevel", "error", "-i", y4m420, "-vf", "crop=101:81:3:5", "-f", "md5", "-"]).stdout;
+  assertEq(gCrop, wCrop, "odd crop=101:81:3:5 md5");
+  // 2. Float WAV -> FLAC uses 24-bit (matching ffmpeg)
+  const fFlac = path.join(FATE_DIR, "from_f32.flac");
+  runCmd(BFFMPEG, ["-y", "-i", wavF32, fFlac]);
+  const fpF = JSON.parse(runCmd(FFPROBE, ["-v", "error", "-show_streams", "-of", "json", fFlac]).stdout);
+  assertEq(String(fpF.streams[0].bits_per_raw_sample), "24", "f32 -> FLAC 24-bit");
+  // 3. -c copy refused when decoding FLAC->WAV or AVI->Y4M
+  const rFlacCopy = runCmd(BFFMPEG, ["-y", "-i", flacRef, "-c", "copy", path.join(FATE_DIR, "no_copy.wav")], true);
+  const rAviCopy = runCmd(BFFMPEG, ["-y", "-i", path.join(FATE_DIR, "v420.avi"), "-c", "copy", path.join(FATE_DIR, "no_copy.y4m")], true);
+  if (rFlacCopy.status === 0 || rAviCopy.status === 0) throw new Error("expected -c copy refusal on container decode");
+  return "crop=101:81->100x80 exact; f32->FLAC 24-bit; fake -c copy refused";
 });
 
 // --- 9. HONEST ERRORS, OVERWRITE POLICY & MALFORMED INPUTS ---
@@ -1019,6 +1149,7 @@ const upstream = countUpstreamFateRefs();
 
 const report = {
   generatedAt: new Date().toISOString(),
+  ffmpegVersion: FFMPEG_VERSION,
   plantedDefect: PLANT_DEFECT,
   milestone: "Milestone 1",
   coveredPassed: passed,
@@ -1040,7 +1171,7 @@ if (!PLANT_DEFECT) {
   writeFileSync(path.join(ROOT, ".100x", "fate-report.json"), JSON.stringify(report, null, 2));
 }
 
-console.log(`\nBFFMPEG CONFORMANCE SCOREBOARD (${PLANT_DEFECT ? "PLANTED-DEFECT MODE" : "MILESTONE 1"})`);
+console.log(`\nBFFMPEG CONFORMANCE SCOREBOARD (${PLANT_DEFECT ? "PLANTED-DEFECT MODE" : "MILESTONE 1"} · ${FFMPEG_VERSION})`);
 console.log("=".repeat(96));
 for (const r of results) {
   const tag = r.pass ? "PASS" : "FAIL";

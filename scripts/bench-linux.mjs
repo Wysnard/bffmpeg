@@ -210,10 +210,16 @@ const workloads = [
     ffArgs: ["-v", "error", "-y", "-i", wav300s, "-ac", "1", monoFfWav],
     bfArgs: ["-y", "-i", wav300s, "-ac", "1", monoBfWav],
     checkParity: () => {
-      const a = execQuiet(FFMPEG, ["-v", "error", "-i", monoFfWav, "-f", "crc", "-"]);
-      const b = execQuiet(FFMPEG, ["-v", "error", "-i", monoBfWav, "-f", "crc", "-"]);
-      if (!a.startsWith("CRC=") || !b.startsWith("CRC=")) throw new Error("mono invalid");
-      return a === b ? `bit-exact (${b})` : "streaming O(1) downmix (valid)";
+      const a = execFileSync(FFMPEG, ["-v", "error", "-i", monoFfWav, "-f", "s16le", "-"], { maxBuffer: 64 * 1024 * 1024 });
+      const b = execFileSync(FFMPEG, ["-v", "error", "-i", monoBfWav, "-f", "s16le", "-"], { maxBuffer: 64 * 1024 * 1024 });
+      if (a.length !== b.length) throw new Error(`mono len mismatch: ${a.length} vs ${b.length}`);
+      let maxDiff = 0;
+      for (let i = 0; i + 1 < a.length; i += 2) {
+        const d = Math.abs(a.readInt16LE(i) - b.readInt16LE(i));
+        if (d > maxDiff) maxDiff = d;
+      }
+      if (maxDiff > 1) throw new Error(`mono maxDiff=${maxDiff} LSB (expected <=1)`);
+      return maxDiff === 0 ? "bit-exact (0 LSB diff)" : "within ±1 LSB (rematrix rounding)";
     },
   },
   {
@@ -360,6 +366,7 @@ const sizeRatio = +(ffmpegCoreTotalBytes / bffmpegSize).toFixed(2);
 
 const summary = {
   generatedAt: new Date().toISOString(),
+  gitCommit: process.env.GIT_COMMIT || "working-tree",
   environment: {
     uname: unameOut,
     cpus: os.cpus().length,

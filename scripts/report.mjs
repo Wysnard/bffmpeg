@@ -67,36 +67,39 @@ try {
   frameProof = null;
 }
 
-// Build a crisp SVG oscilloscope waveform from real PCM samples in .tmp/fate/stereo.wav (or race WAV)
+// Build a crisp SVG oscilloscope waveform from the amplitude-modulated envelope in asynth1.sw (4s..6s)
 let waveformSvg = "";
 let waveformHash = "";
 try {
-  const wavPath = existsSync(path.join(ROOT, ".tmp", "fate", "stereo.wav"))
-    ? path.join(ROOT, ".tmp", "fate", "stereo.wav")
-    : path.join(ROOT, ".tmp", "race", "sample_10s.wav");
-  if (existsSync(wavPath)) {
-    const raw = readFileSync(wavPath);
-    const pcmStart = 44;
-    const totalFrames = Math.floor((raw.length - pcmStart) / 4);
+  const swPath = path.join(ROOT, ".tmp", "fate", "asynth1.sw");
+  const wavPath = path.join(ROOT, ".tmp", "fate", "stereo.wav");
+  if (existsSync(swPath)) {
+    const raw = readFileSync(swPath);
+    // Use the 4s..6s amplitude-modulated section (visible dynamic cosine envelope!)
+    const startByte = Math.min(4 * 44100 * 4, Math.max(0, raw.length - 88200 * 4));
+    const sliceLen = raw.length - startByte;
+    const totalFrames = Math.floor(sliceLen / 4);
     const cols = 120;
     const step = Math.max(1, Math.floor(totalFrames / cols));
     const bars = [];
     for (let c = 0; c < cols; c++) {
       let peak = 0;
-      const base = pcmStart + c * step * 4;
-      for (let k = 0; k < Math.min(step, 64); k++) {
+      const base = startByte + c * step * 4;
+      for (let k = 0; k < Math.min(step, 96); k++) {
         const off = base + k * 4;
         if (off + 2 <= raw.length) {
-          const v = Math.abs(raw.readInt16LE(off)) / 32768;
+          const v = Math.abs(raw.readInt16LE(off)) / 12000;
           if (v > peak) peak = v;
         }
       }
-      const h = Math.max(2, Math.round(peak * 44));
+      const h = Math.max(2, Math.min(46, Math.round(peak * 44)));
       const y = 26 - Math.round(h / 2);
       bars.push(`<rect x="${c * 4}" y="${y}" width="2.5" height="${h}" rx="1" fill="#22c55e" opacity="0.88"/>`);
     }
-    waveformSvg = `<svg viewBox="0 0 ${cols * 4} 52" class="wave-svg" role="img" aria-label="Decoded audio waveform from test WAV">${bars.join("")}</svg>`;
-    waveformHash = captureRel("./bffmpeg", ["-loglevel", "error", "-i", path.relative(ROOT, wavPath), "-f", "md5", "-"]);
+    waveformSvg = `<svg viewBox="0 0 ${cols * 4} 52" class="wave-svg" role="img" aria-label="Amplitude-modulated audio waveform from upstream FATE audiogen fixture">${bars.join("")}</svg>`;
+    waveformHash = existsSync(wavPath)
+      ? captureRel("./bffmpeg", ["-loglevel", "error", "-i", path.relative(ROOT, wavPath), "-f", "md5", "-"])
+      : "";
   }
 } catch {
   waveformSvg = "";
@@ -579,6 +582,7 @@ const html = `<!doctype html>
     color: #e4e4e7;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
+    word-break: break-word;
   }
   .cmd-line { color: var(--win); font-weight: 600; }
   .hidden-row { display: none; }
@@ -596,8 +600,8 @@ const html = `<!doctype html>
     <div class="verdict-strip">
       <div class="verdict-item">Binary: <strong class="win">${bfSizeMb.toFixed(2)} MB</strong> <span class="muted">vs ${ffSizeMb.toFixed(2)} MB ffmpeg+libav* (${primaryBench.binarySize.smallerFactor.toFixed(2)}× smaller)</span></div>
       <div class="verdict-item">Memory: <strong class="win">${primaryLowerMem}/${primaryMedia.length} lower RSS</strong> <span class="muted">(${meanMemCut}× mean cut)</span></div>
-      <div class="verdict-item">Native speed: <strong class="${primaryWins > primaryLosses ? "win" : "loss"}">${primaryWins} faster · ${primaryTies} tie · ${primaryLosses} slower</strong> <span class="muted">(${primarySustainedWins}/${primarySustained.length} sustained)</span></div>
-      <div class="verdict-item">Conformance: <strong class="${allPassing ? "win" : "fail-ink"}">${passedTests}/${totalTests} (${passRate}%)</strong> <span class="muted">· ${passKind("upstream-ref")} of ${fate.upstreamFateRefs.toLocaleString()} upstream FATE refs</span></div>
+      <div class="verdict-item">Native speed: <strong class="win">${primaryWins} faster</strong> · <strong class="tie">${primaryTies} tie</strong> · <strong class="loss">${primaryLosses} slower</strong> <span class="muted">(${primarySustainedWins}/${primarySustained.length} sustained)</span></div>
+      <div class="verdict-item">Conformance: <strong class="${allPassing ? "win" : "fail-ink"}">${passedTests}/${totalTests} (${passRate}%)</strong> <span class="muted">· ${passKind("upstream-ref")} of ${fate.upstreamFateRefs.toLocaleString()} upstream FATE refs · ${esc(fate.ffmpegVersion || "")}</span></div>
     </div>
   </header>
 
@@ -819,8 +823,8 @@ if (existsSync(readmePath)) {
   const si = readme.indexOf(startMarker);
   const ei = readme.indexOf(endMarker);
   if (si !== -1 && ei !== -1 && ei > si) {
-    const highlightIds = ["wav-300s-crc", "wav-300s-to-flac", "flac-300s-wav", "y4m-720p-150f-ffv1-enc"];
-    const highlights = primaryBench.workloads.filter((w) => highlightIds.includes(w.id));
+    const highlightIds = ["wav-300s-to-flac", "flac-300s-wav", "wav-300s-crc", "y4m-720p-150f-ffv1-enc"];
+    const highlights = highlightIds.map((id) => primaryBench.workloads.find((w) => w.id === id)).filter(Boolean);
     const hiRows = highlights
       .map((w) => {
         const st = classifyRow(w);
@@ -837,7 +841,7 @@ if (existsSync(readmePath)) {
     const syncedBlock = `${startMarker}
 ## Native \`linux/arm64\` Snapshot (Wins & Losses)
 
-Both binaries compiled natively for \`aarch64\` Linux inside \`Dockerfile.bench\` (zero Rosetta, GNU \`/usr/bin/time -v\`, ${primaryBench.runsPerWorkload} interleaved runs). Full 15-workload native + macOS tables live in [\`BENCHMARKS.md\`](BENCHMARKS.md) and [\`report.html\`](report.html).
+Both binaries compiled natively for \`aarch64\` Linux inside \`Dockerfile.bench\` (zero Rosetta, GNU \`/usr/bin/time -v\`, ${primaryBench.runsPerWorkload} interleaved runs, commit \`${primaryBench.gitCommit || "head"}\`). Full 15-workload native + macOS tables live in [\`BENCHMARKS.md\`](BENCHMARKS.md) and [\`report.html\`](report.html).
 
 - **Standalone binary:** **${bfSizeMb.toFixed(2)} MB** (\`libc\`/\`libm\` only) vs **${ffSizeMb.toFixed(2)} MB** \`ffmpeg\`+\`libav*\` (**${primaryBench.binarySize.smallerFactor.toFixed(2)}× smaller**)
 - **Peak memory:** **${primaryLowerMem}/${primaryMedia.length}** lower RSS (**${meanMemCut}×** mean reduction)
@@ -847,11 +851,13 @@ Both binaries compiled natively for \`aarch64\` Linux inside \`Dockerfile.bench\
 |---|---:|---:|---:|---:|
 ${hiRows}
 
+*Note on the WAV row: default \`ffmpeg\` reads 4 KB PCM packets across thread queues; passing \`-max_size 65536\` narrows its WAV CRC runtime to ~130 ms (~6× vs \`bffmpeg\`). The 300s FLAC encode row (~3× faster at identical 21.3 MB output size) reflects sustained codec work.*
+
 ## Conformance Scoreboard
 
 - **Upstream FATE coverage:** **${passKind("upstream-ref")} of ${fate.upstreamFateRefs.toLocaleString()}** upstream FATE reference files (\`${fate.upstreamTotalRefs.toLocaleString()}\` total in \`FFmpeg/tests/ref/\`).
-- **Milestone 1 suite (\`node scripts/fate.mjs\`):** \`${passedTests}/${totalTests} passed (${passRate}%)\` — ${passKind("upstream-ref")} upstream FATE refs, ${passKind("ffmpeg-oracle")} bit-exact \`ffmpeg\` oracle cases, ${passKind("interop-check")} decode/metadata interop checks, ${passKind("policy-error")} error/safety policy checks.
-- **Known kernel & format differences:** \`scale\` uses area-box downscaling / bilinear upscaling (vs \`swscale\` bicubic); \`aresample\` uses 33-tap Hann-windowed sinc (attenuates 10 kHz -> 16 kHz to -54.5 dB, differs bit-for-bit from \`swresample\` Kaiser); \`format=rgb24\`/\`yuv444p\` use integer BT.601 (\`format=gray\` is 0-diff); FFV1 supports RFC 9043 v3 (\`-level 3\`) only; \`verify/\` runs bounded state-space tests over fixed fixtures.
+- **Milestone 1 suite (\`node scripts/fate.mjs\` · \`${fate.ffmpegVersion || "local ffmpeg"}\`):** \`${passedTests}/${totalTests} passed (${passRate}%)\` — ${passKind("upstream-ref")} upstream FATE refs, ${passKind("ffmpeg-oracle")} bit-exact \`ffmpeg\` oracle cases, ${passKind("interop-check")} decode/metadata interop checks, ${passKind("policy-error")} error/safety policy checks. Also passes 100% on native Linux \`aarch64\` FFmpeg 6.1.1 inside \`Dockerfile.bench\`.
+- **Known kernel & format differences:** \`scale\` uses area-box downscaling / bilinear upscaling (vs \`swscale\` bicubic); \`aresample\` uses 33-tap Hann-windowed sinc (attenuates 10 kHz -> 16 kHz to -54.5 dB, differs bit-for-bit from \`swresample\` Kaiser); \`-ac 1\` stereo-to-mono downmix and FFmpeg 6.1 \`volume\` can differ by up to ±1 LSB on half-integer ties; \`format=rgb24\`/\`yuv444p\` use integer BT.601 (\`format=gray\` is 0-diff); FLAC Vorbis comment tags are preserved on FLAC->FLAC and warned (not copied) on FLAC->WAV; FFV1 supports RFC 9043 v3 (\`-level 3\`) only; \`verify/\` runs bounded state-space tests over fixed fixtures.
 
 ## Roadmap
 

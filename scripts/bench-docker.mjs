@@ -20,12 +20,16 @@ execFileSync(
   { cwd: ROOT, stdio: "inherit" }
 );
 
-console.log(`\nRunning fair native linux/arm64 benchmark (BENCH_RUNS=${RUNS})...`);
+let gitCommit = "working-tree";
+try { gitCommit = execFileSync("git", ["rev-parse", "--short", "HEAD"], { cwd: ROOT, encoding: "utf8" }).trim(); } catch {}
+
+console.log(`\nRunning fair native linux/arm64 benchmark (BENCH_RUNS=${RUNS}, commit=${gitCommit})...`);
 execFileSync(
   DOCKER,
   [
     "run", "--rm", "--platform", "linux/arm64",
     "-e", `BENCH_RUNS=${RUNS}`,
+    "-e", `GIT_COMMIT=${gitCommit}`,
     "-v", `${path.join(ROOT, ".100x")}:/out`,
     IMAGE,
   ],

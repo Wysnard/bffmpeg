@@ -529,6 +529,13 @@ pub fn run_probe(opts: bffmpeg.cli.args.CliOptions) needs { std.sys.Fs, std.sys.
             let dur_us = if info.fps_num > 0u32 { (frames * info.fps_den.to_u64() * 1000000u64) / info.fps_num.to_u64() } else { 0u64 }
             let br_bps = if dur_us > 0u64 { (file_size * 8000000u64) / dur_us } else { 0u64 }
             let cname = std.text.ascii_lower_str(info.fourcc)
+            let acname = if info.audio_format_tag == 1u16 {
+                if info.audio_bits == 8u16 { "pcm_u8" } else if info.audio_bits == 24u16 { "pcm_s24le" } else if info.audio_bits == 32u16 { "pcm_s32le" } else { "pcm_s16le" }
+            } else if info.audio_format_tag == 3u16 {
+                "pcm_f32le"
+            } else {
+                "unknown"
+            }
             if opts.json_output {
                 out.push_str("{\"format\":{\"filename\":")
                 push_json_str(mut out, opts.input_path)
@@ -538,7 +545,9 @@ pub fn run_probe(opts: bffmpeg.cli.args.CliOptions) needs { std.sys.Fs, std.sys.
                 push_secs_6(mut out, dur_us)
                 out.push_str("\",\"bit_rate\":\"")
                 out.push_u64(br_bps)
-                out.push_str("\"},\"streams\":[{\"index\":0,\"codec_type\":\"video\",\"codec_name\":")
+                out.push_str("\",\"nb_streams\":")
+                out.push_u64(if info.has_audio { 2u64 } else { 1u64 })
+                out.push_str("},\"streams\":[{\"index\":0,\"codec_type\":\"video\",\"codec_name\":")
                 push_json_str(mut out, cname)
                 out.push_str(",\"width\":")
                 out.push_u64(info.width.to_u64())
@@ -552,7 +561,19 @@ pub fn run_probe(opts: bffmpeg.cli.args.CliOptions) needs { std.sys.Fs, std.sys.
                 push_secs_6(mut out, dur_us)
                 out.push_str("\",\"nb_frames\":")
                 out.push_u64(frames)
-                out.push_str("}]}\n")
+                out.push_byte('}')
+                if info.has_audio {
+                    out.push_str(",{\"index\":1,\"codec_type\":\"audio\",\"codec_name\":")
+                    push_json_str(mut out, acname)
+                    out.push_str(",\"sample_rate\":")
+                    out.push_u64(info.audio_sample_rate.to_u64())
+                    out.push_str(",\"channels\":")
+                    out.push_u64(info.audio_channels.to_u64())
+                    out.push_str(",\"nb_packets\":")
+                    out.push_u64(info.audio_packets)
+                    out.push_byte('}')
+                }
+                out.push_str("]}\n")
             } else {
                 out.push_str("Input #0, avi, from '")
                 out.push_str(opts.input_path)
@@ -575,6 +596,17 @@ pub fn run_probe(opts: bffmpeg.cli.args.CliOptions) needs { std.sys.Fs, std.sys.
                 out.push_str(" fps, ")
                 out.push_u64(frames)
                 out.push_str(" frames\n")
+                if info.has_audio {
+                    out.push_str("  Stream #0:1: Audio: ")
+                    out.push_str(acname)
+                    out.push_str(", ")
+                    out.push_u64(info.audio_sample_rate.to_u64())
+                    out.push_str(" Hz, ")
+                    out.push_u64(info.audio_channels.to_u64())
+                    out.push_str(" ch, ")
+                    out.push_u64(info.audio_packets)
+                    out.push_str(" packets\n")
+                }
             }
         }
         InputKind.RawPcm => {
@@ -1235,15 +1267,13 @@ priv fn build_audio_plan(
 
     let sr = in_rate.to_u64()
     let start_sample: u64 = if opts.ss_us > 0i64 {
-        let su = opts.ss_us.to_u64()
-        (su / 1000000u64) * sr + ((su % 1000000u64) * sr) / 1000000u64
+        bffmpeg.avutil.rational.us_to_samples_round(opts.ss_us.to_u64(), sr)
     } else {
         0u64
     }
     let has_end = opts.duration_us >= 0i64
     let end_sample: u64 = if has_end {
-        let du = opts.duration_us.to_u64()
-        start_sample + (du / 1000000u64) * sr + ((du % 1000000u64) * sr) / 1000000u64
+        start_sample + bffmpeg.avutil.rational.us_to_samples_round(opts.duration_us.to_u64(), sr)
     } else {
         0u64
     }
@@ -1268,8 +1298,7 @@ priv fn build_audio_plan(
                 let a0: u64 = if as0 >= 0i64 {
                     as0.to_u64()
                 } else {
-                    let su = start_us.to_u64()
-                    (su / 1000000u64) * sr + ((su % 1000000u64) * sr) / 1000000u64
+                    bffmpeg.avutil.rational.us_to_samples_round(start_us.to_u64(), sr)
                 }
                 let base0 = start_sample
                 start_sample = base0 + a0
@@ -1278,13 +1307,11 @@ priv fn build_audio_plan(
                     if !has_end || cand < end_sample { end_sample = cand }
                     has_end = true
                 } else if end_us >= 0i64 {
-                    let eu = end_us.to_u64()
-                    let cand = base0 + (eu / 1000000u64) * sr + ((eu % 1000000u64) * sr) / 1000000u64
+                    let cand = base0 + bffmpeg.avutil.rational.us_to_samples_round(end_us.to_u64(), sr)
                     if !has_end || cand < end_sample { end_sample = cand }
                     has_end = true
                 } else if duration_us >= 0i64 {
-                    let du = duration_us.to_u64()
-                    let cand = start_sample + (du / 1000000u64) * sr + ((du % 1000000u64) * sr) / 1000000u64
+                    let cand = start_sample + bffmpeg.avutil.rational.us_to_samples_round(duration_us.to_u64(), sr)
                     if !has_end || cand < end_sample { end_sample = cand }
                     has_end = true
                 }
@@ -1301,10 +1328,15 @@ priv fn build_audio_plan(
         pan_has_map = false
     }
 
+    if in_ch > 2u16 && out_ch != in_ch && !pan_has_map {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "downmixing ${in_ch}-channel surround audio to ${out_ch} channels is not implemented in Milestone 1 (supported: mono <-> stereo remix or explicit -af pan channel maps)" }
+    }
+
     let dst_fmt = if is_flac_out {
         match in_fmt {
             bffmpeg.avutil.frame.SampleFmt.S24le | bffmpeg.avutil.frame.SampleFmt.S24be => bffmpeg.avutil.frame.SampleFmt.S24le
-            bffmpeg.avutil.frame.SampleFmt.S32le | bffmpeg.avutil.frame.SampleFmt.S32be => bffmpeg.avutil.frame.SampleFmt.S32le
+            bffmpeg.avutil.frame.SampleFmt.S32le | bffmpeg.avutil.frame.SampleFmt.S32be => bffmpeg.avutil.frame.SampleFmt.S24le
+            bffmpeg.avutil.frame.SampleFmt.F32le | bffmpeg.avutil.frame.SampleFmt.F32be => bffmpeg.avutil.frame.SampleFmt.S24le
             _ => bffmpeg.avutil.frame.SampleFmt.S16le
         }
     } else {
@@ -1411,8 +1443,11 @@ priv struct AudioHashSink {
 }
 
 priv fn new_audio_hash_sink(plan: AudioPlan, bitexact: bool) -> AudioHashSink {
+    let in_stride = plan.in_ch.to_u64() * bffmpeg.avutil.frame.sample_bytes(plan.in_fmt)
     let out_stride = plan.out_ch.to_u64() * bffmpeg.avutil.frame.sample_bytes(plan.dst_fmt)
-    let pkt_bytes = 1024u64 * out_stride
+    // Match FFmpeg wavdec/pcm demuxer MAX_SIZE = 4096 bytes per input packet (mono=2048, stereo16=1024, stereo24=682, 5.1=341 samples).
+    let samples_per_pkt = if in_stride > 0u64 && 4096u64 >= in_stride { 4096u64 / in_stride } else { 1u64 }
+    let pkt_bytes = samples_per_pkt * out_stride
     let text_out = std.bytes.Bytes.with_capacity(2048u64)
     if plan.out_fmt_str == "framecrc" || plan.out_fmt_str == "framemd5" {
         let hkind = if plan.out_fmt_str == "framemd5" {
@@ -1526,7 +1561,34 @@ priv struct FlacStreamSink {
     pub max_frame_sz: u64
 }
 
-priv fn new_flac_stream_sink(plan: AudioPlan, out_fd: std.os.Fd) -> FlacStreamSink needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+priv fn write_flac_header_with_tags(out_fd: std.os.Fd, base_hdr: [u8], vorbis_comment: [u8], is_initial: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if vorbis_comment.len() == 0u64 {
+        if is_initial {
+            std.sys.Fs.write_all(out_fd, base_hdr)?
+        } else {
+            let _ = std.sys.Fs.write_at(out_fd, 0u64, base_hdr)?
+        }
+        return
+    }
+    let hdr_copy = base_hdr.to_vec()
+    hdr_copy[4] = hdr_copy[4] & 0x7fu8
+    if is_initial {
+        std.sys.Fs.write_all(out_fd, hdr_copy.view_of())?
+        let vlen = vorbis_comment.len()
+        let vh: [u8; 4] = [
+            0x84u8
+            ((vlen >> 16u64) & 0xffu64).to_u8()
+            ((vlen >> 8u64) & 0xffu64).to_u8()
+            (vlen & 0xffu64).to_u8()
+        ]
+        std.sys.Fs.write_all(out_fd, vh)?
+        std.sys.Fs.write_all(out_fd, vorbis_comment)?
+    } else {
+        let _ = std.sys.Fs.write_at(out_fd, 0u64, hdr_copy.view_of())?
+    }
+}
+
+priv fn new_flac_stream_sink(plan: AudioPlan, out_fd: std.os.Fd, vorbis_comment: [u8]) -> FlacStreamSink needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
     let bps = bffmpeg.avutil.frame.sample_bits(plan.dst_fmt).to_u8()
     let enc_fmt = flac.Format { sample_rate: plan.out_rate, channels: plan.out_ch.to_u8(), bits_per_sample: bps }
     let enc = flac.Encoder.new(enc_fmt) catch {
@@ -1536,7 +1598,7 @@ priv fn new_flac_stream_sink(plan: AudioPlan, out_fd: std.os.Fd) -> FlacStreamSi
     let out_frame_bytes = plan.out_ch.to_u64() * bffmpeg.avutil.frame.sample_bytes(plan.dst_fmt)
     let block_bytes = block_samples * out_frame_bytes
     let hdr = enc.stream_header()
-    std.sys.Fs.write_all(out_fd, hdr)?
+    write_flac_header_with_tags(out_fd, hdr, vorbis_comment, true)?
     FlacStreamSink {
         enc
         block_bytes
@@ -1619,12 +1681,15 @@ priv fn flac_stdout_finish(mut fs: FlacStreamSink) needs { std.sys.Stdio } fails
     }
 }
 
-priv fn flac_sink_finish(mut fs: FlacStreamSink, out_fd: std.os.Fd) needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+priv fn flac_sink_finish(mut fs: FlacStreamSink, out_fd: std.os.Fd, has_vorbis_comment: bool) needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
     if fs.fifo.len() > 0u64 {
         flac_sink_encode_slice(mut fs, out_fd, fs.fifo.view_of())?
         fs.fifo.clear()
     }
     let patched = fs.enc.stream_header()
+    if has_vorbis_comment {
+        patched[4] = patched[4] & 0x7fu8
+    }
     if fs.total_samples > 0u64 {
         let min_f = if fs.min_frame_sz > 0xffffffu64 { 0u64 } else { fs.min_frame_sz }
         let max_f = if fs.max_frame_sz > 0xffffffu64 { 0xffffffu64 } else { fs.max_frame_sz }
@@ -1802,30 +1867,40 @@ priv fn run_audio_pcm_source(
             flac_stdout_finish(mut fs)?
             return
         }
-        let out_fd = std.sys.Fs.open(opts.output_path, std.sys.OpenHow.Truncate) catch {
-            std.sys.IoError { kind: io_kind, .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "cannot write output '${opts.output_path}': $io_kind" }
+        let tmp_path = "${opts.output_path}.bffmpeg.tmp"
+        let committed = false
+        defer {
+            if !committed { let _ = remove_tmp_quiet(tmp_path) }
         }
-        defer std.sys.Fs.close_quiet(move out_fd)
-        let fs = new_flac_stream_sink(plan, out_fd)?
-        let pos = slice_offset
-        let rem = slice_bytes
-        while rem > 0u64 {
-            let take = if rem > chunk_sz { chunk_sz } else { rem }
-            raw_buf.clear()
-            let n = std.sys.Fs.read_at(fd, pos, take, mut raw_buf)?
-            if n == 0u64 { break }
-            if direct_passthrough {
-                flac_sink_push(mut fs, out_fd, raw_buf.view_of())?
-            } else {
-                process_audio_block(plan, raw_buf.view_of(), mut sc)?
-                flac_sink_push(mut fs, out_fd, sc.conv_buf.view_of())?
+        {
+            let out_fd = std.sys.Fs.open(tmp_path, std.sys.OpenHow.Truncate) catch {
+                std.sys.IoError { kind: io_kind, .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "cannot write output '${opts.output_path}': $io_kind" }
             }
-            pos += n
-            rem -= n
+            defer std.sys.Fs.close_quiet(move out_fd)
+            let empty_vc: Vec<u8> = []
+            let fs = new_flac_stream_sink(plan, out_fd, empty_vc.view_of())?
+            let pos = slice_offset
+            let rem = slice_bytes
+            while rem > 0u64 {
+                let take = if rem > chunk_sz { chunk_sz } else { rem }
+                raw_buf.clear()
+                let n = std.sys.Fs.read_at(fd, pos, take, mut raw_buf)?
+                if n == 0u64 { break }
+                if direct_passthrough {
+                    flac_sink_push(mut fs, out_fd, raw_buf.view_of())?
+                } else {
+                    process_audio_block(plan, raw_buf.view_of(), mut sc)?
+                    flac_sink_push(mut fs, out_fd, sc.conv_buf.view_of())?
+                }
+                pos += n
+                rem -= n
+            }
+            flush_audio_processor(plan, mut sc)
+            flac_sink_push(mut fs, out_fd, sc.conv_buf.view_of())?
+            flac_sink_finish(mut fs, out_fd, false)?
         }
-        flush_audio_processor(plan, mut sc)
-        flac_sink_push(mut fs, out_fd, sc.conv_buf.view_of())?
-        flac_sink_finish(mut fs, out_fd)?
+        std.sys.Fs.rename(tmp_path, opts.output_path)?
+        committed = true
         return
     }
 
@@ -1856,44 +1931,53 @@ priv fn run_audio_pcm_source(
         return
     }
 
-    let out_fd = std.sys.Fs.open(opts.output_path, std.sys.OpenHow.Truncate) catch {
-        std.sys.IoError { kind: io_kind, .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "cannot write output '${opts.output_path}': $io_kind" }
+    let tmp_path = "${opts.output_path}.bffmpeg.tmp"
+    let committed = false
+    defer {
+        if !committed { let _ = remove_tmp_quiet(tmp_path) }
     }
-    defer std.sys.Fs.close_quiet(move out_fd)
-    write_audio_container_header(plan, 0u32, mut hdr)
-    if hdr.len() > 0u64 { std.sys.Fs.write_all(out_fd, hdr.view_of())? }
-    let written_bytes: u64 = 0u64
-    let pos = slice_offset
-    let rem = slice_bytes
-    while rem > 0u64 {
-        let take = if rem > chunk_sz { chunk_sz } else { rem }
-        raw_buf.clear()
-        let n = std.sys.Fs.read_at(fd, pos, take, mut raw_buf)?
-        if n == 0u64 { break }
-        if direct_passthrough {
-            std.sys.Fs.write_all(out_fd, raw_buf.view_of())?
-            written_bytes += raw_buf.len()
-        } else {
-            process_audio_block(plan, raw_buf.view_of(), mut sc)?
+    {
+        let out_fd = std.sys.Fs.open(tmp_path, std.sys.OpenHow.Truncate) catch {
+            std.sys.IoError { kind: io_kind, .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "cannot write output '${opts.output_path}': $io_kind" }
+        }
+        defer std.sys.Fs.close_quiet(move out_fd)
+        write_audio_container_header(plan, 0u32, mut hdr)
+        if hdr.len() > 0u64 { std.sys.Fs.write_all(out_fd, hdr.view_of())? }
+        let written_bytes: u64 = 0u64
+        let pos = slice_offset
+        let rem = slice_bytes
+        while rem > 0u64 {
+            let take = if rem > chunk_sz { chunk_sz } else { rem }
+            raw_buf.clear()
+            let n = std.sys.Fs.read_at(fd, pos, take, mut raw_buf)?
+            if n == 0u64 { break }
+            if direct_passthrough {
+                std.sys.Fs.write_all(out_fd, raw_buf.view_of())?
+                written_bytes += raw_buf.len()
+            } else {
+                process_audio_block(plan, raw_buf.view_of(), mut sc)?
+                std.sys.Fs.write_all(out_fd, sc.conv_buf.view_of())?
+                written_bytes += sc.conv_buf.len()
+            }
+            pos += n
+            rem -= n
+        }
+        flush_audio_processor(plan, mut sc)
+        if sc.conv_buf.len() > 0u64 {
             std.sys.Fs.write_all(out_fd, sc.conv_buf.view_of())?
             written_bytes += sc.conv_buf.len()
         }
-        pos += n
-        rem -= n
+        if plan.out_fmt_str == "aiff" && (written_bytes & 1u64) == 1u64 {
+            let pad: [u8; 1] = [0u8]
+            std.sys.Fs.write_all(out_fd, pad)?
+        }
+        write_audio_container_header(plan, written_bytes.to_u32(), mut hdr)
+        if hdr.len() > 0u64 {
+            let _ = std.sys.Fs.write_at(out_fd, 0u64, hdr.view_of())?
+        }
     }
-    flush_audio_processor(plan, mut sc)
-    if sc.conv_buf.len() > 0u64 {
-        std.sys.Fs.write_all(out_fd, sc.conv_buf.view_of())?
-        written_bytes += sc.conv_buf.len()
-    }
-    if plan.out_fmt_str == "aiff" && (written_bytes & 1u64) == 1u64 {
-        let pad: [u8; 1] = [0u8]
-        std.sys.Fs.write_all(out_fd, pad)?
-    }
-    write_audio_container_header(plan, written_bytes.to_u32(), mut hdr)
-    if hdr.len() > 0u64 {
-        let _ = std.sys.Fs.write_at(out_fd, 0u64, hdr.view_of())?
-    }
+    std.sys.Fs.rename(tmp_path, opts.output_path)?
+    committed = true
 }
 
 // High-speed, constant-memory (~2.5 MB RSS) streaming FLAC frame cursor:
@@ -1985,6 +2069,9 @@ priv fn run_audio_flac_source(
     let in_ch = sinfo.channels.to_u16()
     let in_stride = bffmpeg.avutil.frame.checked_audio_frame_stride(in_ch, in_fmt)?
     let plan = build_audio_plan(in_fmt, in_rate, in_ch, opts)?
+    if plan.req_codec == "copy" && !plan.is_flac_out {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "stream copy (-c copy) cannot copy compressed FLAC into '${plan.out_fmt_str}'; omit -c copy to decode" }
+    }
 
     let fr = FlacReaderState {
         dec: bffmpeg.avcodec.flac_codec.make_stream_decoder(sinfo)?
@@ -2006,12 +2093,17 @@ priv fn run_audio_flac_source(
     if is_hash {
         let hs = new_audio_hash_sink(plan, opts.bitexact)
         let got_any = false
-        let per_block_hash = direct_passthrough && (plan.out_fmt_str == "framemd5" || plan.out_fmt_str == "framecrc") && plan.start_sample == 0u64 && !plan.has_end
+        let per_block_hash = (plan.out_fmt_str == "framemd5" || plan.out_fmt_str == "framecrc") && plan.out_rate == plan.in_rate && plan.start_sample == 0u64 && !plan.has_end
         while flac_reader_next_slice(fd, file_size, plan, mut fr)? is .Some((b0, b1)) {
             got_any = true
             let slice = fr.frame_pcm.view_of()[b0..b1]
             if per_block_hash {
-                hash_sink_push_packet(mut hs, slice)
+                if direct_passthrough {
+                    hash_sink_push_packet(mut hs, slice)
+                } else {
+                    process_audio_block(plan, slice, mut sc)?
+                    hash_sink_push_packet(mut hs, sc.conv_buf.view_of())
+                }
             } else if direct_passthrough {
                 hash_sink_push(mut hs, slice)
             } else {
@@ -2036,6 +2128,9 @@ priv fn run_audio_flac_source(
 
     if plan.is_flac_out {
         if is_stdout_path(opts.output_path) {
+            if sinfo.has_user_tags && opts.log_level >= 24i32 {
+                std.sys.Stdio.eprintln("bffmpeg: warning: FLAC metadata tags are not copied when streaming to stdout")
+            }
             let fs = new_flac_stdout_sink(plan)?
             let cur_sl = first_slice
             while cur_sl is .Some((b0, b1)) {
@@ -2053,26 +2148,39 @@ priv fn run_audio_flac_source(
             flac_stdout_finish(mut fs)?
             return
         }
-        let out_fd = std.sys.Fs.open(opts.output_path, std.sys.OpenHow.Truncate) catch {
-            std.sys.IoError { kind: io_kind, .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "cannot write output '${opts.output_path}': $io_kind" }
+        let tmp_path = "${opts.output_path}.bffmpeg.tmp"
+        let committed = false
+        defer {
+            if !committed { let _ = remove_tmp_quiet(tmp_path) }
         }
-        defer std.sys.Fs.close_quiet(move out_fd)
-        let fs = new_flac_stream_sink(plan, out_fd)?
-        let cur_sl = first_slice
-        while cur_sl is .Some((b0, b1)) {
-            let slice = fr.frame_pcm.view_of()[b0..b1]
-            if direct_passthrough {
-                flac_sink_push(mut fs, out_fd, slice)?
-            } else {
-                process_audio_block(plan, slice, mut sc)?
-                flac_sink_push(mut fs, out_fd, sc.conv_buf.view_of())?
+        {
+            let out_fd = std.sys.Fs.open(tmp_path, std.sys.OpenHow.Truncate) catch {
+                std.sys.IoError { kind: io_kind, .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "cannot write output '${opts.output_path}': $io_kind" }
             }
-            cur_sl = flac_reader_next_slice(fd, file_size, plan, mut fr)?
+            defer std.sys.Fs.close_quiet(move out_fd)
+            let fs = new_flac_stream_sink(plan, out_fd, sinfo.vorbis_comment.view_of())?
+            let cur_sl = first_slice
+            while cur_sl is .Some((b0, b1)) {
+                let slice = fr.frame_pcm.view_of()[b0..b1]
+                if direct_passthrough {
+                    flac_sink_push(mut fs, out_fd, slice)?
+                } else {
+                    process_audio_block(plan, slice, mut sc)?
+                    flac_sink_push(mut fs, out_fd, sc.conv_buf.view_of())?
+                }
+                cur_sl = flac_reader_next_slice(fd, file_size, plan, mut fr)?
+            }
+            flush_audio_processor(plan, mut sc)
+            flac_sink_push(mut fs, out_fd, sc.conv_buf.view_of())?
+            flac_sink_finish(mut fs, out_fd, sinfo.vorbis_comment.len() > 0u64)?
         }
-        flush_audio_processor(plan, mut sc)
-        flac_sink_push(mut fs, out_fd, sc.conv_buf.view_of())?
-        flac_sink_finish(mut fs, out_fd)?
+        std.sys.Fs.rename(tmp_path, opts.output_path)?
+        committed = true
         return
+    }
+
+    if sinfo.has_user_tags && opts.log_level >= 24i32 {
+        std.sys.Stdio.eprintln("bffmpeg: warning: FLAC metadata tags (Vorbis comments) are not copied to '${plan.out_fmt_str}' output in Milestone 1")
     }
 
     let hdr = std.bytes.Bytes.with_capacity(64u64)
@@ -2095,39 +2203,48 @@ priv fn run_audio_flac_source(
         return
     }
 
-    let out_fd = std.sys.Fs.open(opts.output_path, std.sys.OpenHow.Truncate) catch {
-        std.sys.IoError { kind: io_kind, .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "cannot write output '${opts.output_path}': $io_kind" }
+    let tmp_path = "${opts.output_path}.bffmpeg.tmp"
+    let committed = false
+    defer {
+        if !committed { let _ = remove_tmp_quiet(tmp_path) }
     }
-    defer std.sys.Fs.close_quiet(move out_fd)
-    write_audio_container_header(plan, 0u32, mut hdr)
-    if hdr.len() > 0u64 { std.sys.Fs.write_all(out_fd, hdr.view_of())? }
-    let written_bytes: u64 = 0u64
-    let cur_sl = first_slice
-    while cur_sl is .Some((b0, b1)) {
-        let slice = fr.frame_pcm.view_of()[b0..b1]
-        if direct_passthrough {
-            std.sys.Fs.write_all(out_fd, slice)?
-            written_bytes += slice.len()
-        } else {
-            process_audio_block(plan, slice, mut sc)?
+    {
+        let out_fd = std.sys.Fs.open(tmp_path, std.sys.OpenHow.Truncate) catch {
+            std.sys.IoError { kind: io_kind, .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "cannot write output '${opts.output_path}': $io_kind" }
+        }
+        defer std.sys.Fs.close_quiet(move out_fd)
+        write_audio_container_header(plan, 0u32, mut hdr)
+        if hdr.len() > 0u64 { std.sys.Fs.write_all(out_fd, hdr.view_of())? }
+        let written_bytes: u64 = 0u64
+        let cur_sl = first_slice
+        while cur_sl is .Some((b0, b1)) {
+            let slice = fr.frame_pcm.view_of()[b0..b1]
+            if direct_passthrough {
+                std.sys.Fs.write_all(out_fd, slice)?
+                written_bytes += slice.len()
+            } else {
+                process_audio_block(plan, slice, mut sc)?
+                std.sys.Fs.write_all(out_fd, sc.conv_buf.view_of())?
+                written_bytes += sc.conv_buf.len()
+            }
+            cur_sl = flac_reader_next_slice(fd, file_size, plan, mut fr)?
+        }
+        flush_audio_processor(plan, mut sc)
+        if sc.conv_buf.len() > 0u64 {
             std.sys.Fs.write_all(out_fd, sc.conv_buf.view_of())?
             written_bytes += sc.conv_buf.len()
         }
-        cur_sl = flac_reader_next_slice(fd, file_size, plan, mut fr)?
+        if plan.out_fmt_str == "aiff" && (written_bytes & 1u64) == 1u64 {
+            let pad: [u8; 1] = [0u8]
+            std.sys.Fs.write_all(out_fd, pad)?
+        }
+        write_audio_container_header(plan, written_bytes.to_u32(), mut hdr)
+        if hdr.len() > 0u64 {
+            let _ = std.sys.Fs.write_at(out_fd, 0u64, hdr.view_of())?
+        }
     }
-    flush_audio_processor(plan, mut sc)
-    if sc.conv_buf.len() > 0u64 {
-        std.sys.Fs.write_all(out_fd, sc.conv_buf.view_of())?
-        written_bytes += sc.conv_buf.len()
-    }
-    if plan.out_fmt_str == "aiff" && (written_bytes & 1u64) == 1u64 {
-        let pad: [u8; 1] = [0u8]
-        std.sys.Fs.write_all(out_fd, pad)?
-    }
-    write_audio_container_header(plan, written_bytes.to_u32(), mut hdr)
-    if hdr.len() > 0u64 {
-        let _ = std.sys.Fs.write_at(out_fd, 0u64, hdr.view_of())?
-    }
+    std.sys.Fs.rename(tmp_path, opts.output_path)?
+    committed = true
 }
 
 // ---------- MP4 STREAM-COPY REMUX & TRIM PIPELINE ----------
@@ -2383,7 +2500,7 @@ priv fn run_y4m_source(
     file_size: u64
     head: [u8]
     opts: bffmpeg.cli.args.CliOptions
-) needs { std.sys.Fs, std.sys.Stdio } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
     if opts.disable_video {
         fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "output contains no streams (-vn disabled the only video stream)" }
     }
@@ -2452,7 +2569,7 @@ priv fn run_y4m_source(
                     std.sys.IoError { kind: io_kind, .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "cannot write output '${opts.output_path}': $io_kind" }
                 }
                 defer std.sys.Fs.close_quiet(move out_fd)
-                stream_y4m_to_fd(fd, file_size, hdr, filters, target_pix, out_fmt_str, start_frame, emit_limit, out_fd)?
+                stream_y4m_to_fd(fd, file_size, hdr, filters, target_pix, out_fmt_str, start_frame, emit_limit, out_fd, opts.log_level)?
             }
             std.sys.Fs.rename(tmp_path, opts.output_path)?
             committed = true
@@ -2462,7 +2579,7 @@ priv fn run_y4m_source(
             std.sys.IoError { kind: io_kind, .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "cannot write output '${opts.output_path}': $io_kind" }
         }
         defer std.sys.Fs.close_quiet(move out_fd)
-        stream_y4m_to_fd(fd, file_size, hdr, filters, target_pix, out_fmt_str, start_frame, emit_limit, out_fd)?
+        stream_y4m_to_fd(fd, file_size, hdr, filters, target_pix, out_fmt_str, start_frame, emit_limit, out_fd, opts.log_level)?
         return
     }
 
@@ -2673,7 +2790,10 @@ priv fn stream_y4m_to_fd(
     start_frame: i64
     emit_limit: i64
     out_fd: std.os.Fd
-) needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    log_level: i32
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    let t_start = std.sys.Clock.now()
+    let t_last_prog = t_start
     let wrote_hdr = false
     let ffv1_enc_opt: Option<ffv1.Encoder> = .None
     let avi_extradata: Vec<u8> = []
@@ -2785,6 +2905,14 @@ priv fn stream_y4m_to_fd(
 
         in_frame_idx += 1i64
         emitted += 1i64
+        if log_level >= 32i32 && (emitted % 10i64) == 0i64 {
+            let now = std.sys.Clock.now()
+            if now - t_last_prog >= 1000000000u64 {
+                let el_ms = (now - t_start) / 1000000u64
+                std.sys.Stdio.eprintln("bffmpeg: progress  frame=$emitted  elapsed=${el_ms / 1000u64}.${(el_ms % 1000u64) / 100u64} s")
+                t_last_prog = now
+            }
+        }
         pos = payload_start + hdr.frame_bytes
     }
 
@@ -2834,14 +2962,24 @@ priv fn run_avi_source(
     if req_vcodec == "ffv1" && out_fmt_str != "avi" {
         fail bffmpeg.avutil.error.AvError.Unsupported { msg: "FFV1 encoding requires standard AVI container (.avi or -f avi) in Milestone 1" }
     }
+    if req_vcodec == "copy" && out_fmt_str != "avi" {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "stream copy (-c copy) cannot copy compressed FFV1 into '$out_fmt_str'; omit -c copy to decode" }
+    }
     if !is_file_stream && out_fmt_str != "crc" && out_fmt_str != "md5"
         && out_fmt_str != "framecrc" && out_fmt_str != "framemd5"
         && out_fmt_str != "null" && !is_image_ext(out_fmt_str)
     {
-        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "AVI output format '$out_fmt_str' unsupported" }
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "AVI output format '$out_fmt_str' is not implemented in Milestone 1" }
     }
 
     let info = bffmpeg.avformat.avi.parse_from_fd(fd, file_size)?
+    let mapped_video_only = false
+    for ms in opts.map_specs {
+        if ms == "0:v" || ms == "0:v:0" || ms == "0:0" { mapped_video_only = true }
+    }
+    if info.has_audio && !opts.disable_audio && !mapped_video_only {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "AVI input contains an audio stream (${info.audio_sample_rate} Hz, ${info.audio_channels} ch); Milestone 1 AVI pipeline is video-only (pass -an or -map 0:v to discard audio explicitly)" }
+    }
     if info.fourcc != "FFV1" {
         fail bffmpeg.avutil.error.AvError.Unsupported { msg: "AVI FourCC '${info.fourcc}' is not supported in Milestone 1 (supported: FFV1)" }
     }
@@ -3061,7 +3199,11 @@ priv fn run_image_source(
     validate_requested_codec(req_vcodec, false)?
 
     let raw = read_bounded(fd, file_size)?
-    let (decoded, _cname) = bffmpeg.avcodec.image_codec.decode_any(raw.view_of())?
+    let rb = raw.view_of()
+    if rb.len() >= 26u64 && rb[0] == 0x89u8 && rb[1] == 'P' && rb[2] == 'N' && rb[3] == 'G' && rb[24] == 16u8 && opts.log_level >= 24i32 {
+        std.sys.Stdio.eprintln("bffmpeg: warning: 16-bit/channel PNG downconverted to 8-bit/channel in Milestone 1")
+    }
+    let (decoded, _cname) = bffmpeg.avcodec.image_codec.decode_any(rb)?
     let filters = bffmpeg.avfilter.video.parse_chain(opts.video_filter)?
     let filtered = if filters.len() > 0u64 {
         bffmpeg.avfilter.video.apply_chain(filters, move decoded)?

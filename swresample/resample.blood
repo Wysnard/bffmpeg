@@ -39,8 +39,12 @@ pub fn remix_channels(
         return
     }
 
+    if in_ch > 2u16 && out_ch != in_ch {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "downmixing ${in_ch}-channel surround audio to ${out_ch} channels is not implemented in Milestone 1 (supported: mono <-> stereo remix or explicit -af pan channel maps)" }
+    }
+
     if out_ch == 1u16 {
-        // Downmix to mono (average all channels, matching FFmpeg default pan/ac=1).
+        // Downmix stereo -> mono (average L and R).
         let inv = 1.0 / ic.to_f64()
         for f in 0u64..frames {
             let base = f * ic
@@ -63,17 +67,7 @@ pub fn remix_channels(
         return
     }
 
-    // General remix: copy overlapping channels, zero-fill extra.
-    for f in 0u64..frames {
-        let base = f * ic
-        for c in 0u64..oc {
-            if c < ic {
-                dst.push(src[base + c])
-            } else {
-                dst.push(0.0)
-            }
-        }
-    }
+    fail bffmpeg.avutil.error.AvError.Unsupported { msg: "channel remix from ${in_ch}ch to ${out_ch}ch is not implemented in Milestone 1 (supported: mono <-> stereo)" }
 }
 
 // Linear interpolation resampler on interleaved f64 samples.

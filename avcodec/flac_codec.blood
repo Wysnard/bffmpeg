@@ -12,6 +12,8 @@ pub struct FlacStreamInfo {
     pub total_samples: u64
     pub first_frame_offset: u64
     pub streaminfo: [u8; 34]
+    pub vorbis_comment: Vec<u8>
+    pub has_user_tags: bool
 }
 
 // RFC 9639 §9.1.8 CRC-16 (polynomial 0x8005, init 0) with 256-entry lookup table.
@@ -121,17 +123,36 @@ pub fn open_stream_from_fd(fd: std.os.Fd, file_size: u64) -> FlacStreamInfo need
         | (si[16].to_u64() << 8u64)
         | si[17].to_u64()
 
-    // Skip remaining metadata blocks without reading their payloads into RAM.
+    // Walk remaining metadata blocks: capture VORBIS_COMMENT (type 4) for tag preservation/warning, skip others.
     let pos: u64 = 42u64
     let is_last = (first_hdr & 0x80u8) != 0u8
     let mb_hdr = std.bytes.Bytes.with_capacity(4u64)
+    let vorbis_comment: Vec<u8> = []
+    let has_user_tags = false
     while !is_last && pos + 4u64 <= file_size {
         mb_hdr.clear()
         let n = std.sys.Fs.read_at(fd, pos, 4u64, mut mb_hdr)?
         if n < 4u64 { break }
         let mb = mb_hdr.view_of()
         is_last = (mb[0] & 0x80u8) != 0u8
+        let mtype = mb[0] & 0x7fu8
         let mlen = (mb[1].to_u64() << 16u64) | (mb[2].to_u64() << 8u64) | mb[3].to_u64()
+        if mtype == 4u8 && mlen >= 8u64 && mlen <= 65536u64 && pos + 4u64 + mlen <= file_size {
+            let vc_buf = std.bytes.Bytes.with_capacity(mlen)
+            let vn = std.sys.Fs.read_at(fd, pos + 4u64, mlen, mut vc_buf)?
+            if vn == mlen {
+                let vb = vc_buf.view_of()
+                let vlen = vb[0].to_u64() | (vb[1].to_u64() << 8u64) | (vb[2].to_u64() << 16u64) | (vb[3].to_u64() << 24u64)
+                if 4u64 + vlen + 4u64 <= mlen {
+                    let off = 4u64 + vlen
+                    let ntags = vb[off].to_u64() | (vb[off + 1u64].to_u64() << 8u64) | (vb[off + 2u64].to_u64() << 16u64) | (vb[off + 3u64].to_u64() << 24u64)
+                    if ntags > 0u64 {
+                        has_user_tags = true
+                        vorbis_comment = vb.to_vec()
+                    }
+                }
+            }
+        }
         pos = pos + 4u64 + mlen
     }
 
@@ -158,6 +179,8 @@ pub fn open_stream_from_fd(fd: std.os.Fd, file_size: u64) -> FlacStreamInfo need
         total_samples
         first_frame_offset: pos
         streaminfo: si
+        vorbis_comment
+        has_user_tags
     }
 }
 

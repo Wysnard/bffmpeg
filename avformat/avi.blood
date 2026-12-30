@@ -14,6 +14,12 @@ pub struct AviVideoInfo {
     pub fourcc: str
     pub extradata: Vec<u8>
     pub frame_offsets: Vec<(u64, u32)>
+    pub has_audio: bool
+    pub audio_format_tag: u16
+    pub audio_channels: u16
+    pub audio_sample_rate: u32
+    pub audio_bits: u16
+    pub audio_packets: u64
 }
 
 priv fn u32_le_at(d: [u8], off: u64) -> u32 {
@@ -246,6 +252,12 @@ pub fn parse_from_fd(fd: std.os.Fd, file_size: u64) -> AviVideoInfo needs { std.
     let fourcc = "????"
     let extradata: Vec<u8> = []
     let frame_offsets: Vec<(u64, u32)> = []
+    let has_audio = false
+    let audio_format_tag: u16 = 0u16
+    let audio_channels: u16 = 0u16
+    let audio_sample_rate: u32 = 0u32
+    let audio_bits: u16 = 0u16
+    let audio_packets: u64 = 0u64
 
     let chdr = std.bytes.Bytes.with_capacity(12u64)
     let pos: u64 = 12u64
@@ -268,7 +280,7 @@ pub fn parse_from_fd(fd: std.os.Fd, file_size: u64) -> AviVideoInfo needs { std.
                 }
                 let hdr_buf = std.bytes.Bytes.with_capacity(sz - 4u64)
                 let _ = std.sys.Fs.read_at(fd, body_start + 4u64, sz - 4u64, mut hdr_buf)?
-                parse_hdrl(hdr_buf.view_of(), mut width, mut height, mut fps_num, mut fps_den, mut sar_num, mut sar_den, mut fourcc, mut extradata)
+                parse_hdrl(hdr_buf.view_of(), mut width, mut height, mut fps_num, mut fps_den, mut sar_num, mut sar_den, mut fourcc, mut extradata, mut has_audio, mut audio_format_tag, mut audio_channels, mut audio_sample_rate, mut audio_bits)
             } else if fourcc_eq(hb, 8u64, 'm', 'o', 'v', 'i') {
                 // Scan movi child chunks by reading only their 8-byte headers (O(1) RAM),
                 // tolerating truncated files by recovering all complete frames before EOF.
@@ -285,6 +297,9 @@ pub fn parse_from_fd(fd: std.os.Fd, file_size: u64) -> AviVideoInfo needs { std.
                     if mp + 8u64 + msz.to_u64() > mend { break }
                     if fourcc_eq(mhb, 0u64, '0', '0', 'd', 'c') || fourcc_eq(mhb, 0u64, '0', '0', 'd', 'b') {
                         frame_offsets.push((mp + 8u64, msz))
+                    } else if fourcc_eq(mhb, 0u64, '0', '1', 'w', 'b') || fourcc_eq(mhb, 0u64, '0', '0', 'w', 'b') {
+                        audio_packets += 1u64
+                        has_audio = true
                     }
                     mp = mp + 8u64 + msz.to_u64() + (msz.to_u64() & 1u64)
                 }
@@ -301,7 +316,7 @@ pub fn parse_from_fd(fd: std.os.Fd, file_size: u64) -> AviVideoInfo needs { std.
     if frame_offsets.len() == 0u64 {
         fail bffmpeg.avutil.error.AvError.Truncated { msg: "AVI contains 0 complete video frames" }
     }
-    AviVideoInfo { width, height, fps_num, fps_den, sar_num, sar_den, fourcc, extradata, frame_offsets }
+    AviVideoInfo { width, height, fps_num, fps_den, sar_num, sar_den, fourcc, extradata, frame_offsets, has_audio, audio_format_tag, audio_channels, audio_sample_rate, audio_bits, audio_packets }
 }
 
 priv fn parse_hdrl(
@@ -314,6 +329,11 @@ priv fn parse_hdrl(
     mut sar_den: i64
     mut fourcc: str
     mut extradata: Vec<u8>
+    mut has_audio: bool
+    mut audio_format_tag: u16
+    mut audio_channels: u16
+    mut audio_sample_rate: u32
+    mut audio_bits: u16
 ) {
     let pos: u64 = 0u64
     let n = d.len()
@@ -326,6 +346,7 @@ priv fn parse_hdrl(
         if fourcc_eq(d, pos, 'L', 'I', 'S', 'T') && sz >= 4u64 && fourcc_eq(d, bs, 's', 't', 'r', 'l') {
             let sp = bs + 4u64
             let is_video = false
+            let is_audio = false
             while sp + 8u64 <= be {
                 let ssz = u32_le_at(d, sp + 4u64).to_u64()
                 let sbs = sp + 8u64
@@ -340,7 +361,15 @@ priv fn parse_hdrl(
                             fps_den = sc
                             fps_num = rt
                         }
+                    } else if fourcc_eq(d, sbs, 'a', 'u', 'd', 's') {
+                        is_audio = true
+                        has_audio = true
                     }
+                } else if is_audio && fourcc_eq(d, sp, 's', 't', 'r', 'f') && ssz >= 16u64 {
+                    audio_format_tag = (d[sbs].to_u16()) | (d[sbs + 1u64].to_u16() << 8u16)
+                    audio_channels = (d[sbs + 2u64].to_u16()) | (d[sbs + 3u64].to_u16() << 8u16)
+                    audio_sample_rate = u32_le_at(d, sbs + 4u64)
+                    audio_bits = (d[sbs + 14u64].to_u16()) | (d[sbs + 15u64].to_u16() << 8u16)
                 } else if is_video && fourcc_eq(d, sp, 's', 't', 'r', 'f') && ssz >= 40u64 {
                     width = u32_le_at(d, sbs + 4u64)
                     height = u32_le_at(d, sbs + 8u64)

@@ -1,9 +1,9 @@
 [
   {
     "file": "cli/args.blood",
-    "find": "if v > 32u32 {",
-    "replace": "if v > 100u32 {",
-    "why": "weaken -ac upper bound guard from 32 to 100 channels"
+    "find": "if v == 0u64 || v > 4294967295u64 {",
+    "replace": "if v > 4294967295u64 {",
+    "why": "allow zero value for positive CLI options such as -ac 0"
   },
   {
     "file": "cli/pipeline.blood",
