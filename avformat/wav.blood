@@ -1,0 +1,136 @@
+namespace bffmpeg.avformat.wav
+
+// RIFF/WAVE demuxer & muxer (zero-copy slice header parser + streaming writer).
+
+pub enum WavError {
+    BadHeader { msg: str }
+    Unsupported { msg: str }
+    Truncated { msg: str }
+}
+
+@derive(Copy)
+pub struct WavInfo {
+    pub audio_format: u16
+    pub channels: u16
+    pub sample_rate: u32
+    pub byte_rate: u32
+    pub block_align: u16
+    pub bits_per_sample: u16
+    pub data_offset: u64
+    pub data_size: u64
+}
+
+pub fn parse(data: [u8]) -> WavInfo fails { WavError } {
+    parse_with_file_size(data, data.len())?
+}
+
+pub fn parse_with_file_size(data: [u8], file_size: u64) -> WavInfo fails { WavError } {
+    if data.len() < 12u64 {
+        fail WavError.Truncated { msg: "WAV file shorter than 12-byte RIFF header" }
+    }
+    let r = std.bytes.Reader.new(data)
+    let riff = r.take(4u64) ?? fail WavError.Truncated { msg: "missing RIFF" }
+    if riff[0] != 'R' || riff[1] != 'I' || riff[2] != 'F' || riff[3] != 'F' {
+        fail WavError.BadHeader { msg: "missing RIFF magic" }
+    }
+    let _file_size = r.u32_le() ?? fail WavError.Truncated { msg: "missing RIFF size" }
+    let wave = r.take(4u64) ?? fail WavError.Truncated { msg: "missing WAVE" }
+    if wave[0] != 'W' || wave[1] != 'A' || wave[2] != 'V' || wave[3] != 'E' {
+        fail WavError.BadHeader { msg: "missing WAVE magic" }
+    }
+
+    let got_fmt = false
+    let audio_format: u16 = 0u16
+    let channels: u16 = 0u16
+    let sample_rate: u32 = 0u32
+    let byte_rate: u32 = 0u32
+    let block_align: u16 = 0u16
+    let bits_per_sample: u16 = 0u16
+
+    while r.remaining() >= 8u64 {
+        let id = r.take(4u64) ?? break
+        let sz = (r.u32_le() ?? break).to_u64()
+        let chunk_start = r.pos()
+
+        if id[0] == 'f' && id[1] == 'm' && id[2] == 't' && id[3] == ' ' {
+            if sz < 16u64 || r.remaining() < 16u64 {
+                fail WavError.BadHeader { msg: "truncated fmt chunk" }
+            }
+            audio_format = r.u16_le() ?? fail WavError.Truncated { msg: "fmt" }
+            channels = r.u16_le() ?? fail WavError.Truncated { msg: "fmt" }
+            sample_rate = r.u32_le() ?? fail WavError.Truncated { msg: "fmt" }
+            byte_rate = r.u32_le() ?? fail WavError.Truncated { msg: "fmt" }
+            block_align = r.u16_le() ?? fail WavError.Truncated { msg: "fmt" }
+            bits_per_sample = r.u16_le() ?? fail WavError.Truncated { msg: "fmt" }
+            if channels == 0u16 || sample_rate == 0u32 {
+                fail WavError.BadHeader { msg: "zero channels or sample_rate in WAV fmt" }
+            }
+            if audio_format == 0xfffeu16 && sz >= 40u64 && r.remaining() >= 24u64 {
+                let _cb_size = r.u16_le() ?? 0u16
+                let _valid_bits = r.u16_le() ?? 0u16
+                let _chan_mask = r.u32_le() ?? 0u32
+                let sub_fmt = r.u16_le() ?? 1u16
+                audio_format = sub_fmt
+            }
+            got_fmt = true
+            let consumed = r.pos() - chunk_start
+            let pad = sz & 1u64
+            let skip_rem = if sz + pad > consumed { sz + pad - consumed } else { 0u64 }
+            if skip_rem > 0u64 {
+                let _ = r.skip(if skip_rem > r.remaining() { r.remaining() } else { skip_rem })
+            }
+        } else if id[0] == 'd' && id[1] == 'a' && id[2] == 't' && id[3] == 'a' {
+            if !got_fmt {
+                fail WavError.BadHeader { msg: "WAV data chunk before fmt chunk" }
+            }
+            let avail = if file_size > chunk_start { file_size - chunk_start } else { 0u64 }
+            let actual_sz = if sz == 0xffffffffu64 || sz > avail { avail } else { sz }
+            return WavInfo {
+                audio_format
+                channels
+                sample_rate
+                byte_rate
+                block_align
+                bits_per_sample
+                data_offset: chunk_start
+                data_size: actual_sz
+            }
+        } else {
+            let pad = sz & 1u64
+            let total_skip = sz + pad
+            if total_skip > r.remaining() {
+                break
+            }
+            let _ = r.skip(total_skip)
+        }
+    }
+
+    fail WavError.BadHeader { msg: "missing WAV fmt or data chunk" }
+}
+
+pub fn write_header(
+    mut out: std.bytes.Bytes
+    audio_format: u16
+    channels: u16
+    sample_rate: u32
+    bits_per_sample: u16
+    data_size: u32
+) {
+    let block_align: u16 = channels * (bits_per_sample / 8u16)
+    let byte_rate: u32 = sample_rate * block_align.to_u32()
+    let riff_size: u32 = 36u32 + data_size
+
+    out.push_bytes(b"RIFF")
+    out.push_u32_le(riff_size)
+    out.push_bytes(b"WAVE")
+    out.push_bytes(b"fmt ")
+    out.push_u32_le(16u32)
+    out.push_u16_le(audio_format)
+    out.push_u16_le(channels)
+    out.push_u32_le(sample_rate)
+    out.push_u32_le(byte_rate)
+    out.push_u16_le(block_align)
+    out.push_u16_le(bits_per_sample)
+    out.push_bytes(b"data")
+    out.push_u32_le(data_size)
+}

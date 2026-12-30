@@ -1,0 +1,71 @@
+namespace bffmpeg.avutil.adler32
+
+// FFmpeg-compatible Adler-32 checksum (libavutil/adler32.c).
+// Used by `-f crc` (initial seed 1) and `-f framecrc` (initial seed 0).
+
+priv const BASE: u32 = 65521u32
+priv const NMAX: u64 = 5552u64
+
+@overflow(wrap)
+pub fn update(adler: u32, data: [u8]) -> u32 {
+    let s1: u32 = adler & 0xffffu32
+    let s2: u32 = adler >> 16u32
+    let len: u64 = data.len()
+    let i: u64 = 0u64
+
+    while i < len {
+        let remaining: u64 = len - i
+        let chunk: u64 = if remaining > NMAX { NMAX } else { remaining }
+        let end: u64 = i + chunk
+        let end8: u64 = i + (chunk & 0xfffffffffffffff8u64)
+
+        while i < end8 {
+            s1 += data[i].to_u32()
+            s2 += s1
+            s1 += data[i + 1u64].to_u32()
+            s2 += s1
+            s1 += data[i + 2u64].to_u32()
+            s2 += s1
+            s1 += data[i + 3u64].to_u32()
+            s2 += s1
+            s1 += data[i + 4u64].to_u32()
+            s2 += s1
+            s1 += data[i + 5u64].to_u32()
+            s2 += s1
+            s1 += data[i + 6u64].to_u32()
+            s2 += s1
+            s1 += data[i + 7u64].to_u32()
+            s2 += s1
+            i += 8u64
+        }
+
+        while i < end {
+            s1 += data[i].to_u32()
+            s2 += s1
+            i += 1u64
+        }
+
+        s1 = s1 % BASE
+        s2 = s2 % BASE
+    }
+
+    (s2 << 16u32) | s1
+}
+
+pub fn format_hex8(val: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(8u64)
+    push_hex8(mut b, val)
+    b.to_str() catch { std.Malformed { .. } => "00000000" }
+}
+
+pub fn push_hex8(mut out: std.bytes.Bytes, val: u32) {
+    let hex: [u8; 16] = b"0123456789abcdef"
+    out.push_byte(hex[((val >> 28u32) & 0xfu32).to_u64()])
+    out.push_byte(hex[((val >> 24u32) & 0xfu32).to_u64()])
+    out.push_byte(hex[((val >> 20u32) & 0xfu32).to_u64()])
+    out.push_byte(hex[((val >> 16u32) & 0xfu32).to_u64()])
+    out.push_byte(hex[((val >> 12u32) & 0xfu32).to_u64()])
+    out.push_byte(hex[((val >> 8u32) & 0xfu32).to_u64()])
+    out.push_byte(hex[((val >> 4u32) & 0xfu32).to_u64()])
+    out.push_byte(hex[(val & 0xfu32).to_u64()])
+}

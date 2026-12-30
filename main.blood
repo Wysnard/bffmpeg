@@ -1,0 +1,166 @@
+namespace bffmpeg
+
+// Stage 1 Core spike: streaming pure-Blood WAV -> CRC/MD5/WAV proving binary size, speed, peak RSS, and bit-exact FFmpeg parity.
+
+priv const STREAM_CHUNK: u64 = 65536u64
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let code = run() catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("bffmpeg: I/O error")
+                1u8
+            }
+            bffmpeg.avformat.wav.WavError.BadHeader { msg } => {
+                std.sys.Stdio.eprintln("bffmpeg: invalid WAV header: $msg")
+                1u8
+            }
+            bffmpeg.avformat.wav.WavError.Unsupported { msg } => {
+                std.sys.Stdio.eprintln("bffmpeg: unsupported WAV: $msg")
+                1u8
+            }
+            bffmpeg.avformat.wav.WavError.Truncated { msg } => {
+                std.sys.Stdio.eprintln("bffmpeg: truncated WAV: $msg")
+                1u8
+            }
+        }
+        code
+    }
+}
+
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, bffmpeg.avformat.wav.WavError } {
+    let args = std.os.args()
+    if args.len() == 0u64 {
+        std.sys.Stdio.eprintln("bffmpeg 0.1.0 (pure Blood FFmpeg rewrite)")
+        return 1u8
+    }
+
+    let input_path = ""
+    let output_path = ""
+    let out_fmt = ""
+    let i: u64 = 0u64
+
+    while i < args.len() {
+        let a = args[i]
+        if a == "-version" || a == "--version" {
+            std.sys.Stdio.write_out("bffmpeg version 0.1.0 (pure Blood)\n")?
+            return 0u8
+        } else if a == "-i" && i + 1u64 < args.len() {
+            input_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "-f" && i + 1u64 < args.len() {
+            out_fmt = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "-y" || a == "-hide_banner" || a == "-nostats" {
+            i += 1u64
+        } else if a == "-loglevel" && i + 1u64 < args.len() {
+            i += 2u64
+        } else if a == "-c:a" && i + 1u64 < args.len() {
+            i += 2u64
+        } else {
+            output_path = a.clone()
+            i += 1u64
+        }
+    }
+
+    if input_path.is_empty() {
+        std.sys.Stdio.eprintln("bffmpeg: missing -i input")
+        return 1u8
+    }
+
+    let fd = std.sys.Fs.open(input_path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let file_size = std.sys.Fs.size(fd)?
+    let hdr_len = if file_size < 65536u64 { file_size } else { 65536u64 }
+    let buf = std.bytes.Bytes.with_capacity(STREAM_CHUNK)
+    let _ = std.sys.Fs.read_at(fd, 0u64, hdr_len, mut buf)?
+    let info = bffmpeg.avformat.wav.parse_with_file_size(buf.view_of(), file_size)?
+
+    let remaining: u64 = if info.data_size == 0xffffffffu64 {
+        file_size - info.data_offset
+    } else {
+        let max_avail = file_size - info.data_offset
+        if info.data_size > max_avail { max_avail } else { info.data_size }
+    }
+
+    if out_fmt == "crc" {
+        let crc: u32 = 1u32
+        let pos = info.data_offset
+        let left = remaining
+        while left > 0u64 {
+            let take = if left > STREAM_CHUNK { STREAM_CHUNK } else { left }
+            buf.clear()
+            let n = std.sys.Fs.read_at(fd, pos, take, mut buf)?
+            if n == 0u64 { break }
+            crc = bffmpeg.avutil.adler32.update(crc, buf.view_of())
+            pos += n
+            left -= n
+        }
+        let out = std.bytes.Bytes.with_capacity(16u64)
+        out.push_str("CRC=0x")
+        bffmpeg.avutil.adler32.push_hex8(mut out, crc)
+        out.push_byte('\n')
+        if output_path == "-" || output_path.is_empty() {
+            std.sys.Stdio.write_out(out.view_of())?
+        } else {
+            std.sys.Fs.write(output_path, out.into_vec())?
+        }
+        return 0u8
+    }
+
+    if out_fmt == "md5" {
+        let st = bffmpeg.avutil.md5.new()
+        let pos = info.data_offset
+        let left = remaining
+        while left > 0u64 {
+            let take = if left > STREAM_CHUNK { STREAM_CHUNK } else { left }
+            buf.clear()
+            let n = std.sys.Fs.read_at(fd, pos, take, mut buf)?
+            if n == 0u64 { break }
+            bffmpeg.avutil.md5.update(mut st, buf.view_of())
+            pos += n
+            left -= n
+        }
+        let digest = bffmpeg.avutil.md5.finish(mut st)
+        let out = std.bytes.Bytes.with_capacity(40u64)
+        out.push_str("MD5=")
+        bffmpeg.avutil.md5.push_hex(mut out, digest)
+        out.push_byte('\n')
+        if output_path == "-" || output_path.is_empty() {
+            std.sys.Stdio.write_out(out.view_of())?
+        } else {
+            std.sys.Fs.write(output_path, out.into_vec())?
+        }
+        return 0u8
+    }
+
+    if out_fmt == "wav" || output_path.ends_with(".wav") {
+        let hdr = std.bytes.Bytes.with_capacity(44u64)
+        bffmpeg.avformat.wav.write_header(
+            mut hdr
+            info.audio_format
+            info.channels
+            info.sample_rate
+            info.bits_per_sample
+            remaining.to_u32()
+        )
+        let out_fd = std.sys.Fs.open(output_path, std.sys.OpenHow.Truncate)?
+        defer std.sys.Fs.close_quiet(move out_fd)
+        std.sys.Fs.write_all(out_fd, hdr.view_of())?
+        let pos = info.data_offset
+        let left = remaining
+        while left > 0u64 {
+            let take = if left > STREAM_CHUNK { STREAM_CHUNK } else { left }
+            buf.clear()
+            let n = std.sys.Fs.read_at(fd, pos, take, mut buf)?
+            if n == 0u64 { break }
+            std.sys.Fs.write_all(out_fd, buf.view_of())?
+            pos += n
+            left -= n
+        }
+        return 0u8
+    }
+
+    std.sys.Stdio.eprintln("bffmpeg: unsupported output format")
+    1u8
+}

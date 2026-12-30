@@ -1,0 +1,260 @@
+namespace bffmpeg.avutil.md5
+
+// Pure-Blood RFC 1321 MD5 for FFmpeg `-f md5` and `-f framemd5` parity.
+
+pub struct Md5 {
+    priv a: u32
+    priv b: u32
+    priv c: u32
+    priv d: u32
+    priv total_bytes: u64
+    priv buf: [u8; 64]
+    priv buf_len: u64
+}
+
+pub fn new() -> Md5 {
+    Md5 {
+        a: 0x67452301u32
+        b: 0xefcdab89u32
+        c: 0x98badcfeu32
+        d: 0x10325476u32
+        total_bytes: 0u64
+        buf: [0u8; 64]
+        buf_len: 0u64
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rotl(x: u32, n: u32) -> u32 {
+    (x << n) | (x >> (32u32 - n))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rd32_le(block: [u8], off: u64) -> u32 {
+    block[off].to_u32()
+        | (block[off + 1u64].to_u32() << 8u32)
+        | (block[off + 2u64].to_u32() << 16u32)
+        | (block[off + 3u64].to_u32() << 24u32)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn r1(a: u32, b: u32, c: u32, d: u32, m: u32, s: u32, k: u32) -> u32 {
+    b + rotl(a + ((b & c) | ((b ^ 0xffffffffu32) & d)) + m + k, s)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn r2(a: u32, b: u32, c: u32, d: u32, m: u32, s: u32, k: u32) -> u32 {
+    b + rotl(a + ((b & d) | (c & (d ^ 0xffffffffu32))) + m + k, s)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn r3(a: u32, b: u32, c: u32, d: u32, m: u32, s: u32, k: u32) -> u32 {
+    b + rotl(a + (b ^ c ^ d) + m + k, s)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn r4(a: u32, b: u32, c: u32, d: u32, m: u32, s: u32, k: u32) -> u32 {
+    b + rotl(a + (c ^ (b | (d ^ 0xffffffffu32))) + m + k, s)
+}
+
+@overflow(wrap)
+priv fn compress(mut st: Md5, block: [u8], base: u64) {
+    let m0 = rd32_le(block, base)
+    let m1 = rd32_le(block, base + 4u64)
+    let m2 = rd32_le(block, base + 8u64)
+    let m3 = rd32_le(block, base + 12u64)
+    let m4 = rd32_le(block, base + 16u64)
+    let m5 = rd32_le(block, base + 20u64)
+    let m6 = rd32_le(block, base + 24u64)
+    let m7 = rd32_le(block, base + 28u64)
+    let m8 = rd32_le(block, base + 32u64)
+    let m9 = rd32_le(block, base + 36u64)
+    let m10 = rd32_le(block, base + 40u64)
+    let m11 = rd32_le(block, base + 44u64)
+    let m12 = rd32_le(block, base + 48u64)
+    let m13 = rd32_le(block, base + 52u64)
+    let m14 = rd32_le(block, base + 56u64)
+    let m15 = rd32_le(block, base + 60u64)
+
+    let a = st.a
+    let b = st.b
+    let c = st.c
+    let d = st.d
+
+    // Round 1
+    a = r1(a, b, c, d, m0, 7u32, 0xd76aa478u32)
+    d = r1(d, a, b, c, m1, 12u32, 0xe8c7b756u32)
+    c = r1(c, d, a, b, m2, 17u32, 0x242070dbu32)
+    b = r1(b, c, d, a, m3, 22u32, 0xc1bdceeeu32)
+    a = r1(a, b, c, d, m4, 7u32, 0xf57c0fafu32)
+    d = r1(d, a, b, c, m5, 12u32, 0x4787c62au32)
+    c = r1(c, d, a, b, m6, 17u32, 0xa8304613u32)
+    b = r1(b, c, d, a, m7, 22u32, 0xfd469501u32)
+    a = r1(a, b, c, d, m8, 7u32, 0x698098d8u32)
+    d = r1(d, a, b, c, m9, 12u32, 0x8b44f7afu32)
+    c = r1(c, d, a, b, m10, 17u32, 0xffff5bb1u32)
+    b = r1(b, c, d, a, m11, 22u32, 0x895cd7beu32)
+    a = r1(a, b, c, d, m12, 7u32, 0x6b901122u32)
+    d = r1(d, a, b, c, m13, 12u32, 0xfd987193u32)
+    c = r1(c, d, a, b, m14, 17u32, 0xa679438eu32)
+    b = r1(b, c, d, a, m15, 22u32, 0x49b40821u32)
+
+    // Round 2
+    a = r2(a, b, c, d, m1, 5u32, 0xf61e2562u32)
+    d = r2(d, a, b, c, m6, 9u32, 0xc040b340u32)
+    c = r2(c, d, a, b, m11, 14u32, 0x265e5a51u32)
+    b = r2(b, c, d, a, m0, 20u32, 0xe9b6c7aau32)
+    a = r2(a, b, c, d, m5, 5u32, 0xd62f105du32)
+    d = r2(d, a, b, c, m10, 9u32, 0x02441453u32)
+    c = r2(c, d, a, b, m15, 14u32, 0xd8a1e681u32)
+    b = r2(b, c, d, a, m4, 20u32, 0xe7d3fbc8u32)
+    a = r2(a, b, c, d, m9, 5u32, 0x21e1cde6u32)
+    d = r2(d, a, b, c, m14, 9u32, 0xc33707d6u32)
+    c = r2(c, d, a, b, m3, 14u32, 0xf4d50d87u32)
+    b = r2(b, c, d, a, m8, 20u32, 0x455a14edu32)
+    a = r2(a, b, c, d, m13, 5u32, 0xa9e3e905u32)
+    d = r2(d, a, b, c, m2, 9u32, 0xfcefa3f8u32)
+    c = r2(c, d, a, b, m7, 14u32, 0x676f02d9u32)
+    b = r2(b, c, d, a, m12, 20u32, 0x8d2a4c8au32)
+
+    // Round 3
+    a = r3(a, b, c, d, m5, 4u32, 0xfffa3942u32)
+    d = r3(d, a, b, c, m8, 11u32, 0x8771f681u32)
+    c = r3(c, d, a, b, m11, 16u32, 0x6d9d6122u32)
+    b = r3(b, c, d, a, m14, 23u32, 0xfde5380cu32)
+    a = r3(a, b, c, d, m1, 4u32, 0xa4beea44u32)
+    d = r3(d, a, b, c, m4, 11u32, 0x4bdecfa9u32)
+    c = r3(c, d, a, b, m7, 16u32, 0xf6bb4b60u32)
+    b = r3(b, c, d, a, m10, 23u32, 0xbebfbc70u32)
+    a = r3(a, b, c, d, m13, 4u32, 0x289b7ec6u32)
+    d = r3(d, a, b, c, m0, 11u32, 0xeaa127fau32)
+    c = r3(c, d, a, b, m3, 16u32, 0xd4ef3085u32)
+    b = r3(b, c, d, a, m6, 23u32, 0x04881d05u32)
+    a = r3(a, b, c, d, m9, 4u32, 0xd9d4d039u32)
+    d = r3(d, a, b, c, m12, 11u32, 0xe6db99e5u32)
+    c = r3(c, d, a, b, m15, 16u32, 0x1fa27cf8u32)
+    b = r3(b, c, d, a, m2, 23u32, 0xc4ac5665u32)
+
+    // Round 4
+    a = r4(a, b, c, d, m0, 6u32, 0xf4292244u32)
+    d = r4(d, a, b, c, m7, 10u32, 0x432aff97u32)
+    c = r4(c, d, a, b, m14, 15u32, 0xab9423a7u32)
+    b = r4(b, c, d, a, m5, 21u32, 0xfc93a039u32)
+    a = r4(a, b, c, d, m12, 6u32, 0x655b59c3u32)
+    d = r4(d, a, b, c, m3, 10u32, 0x8f0ccc92u32)
+    c = r4(c, d, a, b, m10, 15u32, 0xffeff47du32)
+    b = r4(b, c, d, a, m1, 21u32, 0x85845dd1u32)
+    a = r4(a, b, c, d, m8, 6u32, 0x6fa87e4fu32)
+    d = r4(d, a, b, c, m15, 10u32, 0xfe2ce6e0u32)
+    c = r4(c, d, a, b, m6, 15u32, 0xa3014314u32)
+    b = r4(b, c, d, a, m13, 21u32, 0x4e0811a1u32)
+    a = r4(a, b, c, d, m4, 6u32, 0xf7537e82u32)
+    d = r4(d, a, b, c, m11, 10u32, 0xbd3af235u32)
+    c = r4(c, d, a, b, m2, 15u32, 0x2ad7d2bbu32)
+    b = r4(b, c, d, a, m9, 21u32, 0xeb86d391u32)
+
+    st.a += a
+    st.b += b
+    st.c += c
+    st.d += d
+}
+
+@overflow(wrap)
+pub fn update(mut st: Md5, data: [u8]) {
+    let len = data.len()
+    st.total_bytes += len
+    let pos: u64 = 0u64
+
+    if st.buf_len > 0u64 {
+        let need = 64u64 - st.buf_len
+        if len < need {
+            for i in 0u64..len {
+                st.buf[st.buf_len + i] = data[i]
+            }
+            st.buf_len += len
+            return
+        }
+        for i in 0u64..need {
+            st.buf[st.buf_len + i] = data[i]
+        }
+        let tmp = st.buf
+        compress(mut st, tmp, 0u64)
+        st.buf_len = 0u64
+        pos = need
+    }
+
+    while pos + 64u64 <= len {
+        compress(mut st, data, pos)
+        pos += 64u64
+    }
+
+    let rem = len - pos
+    for i in 0u64..rem {
+        st.buf[i] = data[pos + i]
+    }
+    st.buf_len = rem
+}
+
+@overflow(wrap)
+pub fn finish(mut st: Md5) -> [u8; 16] {
+    let total_bits: u64 = st.total_bytes << 3u64
+    let pad_byte: [u8; 1] = [0x80u8]
+    update(mut st, pad_byte)
+
+    let zero_block: [u8; 64] = [0u8; 64]
+    if st.buf_len > 56u64 {
+        let fill = 64u64 - st.buf_len
+        update(mut st, zero_block[0u64..fill])
+    }
+    let fill2 = 56u64 - st.buf_len
+    if fill2 > 0u64 {
+        update(mut st, zero_block[0u64..fill2])
+    }
+
+    let len_bytes: [u8; 8] = [
+        (total_bits & 0xffu64).to_u8()
+        ((total_bits >> 8u64) & 0xffu64).to_u8()
+        ((total_bits >> 16u64) & 0xffu64).to_u8()
+        ((total_bits >> 24u64) & 0xffu64).to_u8()
+        ((total_bits >> 32u64) & 0xffu64).to_u8()
+        ((total_bits >> 40u64) & 0xffu64).to_u8()
+        ((total_bits >> 48u64) & 0xffu64).to_u8()
+        ((total_bits >> 56u64) & 0xffu64).to_u8()
+    ]
+    update(mut st, len_bytes)
+
+    let out: [u8; 16] = [0u8; 16]
+    let words: [u32; 4] = [st.a, st.b, st.c, st.d]
+    for i in 0u64..4u64 {
+        let w = words[i]
+        out[i * 4u64] = (w & 0xffu32).to_u8()
+        out[i * 4u64 + 1u64] = ((w >> 8u32) & 0xffu32).to_u8()
+        out[i * 4u64 + 2u64] = ((w >> 16u32) & 0xffu32).to_u8()
+        out[i * 4u64 + 3u64] = ((w >> 24u32) & 0xffu32).to_u8()
+    }
+    out
+}
+
+pub fn hex_of(data: [u8]) -> str {
+    let st = new()
+    update(mut st, data)
+    let digest = finish(mut st)
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    push_hex(mut out, digest)
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+pub fn push_hex(mut out: std.bytes.Bytes, digest: [u8; 16]) {
+    let hex: [u8; 16] = b"0123456789abcdef"
+    for i in 0u64..16u64 {
+        let b = digest[i]
+        out.push_byte(hex[((b >> 4u8) & 0xfu8).to_u64()])
+        out.push_byte(hex[(b & 0xfu8).to_u64()])
+    }
+}
