@@ -72,15 +72,35 @@ pub fn parse_pcm_codec(name: str) -> Option<SampleFmt> {
 }
 
 pub fn channel_layout_name(channels: u16) -> str {
-    match channels {
-        1u16 => "mono"
-        2u16 => "stereo"
-        3u16 => "2.1"
-        4u16 => "4.0"
-        6u16 => "5.1"
-        8u16 => "7.1"
-        _ => "${channels} channels"
+    channel_layout_name_from_mask(channels, 0u32)
+}
+
+pub fn channel_layout_name_from_mask(channels: u16, mask: u32) -> str {
+    if channels == 1u16 { return "mono" }
+    if channels == 2u16 { return "stereo" }
+    if mask > 0u32 {
+        match mask {
+            0x0007u32 => return "3.0"
+            0x000bu32 => return "2.1"
+            0x000fu32 => return "3.1"
+            0x0033u32 => return "quad"
+            0x0107u32 => return "4.0"
+            0x010fu32 => return "4.1"
+            0x0037u32 => return "5.0"
+            0x0607u32 => return "5.0(side)"
+            0x003fu32 => return "5.1"
+            0x060fu32 => return "5.1(side)"
+            0x0137u32 => return "6.0"
+            0x0707u32 => return "6.0(front)"
+            0x013fu32 => return "6.1(back)"
+            0x070fu32 => return "6.1"
+            0x0637u32 => return "7.0"
+            0x063fu32 => return "7.1"
+            0x00ffu32 => return "7.1(wide)"
+            _ => {}
+        }
     }
+    "${channels} channels"
 }
 
 @derive(Copy, Eq)

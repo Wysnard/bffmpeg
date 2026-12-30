@@ -638,8 +638,32 @@ priv fn parse_trak(d: [u8], start: u64, end: u64, file_size: u64) -> Mp4Track fa
                         handler_type = fourcc_str(d, mb.body_start + 8u64)
                     }
                     if mb.box_end > mb.body_start + 24u64 {
+                        let name_start = mb.body_start + 24u64
+                        let name_end = mb.box_end
+                        let raw_len = name_end - name_start
+                        let is_qt_mhlr = mb.box_end - mb.body_start >= 8u64
+                            && d[mb.body_start + 4u64] == 'm'
+                            && d[mb.body_start + 5u64] == 'h'
+                            && d[mb.body_start + 6u64] == 'l'
+                            && d[mb.body_start + 7u64] == 'r'
+                        let first = d[name_start].to_u64()
+                        // QuickTime MOV stores handler_name as a Pascal string ([len][bytes]);
+                        // ISO BMFF MP4 stores it as a NUL-terminated C string ([bytes][0]).
+                        let text_start = name_start
+                        let text_end = name_end
+                        if raw_len >= 1u64 && (first == raw_len - 1u64 || (is_qt_mhlr && first < raw_len)) {
+                            text_start = name_start + 1u64
+                            let cand_end = text_start + first
+                            if cand_end < text_end { text_end = cand_end }
+                        } else if raw_len >= 2u64 && first > 0u64 && first < 32u64 && first == raw_len - 2u64 && d[name_end - 1u64] == 0u8 {
+                            text_start = name_start + 1u64
+                            text_end = name_end - 1u64
+                        }
+                        while text_end > text_start && d[text_end - 1u64] == 0u8 {
+                            text_end -= 1u64
+                        }
                         handler_name.clear()
-                        for k in (mb.body_start + 24u64)..mb.box_end {
+                        for k in text_start..text_end {
                             handler_name.push(d[k])
                         }
                     }
@@ -908,6 +932,7 @@ priv fn build_moov(
     out_media_skip: Vec<i64>
     out_play_dur_mov: Vec<i64>
     preserve_src_elst: bool
+    is_mov_out: bool
     interleaved_chunks: Vec<OutChunk>
     mut out: std.bytes.Bytes
 ) {
@@ -1121,16 +1146,32 @@ priv fn build_moov(
 
         let hdlr_at = begin_box(mut out, b"hdlr")
         out.push_u32_be(0u32)
-        out.push_u32_be(0u32)
+        if is_mov_out {
+            out.push_bytes(b"mhlr")
+        } else {
+            out.push_u32_be(0u32)
+        }
         write_fourcc_str(mut out, tracks[ti].handler_type)
         out.push_u32_be(0u32)
         out.push_u32_be(0u32)
         out.push_u32_be(0u32)
-        if tracks[ti].handler_name.len() > 0u64 {
-            out.push_bytes(tracks[ti].handler_name.view_of())
+        if is_mov_out {
+            if tracks[ti].handler_name.len() > 0u64 {
+                let hlen = if tracks[ti].handler_name.len() > 255u64 { 255u64 } else { tracks[ti].handler_name.len() }
+                out.push_byte(hlen.to_u8())
+                for hk in 0u64..hlen { out.push_byte(tracks[ti].handler_name[hk]) }
+            } else {
+                out.push_byte(7u8)
+                out.push_str("bffmpeg")
+            }
         } else {
-            out.push_str("bffmpeg")
-            out.push_byte(0u8)
+            if tracks[ti].handler_name.len() > 0u64 {
+                out.push_bytes(tracks[ti].handler_name.view_of())
+                out.push_byte(0u8)
+            } else {
+                out.push_str("bffmpeg")
+                out.push_byte(0u8)
+            }
         }
         end_box(mut out, hdlr_at)
 
@@ -1754,7 +1795,7 @@ pub fn remux_stream_copy(
 
     // Pass 1: compute exact moov size with dummy chunk offsets
     let moov = std.bytes.Bytes.with_capacity(4096u64)
-    build_moov(mp4.timescale, mp4.udta_payload.view_of(), active_tracks, ranges, out_empty_mov, out_media_skip, out_play_dur_mov, !is_trimmed, interleaved, mut moov)
+    build_moov(mp4.timescale, mp4.udta_payload.view_of(), active_tracks, ranges, out_empty_mov, out_media_skip, out_play_dur_mov, !is_trimmed, is_mov_out, interleaved, mut moov)
 
     // Pass 2: assign exact sequential mdat offsets to every interleaved chunk and rewrite moov
     let mdat_hdr_len: u64 = 16u64
@@ -1763,7 +1804,7 @@ pub fn remux_stream_copy(
         interleaved[ci].mdat_offset = cursor
         cursor += interleaved[ci].byte_size
     }
-    build_moov(mp4.timescale, mp4.udta_payload.view_of(), active_tracks, ranges, out_empty_mov, out_media_skip, out_play_dur_mov, !is_trimmed, interleaved, mut moov)
+    build_moov(mp4.timescale, mp4.udta_payload.view_of(), active_tracks, ranges, out_empty_mov, out_media_skip, out_play_dur_mov, !is_trimmed, is_mov_out, interleaved, mut moov)
 
     let use_tmp = should_use_atomic_mp4(out_path)
     let write_path = if use_tmp { "${out_path}.bffmpeg.tmp" } else { out_path.clone() }

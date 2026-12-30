@@ -1854,6 +1854,105 @@ testCase("policy-error", "cli-policy", "wav-absurd-sample-rate-and-16bit-tiff-wa
   return "absurd WAV sample rate exits 1 (no trap, 0 tmp); 16-bit TIFF warns cleanly";
 });
 
+testCase("ffmpeg-oracle", "mp4-remux", "mov-to-mp4-handler-name-and-m4v", "round 9 F2+F8 MOV/MP4/M4V handler_name", () => {
+  const srcMov = path.join(FATE_DIR, "r9_src.mov");
+  const outMp4 = path.join(FATE_DIR, "r9_out.mp4");
+  const outM4v = path.join(FATE_DIR, "r9_out.m4v");
+  const outMov = path.join(FATE_DIR, "r9_out.mov");
+  runCmd(FFMPEG, [
+    "-v", "error", "-y",
+    "-f", "lavfi", "-i", "testsrc2=s=64x64:r=25:d=0.4",
+    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.4",
+    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+    "-metadata:s:v:0", "handler_name=Core Media Video",
+    "-metadata:s:a:0", "handler_name=English",
+    srcMov,
+  ]);
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", srcMov, "-c", "copy", outMp4]);
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", srcMov, "-c", "copy", outM4v]);
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", outMp4, "-c", "copy", outMov]);
+  for (const [label, p] of [["MOV->MP4", outMp4], ["MOV->M4V", outM4v], ["MP4->MOV", outMov]]) {
+    const pr = JSON.parse(runCmd(FFPROBE, ["-v", "error", "-show_streams", "-of", "json", p]).stdout);
+    const names = pr.streams.map((s) => s.tags?.handler_name || "");
+    if (names[0] !== "Core Media Video" || names[1] !== "English") {
+      throw new Error(`${label} handler_name corrupted: ${JSON.stringify(names)}`);
+    }
+  }
+  return "MOV->MP4, MOV->M4V, MP4->MOV preserve exact handler_name with 0 control bytes";
+});
+
+testCase("ffmpeg-oracle", "audio-filters", "atrim-with-output-and-input-ss", "round 9 F4 atrim + -ss", () => {
+  const src = path.join(FATE_DIR, "r9_atrim_src.wav");
+  runCmd(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3", src]);
+  for (const [tag, args] of [
+    ["out-ss", ["-i", src, "-af", "atrim=0.5:1.2", "-ss", "0.6"]],
+    ["in-ss", ["-ss", "0.6", "-i", src, "-af", "atrim=0.5:1.2"]],
+  ]) {
+    const ffOut = path.join(FATE_DIR, `r9_${tag}_ff.wav`);
+    const bfOut = path.join(FATE_DIR, `r9_${tag}_bf.wav`);
+    runCmd(FFMPEG, ["-v", "error", "-y", ...args, ffOut]);
+    runCmd(BFFMPEG, ["-y", "-loglevel", "error", ...args, bfOut]);
+    const ffMd5 = runCmd(FFMPEG, ["-v", "error", "-i", ffOut, "-f", "md5", "-"]).stdout.trim();
+    const bfMd5 = runCmd(FFMPEG, ["-v", "error", "-i", bfOut, "-f", "md5", "-"]).stdout.trim();
+    if (ffMd5 !== bfMd5) throw new Error(`${tag} mismatch: ff=${ffMd5} bf=${bfMd5}`);
+  }
+  return "atrim=0.5:1.2 with both output -ss and input -ss matches ffmpeg MD5 bit-exact";
+});
+
+testCase("ffmpeg-oracle", "audio-wav", "zero-data-size-wav-recovery", "round 9 F5 crashed-recorder WAV", () => {
+  const src = path.join(FATE_DIR, "r9_zsrc.wav");
+  const zWav = path.join(FATE_DIR, "r9_zero_data.wav");
+  const ffOut = path.join(FATE_DIR, "r9_zero_ff.flac");
+  const bfOut = path.join(FATE_DIR, "r9_zero_bf.flac");
+  runCmd(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.5", src]);
+  const buf = Buffer.from(readFileSync(src));
+  let pos = 12;
+  while (pos + 8 <= buf.length) {
+    if (buf.subarray(pos, pos + 4).toString("ascii") === "data") {
+      buf.writeUInt32LE(0, pos + 4);
+      break;
+    }
+    const sz = buf.readUInt32LE(pos + 4);
+    pos += 8 + sz + (sz & 1);
+  }
+  writeFileSync(zWav, buf);
+  runCmd(FFMPEG, ["-v", "error", "-y", "-i", zWav, ffOut]);
+  const rBf = runCmd(BFFMPEG, ["-y", "-i", zWav, bfOut]);
+  if (!rBf.stderr.includes("warning:")) throw new Error(`expected zero-size WAV warning, got: ${rBf.stderr}`);
+  const ffMd5 = runCmd(FFMPEG, ["-v", "error", "-i", ffOut, "-f", "md5", "-"]).stdout.trim();
+  const bfMd5 = runCmd(FFMPEG, ["-v", "error", "-i", bfOut, "-f", "md5", "-"]).stdout.trim();
+  if (ffMd5 !== bfMd5) throw new Error(`zero-data WAV recovery mismatch: ff=${ffMd5} bf=${bfMd5}`);
+  return "0-size WAV data chunk recovered to EOF matching ffmpeg MD5 with warning";
+});
+
+testCase("interop-check", "probe", "probe-exact-surround-channel-layout", "round 9 F7 probe mask layout", () => {
+  for (const [layout, ch] of [["3.0", 3], ["quad", 4], ["7.1(wide)", 8]]) {
+    const w = path.join(FATE_DIR, `r9_pr_${ch}.wav`);
+    runCmd(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", `aevalsrc=${Array(ch).fill("0.1*sin(440*2*PI*t)").join("|")}:s=48000:d=0.05:c=${layout}`, w]);
+    const pr = JSON.parse(runCmd(BFFMPEG, ["probe", "--json", w]).stdout);
+    if (pr.streams[0].channel_layout !== layout) {
+      throw new Error(`probe layout mismatch for ${layout}: got ${pr.streams[0].channel_layout}`);
+    }
+  }
+  return "probe reports exact 3.0, quad, and 7.1(wide) layouts from WAV channel_mask";
+});
+
+testCase("policy-error", "robustness", "absurd-raw-ar-and-aiff-surround-warn", "round 9 F1+F3 rate guard & AIFF warn", () => {
+  const raw = path.join(FATE_DIR, "r9_raw.pcm");
+  const outBad = path.join(FATE_DIR, "r9_bad_ar.wav");
+  writeFileSync(raw, Buffer.alloc(64));
+  const rBad = runCmd(BFFMPEG, ["-f", "s16le", "-ar", "2000000000", "-ac", "4", "-i", raw, "-y", outBad], true);
+  if (rBad.status !== 1 || existsSync(`${outBad}.bffmpeg.tmp`)) {
+    throw new Error(`expected clean exit 1 on absurd raw -ar, got status=${rBad.status}`);
+  }
+  const a4 = path.join(FATE_DIR, "r9_4ch.aiff");
+  const a4Out = path.join(FATE_DIR, "r9_4ch_out.flac");
+  runCmd(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "aevalsrc=0.1|0.1|0.1|0.1:s=48000:d=0.05:c=4.0", a4]);
+  const rAiff = runCmd(BFFMPEG, ["-y", "-i", a4, a4Out]);
+  if (!rAiff.stderr.includes("multi-channel AIFF")) throw new Error(`expected multi-channel AIFF warning, got: ${rAiff.stderr}`);
+  return "absurd raw -ar exits 1 without trap; >2ch AIFF prints CHAN layout warning";
+});
+
 const passed = results.filter((r) => r.pass).length;
 const failed = results.length - passed;
 const upstreamRefPassed = results.filter((r) => r.kind === "upstream-ref" && r.pass).length;

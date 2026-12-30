@@ -20,6 +20,7 @@ pub struct WavInfo {
     pub data_offset: u64
     pub data_size: u64
     pub has_tags: bool
+    pub zero_data_recovered: bool
 }
 
 priv const MAX_WAV_SAMPLE_RATE: u32 = 1536000u32
@@ -73,6 +74,7 @@ pub fn parse_with_file_size(data: [u8], file_size: u64) -> WavInfo fails { WavEr
     let data_offset: u64 = 0u64
     let data_size: u64 = 0u64
     let has_tags = false
+    let zero_data_recovered = false
 
     while r.remaining() >= 8u64 {
         let id = r.take(4u64) ?? break
@@ -111,10 +113,18 @@ pub fn parse_with_file_size(data: [u8], file_size: u64) -> WavInfo fails { WavEr
                 fail WavError.BadHeader { msg: "WAV data chunk before fmt chunk" }
             }
             let avail = if file_size > chunk_start { file_size - chunk_start } else { 0u64 }
-            let actual_sz = if sz == 0xffffffffu64 || sz > avail { avail } else { sz }
+            let actual_sz = if sz == 0xffffffffu64 || sz > avail {
+                avail
+            } else if sz == 0u64 && avail > 0u64 {
+                zero_data_recovered = true
+                avail
+            } else {
+                sz
+            }
             data_offset = chunk_start
             data_size = actual_sz
             got_data = true
+            if zero_data_recovered { break }
             let total_skip = sz + (sz & 1u64)
             if total_skip > r.remaining() { break }
             let _ = r.skip(total_skip)
@@ -150,6 +160,7 @@ pub fn parse_with_file_size(data: [u8], file_size: u64) -> WavInfo fails { WavEr
             data_offset
             data_size
             has_tags
+            zero_data_recovered
         }
     }
 
@@ -203,6 +214,7 @@ pub fn parse_from_fd(fd: std.os.Fd, file_size: u64) -> WavInfo needs { std.sys.F
     let data_offset: u64 = 0u64
     let data_size: u64 = 0u64
     let has_tags = false
+    let zero_data_recovered = false
 
     let chdr = std.bytes.Bytes.with_capacity(8u64)
     let fbuf = std.bytes.Bytes.with_capacity(40u64)
@@ -243,10 +255,18 @@ pub fn parse_from_fd(fd: std.os.Fd, file_size: u64) -> WavInfo needs { std.sys.F
                 fail WavError.BadHeader { msg: "WAV data chunk before fmt chunk" }
             }
             let avail = if file_size > body { file_size - body } else { 0u64 }
-            let actual = if sz == 0xffffffffu64 || sz > avail { avail } else { sz }
+            let actual = if sz == 0xffffffffu64 || sz > avail {
+                avail
+            } else if sz == 0u64 && avail > 0u64 {
+                zero_data_recovered = true
+                avail
+            } else {
+                sz
+            }
             data_offset = body
             data_size = actual
             got_data = true
+            if zero_data_recovered { break }
         } else if (cb[0] == 'i' && cb[1] == 'd' && cb[2] == '3' && cb[3] == ' ')
             || (cb[0] == 'I' && cb[1] == 'D' && cb[2] == '3' && cb[3] == ' ')
         {
@@ -275,6 +295,7 @@ pub fn parse_from_fd(fd: std.os.Fd, file_size: u64) -> WavInfo needs { std.sys.F
             data_offset
             data_size
             has_tags
+            zero_data_recovered
         }
     }
 
