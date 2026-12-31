@@ -90,6 +90,41 @@ pub const BIN_COST: [i32; 128] = [
     10, 1334, 10, 1353, 9, 1372, 9, 1392, 8, 1411, 8, 1430, 7, 1449, 7, 1469,
 ]
 
+// What a bin does to its context: cost << 8 | the next state, by (state << 1) | bin.
+priv const BIN_STEP: [u32; 256] = make_bin_step()
+
+priv fn make_bin_step() -> [u32; 256] {
+    let t: [u32; 256] = [0u32; 256]
+    for s in 0u64..128u64 {
+        for bin in 0u64..2u64 {
+            let mps = bin == (s & 1)
+            let next = bffmpeg.avcodec.h264_dec.H264_CABAC_MLPS_STATE[if mps { 128 + s } else { 127 - s }]
+            t[2 * s + bin] = (BIN_COST[s ^ bin].to_u32() << 8) | next.to_u32()
+        }
+    }
+    t
+}
+
+// The same for a whole run of bins in one context: `k` ones, then a zero unless k is 13 (coeff_abs_level_minus1 after its
+// first bin). By k << 7 | state.
+priv const LEVEL_STEP: [u32; 1792] = make_level_step()
+
+priv fn make_level_step() -> [u32; 1792] {
+    let t: [u32; 1792] = [0u32; 1792]
+    for s0 in 0u64..128u64 {
+        let s = s0
+        let ones: u32 = 0
+        for k in 0u64..14u64 {
+            let end = if k < 13 { BIN_STEP[2 * s] } else { s.to_u32() }
+            t[(k << 7) + s0] = (ones << 8) + end
+            let one = BIN_STEP[2 * s + 1]
+            ones += one >> 8
+            s = (one & 0xff).to_u64()
+        }
+    }
+    t
+}
+
 /// The I_16x16 mb_type for a prediction mode (0 vertical, 1 horizontal, 2 DC, 3 plane), chroma cbp 0..2, and
 /// whether AC coefficients are sent (cbp luma 15) or not (0).
 pub fn i16_mb_type(pred_mode: u32, cbp_chroma: u32, luma_ac: bool) -> u32 {
@@ -168,9 +203,9 @@ priv fn emit_byte(mut c: CabacEnc) {
 pub fn CabacEnc.decision(mut c: CabacEnc, ctx: u64, bin: bool) {
     let s = c.state[ctx].to_u64()
     if c.counting {
-        let mps = bin == ((s & 1) != 0)
-        c.cost += BIN_COST[(s & 126) + (if mps { 0u64 } else { 1u64 })]
-        c.state[ctx] = bffmpeg.avcodec.h264_dec.H264_CABAC_MLPS_STATE[if mps { 128 + s } else { 127 - s }]
+        let t = BIN_STEP[2 * s + (if bin { 1u64 } else { 0u64 })]
+        c.cost += (t >> 8).to_i32()
+        c.state[ctx] = (t & 0xff).to_u8()
         return
     }
     let lps = bffmpeg.avcodec.h264_dec.H264_CABAC_LPS_RANGE[(2 * (c.range & 0xc0)).to_u64() + s].to_u32()
@@ -417,66 +452,103 @@ pub fn CabacEnc.residual_block(mut c: CabacEnc, cat: u64, coeffs: [i32], a_coded
     true
 }
 
+// Position of the last of the n levels from coeffs[at] that is not 0, or n
+@inline(always)
+@overflow(wrap)
+priv fn last_level(v: [i16], n: u64) -> u64 {
+    let i = n
+    while i > 0 {
+        i -= 1
+        if v[i] != 0i16 { return i }
+    }
+    n
+}
+
 /// Cost in 1/256 bit of what `residual_block` would code for the `n` levels from coeffs[at], given the contexts in
 /// `state`, without changing them. `cbf_inc` is a_coded + 2 * b_coded.
 @overflow(wrap)
 pub fn block_cost(state: [u8], cat: u64, coeffs: [i16], at: u64, n: u64, cbf_inc: u64) -> i32 {
     let v = coeffs[at..(at + n)]
-    let last: u64 = n
-    for i in 0u64..n { if v[i] != 0i16 { last = i } }
+    let last = last_level(v, n)
     let cbf = state[85 + cat * 4 + cbf_inc].to_u64()
     if last == n { return bin_cost(cbf, 0) }
     let cost = bin_cost(cbf, 1)
-    let sig = bffmpeg.avcodec.h264_dec.H264_SIG_COEFF_OFFSET[cat].to_u64()
-    let lst = bffmpeg.avcodec.h264_dec.H264_LAST_COEFF_OFFSET[cat].to_u64()
-    for i in 0u64..n - 1 {
-        if i > last { break }
-        if v[i] != 0i16 {
-            cost += bin_cost(state[sig + i].to_u64(), 1) + bin_cost(state[lst + i].to_u64(), if i == last { 1u64 } else { 0u64 })
-        } else {
-            cost += bin_cost(state[sig + i].to_u64(), 0)
-        }
+    let sig = state[bffmpeg.avcodec.h264_dec.H264_SIG_COEFF_OFFSET[cat].to_u64()..][0u64..15u64]
+    let lst = state[bffmpeg.avcodec.h264_dec.H264_LAST_COEFF_OFFSET[cat].to_u64()..][0u64..15u64]
+    for i in 0u64..last {
+        cost += if v[i] != 0i16 { bin_cost(sig[i].to_u64(), 1) + bin_cost(lst[i].to_u64(), 0) } else { bin_cost(sig[i].to_u64(), 0) }
     }
+    if last < n - 1 { cost += bin_cost(sig[last].to_u64(), 1) + bin_cost(lst[last].to_u64(), 1) }
     let base = bffmpeg.avcodec.h264_dec.H264_COEFF_ABS_M1_OFFSET[cat].to_u64()
     let ctx: [u8; 10] = [0u8; 10] // the level contexts recur within a block, so follow their adaptation
     for i in 0u64..10u64 { ctx[i] = state[base + i] }
-    let gt1_cap: u64 = if cat == CAT_CHROMA_DC { 3 } else { 4 }
-    let ones: u64 = 0
+    cost + levels_cost(mut ctx, 0, v, last, if cat == CAT_CHROMA_DC { 3u64 } else { 4u64 })
+}
+
+// Cost of the levels v[0..=last] whose ten contexts are st[base..], which adapt
+@inline(always)
+@overflow(wrap)
+priv fn levels_cost(mut st: [u8], base: u64, v: [i16], last: u64, gt1_cap: u64) -> i32 {
+    let cost: u32 = 0
+    let first: u64 = 1 // context of the next first bin
     let above: u64 = 0
-    for r in 0u64..=last {
-        let level = v[last - r].to_i32()
+    let r = last + 1
+    while r > 0 {
+        r -= 1
+        let level = v[r].to_i32()
         if level == 0 { continue }
-        let mag = if level < 0 { -level } else { level }
-        let first = if above > 0 { 0u64 } else if ones < 3 { ones + 1 } else { 4u64 }
-        cost += 256 + count_bin(mut ctx, first, mag > 1)
-        if mag > 1 {
-            let c = 5 + (if above < gt1_cap { above } else { gt1_cap })
-            for i in 2i32..15i32 {
-                cost += count_bin(mut ctx, c, mag > i)
-                if mag <= i { break }
-            }
-            if mag >= 15 { cost += 256 * (63 - 2 * std.u32.leading_zeros((mag - 14).to_u32()).to_i32()) }
-            above += 1
-        } else {
-            ones += 1
+        let mag = (if level < 0 { -level } else { level }).to_u32()
+        let s = st[base + first].to_u64()
+        if mag == 1 {
+            let t = BIN_STEP[2 * s]
+            cost += (t >> 8) + 256
+            st[base + first] = (t & 0xff).to_u8()
+            if first != 0 && first < 4 { first += 1 }
+            continue
+        }
+        let t = BIN_STEP[2 * s + 1]
+        st[base + first] = (t & 0xff).to_u8()
+        let c = base + 5 + (if above < gt1_cap { above } else { gt1_cap })
+        let u = LEVEL_STEP[((if mag < 15 { mag - 2 } else { 13u32 }) << 7).to_u64() + st[c].to_u64()]
+        st[c] = (u & 0xff).to_u8()
+        cost += (t >> 8) + (u >> 8) + 256
+        if mag >= 15 { cost += 256 * (63 - 2 * std.u32.leading_zeros(mag - 14)) }
+        above += 1
+        first = 0
+    }
+    cost.to_i32()
+}
+
+/// As `residual_block` on a counting encoder, for the `n` levels from coeffs[at].
+@overflow(wrap)
+pub fn CabacEnc.count_block(mut c: CabacEnc, cat: u64, coeffs: [i16], at: u64, n: u64, cbf_inc: u64) -> bool {
+    let v = coeffs[at..(at + n)]
+    let last = last_level(v, n)
+    c.decision(85 + cat * 4 + cbf_inc, last != n)
+    if last == n { return false }
+    let cost: u32 = 0
+    let sig = bffmpeg.avcodec.h264_dec.H264_SIG_COEFF_OFFSET[cat].to_u64()
+    let lst = bffmpeg.avcodec.h264_dec.H264_LAST_COEFF_OFFSET[cat].to_u64()
+    for i in 0u64..(if last < n - 1 { last + 1 } else { last }) {
+        let nz = v[i] != 0i16
+        let t = BIN_STEP[2 * c.state[sig + i].to_u64() + (if nz { 1u64 } else { 0u64 })]
+        cost += t >> 8
+        c.state[sig + i] = (t & 0xff).to_u8()
+        if nz {
+            let u = BIN_STEP[2 * c.state[lst + i].to_u64() + (if i == last { 1u64 } else { 0u64 })]
+            cost += u >> 8
+            c.state[lst + i] = (u & 0xff).to_u8()
         }
     }
-    cost
+    let base = bffmpeg.avcodec.h264_dec.H264_COEFF_ABS_M1_OFFSET[cat].to_u64()
+    c.cost += cost.to_i32() + levels_cost(mut c.state, base, v, last, if cat == CAT_CHROMA_DC { 3u64 } else { 4u64 })
+    true
 }
 
 /// Cost of `bin` (0 or 1) in context state `s`.
 @inline(always)
 @overflow(wrap)
 pub fn bin_cost(s: u64, bin: u64) -> i32 { BIN_COST[s ^ bin] }
-
-@inline(always)
-@overflow(wrap)
-priv fn count_bin(mut ctx: [u8; 10], i: u64, bin: bool) -> i32 {
-    let s = ctx[i].to_u64()
-    let mps = bin == ((s & 1) != 0)
-    ctx[i] = bffmpeg.avcodec.h264_dec.H264_CABAC_MLPS_STATE[if mps { 128 + s } else { 127 - s }]
-    BIN_COST[(s & 126) + (if mps { 0u64 } else { 1u64 })]
-}
 
 /// The 384 samples of an I_PCM macroblock (16x16 Y, 8x8 Cb, 8x8 Cr), straight after its mb_type. The arithmetic
 /// encoder restarts behind them; contexts are kept.
