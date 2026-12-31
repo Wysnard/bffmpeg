@@ -205,6 +205,15 @@ priv fn rc_enc_uint_tri(mut rc: OpusRcEnc, k: u32, qn: u32) {
     rc_enc_update(mut rc, low, low + sym, total, false)
 }
 
+// Theta of a mid/side split: values up to k0 are three times as likely as those above it.
+@inline(always)
+@overflow(wrap)
+priv fn rc_enc_uint_step(mut rc: OpusRcEnc, k: u32, k0: u32) {
+    let total = (k0 + 1u32) * 3u32 + k0
+    let low = if k <= k0 { 3u32 * k } else { (k - 1u32 - k0) + 3u32 * (k0 + 1u32) }
+    rc_enc_update(mut rc, low, low + (if k <= k0 { 3u32 } else { 1u32 }), total, false)
+}
+
 @overflow(wrap)
 priv fn rc_enc_laplace(mut rc: OpusRcEnc, val_in: i32, symbol_in: u32, decay: u32) -> i32 {
     if val_in == 0i32 {
@@ -464,7 +473,13 @@ priv struct CeltEncState {
     qcoeff: Vec<i32>       // 256
     win_buf: Vec<f64>      // 1920
     mdct_out: Vec<f64>     // 960
+    emph: Vec<f64>         // 2 * 1080: pre-emphasised overlap + frame per channel
+    band_buf: Vec<f32>     // 176: one band while reordering
+    tf_change: Vec<i32>    // per band: > 0 trades time for frequency resolution, < 0 the reverse
+    blocks: u64            // 8 short MDCTs in a transient frame, else 1
+    transient_run: u32     // transient frames in a row
     plan: bffmpeg.avcodec.audio_dsp.MdctPlan
+    plan_short: bffmpeg.avcodec.audio_dsp.MdctPlan
     rc: OpusRcEnc
 }
 
@@ -488,12 +503,44 @@ priv fn celt_enc_state_new(channels: u64, framebits: i32) -> CeltEncState {
         qcoeff: Vec.filled<i32>(256u64, 0i32)
         win_buf: Vec.filled<f64>(CELT_MDCT_N, 0.0f64)
         mdct_out: Vec.filled<f64>(CELT_FRAME_SIZE, 0.0f64)
+        emph: Vec.filled<f64>(2u64 * (CELT_OVERLAP + CELT_FRAME_SIZE), 0.0f64)
+        band_buf: Vec.filled<f32>(176u64, 0.0f32)
+        tf_change: Vec.filled<i32>(CELT_MAX_BANDS, 0i32)
+        blocks: 1u64
+        transient_run: 0u32
         plan: bffmpeg.avcodec.audio_dsp.mdct_plan_new(CELT_MDCT_N)
+        plan_short: bffmpeg.avcodec.audio_dsp.mdct_plan_new(2u64 * CELT_OVERLAP)
         rc: rc_enc_init()
     }
 }
 
-// Recursive non-stereo PVQ band encoder (exact mirror of pvq_decode_band for !stereo, blocks=1, tf_change=0).
+// One Haar step across `stride` interleaved blocks: merges pairs of blocks' time or frequency resolution.
+@overflow(wrap)
+priv fn celt_haar1(mut buf: [f32], off: u64, n0: u64, stride: u64) {
+    for i in 0u64..stride {
+        for j in 0u64..(n0 >> 1u64) {
+            let i0 = off + stride * (2u64 * j) + i
+            let x0 = buf[i0]
+            let x1 = buf[i0 + stride]
+            buf[i0] = (x0 + x1) * 0.70710678f32
+            buf[i0 + stride] = (x0 - x1) * 0.70710678f32
+        }
+    }
+}
+
+// Gather interleaved short blocks into consecutive runs, in the decoder's Hadamard or natural order.
+@overflow(wrap)
+priv fn celt_deinterleave(mut tmp: [f32], mut buf: [f32], off: u64, n0: u64, stride: u64, hadamard: bool) {
+    let ord_off: u64 = if hadamard { stride - 2u64 } else { 30u64 }
+    for i in 0u64..stride {
+        let run = bffmpeg.avcodec.opus_tables.CELT_HADAMARD_ORDER[ord_off + i].to_u64() * n0
+        for j in 0u64..n0 { tmp[run + j] = buf[off + j * stride + i] }
+    }
+    for i in 0u64..(n0 * stride) { buf[off + i] = tmp[i] }
+}
+
+// Recursive non-stereo PVQ band encoder (mirror of pvq_decode_band for !stereo).
+// `level` 0 is a whole band, where the band's time/frequency change is applied first.
 @overflow(wrap)
 priv fn pvq_encode_band(
     mut st: CeltEncState
@@ -502,10 +549,13 @@ priv fn pvq_encode_band(
     n_in: u64
     b_in: i32
     duration_in: i32
+    blocks_in: u64
+    level: i32
 ) {
     let n = n_in
     let b = b_in
     let duration = duration_in
+    let blocks = blocks_in
 
     if n == 1u64 {
         if st.remaining2 >= 8i32 {
@@ -516,6 +566,33 @@ priv fn pvq_encode_band(
         return
     }
 
+    if level == 0i32 {
+        let clen = st.coeffs.len()
+        let tf_change = st.tf_change[band]
+        let recombine = if tf_change > 0i32 { tf_change.to_u64() } else { 0u64 }
+        let long = blocks == 1u64
+        let n_b = n / blocks
+        for k in 0u64..recombine {
+            celt_haar1(mut st.coeffs.items.slice_mut(0u64, clen), x_off, n >> k, 1u64 << k)
+        }
+        blocks = blocks >> recombine
+        n_b = n_b << recombine
+        while (n_b & 1u64) == 0u64 && tf_change < 0i32 {
+            celt_haar1(mut st.coeffs.items.slice_mut(0u64, clen), x_off, n_b, blocks)
+            blocks = blocks << 1u64
+            n_b = n_b >> 1u64
+            tf_change += 1i32
+        }
+        if blocks > 1u64 {
+            celt_deinterleave(
+                mut st.band_buf.items.slice_mut(0u64, 176u64),
+                mut st.coeffs.items.slice_mut(0u64, clen),
+                x_off, n_b >> recombine, blocks << recombine, long
+            )
+        }
+    }
+    let b0 = blocks
+
     let c_idx = ((duration + 1i32).to_u64()) * CELT_MAX_BANDS + band
     let cache_off = bffmpeg.avcodec.opus_tables.CELT_CACHE_INDEX[c_idx].to_u64()
     let cb = bffmpeg.avcodec.opus_tables.CELT_CACHE_BITS
@@ -525,6 +602,7 @@ priv fn pvq_encode_band(
         n = n >> 1u64
         let y_off = x_off + n
         duration -= 1i32
+        blocks = (blocks + 1u64) >> 1u64
 
         let pulse_cap = bffmpeg.avcodec.opus_tables.CELT_LOG_FREQ_RANGE[band].to_i32() + duration * 8i32
         let offset = (pulse_cap >> 1i32) - CELT_QTHETA_OFFSET
@@ -557,7 +635,12 @@ priv fn pvq_encode_band(
             let raw_t = std.f64.round(theta * (16384.0f64 / std.f64.HALF_PI)).to_i32()
             let q_raw = (raw_t * qn + 8192i32) / 16384i32
             let q_clamped = clip_i32(q_raw, 0i32, qn).to_u32()
-            rc_enc_uint_tri(mut st.rc, q_clamped, qn.to_u32())
+            // Halves of one block tend to be balanced; halves made of different blocks need not be
+            if b0 > 1u64 {
+                rc_enc_uint(mut st.rc, q_clamped, (qn + 1i32).to_u32())
+            } else {
+                rc_enc_uint_tri(mut st.rc, q_clamped, qn.to_u32())
+            }
             itheta = (q_clamped.to_i32() * 16384i32) / qn
         }
         let qalloc = rc_enc_tell_frac(st.rc).to_i32() - tell
@@ -572,21 +655,30 @@ priv fn pvq_encode_band(
             let iside = celt_cos(16384i32 - itheta)
             round_mul16((n.to_i32() - 1i32) << 7i32, celt_log2tan(iside, imid))
         }
+        // Between blocks, give the earlier or quieter half extra bits as the decoder does
+        if b0 > 1u64 && (itheta & 0x3fffi32) != 0i32 {
+            if itheta > 8192i32 {
+                delta -= delta >> (4i32 - duration)
+            } else {
+                let v = delta + ((n.to_i32() << 3i32) >> (5i32 - duration))
+                delta = if v < 0i32 { v } else { 0i32 }
+            }
+        }
         let mbits = clip_i32((b - delta) / 2i32, 0i32, b)
         let sbits = b - mbits
         st.remaining2 -= qalloc
 
         let rebalance = st.remaining2
         if mbits >= sbits {
-            pvq_encode_band(mut st, band, x_off, n, mbits, duration)
+            pvq_encode_band(mut st, band, x_off, n, mbits, duration, blocks, level + 1i32)
             let rb = mbits - (rebalance - st.remaining2)
             if rb > 24i32 && itheta != 0i32 { sbits += rb - 24i32 }
-            pvq_encode_band(mut st, band, y_off, n, sbits, duration)
+            pvq_encode_band(mut st, band, y_off, n, sbits, duration, blocks, level + 1i32)
         } else {
-            pvq_encode_band(mut st, band, y_off, n, sbits, duration)
+            pvq_encode_band(mut st, band, y_off, n, sbits, duration, blocks, level + 1i32)
             let rb = sbits - (rebalance - st.remaining2)
             if rb > 24i32 && itheta != 16384i32 { mbits += rb - 24i32 }
-            pvq_encode_band(mut st, band, x_off, n, mbits, duration)
+            pvq_encode_band(mut st, band, x_off, n, mbits, duration, blocks, level + 1i32)
         }
     } else {
         let q = celt_bits2pulses(cache_off, b)
@@ -608,6 +700,402 @@ priv fn pvq_encode_band(
     }
 }
 
+// Code one band of both channels as mid/side (mirror of pvq_decode_band with stereo = true).
+// 20 ms bands hold at least 8 lines, so the decoder's 1- and 2-line stereo cases never occur.
+@overflow(wrap)
+priv fn pvq_encode_stereo_band(mut st: CeltEncState, band: u64, x_off: u64, y_off: u64, n: u64, b_in: i32, duration: i32) {
+    let b = b_in
+    let pulse_cap = bffmpeg.avcodec.opus_tables.CELT_LOG_FREQ_RANGE[band].to_i32() + duration * 8i32
+    let offset = (pulse_cap >> 1i32) - CELT_QTHETA_OFFSET
+    let qn = if band >= st.intensity_stereo { 1i32 } else { celt_compute_qn(n.to_i32(), b, offset, pulse_cap) }
+
+    // Both channels are unit vectors, so |M|^2 + |S|^2 = 1 and theta is the angle between them.
+    let em: f64 = 0.0f64
+    let es: f64 = 0.0f64
+    for i in 0u64..n {
+        let l = st.coeffs[x_off + i]
+        let r = st.coeffs[y_off + i]
+        let m = (l + r) * 0.70710678f32
+        let d = (r - l) * 0.70710678f32
+        em += m.to_f64() * m.to_f64()
+        es += d.to_f64() * d.to_f64()
+        st.coeffs[x_off + i] = m
+        st.coeffs[y_off + i] = d
+    }
+
+    let tell = rc_enc_tell_frac(st.rc).to_i32()
+    let itheta: i32 = 0i32
+    if qn != 1i32 {
+        let raw = std.f64.round(std.f64.atan2(std.f64.sqrt(es), std.f64.sqrt(em)) * (16384.0f64 / std.f64.HALF_PI)).to_i32()
+        let q = clip_i32((raw * qn + 8192i32) >> 14i32, 0i32, qn)
+        rc_enc_uint_step(mut st.rc, q.to_u32(), (qn / 2i32).to_u32())
+        itheta = (q * 16384i32) / qn
+    } else if b > 16i32 && st.remaining2 > 16i32 {
+        // One shared shape; the inverse flag flips the right channel when the difference dominates
+        let inverse = es > em
+        rc_enc_log(mut st.rc, if inverse { 1u32 } else { 0u32 }, 2u32)
+        if inverse {
+            for i in 0u64..n { st.coeffs[x_off + i] = -st.coeffs[y_off + i] }
+        }
+    }
+    let qalloc = rc_enc_tell_frac(st.rc).to_i32() - tell
+    b -= qalloc
+
+    let delta: i32 = if itheta == 0i32 {
+        -16384i32
+    } else if itheta == 16384i32 {
+        16384i32
+    } else {
+        round_mul16((n.to_i32() - 1i32) << 7i32, celt_log2tan(celt_cos(16384i32 - itheta), celt_cos(itheta)))
+    }
+    let mbits = clip_i32((b - delta) / 2i32, 0i32, b)
+    let sbits = b - mbits
+    st.remaining2 -= qalloc
+    let rebalance = st.remaining2
+    if mbits >= sbits {
+        pvq_encode_band(mut st, band, x_off, n, mbits, duration, st.blocks, 0i32)
+        let rb = mbits - (rebalance - st.remaining2)
+        if rb > 24i32 && itheta != 0i32 { sbits += rb - 24i32 }
+        pvq_encode_band(mut st, band, y_off, n, sbits, duration, st.blocks, 0i32)
+    } else {
+        pvq_encode_band(mut st, band, y_off, n, sbits, duration, st.blocks, 0i32)
+        let rb = sbits - (rebalance - st.remaining2)
+        if rb > 24i32 && itheta != 16384i32 { mbits += rb - 24i32 }
+        pvq_encode_band(mut st, band, x_off, n, mbits, duration, st.blocks, 0i32)
+    }
+}
+
+// True when coding L and R apart is cheaper than mid/side. The bits each shape
+// needs are estimated line by line; mid/side also pays for one angle per band. Bands count by how far they rise above
+// 60 dB below the loudest one, so noise-floor bands do not vote. Mid/side must win by 3% because a
+// wrong choice costs more on wide material than a missed one costs on narrow material.
+priv fn prefer_dual_stereo(coeffs: [f32], energy: [f32]) -> bool {
+    let fb = bffmpeg.avcodec.opus_tables.CELT_FREQ_BANDS
+    let mean_e = bffmpeg.avcodec.opus_tables.CELT_MEAN_ENERGY
+    let level: [f64; 21] = [0.0f64; 21]
+    let top = -100.0f64
+    for b in 0u64..CELT_MAX_BANDS {
+        level[b] = (std.num.max(energy[b], energy[CELT_MAX_BANDS + b]) + mean_e[b]).to_f64()
+        top = std.f64.max(top, level[b])
+    }
+    let gain: f64 = 0.0f64
+    for b in 0u64..CELT_MAX_BANDS {
+        let weight = level[b] - top + 10.0f64
+        if weight <= 0.0f64 { continue }
+        let lr: f64 = 0.0f64
+        let ms: f64 = 0.0f64
+        let lo = fb[b].to_u64() << 3u64
+        let hi = fb[b + 1u64].to_u64() << 3u64
+        // Dual stereo gives both channels the same bits, so the louder one decides how good they sound
+        let share = 2.0f64 / (1.0f64 + std.f64.exp2(2.0f64 * (energy[CELT_MAX_BANDS + b] - energy[b]).to_f64()))
+        // Distortion floor 12 dB below the mean line of a unit-energy band
+        let scale = 16.0f64 * (hi - lo).to_f64()
+        let half = scale * 0.5f64
+        for i in lo..hi {
+            let l = coeffs[i].to_f64()
+            let r = coeffs[CELT_FRAME_SIZE + i].to_f64()
+            lr += share * std.f64.log2(1.0f64 + scale * l * l) + (2.0f64 - share) * std.f64.log2(1.0f64 + scale * r * r)
+            ms += std.f64.log2((1.0f64 + half * (l + r) * (l + r)) * (1.0f64 + half * (l - r) * (l - r)))
+        }
+        gain += weight * (0.97f64 * lr - ms - 8.0f64) / (hi - lo).to_f64()
+    }
+    gain <= 0.0f64
+}
+
+// Tilt of the bit allocation (0..10, 5 = neutral): larger values move bits towards low bands.
+priv fn choose_alloc_trim(st: CeltEncState) -> i32 {
+    let ch = st.channels
+    // Below 80 kb/s the high bands need relatively more help
+    let rate = (st.framebits.to_f64() * 50.0f64 / 1000.0f64)
+    let trim = 4.0f64 + std.f64.clamp((rate - 64.0f64) / 16.0f64, 0.0f64, 1.0f64)
+    let tilt: f64 = 0.0f64
+    for c in 0u64..ch {
+        for b in 0u64..(CELT_MAX_BANDS - 1u64) {
+            tilt += st.energy[c * CELT_MAX_BANDS + b].to_f64() * (2.0f64 * b.to_f64() - 19.0f64)
+        }
+    }
+    tilt = tilt / (ch * (CELT_MAX_BANDS - 1u64)).to_f64()
+    trim -= std.f64.clamp((tilt + 1.0f64) / 6.0f64, -2.0f64, 2.0f64)
+    std.f64.clamp(std.f64.floor(trim + 0.5f64), 0.0f64, 10.0f64).to_i32()
+}
+
+// Estimated bits for one band after changing its time/frequency resolution by `tf_change`, summed over
+// the vectors that will be coded (L and R, or M and S).
+@overflow(wrap)
+priv fn tf_band_bits(mut st: CeltEncState, lo: u64, n: u64, tf_change: i32, mid_side: bool) -> f64 {
+    let sum = 0.0f64
+    let scale = 16.0f64 * n.to_f64()
+    for ch in 0u64..st.channels {
+        for i in 0u64..n {
+            let a = st.coeffs[lo + i]
+            st.band_buf[i] = if mid_side {
+                let r = st.coeffs[CELT_FRAME_SIZE + lo + i]
+                (if ch == 0u64 { a + r } else { a - r }) * 0.70710678f32
+            } else {
+                st.coeffs[ch * CELT_FRAME_SIZE + lo + i]
+            }
+        }
+        let buf = st.band_buf.items.slice_mut(0u64, 176u64)
+        if tf_change > 0i32 {
+            for k in 0u64..tf_change.to_u64() { celt_haar1(mut buf, 0u64, n >> k, 1u64 << k) }
+        }
+        let blocks = st.blocks
+        let n_b = n / blocks
+        for _ in tf_change..0i32 {
+            if (n_b & 1u64) != 0u64 { break }
+            celt_haar1(mut buf, 0u64, n_b, blocks)
+            blocks = blocks << 1u64
+            n_b = n_b >> 1u64
+        }
+        for i in 0u64..n {
+            let v = buf[i].to_f64()
+            sum += 0.5f64 * std.f64.log2(1.0f64 + scale * v * v)
+        }
+    }
+    sum
+}
+
+// Pick a time/frequency resolution for every band of a transient frame: shortest path over the estimated bits of the two
+// choices a table row offers, where changing the choice between bands costs side information.
+// Returns the row (tf_select) and leaves the choices in st.tf_change.
+priv fn choose_tf_changes(mut st: CeltEncState, mid_side: bool) -> u64 {
+    let fb = bffmpeg.avcodec.opus_tables.CELT_FREQ_BANDS
+    let tfs = bffmpeg.avcodec.opus_tables.CELT_TF_SELECT
+    let base: u64 = 28u64 // transient 20 ms frames
+    let best = std.f64.MAX
+    let best_row: u64 = 0u64
+    let choice: [i32; 21] = [0i32; 21]
+    for row in 0u64..2u64 {
+        let cost: [f64; 2] = [0.0f64, 0.0f64]
+        let from: [[u64; 2]; 21] = [[0u64; 2]; 21]
+        for b in 0u64..CELT_MAX_BANDS {
+            let lo = fb[b].to_u64() << 3u64
+            let n = (fb[b + 1u64].to_u64() << 3u64) - lo
+            let switch = if b == 0u64 { 2.0f64 } else { 4.0f64 }
+            let next: [f64; 2] = [0.0f64, 0.0f64]
+            for c in 0u64..2u64 {
+                let need = tf_band_bits(mut st, lo, n, tfs[base + 2u64 * row + c].to_i32(), mid_side)
+                let bits = 0.5f64 * need
+                let stay = if b == 0u64 && c == 1u64 { std.f64.MAX } else { cost[c] }
+                let change = if b == 0u64 && c == 0u64 { std.f64.MAX } else { cost[1u64 - c] + switch }
+                from[b][c] = if change < stay { 1u64 - c } else { c }
+                next[c] = bits + std.f64.min(stay, change)
+            }
+            cost = next
+        }
+        let last: u64 = if cost[1] < cost[0] { 1u64 } else { 0u64 }
+        if cost[last] < best {
+            best = cost[last]
+            best_row = row
+            for k in 0u64..CELT_MAX_BANDS {
+                let b = CELT_MAX_BANDS - 1u64 - k
+                choice[b] = last.to_i32()
+                last = from[b][last]
+            }
+        }
+    }
+    for b in 0u64..CELT_MAX_BANDS { st.tf_change[b] = choice[b] }
+    best_row
+}
+
+// Code the choices in st.tf_change, then replace them by the resolution changes they stand for.
+priv fn encode_tf_changes(mut st: CeltEncState, transient: bool, row_in: u64) {
+    let base: u64 = if transient { 28u64 } else { 24u64 } // CELT_TF_SELECT row for 20 ms frames
+    let tfs = bffmpeg.avcodec.opus_tables.CELT_TF_SELECT
+    let bits: u32 = if transient { 2u32 } else { 4u32 }
+    let prev: i32 = 0i32
+    let changed: u64 = 0u64
+    let consumed = rc_enc_tell(st.rc).to_i32()
+    let select_bit: i32 = if consumed + bits.to_i32() + 1i32 <= st.framebits { 1i32 } else { 0i32 }
+    for i in 0u64..CELT_MAX_BANDS {
+        if consumed + bits.to_i32() + select_bit <= st.framebits {
+            rc_enc_log(mut st.rc, if st.tf_change[i] != prev { 1u32 } else { 0u32 }, bits)
+            prev = st.tf_change[i]
+            if prev != 0i32 { changed = 1u64 }
+            consumed = rc_enc_tell(st.rc).to_i32()
+        }
+        st.tf_change[i] = prev
+        bits = if transient { 4u32 } else { 5u32 }
+    }
+    // The row is only coded when it matters
+    let row: u64 = 0u64
+    if select_bit != 0i32 && tfs[base + changed] != tfs[base + 2u64 + changed] {
+        row = row_in
+        rc_enc_log(mut st.rc, row.to_u32(), 1u32)
+    }
+    for i in 0u64..CELT_MAX_BANDS { st.tf_change[i] = tfs[base + 2u64 * row + st.tf_change[i].to_u64()].to_i32() }
+}
+
+// Pre-emphasised samples [start - 120, start + 960) of one channel: x[t] = y[t] - 0.85 * y[t - 1].
+@overflow(wrap)
+priv fn preemphasize(mut st: CeltEncState, ch: u64, src: [f32], sample_start: i64, total_samples: u64) {
+    let base = ch * (CELT_OVERLAP + CELT_FRAME_SIZE)
+    let at = sample_start - CELT_OVERLAP.to_i64()
+    let prv: f32 = if at >= 1i64 && (at - 1i64).to_u64() < total_samples { src[(at - 1i64).to_u64()] } else { 0.0f32 }
+    for t in 0u64..(CELT_OVERLAP + CELT_FRAME_SIZE) {
+        let idx = at + t.to_i64()
+        let cur: f32 = if idx >= 0i64 && idx.to_u64() < total_samples { src[idx.to_u64()] } else { 0.0f32 }
+        st.emph[base + t] = (cur - CELT_EMPH_COEFF * prv).to_f64()
+        prv = cur
+    }
+}
+
+// Decide on short blocks. High-pass the frame, follow its energy with forward (post-echo) and backward
+// (pre-echo) masking, and measure how far quiet stretches lie below the frame's level: quantisation
+// noise from a long block would be heard there.
+priv fn is_transient_frame(st: CeltEncState) -> bool {
+    let len = CELT_OVERLAP + CELT_FRAME_SIZE
+    let half = len / 2u64
+    let env: [f64; 540] = [0.0f64; 540]
+    for ch in 0u64..st.channels {
+        let base = ch * len
+        // High-pass (1 - z^-1)^2 / (1 - z^-1 + 0.5 z^-2)
+        let x1 = 0.0f64
+        let x2 = 0.0f64
+        let y1 = 0.0f64
+        let y2 = 0.0f64
+        let sum = 0.0f64
+        let follow = 0.0f64
+        for i in 0u64..half {
+            let e = 0.0f64
+            for k in 0u64..2u64 {
+                let x = st.emph[base + 2u64 * i + k]
+                let y = x - 2.0f64 * x1 + x2 + y1 - 0.5f64 * y2
+                x2 = x1
+                x1 = x
+                y2 = y1
+                y1 = y
+                // The filter has not settled on the first samples
+                if 2u64 * i + k >= 12u64 { e += y * y }
+            }
+            sum += e
+            follow = e + 0.9375f64 * follow
+            env[i] = 0.0625f64 * follow
+        }
+        let peak = 0.0f64
+        follow = 0.0f64
+        for k in 0u64..half {
+            let i = half - 1u64 - k
+            follow = env[i] + 0.875f64 * follow
+            env[i] = 0.125f64 * follow
+            peak = std.f64.max(peak, env[i])
+        }
+        if peak < 1e-12f64 { continue }
+        let level = std.f64.sqrt(sum / half.to_f64() * peak * 0.5f64)
+        let unmask = 0.0f64
+        let count = 0.0f64
+        let i: u64 = 12u64
+        while i < half - 5u64 {
+            unmask += std.f64.min(level / (env[i] + 1e-15f64), 85.0f64)
+            count += 1.0f64
+            i += 4u64
+        }
+        if unmask / count > 6.25f64 { return true }
+    }
+    false
+}
+
+// Forward MDCT of one channel (one long or eight interleaved short blocks), then split every band into
+// its log2 energy and a unit-energy shape.
+@overflow(wrap)
+priv fn analyze_channel(mut st: CeltEncState, ch: u64) {
+    let win = bffmpeg.avcodec.opus_tables.CELT_WINDOW_PADDED
+    let fb = bffmpeg.avcodec.opus_tables.CELT_FREQ_BANDS
+    let mean_e = bffmpeg.avcodec.opus_tables.CELT_MEAN_ENERGY
+    let src = ch * (CELT_OVERLAP + CELT_FRAME_SIZE)
+    let cbase = ch * CELT_FRAME_SIZE
+    if st.blocks == 1u64 {
+        // 420 zeros, 120 fade-in, 840 flat, 120 fade-out, 420 zeros
+        for k in 0u64..420u64 { st.win_buf[k] = 0.0f64 }
+        for k in 1500u64..1920u64 { st.win_buf[k] = 0.0f64 }
+        for t in 0u64..1080u64 {
+            let w = if t < 120u64 { win[8u64 + t].to_f64() } else if t < 960u64 { 1.0f64 } else { win[8u64 + 1079u64 - t].to_f64() }
+            st.win_buf[420u64 + t] = st.emph[src + t] * w
+        }
+        bffmpeg.avcodec.audio_dsp.mdct_plan_mdct_f64(
+            mut st.plan, st.win_buf.view_of(), CELT_MDCT_FSCALE, mut st.mdct_out.items.slice_mut(0u64, CELT_FRAME_SIZE)
+        )
+        for k in 0u64..CELT_FRAME_SIZE { st.coeffs[cbase + k] = st.mdct_out[k].to_f32() }
+    } else {
+        for j in 0u64..st.blocks {
+            for t in 0u64..240u64 {
+                let w = if t < 120u64 { win[8u64 + t] } else { win[8u64 + 239u64 - t] }
+                st.win_buf[t] = st.emph[src + j * CELT_OVERLAP + t] * w.to_f64()
+            }
+            bffmpeg.avcodec.audio_dsp.mdct_plan_mdct_f64(
+                mut st.plan_short, st.win_buf.view_of()[0u64..240u64], CELT_MDCT_FSCALE * 8.0f64, mut st.mdct_out.items.slice_mut(0u64, CELT_OVERLAP)
+            )
+            for k in 0u64..CELT_OVERLAP { st.coeffs[cbase + k * st.blocks + j] = st.mdct_out[k].to_f32() }
+        }
+    }
+    for b in 0u64..CELT_MAX_BANDS {
+        let lo = cbase + (fb[b].to_u64() << 3u64)
+        let hi = cbase + (fb[b + 1u64].to_u64() << 3u64)
+        let ener: f64 = 0.0f64
+        for k in lo..hi { ener += st.coeffs[k].to_f64() * st.coeffs[k].to_f64() }
+        let lin_e = std.f64.sqrt(ener) + 1e-12f64
+        let inv_e = (1.0f64 / lin_e).to_f32()
+        for k in lo..hi { st.coeffs[k] = st.coeffs[k] * inv_e }
+        let log_e = std.f64.log2(lin_e).to_f32() - mean_e[b]
+        st.energy[ch * CELT_MAX_BANDS + b] = if log_e > CELT_ENERGY_SILENCE { log_e } else { CELT_ENERGY_SILENCE }
+    }
+}
+
+// Extra bits per line for bands that stand out from their neighbours, such as strong tones, which the
+// fixed allocation curve underfeeds. The reference is an envelope that may rise 9 dB and fall 12 dB
+// per band, but never drops far below the local median.
+priv fn choose_band_boosts(st: CeltEncState, transient: bool) -> [f64; 21] {
+    let out: [f64; 21] = [0.0f64; 21]
+    let last = CELT_MAX_BANDS - 1u64
+    let env: [[f64; 21]; 2] = [[0.0f64; 21]; 2]
+    let mean_e = bffmpeg.avcodec.opus_tables.CELT_MEAN_ENERGY
+    for c in 0u64..st.channels {
+        let e: [f64; 21] = [0.0f64; 21]
+        for b in 0u64..CELT_MAX_BANDS { e[b] = st.energy[c * CELT_MAX_BANDS + b].to_f64() }
+        let f = e
+        // The last band that rises over its lower neighbour bounds the backward pass, so the edge of
+        // a band-limited signal is not taken for a peak
+        let top: u64 = 0u64
+        for b in 1u64..CELT_MAX_BANDS {
+            if e[b] > e[b - 1u64] + 0.5f64 { top = b }
+            f[b] = std.f64.min(f[b - 1u64] + 1.5f64, e[b])
+        }
+        for k in 0u64..top {
+            let b = top - 1u64 - k
+            f[b] = std.f64.min(f[b], f[b + 1u64] + 2.0f64)
+        }
+        for b in 0u64..CELT_MAX_BANDS {
+            let lo = if b < 2u64 { 0u64 } else if b + 2u64 > last { last - 2u64 } else { b - 2u64 }
+            let hi = if b < 2u64 { 2u64 } else if b + 2u64 > last { last } else { b + 2u64 }
+            let window = e[lo..(hi + 1u64)].to_vec()
+            window.sort_by() { x, y => if x < y { .Less } else if x > y { .Greater } else { .Equal } }
+            f[b] = std.f64.max(f[b], window[(hi - lo) / 2u64] - 1.0f64)
+            // Hearing threshold and 16-bit noise floor
+            let floor = bffmpeg.avcodec.opus_tables.CELT_LOG_FREQ_RANGE[b].to_f64() / 16.0f64 - 6.5f64 - mean_e[b].to_f64() + 0.0062f64 * ((b + 5u64) * (b + 5u64)).to_f64()
+            env[c][b] = std.f64.max(f[b], floor)
+        }
+    }
+    for b in 0u64..CELT_MAX_BANDS {
+        let over = 0.0f64
+        for c in 0u64..st.channels {
+            // The other channel masks this one 24 dB down
+            let f = if st.channels == 2u64 { std.f64.max(env[c][b], env[1u64 - c][b] - 4.0f64) } else { env[c][b] }
+            over += std.f64.max(0.0f64, st.energy[c * CELT_MAX_BANDS + b].to_f64() - f) / st.channels.to_f64()
+        }
+        if !transient { over = over * 0.5f64 }
+        if b < 8u64 { over = over * 2.0f64 } else if b >= 12u64 { over = over * 0.5f64 }
+        out[b] = std.f64.min(over, 4.0f64)
+    }
+    // Never hand out more than two thirds of the frame this way
+    let left = st.framebits.to_f64() * 2.0f64 / 3.0f64
+    for b in 0u64..CELT_MAX_BANDS {
+        let lines = (bffmpeg.avcodec.opus_tables.CELT_FREQ_RANGE[b].to_u64() * 8u64 * st.channels).to_f64()
+        out[b] = std.f64.min(out[b], left / lines)
+        left -= out[b] * lines
+    }
+    out
+}
+
 @overflow(wrap)
 priv fn celt_encode_one_frame(
     mut st: CeltEncState
@@ -622,73 +1110,19 @@ priv fn celt_encode_one_frame(
 ) {
     let size: u64 = 3u64
     let ch_cnt = st.channels
-    let win = bffmpeg.avcodec.opus_tables.CELT_WINDOW_PADDED
     let fb = bffmpeg.avcodec.opus_tables.CELT_FREQ_BANDS
     let fr = bffmpeg.avcodec.opus_tables.CELT_FREQ_RANGE
-    let mean_e = bffmpeg.avcodec.opus_tables.CELT_MEAN_ENERGY
 
-    // 1. Pre-emphasis + MDCT windowing (120 overlap + 840 flat + 120 fade-out) + Forward MDCT
-    // For frame starting at sample_start:
-    //   overlap samples are [sample_start - 120 .. sample_start)
-    //   current samples are [sample_start .. sample_start + 960)
-    // Pre-emphasis: x[t] = y[t] - 0.8500061035 * y[t - 1]
+    // 1. Pre-emphasis, block switching decision and forward MDCT
     for ch in 0u64..ch_cnt {
-        let src = if ch == 0u64 { pcm_ch0 } else { pcm_ch1 }
-        // Zero margins [0..420) and [1500..1920)
-        for k in 0u64..420u64 { st.win_buf[k] = 0.0f64 }
-        for k in 1500u64..1920u64 { st.win_buf[k] = 0.0f64 }
-
-        // Overlap [420..540): t in 0..120 -> sample idx = sample_start - 120 + t
-        for t in 0u64..CELT_OVERLAP {
-            let idx = sample_start - 120i64 + t.to_i64()
-            let cur: f32 = if idx >= 0i64 && idx.to_u64() < total_samples { src[idx.to_u64()] } else { 0.0f32 }
-            let prv: f32 = if idx - 1i64 >= 0i64 && (idx - 1i64).to_u64() < total_samples { src[(idx - 1i64).to_u64()] } else { 0.0f32 }
-            let emp = cur - CELT_EMPH_COEFF * prv
-            st.win_buf[420u64 + t] = emp.to_f64() * win[8u64 + t].to_f64()
-        }
-        // Flat middle [540..1380): t in 0..840 -> sample idx = sample_start + t
-        for t in 0u64..840u64 {
-            let idx = sample_start + t.to_i64()
-            let cur: f32 = if idx >= 0i64 && idx.to_u64() < total_samples { src[idx.to_u64()] } else { 0.0f32 }
-            let prv: f32 = if idx - 1i64 >= 0i64 && (idx - 1i64).to_u64() < total_samples { src[(idx - 1i64).to_u64()] } else { 0.0f32 }
-            st.win_buf[540u64 + t] = (cur - CELT_EMPH_COEFF * prv).to_f64()
-        }
-        // Trailing fade-out [1380..1500): t in 0..120 -> sample idx = sample_start + 840 + t
-        for t in 0u64..CELT_OVERLAP {
-            let idx = sample_start + 840i64 + t.to_i64()
-            let cur: f32 = if idx >= 0i64 && idx.to_u64() < total_samples { src[idx.to_u64()] } else { 0.0f32 }
-            let prv: f32 = if idx - 1i64 >= 0i64 && (idx - 1i64).to_u64() < total_samples { src[(idx - 1i64).to_u64()] } else { 0.0f32 }
-            let emp = cur - CELT_EMPH_COEFF * prv
-            st.win_buf[1380u64 + t] = emp.to_f64() * win[8u64 + 119u64 - t].to_f64()
-        }
-
-        bffmpeg.avcodec.audio_dsp.mdct_plan_mdct_f64(
-            mut st.plan,
-            st.win_buf.view_of(),
-            CELT_MDCT_FSCALE,
-            mut st.mdct_out.items.slice_mut(0u64, CELT_FRAME_SIZE)
-        )
-
-        // Compute per-band log2 energy and normalize band coefficients to unit L2 norm
-        let cbase = ch * CELT_FRAME_SIZE
-        let ebase = ch * CELT_MAX_BANDS
-        for b in 0u64..CELT_MAX_BANDS {
-            let boff = fb[b].to_u64() << size
-            let bsz = fr[b].to_u64() << size
-            let ener: f64 = 0.0f64
-            for j in 0u64..bsz {
-                let v = st.mdct_out[boff + j]
-                ener += v * v
-            }
-            let lin_e = std.f64.sqrt(ener) + 1e-12f64
-            let inv_e = (1.0f64 / lin_e).to_f32()
-            for j in 0u64..bsz {
-                st.coeffs[cbase + boff + j] = st.mdct_out[boff + j].to_f32() * inv_e
-            }
-            let log_e = std.f64.log2(lin_e).to_f32() - mean_e[b]
-            st.energy[ebase + b] = if log_e > CELT_ENERGY_SILENCE { log_e } else { CELT_ENERGY_SILENCE }
-        }
+        preemphasize(mut st, ch, if ch == 0u64 { pcm_ch0 } else { pcm_ch1 }, sample_start, total_samples)
     }
+    let transient = is_transient_frame(st)
+    st.blocks = if transient { 8u64 } else { 1u64 }
+    st.transient_run = if transient { st.transient_run + 1u32 } else { 0u32 }
+    for ch in 0u64..ch_cnt { analyze_channel(mut st, ch) }
+
+    let want_dual = ch_cnt == 2u64 && prefer_dual_stereo(st.coeffs.view_of(), st.energy.view_of())
 
     // 2. Range coder header flags
     rc_enc_reset(mut st.rc)
@@ -698,10 +1132,8 @@ priv fn celt_encode_one_frame(
     if rc_enc_tell(st.rc).to_i32() + 16i32 <= st.framebits {
         rc_enc_log(mut st.rc, 0u32, 1u32)
     }
-    // Transient = 0
-    if rc_enc_tell(st.rc).to_i32() + 3i32 <= st.framebits {
-        rc_enc_log(mut st.rc, 0u32, 3u32)
-    }
+    // At our lowest rate (320 bits) the header flags always fit
+    rc_enc_log(mut st.rc, if transient { 1u32 } else { 0u32 }, 3u32)
 
     // 3. Coarse energy coding
     let intra_u: u64 = if intra { 1u64 } else { 0u64 }
@@ -744,19 +1176,17 @@ priv fn celt_encode_one_frame(
         }
     }
 
-    // 4. TF changes: all 0 (for size=3, transient=0, tf_changed=0, CELT_TF_SELECT[24]==CELT_TF_SELECT[26]==0 so no tf_select bit!)
-    let tf_bits: u32 = 4u32
-    let tf_consumed = rc_enc_tell(st.rc).to_i32()
-    let tf_sel_bit: i32 = if tf_consumed + tf_bits.to_i32() + 1i32 <= st.framebits { 1i32 } else { 0i32 }
-    for _ in 0u64..CELT_MAX_BANDS {
-        if tf_consumed + tf_bits.to_i32() + tf_sel_bit <= st.framebits {
-            rc_enc_log(mut st.rc, 0u32, tf_bits)
-            tf_consumed = rc_enc_tell(st.rc).to_i32()
-        }
-        tf_bits = 5u32
+    // 4. Per-band time/frequency resolution. Long frames keep full frequency resolution: adapting them
+    // too was measured and cost up to 1.7 dB on tones for no gain on speech.
+    let tf_row: u64 = 0u64
+    if transient {
+        tf_row = choose_tf_changes(mut st, ch_cnt == 2u64 && !want_dual)
+    } else {
+        for b in 0u64..CELT_MAX_BANDS { st.tf_change[b] = 0i32 }
     }
+    encode_tf_changes(mut st, transient, tf_row)
 
-    // 5. Bit allocation (exact mirror of celt_bitalloc with spread=0, boost=0, alloc_trim=5, dual_stereo=true)
+    // 5. Bit allocation (exact mirror of celt_bitalloc with spread=0)
     if rc_enc_tell(st.rc).to_i32() + 4i32 <= st.framebits {
         rc_enc_cdf(mut st.rc, 0u32, bffmpeg.avcodec.opus_tables.CELT_MODEL_SPREAD)
     }
@@ -768,18 +1198,40 @@ priv fn celt_encode_one_frame(
     }
 
     let tbits_8ths = st.framebits << 3i32
+    let wanted = choose_band_boosts(st, transient)
+    let boost: [i32; 21] = [0i32; 21]
+    let last_boosted: u64 = 0u64
+    let first_cost: u32 = 6u32
     for i in 0u64..CELT_MAX_BANDS {
-        if rc_enc_tell_frac(st.rc).to_i32() + (6i32 << 3i32) < tbits_8ths && 0i32 < st.caps[i] {
-            rc_enc_log(mut st.rc, 0u32, 6u32)
+        let lines = (fr[i].to_i32() << 3i32) * ch_cnt.to_i32()
+        let quanta = std.num.min(lines << 3i32, std.num.max(lines, 48i32))
+        // A step is worth `quanta` eighth-bits; one unit of boost means one bit per line.
+        let steps = (wanted[i] * (lines * 8i32).to_f64() / quanta.to_f64()).to_i32()
+        let cost = first_cost
+        while rc_enc_tell_frac(st.rc).to_i32() + (cost.to_i32() << 3i32) < tbits_8ths && boost[i] < st.caps[i] {
+            let more = steps > 0i32
+            rc_enc_log(mut st.rc, if more { 1u32 } else { 0u32 }, cost)
+            if !more { break }
+            steps -= 1i32
+            boost[i] += quanta
+            tbits_8ths -= quanta
+            cost = 1u32
+        }
+        if boost[i] != 0i32 {
+            last_boosted = i
+            if first_cost > 2u32 { first_cost -= 1u32 }
         }
     }
 
     let alloc_trim: i32 = 5i32
     if rc_enc_tell_frac(st.rc).to_i32() + 48i32 <= tbits_8ths {
-        rc_enc_cdf(mut st.rc, 5u32, bffmpeg.avcodec.opus_tables.CELT_MODEL_ALLOC_TRIM)
+        alloc_trim = choose_alloc_trim(st)
+        rc_enc_cdf(mut st.rc, alloc_trim.to_u32(), bffmpeg.avcodec.opus_tables.CELT_MODEL_ALLOC_TRIM)
     }
 
     tbits_8ths = (st.framebits << 3i32) - rc_enc_tell_frac(st.rc).to_i32() - 1i32
+    let anticollapse: i32 = if transient && tbits_8ths >= 40i32 { 8i32 } else { 0i32 }
+    tbits_8ths -= anticollapse
     let skip_bit: i32 = if tbits_8ths >= 8i32 { 8i32 } else { 0i32 }
     tbits_8ths -= skip_bit
 
@@ -832,6 +1284,7 @@ priv fn celt_encode_one_frame(
                 bb = bb + trim_offset[u]
                 if bb < 0i32 { bb = 0i32 }
             }
+            bb += boost[u]
             if bb >= threshold[u] || done {
                 done = true
                 total += if bb < st.caps[u] { bb } else { st.caps[u] }
@@ -854,6 +1307,8 @@ priv fn celt_encode_one_frame(
         }
         if b1 != 0i32 { b1 = if b1 + trim_offset[i] > 0i32 { b1 + trim_offset[i] } else { 0i32 } }
         if b2 != 0i32 { b2 = if b2 + trim_offset[i] > 0i32 { b2 + trim_offset[i] } else { 0i32 } }
+        if low != 0i32 { b1 += boost[i] }
+        b2 += boost[i]
         bits1[i] = b1
         bits2[i] = if b2 > b1 { b2 - b1 } else { 0i32 }
     }
@@ -901,7 +1356,7 @@ priv fn celt_encode_one_frame(
     st.coded_bands = CELT_MAX_BANDS
     loop {
         let j = st.coded_bands - 1u64
-        if j == 0u64 {
+        if j == last_boosted {
             tbits_8ths += skip_bit
             break
         }
@@ -944,8 +1399,8 @@ priv fn celt_encode_one_frame(
     if st.intensity_stereo == 0u64 {
         tbits_8ths += dualstereo_bit
     } else if dualstereo_bit != 0i32 {
-        st.dual_stereo = true
-        rc_enc_log(mut st.rc, 1u32, 1u32)
+        st.dual_stereo = want_dual
+        rc_enc_log(mut st.rc, if want_dual { 1u32 } else { 0u32 }, 1u32)
     }
 
     let rem = tbits_8ths - total
@@ -1022,7 +1477,7 @@ priv fn celt_encode_one_frame(
     }
 
     // 7. PVQ band shape coding
-    let totalbits = st.framebits << 3i32
+    let totalbits = (st.framebits << 3i32) - anticollapse
     for i in 0u64..CELT_MAX_BANDS {
         let boff = fb[i].to_u64() << size
         let bsz = fr[i].to_u64() << size
@@ -1042,20 +1497,18 @@ priv fn celt_encode_one_frame(
             st.dual_stereo = false
         }
         if st.dual_stereo {
-            pvq_encode_band(mut st, i, boff, bsz, b >> 1i32, size.to_i32())
-            pvq_encode_band(mut st, i, CELT_FRAME_SIZE + boff, bsz, b >> 1i32, size.to_i32())
+            pvq_encode_band(mut st, i, boff, bsz, b >> 1i32, size.to_i32(), st.blocks, 0i32)
+            pvq_encode_band(mut st, i, CELT_FRAME_SIZE + boff, bsz, b >> 1i32, size.to_i32(), st.blocks, 0i32)
         } else if ch_cnt == 1u64 {
-            pvq_encode_band(mut st, i, boff, bsz, b, size.to_i32())
+            pvq_encode_band(mut st, i, boff, bsz, b, size.to_i32(), st.blocks, 0i32)
         } else {
-            // Stereo band beyond intensity_stereo (only happens if coded_bands < 21, b == 0)
-            // When b == 0 and band >= intensity_stereo, decoder emits qn=1, inv=false, q=0 -> 0 bits!
-            if b > 16i32 && st.remaining2 > 16i32 {
-                rc_enc_log(mut st.rc, 0u32, 2u32)
-            }
-            pvq_encode_band(mut st, i, boff, bsz, b, size.to_i32())
+            pvq_encode_stereo_band(mut st, i, boff, CELT_FRAME_SIZE + boff, bsz, b, size.to_i32())
         }
         st.remaining += st.pulses[i] + consumed
     }
+
+    // Let the decoder fill short blocks that got no pulses, except in long runs of transients
+    if anticollapse != 0i32 { rc_put_raw(mut st.rc, if st.transient_run < 3u32 { 1u32 } else { 0u32 }, 1u32) }
 
     // 8. Final energy bits from remaining budget
     let bits_left = st.framebits - rc_enc_tell(st.rc).to_i32()
