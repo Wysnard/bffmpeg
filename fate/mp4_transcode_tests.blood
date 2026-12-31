@@ -365,3 +365,40 @@ test "fate-mp4-transcode encoding in batches gives the packets of the whole stre
         std.test.assert_eq("decoded frames", bffmpeg.avcodec.h264.decode_annexb(stream.view_of())?.len(), 70u64)
     }
 }
+
+@timeout(ms: 120000)
+test "fate-mp4-decode a picture damaged late in the file neither loses nor repeats frames" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fate_mp4_damage_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+        // Long enough that several batches of frames are out before the damage is found.
+        let _ = bffmpeg.fate.harness.run_ffmpeg(argv("-v error -y -f lavfi -i testsrc2=duration=12:size=160x120:rate=25 -pix_fmt yuv420p -c:v libx264 -bf 3 -g 100 $dir/a.mp4"))?
+        let file = std.sys.Fs.read("$dir/a.mp4")?
+        let fd = std.sys.Fs.open("$dir/a.mp4", std.sys.OpenHow.Read)?
+        let samples = (bffmpeg.avformat.mp4.parse_from_fd(fd, file.len()) catch { _ => { std.sys.Fs.close_quiet(move fd); assert false; return } }).tracks[0].samples.clone()
+        std.sys.Fs.close_quiet(move fd)
+        for at in [30u64, 270u64, 299u64] {
+            // Cut the picture short in the middle: what follows its first half is zeros.
+            let bad = file.clone()
+            let s = samples[at]
+            for i in (s.offset + s.size.to_u64() / 2u64)..(s.offset + s.size.to_u64()) { bad[i] = 0u8 }
+            std.sys.Fs.write("$dir/b.mp4", bad)?
+            let _ = bffmpeg.fate.harness.run_ffmpeg(argv("-v error -y -i $dir/b.mp4 -c copy -bsf:v h264_mp4toannexb $dir/b.264"))?
+            let nalus = bffmpeg.avcodec.h264.split_annexb_nalus(std.sys.Fs.read("$dir/b.264")?.view_of())
+            let want = bffmpeg.avcodec.h264_dec.h264_decode_nalus(nalus)?
+            let all: Vec<u8> = []
+            for f in want { all.append_copy(f.data) }
+            for input in ["b.mp4", "b.264"] {
+                let _ = bffmpeg.fate.harness.run_bffmpeg(argv("-v error -y -i $dir/${input} -f rawvideo $dir/o.raw"))?
+                let got = std.sys.Fs.read("$dir/o.raw")?
+                std.test.assert_eq("sample $at damaged, $input: bytes", got.len(), all.len())
+                std.test.assert_eq("sample $at damaged, $input: same pictures", got == all, true)
+            }
+            // Output that starts after the damage.
+            let size = want[0].data.len()
+            let _ = bffmpeg.fate.harness.run_bffmpeg(argv("-v error -y -i $dir/b.mp4 -ss 11 -f rawvideo $dir/o.raw"))?
+            std.test.assert_eq("sample $at damaged, -ss 11", std.sys.Fs.read("$dir/o.raw")? == all.view_of()[(275u64 * size)..all.len()].to_vec(), true)
+        }
+    }
+}
