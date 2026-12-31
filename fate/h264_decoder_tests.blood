@@ -91,6 +91,42 @@ test "h264 parallel decode finishes and matches FFmpeg on closed and open GOPs a
     }
 }
 
+// Every picture the batch reader gives, asking for `limit` at a time, and how often it ran the parallel decoder.
+priv fn read_all(nalus: Vec<Vec<u8>>, limit: u64) -> (Vec<Vec<u8>>, u64) needs { std.sys.Fs, std.tasks.Tasks } {
+    let r = bffmpeg.avcodec.h264_dec.h264_reader_new(nalus.clone())
+    let out: Vec<Vec<u8>> = []
+    loop {
+        let batch = bffmpeg.avcodec.h264_dec.h264_reader_next(mut r, limit)
+        if batch.len() == 0u64 { return (out, r.runs) }
+        for f in move batch { out.push(f.data.clone()) }
+    }
+}
+
+@timeout(ms: 240000)
+test "h264 batches of any size give the pictures of the sequential decoder" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("h264_batches_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        for (name, params, parallel) in [
+            ("one GOP", "keyint=250:bframes=3:b-pyramid=2:ref=4", true),
+            ("open GOPs", "keyint=10:min-keyint=1:open-gop=1:bframes=3:b-adapt=0:ref=4", true),
+            ("temporal direct", "keyint=30:bframes=2:b-adapt=0:ref=2:cabac=0:direct=temporal", true),
+            ("interlaced", "keyint=10:bframes=2:interlaced=1", false),
+        ] {
+            let nalus = bffmpeg.avcodec.h264.split_annexb_nalus(x264(tmp.path(), "176x144", 60u64, params)?.view_of())
+            let want = bffmpeg.avcodec.h264_dec.h264_decode_nalus(nalus)?
+            for threads in [1u64, 3u64, 14u64] {
+                for limit in [1u64, 2u64, 7u64, 1000u64] {
+                    let (got, runs) = provide { FixedWidth(threads) } { read_all(nalus, limit) }
+                    std.test.assert_eq("$name, $threads threads, $limit at a time: pictures", got.len(), want.len())
+                    std.test.assert_eq("$name: parallel decoder used", runs > 0u64, parallel)
+                    for i in 0u64..got.len() { std.test.assert_eq("$name, $threads threads, $limit at a time: picture $i", got[i] == want[i].data, true) }
+                }
+            }
+        }
+    }
+}
+
 // Changes 1 to 64 bytes, half the time only next to NAL unit starts, where the headers are. Sometimes it
 // also cuts the end off.
 priv fn damage(src: [u8], mut rng: std.rand.Rng) -> Vec<u8> {
@@ -131,11 +167,21 @@ test "h264 decoder survives several hundred damaged streams" {
                 let rng = std.rand.seeded(k * 1000u64 + seed)
                 let bad = damage(sources[k].view_of(), mut rng)
                 let nalus = bffmpeg.avcodec.h264.split_annexb_nalus(bad.view_of())
-                if bffmpeg.avcodec.h264_dec.h264_decode_nalus(nalus)?.len() > 0u64 { decoded += 1u64 }
+                let want = bffmpeg.avcodec.h264_dec.h264_decode_nalus(nalus)?
+                if want.len() > 0u64 { decoded += 1u64 }
+                let (got, runs) = provide { FixedWidth(6u64) } { read_all(nalus, 1u64 + seed % 5u64) }
+                if runs > 0u64 { parallel += 1u64 }
+                std.test.assert_eq("source $k, seed $seed: pictures", got.len(), want.len())
+                for i in 0u64..got.len() { std.test.assert_eq("source $k, seed $seed: picture $i as in the sequential decoder", got[i] == want[i].data, true) }
                 let used = provide { FixedWidth(6u64) } {
                     bffmpeg.avcodec.h264_dec.h264_try_decode_rowpipe_y4m(nalus, 0, 0, 25i64, 1i64, "$dir/o.y4m", "")?
                 }
-                if used { parallel += 1u64 }
+                if used {
+                    let file = std.sys.Fs.read("$dir/o.y4m")?
+                    let all: Vec<u8> = []
+                    for f in want { all.append_copy(f.data) }
+                    std.test.assert_eq("source $k, seed $seed: Y4M file", y4m_pictures(file, want[0].data.len()) == all, true)
+                }
             }
         }
         // Most streams must still decode, or the damage would not reach the macroblock layer.

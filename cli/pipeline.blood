@@ -4383,6 +4383,7 @@ priv struct Mp4VideoDecoder {
     pub dec: bffmpeg.avcodec.h264_dec.H264Decoder
     pub configs: Vec<bffmpeg.avcodec.h264.AvccEntry>
     pub entries: Vec<Mp4Entry>
+    pub start: u64 // first entry to decode
     pub next: u64
     pub active_sdi: u32
     pub nal_len_size: u64
@@ -4406,6 +4407,7 @@ priv fn mp4_video_decoder_new(
         dec
         configs: bffmpeg.avcodec.h264.parse_all_avcc_from_stsd(tr.stsd_payload.view_of())?
         entries: entries.clone()
+        start
         next: start
         active_sdi: 0u32
         nal_len_size: 4u64
@@ -4476,6 +4478,28 @@ priv fn mp4_feed_nal(mut vd: Mp4VideoDecoder, nal: [u8], entry: u64) {
     if !second_field { vd.slot_entry[slot.to_u64()] = entry }
 }
 
+// Reads the NAL units of the next entry, after the parameter sets if they change there.
+priv fn mp4_read_entry(
+    mut vd: Mp4VideoDecoder
+    fd: std.os.Fd
+    tr: bffmpeg.avformat.mp4.Mp4Track
+) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let smp = tr.samples[vd.entries[vd.next].sample]
+    vd.next += 1u64
+    let sdi = if smp.sdi > 0u32 && smp.sdi.to_u64() <= vd.configs.len() { smp.sdi } else { 1u32 }
+    let nalus: Vec<Vec<u8>> = []
+    if sdi != vd.active_sdi {
+        vd.active_sdi = sdi
+        let cfg = vd.configs[(sdi - 1u32).to_u64()]
+        vd.nal_len_size = cfg.nal_len_size
+        for k in 0u64..cfg.nalus.len() { nalus.push(cfg.nalus[k].clone()) }
+    }
+    vd.sbuf.clear()
+    let _ = std.sys.Fs.read_at(fd, smp.offset, smp.size.to_u64(), mut vd.sbuf)?
+    bffmpeg.avcodec.h264.append_avcc_sample_nalus(vd.sbuf.view_of(), vd.nal_len_size, mut nalus)
+    nalus
+}
+
 priv fn mp4_video_next(
     mut vd: Mp4VideoDecoder
     fd: std.os.Fd
@@ -4498,19 +4522,7 @@ priv fn mp4_video_next(
             continue
         }
         let ei = vd.next
-        vd.next += 1u64
-        let smp = tr.samples[vd.entries[ei].sample]
-        let sdi = if smp.sdi > 0u32 && smp.sdi.to_u64() <= vd.configs.len() { smp.sdi } else { 1u32 }
-        let nalus: Vec<Vec<u8>> = []
-        if sdi != vd.active_sdi {
-            vd.active_sdi = sdi
-            let cfg = vd.configs[(sdi - 1u32).to_u64()]
-            vd.nal_len_size = cfg.nal_len_size
-            for k in 0u64..cfg.nalus.len() { nalus.push(cfg.nalus[k].clone()) }
-        }
-        vd.sbuf.clear()
-        let _ = std.sys.Fs.read_at(fd, smp.offset, smp.size.to_u64(), mut vd.sbuf)?
-        bffmpeg.avcodec.h264.append_avcc_sample_nalus(vd.sbuf.view_of(), vd.nal_len_size, mut nalus)
+        let nalus = mp4_read_entry(mut vd, fd, tr)?
         for k in 0u64..nalus.len() { mp4_feed_nal(mut vd, nalus[k].view_of(), ei) }
     }
 }
@@ -4519,6 +4531,7 @@ priv fn mp4_video_next(
 
 // Keeps [start, start + dur) of a frame sequence, like FFmpeg's `trim` filter. The duration counts
 // from the first frame kept.
+@derive(Copy)
 priv struct VideoTrim {
     pub has_start: bool
     pub start: i64
@@ -4555,6 +4568,7 @@ priv enum FrameSyncMode {
 }
 
 // Decides how often each frame appears in the output, reproducing FFmpeg 6.1's -fps_mode logic.
+@derive(Copy)
 priv struct FrameSync {
     pub mode: FrameSyncMode
     pub in_num: i64  // input timebase
@@ -4636,17 +4650,41 @@ priv fn frame_sync_finish(s: FrameSync) -> i64 {
     if c < lo { lo } else if c > hi { hi } else { c }
 }
 
-// Decoded, trimmed, filtered and rate-converted video of one MP4 track, pulled one output frame at a time.
-priv struct Mp4VideoStream {
-    pub vd: Mp4VideoDecoder
+// A frame inside the requested range, already filtered. `pts` and `dur` are in input ticks.
+priv struct Mp4ReadyFrame {
+    pub frame: bffmpeg.avutil.frame.VideoFrame
+    pub pts: i64
+    pub dur: i64
+    pub failed: Option<bffmpeg.avutil.error.AvError>
+}
+
+// Which decoded frames the request covers. They have to be asked in output order.
+@derive(Copy)
+priv struct Mp4Range {
     pub offset: i64 // added to track timestamps so that the requested start is 0
     pub in_trim: VideoTrim
     pub out_trim: VideoTrim
+    pub fixed_rate: bool // `-r` before `-i`: ignore container times and count frames
+    pub frame_count: i64
+}
+
+// Decoded, trimmed, filtered and rate-converted video of one MP4 track, pulled one output frame at a time.
+priv struct Mp4VideoStream {
+    pub vd: Mp4VideoDecoder
+    pub pipe: bffmpeg.avcodec.h264_dec.H264Pipe // decodes on several cores; `vd` then only reads the file
+    pub piped: bool
+    pub last_pts: i64  // of the last frame that left `pipe`
+    pub begun: bool
+    pub run_limit: u64 // most frames to get ready at once, so that none lie around
+    pub made: u64      // frames that `pipe` got ready
+    pub skip: u64      // the same frames, which `vd` repeats after taking over
+    pub range: Mp4Range
+    pub whole_range: Mp4Range // as it was before the first frame
+    pub ready: Vec<Mp4ReadyFrame>
+    pub ready_at: u64
     pub sync: FrameSync
     pub filters: Vec<bffmpeg.avfilter.video.VideoFilter>
     pub target_pix: Option<bffmpeg.avutil.frame.PixFmt>
-    pub fixed_rate: bool // `-r` before `-i`: ignore container times and count frames
-    pub frame_count: i64
     pub max_frames: i64
     pub out_dur_us: i64
     pub cur: Vec<bffmpeg.avutil.frame.VideoFrame>  // at most one
@@ -4656,7 +4694,7 @@ priv struct Mp4VideoStream {
     pub cur_dur: i64 // duration of the last frame taken in, in input ticks
     pub eof: bool
     pub flushed: bool
-    pub shape_w: u32 // output size and format, known once one frame has been decoded
+    pub shape_w: u32 // size and format of decoded frames, known once there is one
     pub shape_h: u32
     pub shape_fmt: bffmpeg.avutil.frame.PixFmt
 }
@@ -4710,16 +4748,29 @@ priv fn mp4_video_stream_new(
     let start_us = mp4_file_start_us(mp4)
     let first = if opts.in_ss_set { mp4_seek_entry(mp4, track, tl, start_us + opts.in_ss_us) } else { 0u64 }
     let mode = frame_sync_mode_for(out_fmt, !opts.out_fps_spec.is_empty(), mp4.tracks.len() == 1u64)
-    Mp4VideoStream {
-        vd: mp4_video_decoder_new(tr, tl.entries, first)?
+    let range = Mp4Range {
         offset: mp4_rescale(0i64 - start_us - opts.in_ss_us, tr.timescale.to_i64(), 1000000i64)
         in_trim: video_trim_new(opts.in_ss_set, 0i64, opts.in_dur_us, tb_num, tb_den)
         out_trim: video_trim_new(opts.out_ss_set, opts.out_ss_us, opts.out_dur_us, tb_num, tb_den)
+        fixed_rate
+        frame_count: 0i64
+    }
+    Mp4VideoStream {
+        vd: mp4_video_decoder_new(tr, tl.entries, first)?
+        pipe: bffmpeg.avcodec.h264_dec.h264_pipe_new(tr.width.to_i32(), tr.height.to_i32())
+        piped: true
+        last_pts: std.i64.MIN
+        begun: false
+        run_limit: std.u64.MAX
+        made: 0u64
+        skip: 0u64
+        range
+        whole_range: range
+        ready: []
+        ready_at: 0u64
         sync: frame_sync_new(mode, tb_num, tb_den, fps_num, fps_den, opts.out_ss_us)
         filters
         target_pix
-        fixed_rate
-        frame_count: 0i64
         max_frames: opts.max_frames
         out_dur_us: opts.out_dur_us
         cur: []
@@ -4740,16 +4791,175 @@ priv fn mp4_filter_frame(vs: Mp4VideoStream, move f: bffmpeg.avutil.frame.VideoF
     if vs.target_pix is .Some(pf) && filtered.fmt != pf { bffmpeg.swscale.scale.convert_pix_fmt(filtered, pf)? } else { filtered }
 }
 
+// Time and duration of the next decoded frame, or nothing if it lies outside the range.
+priv fn mp4_range_take(mut r: Mp4Range, pts: i64, dur: i64) -> Option<(i64, i64)> {
+    let at = if r.fixed_rate { r.frame_count } else { pts + r.offset }
+    r.frame_count += 1i64
+    if video_trim_keeps(mut r.in_trim, at) && video_trim_keeps(mut r.out_trim, at) {
+        .Some((at, if r.fixed_rate { 1i64 } else { dur }))
+    } else { .None }
+}
+
+priv fn mp4_range_ended(r: Mp4Range) -> bool { r.in_trim.ended || r.out_trim.ended }
+
+// Moves the start of decoding to the last IDR picture that no wanted frame precedes, which `-ss` after `-i`
+// otherwise decodes up to for nothing. Only for `pipe`: how the sequential decoder patches damaged pictures
+// depends on everything it decoded before.
+priv fn mp4_skip_ahead(
+    mut vs: Mp4VideoStream
+    fd: std.os.Fd
+    tr: bffmpeg.avformat.mp4.Mp4Track
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let r = vs.range
+    // Counted frames, and a duration that starts with an earlier frame, depend on the frames before.
+    if !r.out_trim.has_start || r.fixed_rate || r.in_trim.dur > 0i64 || mp4_range_ended(r) { return }
+    // Other sample entries keep their parameter sets in the samples.
+    if tr.codec_tag != "avc1" { return }
+    let keys: Vec<u64> = []
+    for i in vs.vd.start..vs.vd.entries.len() {
+        if i > vs.vd.start && vs.vd.entries[i].key { keys.push(i) }
+        if !vs.vd.entries[i].discard && vs.vd.entries[i].pts + r.offset >= r.out_trim.start { break }
+    }
+    // Key frames of open GOPs are not IDR pictures, so there may be none to find.
+    for _ in 0u64..std.num.min(keys.len(), 8u64) {
+        let at = keys.pop() catch { std.NotFound { .. } => return }
+        vs.vd.next = at
+        let idr = false
+        for nal in mp4_read_entry(mut vs.vd, fd, tr)? { if nal[0] & 0x1fu8 == 5u8 { idr = true } }
+        vs.vd.active_sdi = 0u32
+        vs.vd.next = if idr { at } else { vs.vd.start }
+        if idr { return }
+    }
+}
+
+// Decodes until at least one more frame is ready, or sets `eof`. The parallel decoder goes first. When it
+// refuses the stream, the sequential one starts over and skips the frames that are out already.
+priv fn mp4_refill(
+    mut vs: Mp4VideoStream
+    fd: std.os.Fd
+    tr: bffmpeg.avformat.mp4.Mp4Track
+) needs { std.sys.Fs, std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    vs.ready.clear()
+    vs.ready_at = 0u64
+    if !vs.begun { vs.begun = true; mp4_skip_ahead(mut vs, fd, tr)? }
+    while vs.piped && !vs.eof && vs.ready.len() == 0u64 {
+        if mp4_run_pipe(mut vs, fd, tr)? { vs.made += vs.ready.len(); continue }
+        vs.ready.clear()
+        vs.range = vs.whole_range
+        vs.skip = vs.made
+        vs.eof = false
+        vs.piped = false
+        vs.pipe = bffmpeg.avcodec.h264_dec.h264_pipe_new(0i32, 0i32)
+        vs.vd.next = vs.vd.start
+        vs.vd.active_sdi = 0u32
+    }
+    while !vs.piped && !vs.eof && vs.ready.len() == 0u64 {
+        let .Some(t) = mp4_video_next(mut vs.vd, fd, tr)? else { vs.eof = true; return }
+        mp4_note_shape(mut vs, t.frame.width, t.frame.height, t.frame.fmt)
+        let keep = mp4_range_take(mut vs.range, t.frame.pts, t.dur)
+        if mp4_range_ended(vs.range) { vs.eof = true }
+        let .Some((pts, dur)) = keep else { continue }
+        if vs.skip > 0u64 { vs.skip -= 1u64; continue }
+        vs.ready.push(Mp4ReadyFrame { frame: mp4_filter_frame(vs, t.frame)?, pts, dur, failed: .None })
+    }
+}
+
+priv fn mp4_note_shape(mut vs: Mp4VideoStream, w: u32, h: u32, fmt: bffmpeg.avutil.frame.PixFmt) {
+    if vs.shape_w != 0u32 { return }
+    vs.shape_w = w
+    vs.shape_h = h
+    vs.shape_fmt = fmt
+}
+
+// One run of the parallel decoder. Returns false if the stream needs the sequential decoder.
+priv fn mp4_run_pipe(
+    mut vs: Mp4VideoStream
+    fd: std.os.Fd
+    tr: bffmpeg.avformat.mp4.Mp4Track
+) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let wanted: Vec<(i64, i64)> = []
+    let released: Vec<bffmpeg.avcodec.h264_dec.H264Released> = []
+    while !vs.eof && !bffmpeg.avcodec.h264_dec.h264_pipe_is_full(vs.pipe) {
+        let limit = std.num.min(bffmpeg.avcodec.h264_dec.h264_pipe_run_len(vs.pipe), vs.run_limit)
+        // Usually every frame decoded gives one frame of output.
+        if vs.max_frames >= 0i64 { limit = std.num.clamp((vs.max_frames - vs.sync.emitted).to_u64(), 1u64, limit) }
+        if wanted.len() >= limit { break }
+        if vs.vd.next < vs.vd.entries.len() {
+            let entry = vs.vd.next
+            for nal in move mp4_read_entry(mut vs.vd, fd, tr)? {
+                if !bffmpeg.avcodec.h264_dec.h264_pipe_feed(mut vs.pipe, nal, entry, mut released) { return false }
+            }
+        } else {
+            vs.eof = true
+            bffmpeg.avcodec.h264_dec.h264_pipe_flush(mut vs.pipe, mut released)
+        }
+        for r in released {
+            if r.tag >= vs.vd.entries.len() { return false }
+            let e = vs.vd.entries[r.tag]
+            // The sequential decoder pairs frames and timestamps in another way when these are out of order.
+            if e.pts <= vs.last_pts { return false }
+            vs.last_pts = e.pts
+            let time: Option<(i64, i64)> = .None
+            if !e.discard && !mp4_range_ended(vs.range) {
+                if bffmpeg.avcodec.h264_dec.h264_pipe_size(vs.pipe) is .Some((w, h)) {
+                    mp4_note_shape(mut vs, w, h, bffmpeg.avutil.frame.PixFmt.Yuv420p)
+                }
+                time = mp4_range_take(mut vs.range, e.pts, e.dur)
+            }
+            bffmpeg.avcodec.h264_dec.h264_pipe_want(mut vs.pipe, r.jid, time.is_some(), wanted.len())
+            if time is .Some(t) { wanted.push(t) }
+        }
+        released.clear()
+        if mp4_range_ended(vs.range) { vs.eof = true }
+    }
+    if wanted.len() == 0u64 && vs.eof { return true }
+    let step = bffmpeg.avfilter.video.FrameStep { filters: vs.filters.clone(), pix: vs.target_pix }
+    if !bffmpeg.avcodec.h264_dec.h264_pipe_run(mut vs.pipe, wanted.len() == 0u64, step) { return false }
+    for i in 0u64..wanted.len() {
+        let (pts, dur) = wanted[i]
+        match move bffmpeg.avcodec.h264_dec.h264_pipe_take(mut vs.pipe, i) {
+            .None => return false
+            .Some(.Ok(frame)) => vs.ready.push(Mp4ReadyFrame { frame, pts, dur, failed: .None })
+            .Some(.Err(e)) => vs.ready.push(Mp4ReadyFrame { frame: mp4_no_frame(), pts, dur, failed: .Some(e) })
+        }
+    }
+    true
+}
+
+// Whether the current frame is output for the last time: neither again now, nor to fill a gap before the
+// next frame. When the next one is not decoded yet, the answer is no.
+priv fn mp4_last_use(vs: Mp4VideoStream) -> bool {
+    if vs.want != 1i64 || vs.ready_at >= vs.ready.len() { return false }
+    let sync = vs.sync
+    sync.next_pts += 1i64
+    sync.emitted += 1i64
+    let (_, repeats) = frame_sync_step(mut sync, vs.ready[vs.ready_at].pts, vs.ready[vs.ready_at].dur)
+    repeats <= 0i64
+}
+
+// Lets the decoder use the buffers of frames again.
+priv fn mp4_recycle(mut vs: Mp4VideoStream, move frames: Vec<bffmpeg.avutil.frame.VideoFrame>) {
+    if !vs.piped { return }
+    for f in move frames { bffmpeg.avcodec.h264_dec.h264_pipe_recycle(mut vs.pipe, f.data) }
+}
+
+priv fn mp4_no_frame() -> bffmpeg.avutil.frame.VideoFrame {
+    bffmpeg.avutil.frame.VideoFrame { width: 0u32, height: 0u32, fmt: bffmpeg.avutil.frame.PixFmt.Yuv420p, pts: 0i64, data: [] }
+}
+
 priv fn mp4_stream_next(
     mut vs: Mp4VideoStream
     fd: std.os.Fd
     tr: bffmpeg.avformat.mp4.Mp4Track
-) -> Option<bffmpeg.avutil.frame.VideoFrame> needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+) -> Option<bffmpeg.avutil.frame.VideoFrame> needs { std.sys.Fs, std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
     loop {
         if vs.max_frames >= 0i64 && vs.sync.emitted >= vs.max_frames { return .None }
         if vs.want > 0i64 {
             let use_prev = vs.want_prev > 0i64 && vs.prev.len() > 0u64
-            let out = if use_prev { vs.prev[0].clone() } else if vs.cur.len() > 0u64 { vs.cur[0].clone() } else { vs.want = 0i64; continue }
+            if !use_prev && vs.cur.len() == 0u64 { vs.want = 0i64; continue }
+            let out = if use_prev { vs.prev[0].clone() } else if mp4_last_use(vs) {
+                std.mem.replace<bffmpeg.avutil.frame.VideoFrame>(mut vs.cur[0], mp4_no_frame())
+            } else { vs.cur[0].clone() }
             out.pts = vs.sync.next_pts
             // `-t` after `-i` also limits the time stamped on the output.
             if vs.out_dur_us >= 0i64 && mp4_rescale(out.pts, 1000000i64 * vs.sync.fps_den, vs.sync.fps_num) >= vs.out_dur_us { return .None }
@@ -4762,31 +4972,20 @@ priv fn mp4_stream_next(
         if vs.cur.len() > 0u64 {
             vs.prev = std.mem.replace<Vec<bffmpeg.avutil.frame.VideoFrame>>(mut vs.cur, [])
         }
-        if vs.eof {
+        if vs.ready_at >= vs.ready.len() && !vs.eof { mp4_refill(mut vs, fd, tr)? }
+        if vs.ready_at >= vs.ready.len() {
             if vs.flushed || vs.sync.emitted == 0i64 { return .None }
             vs.flushed = true
             vs.want = frame_sync_finish(vs.sync)
             vs.want_prev = vs.want
             continue
         }
-        let .Some(t) = mp4_video_next(mut vs.vd, fd, tr)? else { vs.eof = true; continue }
-        let pts = if vs.fixed_rate { vs.frame_count } else { t.frame.pts + vs.offset }
-        let dur = if vs.fixed_rate { 1i64 } else { t.dur }
-        vs.frame_count += 1i64
-        let keep = video_trim_keeps(mut vs.in_trim, pts) && video_trim_keeps(mut vs.out_trim, pts)
-        if !keep {
-            if vs.shape_w == 0u32 {
-                let shape = mp4_filter_frame(vs, t.frame)?
-                vs.shape_w = shape.width
-                vs.shape_h = shape.height
-                vs.shape_fmt = shape.fmt
-            }
-            if vs.in_trim.ended || vs.out_trim.ended { vs.eof = true }
-            continue
-        }
-        vs.cur_dur = dur
-        let (count, repeats) = frame_sync_step(mut vs.sync, pts, dur)
-        vs.cur.push(mp4_filter_frame(vs, t.frame)?)
+        let r = vs.ready_at
+        vs.ready_at += 1u64
+        if vs.ready[r].failed is .Some(e) { fail e.clone() }
+        vs.cur_dur = vs.ready[r].dur
+        let (count, repeats) = frame_sync_step(mut vs.sync, vs.ready[r].pts, vs.ready[r].dur)
+        vs.cur.push(std.mem.replace<bffmpeg.avutil.frame.VideoFrame>(mut vs.ready[r].frame, mp4_no_frame()))
         vs.want = count
         vs.want_prev = repeats
     }
@@ -4794,18 +4993,18 @@ priv fn mp4_stream_next(
 
 // True when the output is exactly every decoded frame once, so the parallel whole-file decoder can be used.
 priv fn mp4_stream_is_identity(vs: Mp4VideoStream) -> bool {
-    if vs.filters.len() > 0u64 || vs.max_frames >= 0i64 || vs.fixed_rate || vs.vd.next > 0u64 { return false }
-    if vs.out_dur_us >= 0i64 || vs.in_trim.ended || vs.in_trim.dur > 0i64 || vs.out_trim.has_start { return false }
+    if vs.filters.len() > 0u64 || vs.max_frames >= 0i64 || vs.range.fixed_rate || vs.vd.next > 0u64 { return false }
+    if vs.out_dur_us >= 0i64 || vs.range.in_trim.ended || vs.range.in_trim.dur > 0i64 || vs.range.out_trim.has_start { return false }
     let times: Vec<(i64, i64)> = []
     for i in 0u64..vs.vd.entries.len() {
         let e = vs.vd.entries[i]
         if e.discard { return false }
-        times.push((e.pts + vs.offset, e.dur))
+        times.push((e.pts + vs.range.offset, e.dur))
     }
     times.sort_by { a, b => if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal } }
     let sync = frame_sync_new(vs.sync.mode, vs.sync.in_num, vs.sync.in_den, vs.sync.fps_num, vs.sync.fps_den, vs.sync.offset_us)
     for (pts, dur) in times {
-        if vs.in_trim.has_start && pts < vs.in_trim.start { return false }
+        if vs.range.in_trim.has_start && pts < vs.range.in_trim.start { return false }
         let (count, repeats) = frame_sync_step(mut sync, pts, dur)
         if count != 1i64 || repeats != 0i64 { return false }
         sync.next_pts += 1i64
@@ -4852,14 +5051,25 @@ priv fn mp4_decode_video_to_sink(
     sink.allow_empty = true
     let fd_opt = bffmpeg.cli.pipeline_m2.video_sink_open_fd(sink)?
     defer bffmpeg.cli.pipeline_m2.video_sink_close_fd(move fd_opt)
+    let some: Vec<bffmpeg.avutil.frame.VideoFrame> = []
     while mp4_stream_next(mut vs, fd, tr)? is .Some(f) {
         check_signal_interrupted(sig_w)?
-        bffmpeg.cli.pipeline_m2.video_sink_push(mut sink, fd_opt, f)?
+        some.push(f)
+        if some.len() < 16u64 && vs.ready_at < vs.ready.len() { continue }
+        bffmpeg.cli.pipeline_m2.video_sink_push_all(mut sink, fd_opt, some)?
+        mp4_recycle(mut vs, std.mem.replace<Vec<bffmpeg.avutil.frame.VideoFrame>>(mut some, []))
     }
+    bffmpeg.cli.pipeline_m2.video_sink_push_all(mut sink, fd_opt, some)?
     if sink.emitted == 0u64 {
         if vs.shape_w == 0u32 { fail bffmpeg.avutil.error.AvError.BadHeader { msg: "no video frame could be decoded from '${opts.input_path}'" } }
         mp4_warn_empty(opts)
-        bffmpeg.cli.pipeline_m2.video_sink_start(mut sink, fd_opt, vs.shape_w, vs.shape_h, vs.shape_fmt)?
+        let blank = mp4_no_frame()
+        blank.width = vs.shape_w
+        blank.height = vs.shape_h
+        blank.fmt = vs.shape_fmt
+        blank.data = Vec.filled<u8>(bffmpeg.avutil.frame.checked_video_bytes(vs.shape_w, vs.shape_h, vs.shape_fmt)?, 0u8)
+        let shape = mp4_filter_frame(vs, move blank)?
+        bffmpeg.cli.pipeline_m2.video_sink_start(mut sink, fd_opt, shape.width, shape.height, shape.fmt)?
     }
     bffmpeg.cli.pipeline_m2.video_sink_finish(mut sink)?
 }
@@ -5105,9 +5315,11 @@ priv fn mp4_write_image(
     img_fmt: str
     opts: bffmpeg.cli.args.CliOptions
     sig_w: std.sys.SignalWatcher
-) needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
     let tr = mp4.tracks[track]
     let vs = mp4_video_stream_new(mp4, track, "image2", opts)?
+    // A second frame is only asked for to refuse it.
+    if vs.max_frames < 0i64 { vs.max_frames = 2i64 }
     let .Some(frame) = mp4_stream_next(mut vs, fd, tr)? else {
         fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "nothing to write: no video frame lies inside the requested -ss/-t range" }
     }
@@ -5252,6 +5464,28 @@ priv fn mp4_can_decode(tr: bffmpeg.avformat.mp4.Mp4Track) -> bool {
 
 // ---------- MP4 -> MP4 WITH ENCODED TRACKS ----------
 
+priv enum Mp4GatherError {
+    Io(std.sys.IoError)
+    Av(bffmpeg.avutil.error.AvError)
+}
+
+// Appends the next frame to `batch`. Returns false at the end.
+priv fn mp4_gather_frame(
+    mut vs: Mp4VideoStream
+    fd: std.os.Fd
+    tr: bffmpeg.avformat.mp4.Mp4Track
+    mut enc: bffmpeg.cli.encode_tracks.H264Track
+    step: i64
+    mut batch: Vec<bffmpeg.avutil.frame.VideoFrame>
+    sig_w: std.sys.SignalWatcher
+) -> bool needs { std.sys.Fs, std.sys.Signals, std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    let .Some(f) = mp4_stream_next(mut vs, fd, tr)? else { return false }
+    check_signal_interrupted(sig_w)?
+    let pts = f.pts * step
+    batch.push(bffmpeg.cli.encode_tracks.h264_track_admit(mut enc, move f, pts)?)
+    true
+}
+
 // Decodes and encodes one video track. Without `-r`, tracks with an irregular frame rate keep their own
 // timestamps when the output can hold them. Also returns the duration of the last frame.
 priv fn mp4_encode_h264(
@@ -5265,7 +5499,7 @@ priv fn mp4_encode_h264(
     bffmpeg.cli.encode_tracks.check_encode_options(opts)?
     let tr = mp4.tracks[track]
     let vs = mp4_video_stream_new(mp4, track, out_fmt, opts)?
-    let source_times = bffmpeg.cli.encode_tracks.is_mp4_format(out_fmt) && opts.out_fps_spec.is_empty() && !vs.fixed_rate && !mp4_rate_is_constant(vs)
+    let source_times = bffmpeg.cli.encode_tracks.is_mp4_format(out_fmt) && opts.out_fps_spec.is_empty() && !vs.range.fixed_rate && !mp4_rate_is_constant(vs)
     let timescale = tr.timescale
     let step: i64 = 1i64
     if source_times {
@@ -5276,10 +5510,50 @@ priv fn mp4_encode_h264(
         step = st
     }
     let enc = bffmpeg.cli.encode_tracks.h264_track_new(opts.crf, timescale, if source_times { 0i64 } else { vs.sync.fps_num }, vs.sync.fps_den)
-    while mp4_stream_next(mut vs, fd, tr)? is .Some(f) {
-        check_signal_interrupted(sig_w)?
-        let pts = f.pts * step
-        bffmpeg.cli.encode_tracks.h264_track_push(mut enc, move f, pts)?
+    let batch: Vec<bffmpeg.avutil.frame.VideoFrame> = []
+    let more = true
+    // If several batches follow each other, decoding shares cores and memory with the encoder.
+    let raw_bytes = tr.width.to_u64() * tr.height.to_u64() * 3u64 / 2u64
+    if vs.vd.entries.len() - vs.vd.next > bffmpeg.cli.encode_tracks.h264_batch_len(raw_bytes) {
+        bffmpeg.avcodec.h264_dec.h264_pipe_limit(mut vs.pipe, 7u64)
+    }
+    loop {
+        while more {
+            if batch.len() > 0u64 {
+                let full = bffmpeg.cli.encode_tracks.h264_batch_len(batch[0].data.len())
+                if batch.len() >= full { break }
+                vs.run_limit = full - batch.len()
+            }
+            more = mp4_gather_frame(mut vs, fd, tr, mut enc, step, mut batch, sig_w)?
+        }
+        if batch.len() == 0u64 { break }
+        // Nothing is left to decode, so its buffers can go before the encoder needs memory.
+        if vs.eof { vs.pipe = bffmpeg.avcodec.h264_dec.h264_pipe_new(0i32, 0i32) }
+        // Small frames leave memory to start the next batch while this one is encoded.
+        let ahead: Vec<bffmpeg.avutil.frame.VideoFrame> = []
+        let affordable = bffmpeg.cli.encode_tracks.BATCH_BYTES / batch[0].data.len()
+        let ahead_max = std.num.min(affordable - std.num.min(affordable, batch.len()), batch.len())
+        let (crf, fps_num, fps_den) = (enc.crf, enc.fps_num, enc.fps_den)
+        let failure: Option<Mp4GatherError> = .None
+        let encoded = scope {
+            let job = fork { bffmpeg.cli.encode_tracks.h264_encode_frames(batch, crf, fps_num, fps_den)? }
+            while more && failure.is_none() && ahead.len() < ahead_max && !std.tasks.Task.is_finished(job) {
+                vs.run_limit = ahead_max - ahead.len()
+                more = mp4_gather_frame(mut vs, fd, tr, mut enc, step, mut ahead, sig_w) catch {
+                    std.sys.IoError { path, kind } => { failure = .Some(Mp4GatherError.Io(std.sys.IoError { path, kind })); false }
+                    e => { failure = .Some(Mp4GatherError.Av(e)); false }
+                }
+            }
+            std.tasks.Task.join(move job)
+        }
+        match move failure {
+            .Some(Mp4GatherError.Io(e)) => fail e
+            .Some(Mp4GatherError.Av(e)) => fail e
+            .None => {}
+        }
+        bffmpeg.cli.encode_tracks.h264_track_accept(mut enc, encoded?.view_of(), batch.len())?
+        mp4_recycle(mut vs, move batch)
+        batch = ahead
     }
     bffmpeg.cli.encode_tracks.h264_track_finish(mut enc)?
     (enc, if source_times { vs.cur_dur } else { step })
