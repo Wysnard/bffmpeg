@@ -1490,6 +1490,7 @@ priv fn extract_blk64(coeffs: Vec<i32>, off: u64) -> [i32; 64] {
 }
 
 // Lossless DPCM vertical/horizontal add for 16x16 or chroma 8x8 / 8x16 (profile 244)
+@overflow(wrap)
 priv fn pred_rect_dpcm_add(
     mut plane: Vec<u16>,
     dst_off: u64,
