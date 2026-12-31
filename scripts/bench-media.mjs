@@ -48,12 +48,12 @@ const meta = {
 // Publish only complete runs. Preserve partial measurements on interruption.
 const stage = mkdtempSync(resolve(".tmp","media-run-"));
 console.log("Staging measurements in",stage);
-for (const script of ["media-linux.mjs","media-processing.mjs"]) {
+for (const script of ["media-linux.mjs","media-processing.mjs","media-quality.mjs"]) {
   run("docker","run","--rm","--network","none","--platform","linux/arm64",
     "-v",cache+":/media:ro","-v",stage+":/out","-v",resolve("scripts")+":/suite:ro",
-    image,"node","/suite/"+script,JSON.stringify(meta));
+    image,"node","/suite/"+script,...(script==="media-linux.mjs"?[JSON.stringify(meta)]:[]));
 }
 run(process.execPath,"scripts/media-report.mjs",stage);
-for(const file of ["media.json","processing.json","MEDIA.md"])
+for(const file of ["media.json","processing.json","quality.json","MEDIA.md"])
   renameSync(resolve(stage,file),resolve(output,file));
 rmSync(stage,{recursive:true});

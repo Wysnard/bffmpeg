@@ -14,7 +14,7 @@ function call(bin,args) {
 const ff = (...args) => call("ffmpeg",["-nostdin","-v","error","-y",...args]);
 Object.assign(meta, { kernel:release(), cores:availableParallelism(), started:new Date().toISOString(),
   versions:binaries.map(bin=>call(bin,["-version"]).stdout.split("\n")[0]),
-  hashes:call("sha256sum",["/usr/bin/ffmpeg","./bffmpeg","/suite/media-linux.mjs","/suite/media-check.mjs"]).stdout });
+  hashes:call("sha256sum",["/usr/bin/ffmpeg","./bffmpeg","/suite/media-linux.mjs","/suite/media-check.mjs","/suite/media-math.mjs"]).stdout });
 for (const [file] of meta.inputs) copyFileSync("/media/"+file,"src-"+file);
 // Extract four seconds at 25 fps, preserving resolution. Keep all timed I/O inside Docker.
 for (const scene of ["park","people"]) ff("-i","src-"+scene+".y4m","-vf","fps=25,setsar=1","-frames:v","100",scene+".y4m");
@@ -42,11 +42,12 @@ job("25 to 30 fps","pixels","park.y4m","y4m","-r 30");
 job("Bicubic 360p","pixels","park.y4m","y4m","-vf scale=640:360:flags=bicubic");
 job("Speech to FLAC","pcm","speech.wav","flac","-c:a flac");
 job("FLAC to WAV","pcm","speech.flac","wav");
-job("MP3 to WAV","pcm","speech.mp3","wav");
+job("MP3 to WAV","aligned","speech.mp3","wav");
 job("Speech to 44.1 kHz","pcm","speech.wav","wav","-ar 44100");
 job("60 s MP4 remux","packets","long.mp4","mp4","-c copy -movflags +faststart","-c copy");
 job("Trim MP4","packets","long.mp4","mp4","-ss 8 -t 12 -c copy");
-job("Thumbnail at 2 s","pixels","av.mp4","png","-ss 2 -frames:v 1");
+job("Thumbnail at 2 s","thumbnail","av.mp4","png","-ss 2 -frames:v 1");
+rows.at(-1).frame=50; // 25 fps
 job("Web export 360p","export","av.mp4","mp4","-vf scale=640:360 -c:v libx264 -crf 23 -c:a aac -b:a 128k","-vf scale=640:360 -c:v h264 -crf 23 -c:a aac -b:a 128k");
 job("Video transcode","video","people.mp4","h264","-c:v libx264 -crf 23","-c:v h264 -crf 23");
 for (const scene of ["park","people"]) {
@@ -56,7 +57,7 @@ for (const scene of ["park","people"]) {
   job(scene+" AV1 35","video",scene+".y4m","ivf","-c:v libsvtav1 -preset 10 -crf 35","-c:v av1 -crf 35");
 }
 for (const [ext,codec] of [["mp3","mp3"],["aac","aac"],["ogg","vorbis"],["opus","opus"]])
-  job(codec+" 128k","audio","speech.wav",ext,"-c:a "+({mp3:"libmp3lame",vorbis:"libvorbis",opus:"libopus"}[codec]||codec)+" -b:a 128k","-c:a "+codec+" -b:a 128k");
+  job(codec+" 128k","audio","speech.wav",ext,"-c:a "+({mp3:"libmp3lame",vorbis:"libvorbis",opus:"libopus"}[codec]||codec)+(codec==="opus"?" -vbr off":"")+" -b:a 128k","-c:a "+codec+" -b:a 128k");
 
 function measure(row,i) {
   const file=row.args[i].at(-1);
