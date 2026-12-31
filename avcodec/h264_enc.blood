@@ -88,9 +88,10 @@ pub struct FrameRec {
 }
 
 // A finished reference picture, extended at the edges. Sample (x, y) of luma is
-// y[(y + PAD) * ys + x + PAD]; of chroma u[(y + PAD / 2) * cs + x + PAD / 2].
+// y[(y + PAD) * ys + x + PAD], followed by three half-sample planes (h264_enc_me.blood); of chroma u[(y + PAD / 2) * cs + x + PAD / 2].
 pub struct RefPic {
     pub ys: u64
+    pub yp: u64 // samples in one luma plane
     pub cs: u64
     pub y: Vec<u8>
     pub u: Vec<u8>
@@ -160,6 +161,7 @@ priv fn enc_new(cfg: Cfg) -> Enc {
     let cw = mb_w * 8u64
     let ch = mb_h * 8u64
     let ys = pw + 2u64 * PAD
+    let yp = ys * (ph + 2u64 * PAD)
     let cs = cw + PAD
     let f = FrameRec {
         mb_w: mb_w, mb_h: mb_h, is_idr: true, qp: cfg.qp_i
@@ -172,8 +174,8 @@ priv fn enc_new(cfg: Cfg) -> Enc {
         coef: Vec.filled<i16>(n * MB_COEFS, 0i16)
     }
     let r = RefPic {
-        ys: ys, cs: cs
-        y: Vec.filled<u8>(ys * (ph + 2u64 * PAD), 128u8)
+        ys: ys, yp: yp, cs: cs
+        y: Vec.filled<u8>(yp * 4u64, 128u8)
         u: Vec.filled<u8>(cs * (ch + PAD), 128u8), v: Vec.filled<u8>(cs * (ch + PAD), 128u8)
     }
     Enc {
@@ -289,9 +291,10 @@ priv fn extend_plane(src: [u8], w: u64, h: u64, mut dst: [u8], stride: u64, pad:
 // (mb_type, mb_qp, nz_y, ref_idx, mvx, mvy), and set disable_deblocking_filter_idc in write_slice to match.
 priv fn finish_reconstruction(mut e: Enc, is_reference: bool) {
     if !is_reference { return }
-    extend_plane(e.rec_y.view_of(), e.pw, e.ph, mut e.r.y.items.slice_mut(0u64, e.r.ys * (e.ph + 2u64 * PAD)), e.r.ys, PAD)
+    extend_plane(e.rec_y.view_of(), e.pw, e.ph, mut e.r.y.items.slice_mut(0u64, e.r.yp), e.r.ys, PAD)
     extend_plane(e.rec_u.view_of(), e.cw, e.ch, mut e.r.u.items.slice_mut(0u64, e.r.cs * (e.ch + PAD)), e.r.cs, PAD / 2u64)
     extend_plane(e.rec_v.view_of(), e.cw, e.ch, mut e.r.v.items.slice_mut(0u64, e.r.cs * (e.ch + PAD)), e.r.cs, PAD / 2u64)
+    build_hpel(mut e.r)
 }
 
 priv fn write_slice(f: FrameRec, pic_init_qp: i32, frame_num: u32, idr_pic_id: u32) -> Vec<u8> {
@@ -316,7 +319,7 @@ priv fn write_slice(f: FrameRec, pic_init_qp: i32, frame_num: u32, idr_pic_id: u
     bffmpeg.avcodec.audio_dsp.bw_msb_finish(mut bw)
 }
 
-priv fn encode_gop(yuv_frames: [bffmpeg.avutil.frame.VideoFrame], g_start: u64, g_end: u64, gop_idx: u64, cfg: Cfg) -> Vec<u8> {
+priv fn encode_gop(yuv_frames: [bffmpeg.avutil.frame.VideoFrame], g_start: u64, g_end: u64, gop_idx: u64, cfg: Cfg, keep_recon: bool, mut recon: Vec<Vec<u8>>) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(65536u64)
     let e = enc_new(cfg)
     for fi in g_start..g_end {
@@ -326,6 +329,13 @@ priv fn encode_gop(yuv_frames: [bffmpeg.avutil.frame.VideoFrame], g_start: u64, 
         e.f.qp = if cfg.lossless { 26i32 } else if e.f.is_idr { cfg.qp_i } else { cfg.qp_p }
         analyse_frame(mut e)
         finish_reconstruction(mut e, !cfg.lossless && fi + 1u64 < g_end)
+        if keep_recon {
+            let pic = std.bytes.Bytes.new()
+            pic.push_bytes(e.rec_y.view_of())
+            pic.push_bytes(e.rec_u.view_of())
+            pic.push_bytes(e.rec_v.view_of())
+            recon.push(std.bytes.Bytes.into_vec(move pic))
+        }
         let frame_num = if e.f.is_idr { 0u32 } else { (local_i & 15u64).to_u32() }
         let rbsp = write_slice(e.f, pps_qp(cfg), frame_num, ((gop_idx + local_i) & 0xffffu64).to_u32())
         push_annexb_nal(mut out, rbsp.view_of())
@@ -376,25 +386,37 @@ priv fn ensure_yuv420p_frames(frames: Vec<bffmpeg.avutil.frame.VideoFrame>, w: u
     .Some(out)
 }
 
-priv fn encode_gops(yuv: [bffmpeg.avutil.frame.VideoFrame], cfg: Cfg) -> Vec<u8> {
+priv fn encode_gops(yuv: [bffmpeg.avutil.frame.VideoFrame], cfg: Cfg, keep_recon: bool, mut recon: Vec<Vec<u8>>) -> Vec<u8> {
     let n = yuv.len()
     let gl = gop_length(cfg)
     let gops: Vec<Vec<u8>> = []
     for gi in 0u64..((n + gl - 1u64) / gl) {
-        gops.push(encode_gop(yuv, gi * gl, std.num.min(gi * gl + gl, n), gi, cfg))
+        gops.push(encode_gop(yuv, gi * gl, std.num.min(gi * gl + gl, n), gi, cfg, keep_recon, mut recon))
     }
     assemble(cfg, gops)
+}
+
+// Encode 4:2:0 frames and also return the encoder's own reconstruction of each, macroblock aligned
+// (Y, then U, then V): what a decoder must produce before cropping. For tests.
+pub fn encode_with_recon(yuv: Vec<bffmpeg.avutil.frame.VideoFrame>, crf: i32) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let recon: Vec<Vec<u8>> = []
+    let bytes = encode_gops(yuv.view_of(), make_cfg(yuv[0].width, yuv[0].height, crf), true, mut recon)
+    (bytes, recon)
 }
 
 priv fn encode_gops_par(yuv: [bffmpeg.avutil.frame.VideoFrame], cfg: Cfg) -> Vec<u8> needs { std.tasks.Tasks } {
     let n = yuv.len()
     let gl = gop_length(cfg)
     let n_gops = (n + gl - 1u64) / gl
-    if n_gops <= 1u64 || std.tasks.Tasks.width() <= 1u64 { return encode_gops(yuv, cfg) }
+    if n_gops <= 1u64 || std.tasks.Tasks.width() <= 1u64 {
+        let none: Vec<Vec<u8>> = []
+        return encode_gops(yuv, cfg, false, mut none)
+    }
     let gops: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(n_gops)
     for _ in 0u64..n_gops { gops.push([]) }
     std.tasks.par_for_chunks_mut<Vec<u8>>(mut gops.items.slice_mut(0u64, n_gops), 1u64, { gi, mut slot =>
-        slot[0] = encode_gop(yuv, gi * gl, std.num.min(gi * gl + gl, n), gi, cfg)
+        let none: Vec<Vec<u8>> = []
+        slot[0] = encode_gop(yuv, gi * gl, std.num.min(gi * gl + gl, n), gi, cfg, false, mut none)
     })
     assemble(cfg, gops)
 }
@@ -413,6 +435,7 @@ pub fn encode_annexb(frames: Vec<bffmpeg.avutil.frame.VideoFrame>, crf: i32) -> 
         fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "no frames for H.264 encode" }
     }
     let cfg = make_cfg(frames[0].width, frames[0].height, crf)
-    if ensure_yuv420p_frames(frames, cfg.w, cfg.h)? is .Some(cf) { return encode_gops(cf.view_of(), cfg) }
-    encode_gops(frames.view_of(), cfg)
+    let none: Vec<Vec<u8>> = []
+    if ensure_yuv420p_frames(frames, cfg.w, cfg.h)? is .Some(cf) { return encode_gops(cf.view_of(), cfg, false, mut none) }
+    encode_gops(frames.view_of(), cfg, false, mut none)
 }

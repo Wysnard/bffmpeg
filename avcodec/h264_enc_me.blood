@@ -1,0 +1,364 @@
+namespace bffmpeg.avcodec.h264_enc
+
+// H.264 encoder motion: half-sample planes, quarter-sample prediction, SAD / SATD, motion search.
+//
+// RefPic.y holds four planes of `yp` samples each: whole samples, then the horizontal (b), vertical (h)
+// and centre (j) half samples of 8.4.2.2.1. A quarter sample is the rounded mean of two of them, so every
+// luma position is one or two block reads.
+
+// How far a block may reach outside the picture, in whole luma samples. Leaves room inside PAD for the
+// 6-tap filter and, at half scale, for the chroma interpolation.
+priv const REACH: i32 = 27i32
+
+@inline(always)
+@overflow(wrap)
+priv fn tap6(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32) -> i32 { a + f - 5i32 * (b + e) + 20i32 * (c + d) }
+
+@inline(always)
+priv fn clip8(v: i32) -> u8 { (if v < 0i32 { 0i32 } else if v > 255i32 { 255i32 } else { v }).to_u8() }
+
+// One row of the three half-sample planes from six rows of whole samples. Columns 0..2 and the last three are not set.
+@overflow(wrap)
+priv fn hpel_row(r0: [u8], r1: [u8], r2: [u8], r3: [u8], r4: [u8], r5: [u8], mut t: [i32], mut b: [u8], mut h: [u8], mut j: [u8], n: u64) {
+    for x in 0u64..n {
+        let v = tap6(r0[x].to_i32(), r1[x].to_i32(), r2[x].to_i32(), r3[x].to_i32(), r4[x].to_i32(), r5[x].to_i32())
+        t[x] = v
+        h[x] = clip8((v + 16i32) >> 5i32)
+    }
+    let m = n - 5u64
+    let a0 = r2[0u64..m]
+    let a1 = r2[1u64..(m + 1u64)]
+    let a2 = r2[2u64..(m + 2u64)]
+    let a3 = r2[3u64..(m + 3u64)]
+    let a4 = r2[4u64..(m + 4u64)]
+    let a5 = r2[5u64..(m + 5u64)]
+    for x in 0u64..m {
+        b[x + 2u64] = clip8((tap6(a0[x].to_i32(), a1[x].to_i32(), a2[x].to_i32(), a3[x].to_i32(), a4[x].to_i32(), a5[x].to_i32()) + 16i32) >> 5i32)
+    }
+    for x in 0u64..m {
+        j[x + 2u64] = clip8((tap6(t[x], t[x + 1u64], t[x + 2u64], t[x + 3u64], t[x + 4u64], t[x + 5u64]) + 512i32) >> 10i32)
+    }
+}
+
+// Fill planes 1..3 of an extended reference from plane 0
+@overflow(wrap)
+pub fn build_hpel(mut r: RefPic) {
+    let n = r.ys
+    let rows = r.yp / n
+    let whole = r.y.view_of()[0u64..r.yp].to_vec()
+    let s = whole.view_of()
+    let t = Vec.filled<i32>(n, 0i32)
+    let b = Vec.filled<u8>(n, 0u8)
+    let h = Vec.filled<u8>(n, 0u8)
+    let j = Vec.filled<u8>(n, 0u8)
+    for y in 2u64..(rows - 3u64) {
+        let o = y * n
+        hpel_row(
+            s[(o - 2u64 * n)..(o - n)], s[(o - n)..o], s[o..(o + n)], s[(o + n)..(o + 2u64 * n)], s[(o + 2u64 * n)..(o + 3u64 * n)], s[(o + 3u64 * n)..(o + 4u64 * n)]
+            mut t.items.slice_mut(0u64, n), mut b.items.slice_mut(0u64, n), mut h.items.slice_mut(0u64, n), mut j.items.slice_mut(0u64, n), n
+        )
+        let _ = std.slice.copy_bytes(mut r.y.items.slice_mut(r.yp + o, r.yp + o + n), b.view_of())
+        let _ = std.slice.copy_bytes(mut r.y.items.slice_mut(2u64 * r.yp + o, 2u64 * r.yp + o + n), h.view_of())
+        let _ = std.slice.copy_bytes(mut r.y.items.slice_mut(3u64 * r.yp + o, 3u64 * r.yp + o + n), j.view_of())
+    }
+}
+
+// The two blocks whose rounded mean predicts the block at picture position (x, y) displaced by mv
+@inline(always)
+@overflow(wrap)
+priv fn qpel_at(r: RefPic, x: i32, y: i32, mv: (i32, i32)) -> (u64, u64) {
+    let p = PAD.to_i64()
+    let o = ((y + (mv.1 >> 2i32)).to_i64() + p).to_u64() * r.ys + ((x + (mv.0 >> 2i32)).to_i64() + p).to_u64()
+    let b = o + r.yp
+    let h = b + r.yp
+    let j = h + r.yp
+    match (mv.1 & 3i32) * 4i32 + (mv.0 & 3i32) {
+        0i32 => (o, o)
+        1i32 => (o, b)
+        2i32 => (b, b)
+        3i32 => (o + 1u64, b)
+        4i32 => (o, h)
+        5i32 => (b, h)
+        6i32 => (b, j)
+        7i32 => (b, h + 1u64)
+        8i32 => (h, h)
+        9i32 => (h, j)
+        10i32 => (j, j)
+        11i32 => (h + 1u64, j)
+        12i32 => (o + r.ys, h)
+        13i32 => (h, b + r.ys)
+        14i32 => (j, b + r.ys)
+        _ => (h + 1u64, b + r.ys)
+    }
+}
+
+@overflow(wrap)
+priv fn mc_luma(r: RefPic, x: i32, y: i32, mv: (i32, i32), mut dst: [u8], doff: u64, w: u64, h: u64) {
+    let (a, b) = qpel_at(r, x, y, mv)
+    if a == b {
+        copy_block(r.y.view_of(), a, r.ys, mut dst, doff, YS, w, h)
+        return
+    }
+    for j in 0u64..h {
+        let ra = r.y.view_of()[(a + j * r.ys)..(a + j * r.ys + w)]
+        let rb = r.y.view_of()[(b + j * r.ys)..(b + j * r.ys + w)]
+        let d = doff + j * YS
+        for i in 0u64..w { dst[d + i] = ((ra[i].to_u32() + rb[i].to_u32() + 1u32) >> 1u32).to_u8() }
+    }
+}
+
+// Bilinear eighth-sample chroma prediction (8.4.2.2.2) of a w x h block at chroma position (x, y); mv in quarter luma samples
+@overflow(wrap)
+priv fn mc_chroma(src: [u8], cs: u64, x: i32, y: i32, mv: (i32, i32), mut dst: [u8], doff: u64, w: u64, h: u64) {
+    let p = (PAD / 2u64).to_i32()
+    let so = (y + p + (mv.1 >> 3i32)).to_u64() * cs + (x + p + (mv.0 >> 3i32)).to_u64()
+    let dx = (mv.0 & 7i32).to_u32()
+    let dy = (mv.1 & 7i32).to_u32()
+    let ca = (8u32 - dx) * (8u32 - dy)
+    let cb = dx * (8u32 - dy)
+    let cc = (8u32 - dx) * dy
+    let cd = dx * dy
+    for j in 0u64..h {
+        let s = src[(so + j * cs)..(so + j * cs + w + 1u64)]
+        let t = src[(so + j * cs + cs)..(so + j * cs + cs + w + 1u64)]
+        let d = doff + j * CS
+        for i in 0u64..w {
+            let v = ca * s[i].to_u32() + cb * s[i + 1u64].to_u32() + cc * t[i].to_u32() + cd * t[i + 1u64].to_u32()
+            dst[d + i] = ((v + 32u32) >> 6u32).to_u8()
+        }
+    }
+}
+
+// Predict the w x h luma block (and its chroma) at offset (ox, oy) of macroblock (mx, my) into e.cur
+priv fn predict_inter(mut e: Enc, mx: u64, my: u64, ox: u64, oy: u64, w: u64, h: u64, mv: (i32, i32)) {
+    let x = (mx * 16u64 + ox).to_i32()
+    let y = (my * 16u64 + oy).to_i32()
+    let co = CO + oy / 2u64 * CS + ox / 2u64
+    mc_luma(e.r, x, y, mv, mut e.cur.y.items.slice_mut(0u64, YS * 17u64), YO + oy * YS + ox, w, h)
+    mc_chroma(e.r.u.view_of(), e.r.cs, x / 2i32, y / 2i32, mv, mut e.cur.u.items.slice_mut(0u64, CS * 9u64), co, w / 2u64, h / 2u64)
+    mc_chroma(e.r.v.view_of(), e.r.cs, x / 2i32, y / 2i32, mv, mut e.cur.v.items.slice_mut(0u64, CS * 9u64), co, w / 2u64, h / 2u64)
+}
+
+// ---- Block distances ----
+
+@overflow(wrap)
+priv fn sad8(a: [u8], ao: u64, ast: u64, b: [u8], bo: u64, bst: u64, h: u64) -> i32 {
+    let sum: i32 = 0i32
+    for y in 0u64..h {
+        let p = a[(ao + y * ast)..(ao + y * ast + 8u64)]
+        let q = b[(bo + y * bst)..(bo + y * bst + 8u64)]
+        for i in 0u64..8u64 {
+            let d = p[i].to_i32() - q[i].to_i32()
+            sum += if d < 0i32 { -d } else { d }
+        }
+    }
+    sum
+}
+
+@overflow(wrap)
+priv fn sad16(a: [u8], ao: u64, ast: u64, b: [u8], bo: u64, bst: u64, h: u64) -> i32 {
+    let sum: i32 = 0i32
+    for y in 0u64..h {
+        let va = std.simd.u8x16.load_slice(a, ao + y * ast)
+        let vb = std.simd.u8x16.load_slice(b, bo + y * bst)
+        let d = std.simd.u8x16.sat_sub(va, vb) | std.simd.u8x16.sat_sub(vb, va)
+        sum += std.simd.i16x16.reduce_add(std.simd.i16x16.widen_u8(d)).to_i32()
+    }
+    sum
+}
+
+@inline(always)
+priv fn sad_wh(a: [u8], ao: u64, ast: u64, b: [u8], bo: u64, bst: u64, w: u64, h: u64) -> i32 {
+    if w == 16u64 { sad16(a, ao, ast, b, bo, bst, h) } else { sad8(a, ao, ast, b, bo, bst, h) }
+}
+
+@inline(always)
+priv fn iabs(v: i16) -> i32 {
+    let x = v.to_i32()
+    if x < 0i32 { -x } else { x }
+}
+
+// Sum of absolute 4x4 Hadamard coefficients, halved, of `a` minus the rounded mean of `b` at bo and bo2.
+@overflow(wrap)
+priv fn satd16x8(a: [u8], ao: u64, ast: u64, b: [u8], bo: u64, bo2: u64, bst: u64) -> i32 {
+    let d: [i16; 128] = [0i16; 128]
+    for y in 0u64..8u64 {
+        let p = a[(ao + y * ast)..(ao + y * ast + 16u64)]
+        let q = b[(bo + y * bst)..(bo + y * bst + 16u64)]
+        let r = b[(bo2 + y * bst)..(bo2 + y * bst + 16u64)]
+        for i in 0u64..16u64 { d[y * 16u64 + i] = p[i].to_i16() - ((q[i].to_u16() + r[i].to_u16() + 1u16) >> 1u16).to_i16() }
+    }
+    let u: [i16; 128] = [0i16; 128]
+    for g in 0u64..2u64 {
+        let k = g * 64u64
+        for i in 0u64..16u64 {
+            let s0 = d[k + i] + d[k + 48u64 + i]
+            let s1 = d[k + 16u64 + i] + d[k + 32u64 + i]
+            let d0 = d[k + i] - d[k + 48u64 + i]
+            let d1 = d[k + 16u64 + i] - d[k + 32u64 + i]
+            u[k + i] = s0 + s1
+            u[k + 16u64 + i] = d0 + d1
+            u[k + 32u64 + i] = s0 - s1
+            u[k + 48u64 + i] = d0 - d1
+        }
+    }
+    let sum: i32 = 0i32
+    for i in 0u64..32u64 {
+        let s0 = u[i * 4u64] + u[i * 4u64 + 3u64]
+        let s1 = u[i * 4u64 + 1u64] + u[i * 4u64 + 2u64]
+        let d0 = u[i * 4u64] - u[i * 4u64 + 3u64]
+        let d1 = u[i * 4u64 + 1u64] - u[i * 4u64 + 2u64]
+        sum += iabs(s0 + s1) + iabs(d0 + d1) + iabs(s0 - s1) + iabs(d0 - d1)
+    }
+    sum >> 1i32
+}
+
+@overflow(wrap)
+priv fn satd8x8(a: [u8], ao: u64, ast: u64, b: [u8], bo: u64, bo2: u64, bst: u64) -> i32 {
+    let d: [i16; 64] = [0i16; 64]
+    for y in 0u64..8u64 {
+        let p = a[(ao + y * ast)..(ao + y * ast + 8u64)]
+        let q = b[(bo + y * bst)..(bo + y * bst + 8u64)]
+        let r = b[(bo2 + y * bst)..(bo2 + y * bst + 8u64)]
+        for i in 0u64..8u64 { d[y * 8u64 + i] = p[i].to_i16() - ((q[i].to_u16() + r[i].to_u16() + 1u16) >> 1u16).to_i16() }
+    }
+    let u: [i16; 64] = [0i16; 64]
+    for g in 0u64..2u64 {
+        let k = g * 32u64
+        for i in 0u64..8u64 {
+            let s0 = d[k + i] + d[k + 24u64 + i]
+            let s1 = d[k + 8u64 + i] + d[k + 16u64 + i]
+            let d0 = d[k + i] - d[k + 24u64 + i]
+            let d1 = d[k + 8u64 + i] - d[k + 16u64 + i]
+            u[k + i] = s0 + s1
+            u[k + 8u64 + i] = d0 + d1
+            u[k + 16u64 + i] = s0 - s1
+            u[k + 24u64 + i] = d0 - d1
+        }
+    }
+    let sum: i32 = 0i32
+    for i in 0u64..16u64 {
+        let s0 = u[i * 4u64] + u[i * 4u64 + 3u64]
+        let s1 = u[i * 4u64 + 1u64] + u[i * 4u64 + 2u64]
+        let d0 = u[i * 4u64] - u[i * 4u64 + 3u64]
+        let d1 = u[i * 4u64 + 1u64] - u[i * 4u64 + 2u64]
+        sum += iabs(s0 + s1) + iabs(d0 + d1) + iabs(s0 - s1) + iabs(d0 - d1)
+    }
+    sum >> 1i32
+}
+
+priv fn satd_wh(a: [u8], ao: u64, ast: u64, b: [u8], bo: u64, bo2: u64, bst: u64, w: u64, h: u64) -> i32 {
+    let sum: i32 = 0i32
+    for k in 0u64..(h / 8u64) {
+        let o = k * 8u64
+        sum += if w == 16u64 { satd16x8(a, ao + o * ast, ast, b, bo + o * bst, bo2 + o * bst, bst) }
+            else { satd8x8(a, ao + o * ast, ast, b, bo + o * bst, bo2 + o * bst, bst) }
+    }
+    sum
+}
+
+// ---- Rate ----
+
+// Lagrange multiplier for SAD / SATD, in sixteenths: 2^((qp - 12) / 6)
+priv const LAMBDA16: [i32; 52] = [
+    4i32, 4i32, 5i32, 6i32, 6i32, 7i32, 8i32, 9i32, 10i32, 11i32, 13i32, 14i32, 16i32,
+    18i32, 20i32, 23i32, 25i32, 29i32, 32i32, 36i32, 40i32, 45i32, 51i32, 57i32, 64i32, 72i32,
+    81i32, 91i32, 102i32, 114i32, 128i32, 144i32, 161i32, 181i32, 203i32, 228i32, 256i32, 287i32, 323i32,
+    362i32, 406i32, 456i32, 512i32, 575i32, 645i32, 724i32, 813i32, 912i32, 1024i32, 1149i32, 1290i32, 1448i32,
+]
+
+@inline(always)
+priv fn ue_bits(v: u32) -> i32 { 63i32 - 2i32 * std.u32.leading_zeros(v + 1u32).to_i32() }
+
+@inline(always)
+priv fn se_bits(v: i32) -> i32 { ue_bits(if v > 0i32 { (2i32 * v - 1i32).to_u32() } else { (-2i32 * v).to_u32() }) }
+
+@inline(always)
+priv fn mv_cost(mv: (i32, i32), pmv: (i32, i32), lam: i32) -> i32 {
+    (lam * (se_bits(mv.0 - pmv.0) + se_bits(mv.1 - pmv.1))) >> 4i32
+}
+
+// ---- Search ----
+
+// May the w x h block at (x, y) use mv? Keeps every read inside the extended reference.
+@inline(always)
+priv fn mv_ok(e: Enc, x: i32, y: i32, w: u64, h: u64, mv: (i32, i32)) -> bool {
+    let px = x + (mv.0 >> 2i32)
+    let py = y + (mv.1 >> 2i32)
+    px >= -REACH && py >= -REACH && px + w.to_i32() <= e.pw.to_i32() + REACH && py + h.to_i32() <= e.ph.to_i32() + REACH
+}
+
+@inline(always)
+priv fn to_whole(mv: (i32, i32)) -> (i32, i32) { ((mv.0 + 2i32) & -4i32, (mv.1 + 2i32) & -4i32) }
+
+pub struct Motion {
+    pub mv: (i32, i32)
+    pub cost: i32 // SATD plus lambda times the vector's bits
+}
+
+// Search the w x h block at offset (ox, oy) of the macroblock in e.fenc. `pmv` is the prediction the vector
+// is coded against, `cands` more starting points. Whole samples by hexagon on SAD, then half and quarter
+// samples by diamond on SATD.
+priv fn motion_search(e: Enc, mx: u64, my: u64, ox: u64, oy: u64, w: u64, h: u64, pmv: (i32, i32), cands: [(i32, i32)], qp: i32) -> Motion {
+    let x = (mx * 16u64 + ox).to_i32()
+    let y = (my * 16u64 + oy).to_i32()
+    let fo = oy * 16u64 + ox
+    let lam = LAMBDA16[qp.to_u64()]
+    let fenc = e.fenc.view_of()
+    let ref_y = e.r.y.view_of()
+
+    let mv = (0i32, 0i32)
+    let best = sad_wh(fenc, fo, 16u64, ref_y, qpel_at(e.r, x, y, mv).0, e.r.ys, w, h) + mv_cost(mv, pmv, lam)
+    for i in 0u64..=cands.len() {
+        let c = to_whole(if i == 0u64 { pmv } else { cands[i - 1u64] })
+        if (c.0 == mv.0 && c.1 == mv.1) || !mv_ok(e, x, y, w, h, c) { continue }
+        let s = sad_wh(fenc, fo, 16u64, ref_y, qpel_at(e.r, x, y, c).0, e.r.ys, w, h) + mv_cost(c, pmv, lam)
+        if s < best { best = s; mv = c }
+    }
+    // Hexagon steps of two samples, at most 16 of them
+    let hx: [i32; 6] = [-8i32, -4i32, 4i32, 8i32, 4i32, -4i32]
+    let hy: [i32; 6] = [0i32, -8i32, -8i32, 0i32, 8i32, 8i32]
+    for _ in 0u64..16u64 {
+        let c0 = mv
+        for i in 0u64..6u64 {
+            let c = (c0.0 + hx[i], c0.1 + hy[i])
+            if !mv_ok(e, x, y, w, h, c) { continue }
+            let s = sad_wh(fenc, fo, 16u64, ref_y, qpel_at(e.r, x, y, c).0, e.r.ys, w, h) + mv_cost(c, pmv, lam)
+            if s < best { best = s; mv = c }
+        }
+        if c0.0 == mv.0 && c0.1 == mv.1 { break }
+    }
+    // The eight whole-sample neighbours
+    let c0 = mv
+    for i in 0i32..9i32 {
+        let c = (c0.0 + (i % 3i32 - 1i32) * 4i32, c0.1 + (i / 3i32 - 1i32) * 4i32)
+        if i == 4i32 || !mv_ok(e, x, y, w, h, c) { continue }
+        let s = sad_wh(fenc, fo, 16u64, ref_y, qpel_at(e.r, x, y, c).0, e.r.ys, w, h) + mv_cost(c, pmv, lam)
+        if s < best { best = s; mv = c }
+    }
+
+    // Sub-sample refinement; the predicted vector itself competes, since it is the cheapest to code
+    let (a0, b0) = qpel_at(e.r, x, y, mv)
+    best = satd_wh(fenc, fo, 16u64, ref_y, a0, b0, e.r.ys, w, h) + mv_cost(mv, pmv, lam)
+    if mv_ok(e, x, y, w, h, pmv) {
+        let (a, b) = qpel_at(e.r, x, y, pmv)
+        let s = satd_wh(fenc, fo, 16u64, ref_y, a, b, e.r.ys, w, h) + mv_cost(pmv, pmv, lam)
+        if s < best { best = s; mv = pmv }
+    }
+    let dx: [i32; 4] = [-1i32, 1i32, 0i32, 0i32]
+    let dy: [i32; 4] = [0i32, 0i32, -1i32, 1i32]
+    for step in [2i32, 1i32] {
+        for _ in 0u64..3u64 {
+            let c1 = mv
+            for i in 0u64..4u64 {
+                let c = (c1.0 + dx[i] * step, c1.1 + dy[i] * step)
+                if !mv_ok(e, x, y, w, h, c) { continue }
+                let (a, b) = qpel_at(e.r, x, y, c)
+                let s = satd_wh(fenc, fo, 16u64, ref_y, a, b, e.r.ys, w, h) + mv_cost(c, pmv, lam)
+                if s < best { best = s; mv = c }
+            }
+            if c1.0 == mv.0 && c1.1 == mv.1 { break }
+        }
+    }
+    Motion { mv: mv, cost: best }
+}

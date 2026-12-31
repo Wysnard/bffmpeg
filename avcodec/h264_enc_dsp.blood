@@ -130,20 +130,6 @@ pub fn quant4x4(dct: [i32; 16], qp: i32, is_intra: bool, mut qzz: [i32; 16]) -> 
 
 @inline(always)
 @overflow(wrap)
-pub fn sad16x16(a: [u8], a_off: u64, a_str: u64, b: [u8], b_off: u64, b_str: u64) -> i32 {
-    let sum: i32 = 0i32
-    for y in 0u64..16u64 {
-        let va = std.simd.u8x16.load_slice(a, a_off + y * a_str)
-        let vb = std.simd.u8x16.load_slice(b, b_off + y * b_str)
-        let d = std.simd.u8x16.sat_sub(va, vb) | std.simd.u8x16.sat_sub(vb, va)
-        let dw = std.simd.i16x16.widen_u8(d)
-        sum += std.simd.i16x16.reduce_add(dw).to_i32()
-    }
-    sum
-}
-
-@inline(always)
-@overflow(wrap)
 pub fn median3(a: i32, b: i32, c: i32) -> i32 {
     if a > b {
         if c > b { if c > a { a } else { c } } else { b }

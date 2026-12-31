@@ -1,0 +1,103 @@
+namespace bffmpeg.fate.h264_encoder_tests
+
+// H.264 encoder: every output must decode, with our decoder, to exactly the encoder's own reconstruction
+// (any difference is drift that grows through the GOP), and to a fair likeness of the source.
+
+priv fn clamp8(v: i64) -> u8 { std.num.clamp(v, 0i64, 255i64).to_u8() }
+
+// Textured picture moving by (dx, dy) eighths of a sample per frame, with a box moving the other way,
+// a flat area and, from frame `cut` on, different content.
+@overflow(wrap)
+priv fn scene(w: u32, h: u32, n: u64, dx: i64, dy: i64, cut: u64) -> Vec<bffmpeg.avutil.frame.VideoFrame> {
+    let frames: Vec<bffmpeg.avutil.frame.VideoFrame> = []
+    let cw = (w + 1u32) / 2u32
+    let ch = (h + 1u32) / 2u32
+    for t in 0u64..n {
+        let d: Vec<u8> = []
+        let ti = t.to_i64()
+        let k: i64 = if t >= cut { 3i64 } else { 1i64 }
+        for y in 0u32..h {
+            for x in 0u32..w {
+                let px = x.to_i64() * 8i64 + dx * ti
+                let py = y.to_i64() * 8i64 + dy * ti
+                let wave = ((px * k) % 256i64 - 128i64).abs() + ((py * 2i64 + px) % 384i64 - 192i64).abs() / 2i64
+                let noise = ((x * 7919u32 + y * 104729u32 + t.to_u32() * 31u32) * 2654435761u32) >> 29u32
+                let bx = x.to_i64() - 40i64 + 2i64 * ti
+                let by = y.to_i64() - 20i64
+                let v = if bx >= 0i64 && bx < 24i64 && by >= 0i64 && by < 24i64 { 220i64 - bx * 3i64 }
+                    else if y < h / 5u32 { 90i64 * k }
+                    else { wave + 30i64 + noise.to_i64() }
+                d.push(clamp8(v))
+            }
+        }
+        for p in 0u32..2u32 {
+            for y in 0u32..ch {
+                for x in 0u32..cw {
+                    d.push(clamp8(128i64 + ((x.to_i64() * 8i64 + dx * ti / 2i64 + p.to_i64() * 64i64) % 128i64 - 64i64) * k / 2i64 + (y & 7u32).to_i64()))
+                }
+            }
+        }
+        frames.push(bffmpeg.avutil.frame.VideoFrame { width: w, height: h, fmt: bffmpeg.avutil.frame.PixFmt.Yuv420p, pts: ti, data: d })
+    }
+    frames
+}
+
+// Returns the mean squared luma error against the source, times 100
+priv fn check_roundtrip(label: str, frames: Vec<bffmpeg.avutil.frame.VideoFrame>, crf: i32) -> u64 needs { std.test.Asserts } fails { bffmpeg.avutil.error.AvError } {
+    let (bytes, recon) = bffmpeg.avcodec.h264_enc.encode_with_recon(frames, crf)
+    let public = bffmpeg.avcodec.h264.encode_annexb(frames, crf)?
+    std.test.assert_eq("$label: public API gives the same bytes", public == bytes, true)
+    let dec = bffmpeg.avcodec.h264.decode_annexb(bytes.view_of())?
+    std.test.assert_eq("$label: frame count", dec.len(), frames.len())
+    let w = frames[0].width.to_u64()
+    let h = frames[0].height.to_u64()
+    let pw = (w + 15u64) / 16u64 * 16u64
+    let ph = (h + 15u64) / 16u64 * 16u64
+    let sse: u64 = 0u64
+    let lossless = crf <= 0i32
+    for i in 0u64..dec.len() {
+        let dw = dec[i].width.to_u64()
+        let dh = dec[i].height.to_u64()
+        let bad: u64 = 0u64
+        for y in 0u64..dh {
+            for x in 0u64..dw {
+                if !lossless && dec[i].data[y * dw + x] != recon[i][y * pw + x] { bad += 1u64 }
+                if x < w && y < h {
+                    let e = dec[i].data[y * dw + x].to_i64() - frames[i].data[y * w + x].to_i64()
+                    sse += (e * e).to_u64()
+                }
+            }
+        }
+        for p in 0u64..2u64 {
+            for y in 0u64..(dh / 2u64) {
+                for x in 0u64..(dw / 2u64) {
+                    if !lossless && dec[i].data[dw * dh + p * (dw / 2u64) * (dh / 2u64) + y * (dw / 2u64) + x] != recon[i][pw * ph + p * (pw / 2u64) * (ph / 2u64) + y * (pw / 2u64) + x] { bad += 1u64 }
+                }
+            }
+        }
+        std.test.assert_eq("$label: samples of frame $i that differ from the encoder's reconstruction", bad, 0u64)
+    }
+    sse * 100u64 / (w * h * frames.len())
+}
+
+test "h264 encoder reconstruction equals the decoded frames" {
+    for crf in [1i32, 14i32, 26i32, 41i32] {
+        // Quarter-sample motion both ways, then a fast pan that points outside the picture
+        let _ = check_roundtrip("slow crf $crf", scene(176u32, 144u32, 6u64, 3i64, -5i64, 99u64), crf)?
+        let _ = check_roundtrip("fast crf $crf", scene(96u32, 80u32, 6u64, 90i64, 61i64, 99u64), crf)?
+    }
+}
+
+test "h264 encoder handles small, odd-sized, single-frame and lossless input" {
+    for sz in [(16u32, 16u32), (18u32, 34u32), (2u32, 2u32), (50u32, 18u32), (35u32, 21u32)] {
+        for n in [1u64, 17u64] {
+            let _ = check_roundtrip("${sz.0}x${sz.1} n=$n", scene(sz.0, sz.1, n, 5i64, 2i64, 99u64), 20i32)?
+        }
+    }
+    std.test.assert_eq("lossless error", check_roundtrip("lossless", scene(50u32, 34u32, 6u64, 5i64, 2i64, 3u64), 0i32)?, 0u64)
+}
+
+test "h264 encoder survives a scene cut inside a GOP" {
+    let mse = check_roundtrip("cut", scene(176u32, 144u32, 8u64, 4i64, 4i64, 3u64), 14i32)?
+    std.test.assert_eq("quality held (mse x 100 = $mse)", mse < 2000u64, true)
+}

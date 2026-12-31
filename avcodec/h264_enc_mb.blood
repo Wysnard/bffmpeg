@@ -268,7 +268,7 @@ priv fn intra_mb(mut e: Enc, mx: u64, my: u64, qp: i32) {
     for m in modes {
         if (m == 0u8 && !top) || (m == 1u8 && !left) { continue }
         pred_i16(mut e.cur, m, top, left)
-        let s = sad16x16(e.fenc.view_of(), 0u64, 16u64, e.cur.y.view_of(), YO, YS)
+        let s = sad16(e.fenc.view_of(), 0u64, 16u64, e.cur.y.view_of(), YO, YS, 16u64)
         if s < best { best = s; best_mode = m }
     }
     pred_i16(mut e.cur, best_mode, top, left)
@@ -333,43 +333,6 @@ priv fn skip_mv(f: FrameRec, mx: u64, my: u64, pmv: (i32, i32)) -> (i32, i32) {
     pmv
 }
 
-// Offset of luma sample (x, y) in the extended reference
-@inline(always)
-priv fn ref_at(r: RefPic, x: i32, y: i32) -> u64 {
-    let p = PAD.to_i64()
-    ((y.to_i64() + p) * r.ys.to_i64() + x.to_i64() + p).to_u64()
-}
-
-// Bilinear eighth-sample chroma prediction of a w x h block; mv in quarter luma samples
-@overflow(wrap)
-priv fn mc_chroma(src: [u8], cs: u64, x: i32, y: i32, mv: (i32, i32), mut dst: [u8], doff: u64, w: u64, h: u64) {
-    let p = (PAD / 2u64).to_i32()
-    let so = (y + p + (mv.1 >> 3i32)).to_u64() * cs + (x + p + (mv.0 >> 3i32)).to_u64()
-    let dx = (mv.0 & 7i32).to_u32()
-    let dy = (mv.1 & 7i32).to_u32()
-    let ca = (8u32 - dx) * (8u32 - dy)
-    let cb = dx * (8u32 - dy)
-    let cc = (8u32 - dx) * dy
-    let cd = dx * dy
-    for j in 0u64..h {
-        let s = so + j * cs
-        let d = doff + j * CS
-        for i in 0u64..w {
-            let v = ca * src[s + i].to_u32() + cb * src[s + i + 1u64].to_u32() + cc * src[s + cs + i].to_u32() + cd * src[s + cs + i + 1u64].to_u32()
-            dst[d + i] = ((v + 32u32) >> 6u32).to_u8()
-        }
-    }
-}
-
-// Whole 16x16 inter prediction into e.cur
-priv fn predict_inter16(mut e: Enc, mx: u64, my: u64, mv: (i32, i32)) {
-    let x = (mx * 16u64).to_i32()
-    let y = (my * 16u64).to_i32()
-    copy_block(e.r.y.view_of(), ref_at(e.r, x + (mv.0 >> 2i32), y + (mv.1 >> 2i32)), e.r.ys, mut e.cur.y.items.slice_mut(0u64, YS * 17u64), YO, YS, 16u64, 16u64)
-    mc_chroma(e.r.u.view_of(), e.r.cs, x / 2i32, y / 2i32, mv, mut e.cur.u.items.slice_mut(0u64, CS * 9u64), CO, 8u64, 8u64)
-    mc_chroma(e.r.v.view_of(), e.r.cs, x / 2i32, y / 2i32, mv, mut e.cur.v.items.slice_mut(0u64, CS * 9u64), CO, 8u64, 8u64)
-}
-
 priv fn commit_skip(mut e: Enc, mx: u64, my: u64, mv: (i32, i32), qp: i32) {
     e.cur.cbp = 0u8
     e.cur.nz = [0u8; 24]
@@ -377,74 +340,48 @@ priv fn commit_skip(mut e: Enc, mx: u64, my: u64, mv: (i32, i32), qp: i32) {
     set_motion(mut e.f, mx * 4u64, my * 4u64, 4u64, 4u64, mv, (0i32, 0i32), 0i8)
 }
 
-priv fn sad_at(e: Enc, x: i32, y: i32) -> i32 {
-    sad16x16(e.fenc.view_of(), 0u64, 16u64, e.r.y.view_of(), ref_at(e.r, x, y), e.r.ys)
-}
-
-// Is a 16x16 block at (x, y) wholly inside the picture?
-priv fn mv_inside(e: Enc, x: i32, y: i32) -> bool {
-    x >= 0i32 && y >= 0i32 && x <= (e.pw - 16u64).to_i32() && y <= (e.ph - 16u64).to_i32()
+// Starting points for the motion search: the neighbours' vectors in this frame, and the vectors the
+// record still holds from the previous frame at and after this macroblock.
+priv fn search_candidates(f: FrameRec, mx: u64, my: u64, smv: (i32, i32)) -> [(i32, i32); 7] {
+    let s = f.mb_w * 4u64
+    let i = my * 4u64 * s + mx * 4u64
+    let c: [(i32, i32); 7] = [smv; 7]
+    if mx > 0u64 { c[1] = (f.mvx[i - 1u64].to_i32(), f.mvy[i - 1u64].to_i32()) }
+    if my > 0u64 { c[2] = (f.mvx[i - s].to_i32(), f.mvy[i - s].to_i32()) }
+    if my > 0u64 && mx + 1u64 < f.mb_w { c[3] = (f.mvx[i - s + 4u64].to_i32(), f.mvy[i - s + 4u64].to_i32()) }
+    c[4] = (f.mvx[i].to_i32(), f.mvy[i].to_i32())
+    if mx + 1u64 < f.mb_w { c[5] = (f.mvx[i + 4u64].to_i32(), f.mvy[i + 4u64].to_i32()) }
+    if my + 1u64 < f.mb_h { c[6] = (f.mvx[i + 4u64 * s].to_i32(), f.mvy[i + 4u64 * s].to_i32()) }
+    c
 }
 
 priv fn inter_mb(mut e: Enc, mx: u64, my: u64, qp: i32) {
     let pskip_lim: i32 = if qp >= 34i32 { 360i32 } else if qp >= 28i32 { 220i32 } else { 120i32 }
-    let early_lim: i32 = if qp >= 30i32 { 260i32 } else { 160i32 }
     let x0 = (mx * 16u64).to_i32()
     let y0 = (my * 16u64).to_i32()
     let pmv = pred_mv(e.f, mx * 4u64, my * 4u64, 4u64, 4u64)
     let smv = skip_mv(e.f, mx, my, pmv)
-
-    let sdx = smv.0 >> 2i32
-    let sdy = smv.1 >> 2i32
-    let best_dx: i32 = 0i32
-    let best_dy: i32 = 0i32
-    let best = sad_at(e, x0, y0)
-    if mv_inside(e, x0 + sdx, y0 + sdy) {
-        let s = sad_at(e, x0 + sdx, y0 + sdy)
-        if s < best { best = s; best_dx = sdx; best_dy = sdy }
-        if s <= pskip_lim {
-            predict_inter16(mut e, mx, my, smv)
+    if mv_ok(e, x0, y0, 16u64, 16u64, smv) {
+        predict_inter(mut e, mx, my, 0u64, 0u64, 16u64, 16u64, smv)
+        if sad16(e.fenc.view_of(), 0u64, 16u64, e.cur.y.view_of(), YO, YS, 16u64) <= pskip_lim {
             commit_skip(mut e, mx, my, smv, qp)
             return
         }
     }
-
-    if best > early_lim {
-        let pdx = pmv.0 >> 2i32
-        let pdy = pmv.1 >> 2i32
-        if mv_inside(e, x0 + pdx, y0 + pdy) {
-            let s = sad_at(e, x0 + pdx, y0 + pdy)
-            if s < best { best = s; best_dx = pdx; best_dy = pdy }
-        }
-        let steps: [i32; 3] = [4i32, 2i32, 1i32]
-        let dxs: [i32; 4] = [-1i32, 1i32, 0i32, 0i32]
-        let dys: [i32; 4] = [0i32, 0i32, -1i32, 1i32]
-        for st in steps {
-            let cx = best_dx
-            let cy = best_dy
-            for di in 0u64..4u64 {
-                let ndx = cx + dxs[di] * st
-                let ndy = cy + dys[di] * st
-                if ndx < -12i32 || ndx > 12i32 || ndy < -12i32 || ndy > 12i32 || !mv_inside(e, x0 + ndx, y0 + ndy) { continue }
-                let s = sad_at(e, x0 + ndx, y0 + ndy)
-                if s + 12i32 < best { best = s; best_dx = ndx; best_dy = ndy }
-            }
-            if best <= early_lim { break }
-        }
-    }
+    let m = motion_search(e, mx, my, 0u64, 0u64, 16u64, 16u64, pmv, search_candidates(e.f, mx, my, smv), qp)
 
     // Intra only when inter prediction is very poor (scene cut, uncovered background)
-    if best > 1600i32 {
+    if m.cost > 1600i32 {
         load_borders(e, mut e.cur, mx, my)
         pred_i16(mut e.cur, 2u8, my > 0u64, mx > 0u64)
-        if sad16x16(e.fenc.view_of(), 0u64, 16u64, e.cur.y.view_of(), YO, YS) + 256i32 < best {
+        if satd_wh(e.fenc.view_of(), 0u64, 16u64, e.cur.y.view_of(), YO, YO, YS, 16u64, 16u64) + 256i32 < m.cost {
             intra_mb(mut e, mx, my, qp)
             return
         }
     }
 
-    let mv = (best_dx * 4i32, best_dy * 4i32)
-    predict_inter16(mut e, mx, my, mv)
+    let mv = m.mv
+    predict_inter(mut e, mx, my, 0u64, 0u64, 16u64, 16u64, mv)
     code_luma_inter(mut e.cur, e.fenc.view_of(), qp)
     code_chroma(mut e.cur, e.fenc.view_of(), qp, false)
     if e.cur.cbp == 0u8 && mv.0 == smv.0 && mv.1 == smv.1 {
