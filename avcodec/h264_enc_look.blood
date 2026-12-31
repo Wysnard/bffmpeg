@@ -173,7 +173,9 @@ priv fn look_at(f: bffmpeg.avutil.frame.VideoFrame, cur: [u8], prev: [u8], alone
             mbs.push(m)
         }
     }
-    LookFrame { mbs: mbs, novelty: if alone { 0u32 } else { (left * 256u64 / own).to_u32() } }
+    // Without the floor, which both sums hold, so that a flat frame following its like is not taken for a cut
+    let floors = mb_w * mb_h * LOOK_FLOOR.to_u64()
+    LookFrame { mbs: mbs, novelty: if alone { 0u32 } else { ((left - floors) * 256u64 / own).to_u32() } }
 }
 
 // log2 of x >= 1, by arithmetic alone so that every machine gets the same bits
