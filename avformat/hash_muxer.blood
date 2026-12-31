@@ -123,6 +123,29 @@ pub fn write_framehash_audio_header(
     }
 }
 
+pub fn write_framecrc_value(
+    mut out: std.bytes.Bytes
+    stream_idx: u64
+    dts: i64
+    pts: i64
+    duration: i64
+    size: u64
+    crc: u32
+) {
+    out.push_u64(stream_idx)
+    out.push_str(", ")
+    push_padded_i64(mut out, dts, 10u64)
+    out.push_str(", ")
+    push_padded_i64(mut out, pts, 10u64)
+    out.push_str(", ")
+    push_padded_i64(mut out, duration, 8u64)
+    out.push_str(", ")
+    push_padded_u64(mut out, size, 8u64)
+    out.push_str(", 0x")
+    bffmpeg.avutil.adler32.push_hex8(mut out, crc)
+    out.push_byte('\n')
+}
+
 pub fn write_framecrc_packet(
     mut out: std.bytes.Bytes
     stream_idx: u64
@@ -132,6 +155,18 @@ pub fn write_framecrc_packet(
     data: [u8]
 ) {
     let crc = bffmpeg.avutil.adler32.update(0u32, data)
+    write_framecrc_value(mut out, stream_idx, dts, pts, duration, data.len(), crc)
+}
+
+pub fn write_framemd5_digest(
+    mut out: std.bytes.Bytes
+    stream_idx: u64
+    dts: i64
+    pts: i64
+    duration: i64
+    size: u64
+    digest: [u8; 16]
+) {
     out.push_u64(stream_idx)
     out.push_str(", ")
     push_padded_i64(mut out, dts, 10u64)
@@ -140,9 +175,9 @@ pub fn write_framecrc_packet(
     out.push_str(", ")
     push_padded_i64(mut out, duration, 8u64)
     out.push_str(", ")
-    push_padded_u64(mut out, data.len(), 8u64)
-    out.push_str(", 0x")
-    bffmpeg.avutil.adler32.push_hex8(mut out, crc)
+    push_padded_u64(mut out, size, 8u64)
+    out.push_str(", ")
+    bffmpeg.avutil.md5.push_hex(mut out, digest)
     out.push_byte('\n')
 }
 
@@ -157,16 +192,5 @@ pub fn write_framemd5_packet(
     let st = bffmpeg.avutil.md5.new()
     bffmpeg.avutil.md5.update(mut st, data)
     let digest = bffmpeg.avutil.md5.finish(mut st)
-    out.push_u64(stream_idx)
-    out.push_str(", ")
-    push_padded_i64(mut out, dts, 10u64)
-    out.push_str(", ")
-    push_padded_i64(mut out, pts, 10u64)
-    out.push_str(", ")
-    push_padded_i64(mut out, duration, 8u64)
-    out.push_str(", ")
-    push_padded_u64(mut out, data.len(), 8u64)
-    out.push_str(", ")
-    bffmpeg.avutil.md5.push_hex(mut out, digest)
-    out.push_byte('\n')
+    write_framemd5_digest(mut out, stream_idx, dts, pts, duration, data.len(), digest)
 }

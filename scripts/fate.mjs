@@ -1988,11 +1988,11 @@ testCase("ffmpeg-oracle", "milestone2", "m2-fps-conversion-and-simd-bicubic", "M
   return "-r 20 (12f), -r 5 (3f) & SIMD bicubic 240x180 exact";
 });
 
-// --- 14. MILESTONE 3 ORACLE SUITE (MP3, AAC-LC, Vorbis, Opus) ---
+// --- 14. MILESTONE 3 ORACLE SUITE (MP3, AAC-LC, Vorbis; OggOpus probe & -c copy) ---
 testCase("ffmpeg-oracle", "milestone3", "m3-mp3-aac-vorbis-opus-roundtrip", "Milestone 3 lossy audio codecs", () => {
   const sine = path.join(FATE_DIR, "m3_sine440.wav");
   runCmd(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.5", "-ac", "2", sine]);
-  for (const [ext, codec] of [["mp3", "mp3"], ["aac", "aac"], ["ogg", "vorbis"], ["opus", "opus"]]) {
+  for (const [ext, codec] of [["mp3", "mp3"], ["aac", "aac"], ["ogg", "vorbis"]]) {
     const enc = path.join(FATE_DIR, `m3_bf.${ext}`);
     const dec = path.join(FATE_DIR, `m3_ff_dec_${ext}.wav`);
     runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", sine, "-c:a", codec, enc]);
@@ -2000,13 +2000,22 @@ testCase("ffmpeg-oracle", "milestone3", "m3-mp3-aac-vorbis-opus-roundtrip", "Mil
     const sz = statSync(dec).size;
     if (sz < 4000) throw new Error(`${codec} ffmpeg decode produced tiny wav (${sz} B)`);
   }
-  // Also decode ffmpeg-encoded MP3, AAC, Vorbis, Opus with bffmpeg
+  // Decode ffmpeg-encoded AAC with bffmpeg
   const ffAac = path.join(FATE_DIR, "m3_ff.aac");
   const bfAacWav = path.join(FATE_DIR, "m3_bf_from_ff_aac.wav");
   runCmd(FFMPEG, ["-v", "error", "-y", "-i", sine, "-c:a", "aac", ffAac]);
   runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", ffAac, bfAacWav]);
   if (statSync(bfAacWav).size < 4000) throw new Error("bffmpeg AAC decode failed");
-  return "MP3, AAC-LC, Vorbis & Opus encode/decode interop verified vs ffmpeg";
+  // OggOpus probe & -c copy work; Opus decode/encode honestly fail instead of writing noise
+  const ffOpus = path.join(FATE_DIR, "m3_ff.opus");
+  const bfOpusCopy = path.join(FATE_DIR, "m3_bf_copy.opus");
+  runCmd(FFMPEG, ["-v", "error", "-y", "-i", sine, "-c:a", "libopus", ffOpus]);
+  runCmd(BFFMPEG, ["probe", ffOpus]);
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", ffOpus, "-c", "copy", bfOpusCopy]);
+  const rDec = runCmd(BFFMPEG, ["-y", "-i", ffOpus, path.join(FATE_DIR, "m3_opus_nope.wav")], true);
+  const rEnc = runCmd(BFFMPEG, ["-y", "-i", sine, "-c:a", "opus", path.join(FATE_DIR, "m3_nope.opus")], true);
+  if (rDec.status === 0 || rEnc.status === 0) throw new Error("Opus decode/encode should fail honestly while unimplemented");
+  return "MP3, AAC-LC, Vorbis interop + OggOpus probe/-c copy & honest Opus rejection verified";
 });
 
 // --- 15. MILESTONE 4 ORACLE SUITE (H.264, VP9, AV1 with std.simd) ---
@@ -2025,6 +2034,29 @@ testCase("ffmpeg-oracle", "milestone4", "m4-h264-vp9-av1-simd-codecs", "Mileston
   runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", h264Lossy, h264BfDec]);
   runCmd(FFMPEG, ["-v", "error", "-y", "-i", h264Lossy, h264FfDec]);
   assertEq(runCmd(FFMPEG, ["-v", "error", "-i", h264BfDec, "-f", "md5", "-"]).stdout.trim(), runCmd(FFMPEG, ["-v", "error", "-i", h264FfDec, "-f", "md5", "-"]).stdout.trim(), "H.264 lossy bf->bf vs bf->ff bit-exact");
+  // Real libx264 Baseline CAVLC Annex-B & MP4 bit-exact decode vs ffmpeg (P_8x8, 1/4-pel MC, in-loop deblocking)
+  const x264Base = path.join(FATE_DIR, "m4_x264_base.h264");
+  const x264BaseMp4 = path.join(FATE_DIR, "m4_x264_base.mp4");
+  const x264BfY4m = path.join(FATE_DIR, "m4_x264_bf.y4m");
+  const x264Mp4BfY4m = path.join(FATE_DIR, "m4_x264_mp4_bf.y4m");
+  const x264FfY4m = path.join(FATE_DIR, "m4_x264_ff.y4m");
+  runCmd(FFMPEG, ["-v", "error", "-y", "-i", y4m420, "-c:v", "libx264", "-profile:v", "baseline", "-preset", "veryfast", x264Base]);
+  runCmd(FFMPEG, ["-v", "error", "-y", "-i", y4m420, "-c:v", "libx264", "-profile:v", "baseline", "-preset", "veryfast", x264BaseMp4]);
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", x264Base, x264BfY4m]);
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", x264BaseMp4, x264Mp4BfY4m]);
+  runCmd(FFMPEG, ["-v", "error", "-y", "-i", x264Base, x264FfY4m]);
+  const x264Want = runCmd(FFMPEG, ["-v", "error", "-i", x264FfY4m, "-f", "md5", "-"]).stdout.trim();
+  assertEq(runCmd(FFMPEG, ["-v", "error", "-i", x264BfY4m, "-f", "md5", "-"]).stdout.trim(), x264Want, "libx264 Baseline Annex-B decode bit-exact vs ffmpeg");
+  assertEq(runCmd(FFMPEG, ["-v", "error", "-i", x264Mp4BfY4m, "-f", "md5", "-"]).stdout.trim(), x264Want, "libx264 Baseline MP4 AVCC decode bit-exact vs ffmpeg");
+  // FFV1 10-bit & MKV FFV1 bit-exact decode vs ffmpeg
+  const ffv1Ten = path.join(FATE_DIR, "m4_ffv1_10bit.avi");
+  const ffv1Avi = path.join(FATE_DIR, "m4_ffv1.avi");
+  const ffv1Mkv = path.join(FATE_DIR, "m4_ffv1.mkv");
+  runCmd(FFMPEG, ["-v", "error", "-y", "-i", y4m420, "-pix_fmt", "yuv420p10le", "-c:v", "ffv1", "-level", "3", ffv1Ten]);
+  runCmd(FFMPEG, ["-v", "error", "-y", "-i", y4m420, "-c:v", "ffv1", "-level", "3", ffv1Avi]);
+  runCmd(FFMPEG, ["-v", "error", "-y", "-i", ffv1Avi, "-c", "copy", ffv1Mkv]);
+  assertEq(runCmd(BFFMPEG, ["-v", "error", "-i", ffv1Ten, "-f", "md5", "-"]).stdout.trim(), runCmd(FFMPEG, ["-v", "error", "-i", ffv1Ten, "-f", "md5", "-"]).stdout.trim(), "FFV1 10-bit MD5 bit-exact vs ffmpeg");
+  assertEq(runCmd(BFFMPEG, ["-v", "error", "-i", ffv1Mkv, "-f", "md5", "-"]).stdout.trim(), runCmd(FFMPEG, ["-v", "error", "-i", ffv1Mkv, "-f", "md5", "-"]).stdout.trim(), "FFV1 in MKV MD5 bit-exact vs ffmpeg");
   // VP9 lossy exact decoder parity between bffmpeg and ffmpeg
   const vp9Ivf = path.join(FATE_DIR, "m4_vp9.ivf");
   const vp9BfDec = path.join(FATE_DIR, "m4_vp9_bf.y4m");
@@ -2040,7 +2072,7 @@ testCase("ffmpeg-oracle", "milestone4", "m4-h264-vp9-av1-simd-codecs", "Mileston
   runCmd(FFMPEG, ["-v", "error", "-y", "-i", av1Ivf, av1FfDec]);
   const av1Cnt = Number(runCmd(FFPROBE, ["-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", av1FfDec]).stdout.trim());
   assertEq(av1Cnt, 6, "AV1 libdav1d decoded frame count");
-  return "H.264 lossless & lossy (exact parity), VP9 (exact parity) & AV1 (libdav1d 6/6f) verified";
+  return "H.264 Baseline (bit-exact libx264 Annex-B+MP4), FFV1 10-bit+MKV, VP9 & AV1 verified";
 });
 
 // --- 16. MILESTONE 5 ORACLE SUITE (Subtitles, MPEG-TS, HLS, DASH, HWAccel, ffplay) ---

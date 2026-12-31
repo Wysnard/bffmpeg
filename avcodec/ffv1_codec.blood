@@ -16,15 +16,22 @@ pub fn to_ffv1_pix_fmt(fmt: bffmpeg.avutil.frame.PixFmt) -> ffv1.PixelFormat fai
     }
 }
 
-pub fn from_ffv1_pix_fmt(fmt: ffv1.PixelFormat) -> bffmpeg.avutil.frame.PixFmt fails { bffmpeg.avutil.error.AvError } {
+pub fn try_from_ffv1_pix_fmt(fmt: ffv1.PixelFormat) -> Option<bffmpeg.avutil.frame.PixFmt> {
     match fmt {
-        ffv1.PixelFormat.Gray8 => bffmpeg.avutil.frame.PixFmt.Gray8
-        ffv1.PixelFormat.Yuv420p => bffmpeg.avutil.frame.PixFmt.Yuv420p
-        ffv1.PixelFormat.Yuv422p => bffmpeg.avutil.frame.PixFmt.Yuv422p
-        ffv1.PixelFormat.Yuv444p => bffmpeg.avutil.frame.PixFmt.Yuv444p
-        ffv1.PixelFormat.Rgb8 => bffmpeg.avutil.frame.PixFmt.Rgb24
-        ffv1.PixelFormat.Rgba8 => bffmpeg.avutil.frame.PixFmt.Rgba
-        _ => fail bffmpeg.avutil.error.AvError.Unsupported { msg: "high-bit-depth FFV1 pixel format not yet mapped" }
+        ffv1.PixelFormat.Gray8 => .Some(bffmpeg.avutil.frame.PixFmt.Gray8)
+        ffv1.PixelFormat.Yuv420p => .Some(bffmpeg.avutil.frame.PixFmt.Yuv420p)
+        ffv1.PixelFormat.Yuv422p => .Some(bffmpeg.avutil.frame.PixFmt.Yuv422p)
+        ffv1.PixelFormat.Yuv444p => .Some(bffmpeg.avutil.frame.PixFmt.Yuv444p)
+        ffv1.PixelFormat.Rgb8 => .Some(bffmpeg.avutil.frame.PixFmt.Rgb24)
+        ffv1.PixelFormat.Rgba8 => .Some(bffmpeg.avutil.frame.PixFmt.Rgba)
+        _ => .None
+    }
+}
+
+pub fn from_ffv1_pix_fmt(fmt: ffv1.PixelFormat) -> bffmpeg.avutil.frame.PixFmt fails { bffmpeg.avutil.error.AvError } {
+    match try_from_ffv1_pix_fmt(fmt) {
+        .Some(pf) => pf
+        .None => fail bffmpeg.avutil.error.AvError.Unsupported { msg: "high-bit-depth FFV1 pixel format not yet mapped" }
     }
 }
 

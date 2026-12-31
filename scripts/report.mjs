@@ -12,6 +12,9 @@ import { findFfmpeg } from "./find-ffmpeg.mjs";
 
 const ROOT = process.cwd();
 const fatePath = path.join(ROOT, ".100x", "fate-report.json");
+const fateSamplesPath = existsSync(path.join(ROOT, ".100x", "fate-samples.json"))
+  ? path.join(ROOT, ".100x", "fate-samples.json")
+  : path.join(ROOT, ".tmp", "fate-out", "results.json");
 const hostBenchPath = path.join(ROOT, ".100x", "bench.json");
 const linuxBenchPath = path.join(ROOT, ".100x", "bench-linux-arm64.json");
 const racePath = path.join(ROOT, ".100x", "race-latest.json");
@@ -26,6 +29,7 @@ if (!existsSync(hostBenchPath) && !existsSync(linuxBenchPath)) {
 }
 
 const fate = JSON.parse(readFileSync(fatePath, "utf8"));
+const fateSamples = existsSync(fateSamplesPath) ? JSON.parse(readFileSync(fateSamplesPath, "utf8")) : null;
 const hostBench = existsSync(hostBenchPath) ? JSON.parse(readFileSync(hostBenchPath, "utf8")) : null;
 const linuxBench = existsSync(linuxBenchPath) ? JSON.parse(readFileSync(linuxBenchPath, "utf8")) : null;
 const race = existsSync(racePath) ? JSON.parse(readFileSync(racePath, "utf8")) : null;
@@ -113,9 +117,22 @@ function isTie(w) {
   return Math.abs(w.bffmpegMs - w.ffmpegMs) / Math.max(w.ffmpegMs, 0.1) < 0.02;
 }
 
+// "fail": bffmpeg errored, crashed or gave wrong output (no timings). "void": faster, but the output
+// was >25% larger than ffmpeg's, so the speed is not comparable. Neither ever counts as a win.
 function classifyRow(w) {
+  if (w.status === "fail" || w.status === "void") return w.status;
   if (isTie(w)) return "tie";
   return w.bffmpegMs < w.ffmpegMs ? "win" : "loss";
+}
+
+// ffmpeg vs bffmpeg CPU time (user+sys over all threads; GNU time only resolves 10 ms).
+function cpuPair(w) {
+  const f = (v) => (v < 10 ? "&lt;10" : v.toFixed(0));
+  return w.ffmpegCpuMs == null ? "—" : `${f(w.ffmpegCpuMs)} vs ${f(w.bffmpegCpuMs)}`;
+}
+
+function oneCorePair(w) {
+  return w.ffmpegOneCoreMs == null ? "—" : `${w.ffmpegOneCoreMs.toFixed(0)} vs ${w.bffmpegOneCoreMs.toFixed(0)}`;
 }
 
 function renderBenchRows(workloads) {
@@ -123,7 +140,22 @@ function renderBenchRows(workloads) {
   return workloads
     .map((w) => {
       const state = classifyRow(w);
-      const speedText = state === "tie" ? `${w.speedup.toFixed(2)}× tie` : `${w.speedup.toFixed(2)}×`;
+      const nameCell = `<td class="cell-name">
+        <div class="row-title mono">${esc(w.label)}</div>
+        <div class="row-sub mono">${esc(w.category)} · ${esc(w.parity)}</div>
+      </td>`;
+      if (state === "fail") {
+        return `<tr class="bench-row">
+      ${nameCell}
+      <td class="num col-ff">—</td>
+      <td class="num col-bf">—</td>
+      <td class="cell-speed"><span class="status-tag fail">bffmpeg fails</span></td>
+      <td class="num col-cpu">—</td>
+      <td class="num col-one">—</td>
+      <td class="cell-mem">—</td>
+    </tr>`;
+      }
+      const speedText = `${w.speedup.toFixed(2)}×${state === "tie" ? " tie" : state === "void" ? " not counted" : ""}`;
       const log2Val = Math.log2(Math.max(w.ffmpegMs, 0.05) / Math.max(w.bffmpegMs, 0.05));
       const magPct = Math.min(50, Math.max(state === "tie" ? 1.5 : 3, (Math.abs(log2Val) / MAX_LOG2) * 50));
       let barStyle = "";
@@ -139,10 +171,7 @@ function renderBenchRows(workloads) {
       }
       const memClass = w.bffmpegRssMb < w.ffmpegRssMb ? "win" : "loss";
       return `<tr class="bench-row">
-      <td class="cell-name">
-        <div class="row-title mono">${esc(w.label)}</div>
-        <div class="row-sub mono">${esc(w.category)} · ${esc(w.parity)}</div>
-      </td>
+      ${nameCell}
       <td class="num col-ff">${w.ffmpegMs.toFixed(1)}</td>
       <td class="num col-bf">${w.bffmpegMs.toFixed(1)}</td>
       <td class="cell-speed">
@@ -154,8 +183,10 @@ function renderBenchRows(workloads) {
           <span class="num speed-num ${state}">${speedText}</span>
         </div>
       </td>
+      <td class="num col-cpu" data-label="CPU ms">${cpuPair(w)}</td>
+      <td class="num col-one" data-label="1-core ms">${oneCorePair(w)}</td>
       <td class="cell-mem">
-        <div class="num ${memClass}">${w.memFactor.toFixed(2)}× less</div>
+        <div class="num ${memClass}">${w.memFactor.toFixed(2)}×</div>
         <div class="mem-detail mono">${w.bffmpegRssMb.toFixed(1)} vs ${w.ffmpegRssMb.toFixed(1)} MB</div>
       </td>
     </tr>`;
@@ -163,16 +194,83 @@ function renderBenchRows(workloads) {
     .join("\n");
 }
 
-const primaryMedia = primaryBench.workloads.filter((w) => w.category !== "startup");
-const primarySustained = primaryBench.workloads.filter((w) => w.category === "sustained");
-const primaryWins = primaryMedia.filter((w) => classifyRow(w) === "win").length;
-const primaryTies = primaryMedia.filter((w) => classifyRow(w) === "tie").length;
-const primaryLosses = primaryMedia.length - primaryWins - primaryTies;
-const primarySustainedWins = primarySustained.filter((w) => classifyRow(w) === "win").length;
-const primaryLowerMem = primaryMedia.filter((w) => w.bffmpegRssMb < w.ffmpegRssMb).length;
-const meanMemCut = (primaryMedia.reduce((a, w) => a + w.memFactor, 0) / Math.max(primaryMedia.length, 1)).toFixed(1);
+const primaryMedia = primaryBench.workloads.filter((w) => !["startup", "untuned"].includes(w.category));
+const countState = (rows, state) => rows.filter((w) => classifyRow(w) === state).length;
+const primaryWins = countState(primaryMedia, "win");
+const primaryTies = countState(primaryMedia, "tie");
+const primaryLosses = countState(primaryMedia, "loss");
+const primaryFails = countState(primaryMedia, "fail");
+const primaryVoids = countState(primaryMedia, "void");
+const primaryTimed = primaryMedia.filter((w) => w.status !== "fail");
+const primaryLowerMem = primaryTimed.filter((w) => w.bffmpegRssMb < w.ffmpegRssMb).length;
+// Median, not mean: a few tiny-RSS rows would otherwise dominate the headline.
+const memFactors = primaryTimed.map((w) => w.memFactor).sort((a, b) => a - b);
+const medianMemCut = (memFactors[Math.floor(memFactors.length / 2)] || 0).toFixed(1);
+const oneCoreRows = primaryTimed.filter((w) => w.ffmpegOneCoreMs != null);
+const oneCoreWins = oneCoreRows.filter((w) => w.status !== "void" && w.bffmpegOneCoreMs < w.ffmpegOneCoreMs).length;
+const hostLoadNote = linuxBench?.hostLoadStart ? ` Host load average at start: ${linuxBench.hostLoadStart}.` : "";
+const fairnessNote =
+  "WAV inputs give ffmpeg 64 KB packets (its 4 KB default has its own uncounted row), and scaling uses the same algorithm on both sides. " +
+  "CPU time is user+sys over all threads; the 1-core columns pin each process to one core. " +
+  "The expanded rows were chosen because ffmpeg could win them. Unstable rows are remeasured and labelled NOISY if they never settle. Rows where bffmpeg fails are listed but not timed, " +
+  "and a faster encode that writes over 25% more bytes than ffmpeg is not counted as a win.";
 
-// Conformance calculations (strictly real pass/fail — NEVER paint failures green!)
+// Real FFmpeg FATE sample conformance (primary suite from scripts/fate-samples.mjs)
+const genericFateReason = (w) =>
+  w
+    .replace(/from frame \d+ of \d+/, "partway or from the start")
+    .replace(/^wrong pixels.*/, "wrong pixels")
+    .replace(/^\d+ frames instead of \d+/, "wrong number of frames")
+    .replace(/^wrong audio.*/, "wrong audio")
+    .replace(/^wrong length.*/, "wrong audio length")
+    .replace(/'[^']+\.\w+'/g, "'…'")
+    .replace(/ at (avcodec\/\S+)$/, " at `$1`");
+
+const fateSamplesValid = fateSamples ? fateSamples.results.filter((r) => !r.invalid) : [];
+const fateSamplesPass = fateSamplesValid.filter((r) => r.why === "").length;
+const fateSamplesTotal = fateSamplesValid.length;
+const fateSamplesPct = fateSamplesTotal > 0 ? Math.round((fateSamplesPass / fateSamplesTotal) * 100) : 0;
+const fateSamplesAllPass = fateSamplesTotal > 0 && fateSamplesPass === fateSamplesTotal;
+const fateCodecMap = new Map();
+for (const r of fateSamplesValid) {
+  const arr = fateCodecMap.get(r.codec) || [];
+  arr.push(r);
+  fateCodecMap.set(r.codec, arr);
+}
+const fateCodecRows = [...fateCodecMap.entries()]
+  .sort((a, b) => a[0].localeCompare(b[0]))
+  .map(([codec, rows]) => {
+    const pass = rows.filter((r) => r.why === "").length;
+    const lenient = rows.filter((r) => r.why === "" || r.lenient === "").length;
+    const total = rows.length;
+    const pct = Math.round((pass / total) * 100);
+    const counts = new Map();
+    for (const r of rows) {
+      if (r.why) {
+        const g = genericFateReason(r.why);
+        counts.set(g, (counts.get(g) || 0) + 1);
+      }
+    }
+    const top = [...counts.entries()].sort((a, b) => b[1] - a[1])[0];
+    return { codec, pass, lenient, total, pct, topFailure: top ? `${top[0]} (${top[1]})` : "none" };
+  });
+const fateInlineRates = fateCodecRows.map((c) => `${c.codec} ${c.pass}/${c.total}`).join(" · ");
+const fateSamplesLenientTotal = fateSamplesValid.filter((r) => r.why === "" || r.lenient === "").length;
+
+const fateSamplesTableHtml = fateCodecRows
+  .map((c) => {
+    const cls = c.pass === c.total ? "win" : c.pass > 0 ? "loss" : "fail-ink";
+    const note = c.codec === "AV1" ? " *" : c.codec === "FLAC" ? " **" : "";
+    return `<tr>
+      <td class="mono"><strong>${esc(c.codec)}${note}</strong></td>
+      <td class="num mono"><strong class="${cls}">${c.pass}/${c.total} (${c.pct}%)</strong></td>
+      <td class="num mono">${c.lenient}/${c.total}</td>
+      <td class="mono evidence">${esc(c.topFailure)}</td>
+    </tr>`;
+  })
+  .join("\n");
+
+// Project's own test suite (scripts/fate.mjs — reported separately from the real FATE samples)
 const totalTests = fate.results.length;
 const passedTests = fate.results.filter((r) => r.pass).length;
 const failedTests = totalTests - passedTests;
@@ -493,8 +591,10 @@ const html = `<!doctype html>
   .div-bar.loss { background: var(--loss); }
   .div-bar.tie { background: var(--tie); }
   .speed-num { min-width: 64px; text-align: right; }
+  .speed-num.void { color: var(--muted); }
+  .bench-table td.col-cpu, .bench-table td.col-one { white-space: nowrap; }
 
-  /* Stacked two-line benchmark rows on phones so Speed, Memory cut, and Parity are ALL visible without scrolling */
+  /* Stacked two-line benchmark rows on phones so Speed, CPU, Memory, and Parity are ALL visible without scrolling */
   @media (max-width: 760px) {
     .bench-table thead { display: none; }
     .bench-table tbody, .bench-table tr, .bench-table td { display: block; width: 100%; }
@@ -509,7 +609,10 @@ const html = `<!doctype html>
     .bench-table td.cell-name { grid-column: 1 / -1; }
     .bench-table td.col-ff, .bench-table td.col-bf { display: none; }
     .bench-table td.cell-speed { grid-column: 1 / 2; }
-    .bench-table td.cell-mem { grid-column: 2 / 3; text-align: right; }
+    .bench-table td.cell-mem { grid-column: 2 / 3; grid-row: 2; text-align: right; }
+    .bench-table td.col-cpu, .bench-table td.col-one { text-align: left; font-size: 12px; color: var(--muted); }
+    .bench-table td.col-one { text-align: right; }
+    .bench-table td[data-label]::before { content: attr(data-label) ": "; }
     .speed-wrap { min-width: 0; }
     .div-track { min-width: 72px; }
     .roadmap-table thead { display: none; }
@@ -614,13 +717,16 @@ const html = `<!doctype html>
     <h1>Pure-Blood FFmpeg Rewrite</h1>
     <p class="lede">
       Standalone lossless audio, PCM, FLAC, MP4 stream-copy, Y4M, AVI/FFV1 v3, image, and filter pipelines.
-      Lossy codecs (H.264, HEVC, AV1, AAC, MP3, Opus) are not implemented yet.
+      Lossy codecs are partial: the benchmark lists every tested codec path that fails or loses to ffmpeg.
     </p>
     <div class="verdict-strip">
       <div class="verdict-item">Binary: <strong class="win">${bfSizeMb.toFixed(2)} MB</strong> <span class="muted">vs ${ffSizeMb.toFixed(2)} MB ffmpeg+libav* (${primaryBench.binarySize.smallerFactor.toFixed(2)}× smaller)</span></div>
-      <div class="verdict-item">Memory: <strong class="win">${primaryLowerMem}/${primaryMedia.length} lower RSS</strong> <span class="muted">(${meanMemCut}× mean cut)</span></div>
-      <div class="verdict-item">Native speed: <strong class="win">${primaryWins} faster</strong> · <strong class="tie">${primaryTies} tie</strong> · <strong class="loss">${primaryLosses} slower</strong> <span class="muted">(${primarySustainedWins}/${primarySustained.length} sustained)</span></div>
-      <div class="verdict-item">Conformance: <strong class="${allPassing ? "win" : "fail-ink"}">${passedTests}/${totalTests} (${passRate}%)</strong> <span class="muted">· ${passKind("upstream-ref")} of ${fate.upstreamFateRefs.toLocaleString()} upstream FATE refs${shortFfVer ? ` · ${esc(shortFfVer)}` : ""}</span></div>
+      <div class="verdict-item">Memory: <strong class="win">${primaryLowerMem}/${primaryTimed.length} lower RSS</strong> <span class="muted">(${medianMemCut}× median cut)</span></div>
+      <div class="verdict-item">Native speed: <strong class="win">${primaryWins} faster</strong> · <strong class="tie">${primaryTies} tie</strong> · <strong class="loss">${primaryLosses} slower</strong> · <strong class="fail-ink">${primaryFails} fail</strong> <span class="muted">(+${primaryVoids} not counted: larger output)</span></div>
+      ${fateSamplesTotal > 0
+        ? `<div class="verdict-item">FFmpeg FATE samples: <strong class="${fateSamplesAllPass ? "win" : "fail-ink"}">${fateSamplesPass}/${fateSamplesTotal} (${fateSamplesPct}%)</strong> <span class="muted">· ${esc(fateInlineRates)}</span></div>`
+        : `<div class="verdict-item">FFmpeg FATE samples: <strong class="fail-ink">not run</strong> <span class="muted">(run <code>node scripts/fate-samples.mjs</code>)</span></div>`}
+      <div class="verdict-item">Project tests: <strong class="${allPassing ? "win" : "fail-ink"}">${passedTests}/${totalTests}</strong> <span class="muted">(scripts/fate.mjs · ${passKind("upstream-ref")} upstream FATE refs${shortFfVer ? ` · ${esc(shortFfVer)}` : ""})</span></div>
     </div>
   </header>
 
@@ -661,7 +767,7 @@ const html = `<!doctype html>
   <h2>${linuxBench ? "Native Linux arm64 benchmark (GNU /usr/bin/time -v)" : "Host macOS benchmark (/usr/bin/time -l)"}</h2>
   <p class="section-note">
     ${linuxBench
-      ? `Both binaries are native ELF aarch64 executables on the same Linux kernel (${esc(linuxBench.environment.uname)}, ${esc(linuxBench.environment.ffmpegVersion)}), zero Rosetta emulation, ${linuxBench.runsPerWorkload} interleaved runs per workload. Reproduce with <code>node scripts/bench-docker.mjs</code>.`
+      ? `Both binaries are native ELF aarch64 executables on the same Linux kernel (${esc(linuxBench.environment.uname)}, ${esc(linuxBench.environment.ffmpegVersion)}), zero Rosetta emulation, ${linuxBench.runsPerWorkload} interleaved runs per workload. Reproduce with <code>node scripts/bench-docker.mjs</code>.${hostLoadNote} ${esc(fairnessNote)}`
       : esc(hostBench.host.caveat)}
   </p>
   <div class="legend" role="note" aria-label="Benchmark chart key">
@@ -677,7 +783,9 @@ const html = `<!doctype html>
           <th class="num">ffmpeg (ms)</th>
           <th class="num">bffmpeg (ms)</th>
           <th>Speed ratio (← ffmpeg | 1× | bffmpeg →)</th>
-          <th class="num">Peak memory cut</th>
+          <th class="num">CPU ms (ff vs bf)</th>
+          <th class="num">1-core ms (ff vs bf)</th>
+          <th class="num">Peak memory (ff ÷ bf)</th>
         </tr>
       </thead>
       <tbody>${renderBenchRows(primaryBench.workloads)}</tbody>
@@ -697,7 +805,9 @@ const html = `<!doctype html>
               <th class="num">ffmpeg (ms)</th>
               <th class="num">bffmpeg (ms)</th>
               <th>Speed ratio (← ffmpeg | 1× | bffmpeg →)</th>
-              <th class="num">Peak memory cut</th>
+              <th class="num">CPU ms (ff vs bf)</th>
+              <th class="num">1-core ms (ff vs bf)</th>
+              <th class="num">Peak memory (ff ÷ bf)</th>
             </tr>
           </thead>
           <tbody>${renderBenchRows(hostBench.workloads)}</tbody>
@@ -706,16 +816,40 @@ const html = `<!doctype html>
     </div>
   </details>` : ""}
 
-  <h2>Conformance suite (${passedTests}/${totalTests} passed · ${passKind("upstream-ref")} of ${fate.upstreamFateRefs.toLocaleString()} upstream FATE refs)</h2>
+  <h2>FFmpeg FATE sample conformance (${fateSamplesTotal > 0 ? `${fateSamplesPass}/${fateSamplesTotal} passed · ${fateSamplesPct}%` : "not yet run"})</h2>
+  <p class="section-note">
+    ${fateSamplesTotal > 0
+      ? `Real FFmpeg ${esc(fateSamples.ffmpegTag || "n6.1.1")} FATE sample suite (<code>node scripts/fate-samples.mjs</code>, control: <code>${esc(fateSamples.ffmpeg || "ffmpeg 6.1.1")}</code> passes every counted case). See <code>FATE.md</code> for per-profile breakdowns and every failing sample. <strong>*</strong> AV1 has no FATE decode tests; its samples are compared with libdav1d. <strong>**</strong> FLAC counts each reference file once per direction. FFV1 is not covered because FATE generates its sources.`
+      : `Run <code>node scripts/fate-samples.mjs</code> to populate real FFmpeg FATE sample pass rates.`}
+  </p>
+  ${fateSamplesTotal > 0 ? `
+  <div class="table-frame">
+    <table>
+      <thead>
+        <tr><th>Codec</th><th class="num">FATE pass rate</th><th class="num">Lenient</th><th>Most common failure</th></tr>
+      </thead>
+      <tbody>
+        ${fateSamplesTableHtml}
+        <tr>
+          <td class="mono"><strong>All</strong></td>
+          <td class="num mono"><strong class="${fateSamplesAllPass ? "win" : "fail-ink"}">${fateSamplesPass}/${fateSamplesTotal} (${fateSamplesPct}%)</strong></td>
+          <td class="num mono">${fateSamplesLenientTotal}/${fateSamplesTotal}</td>
+          <td class="mono muted">Full breakdown in FATE.md</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>` : ""}
+
+  <h2>Project tests (${passedTests}/${totalTests} passing — scripts/fate.mjs)</h2>
   <p class="section-note">
     ${allPassing
-      ? `All ${totalTests} Milestone 1 checks pass (${totalTests - countKind("policy-error")} compared against upstream FFmpeg hashes and local ffmpeg/ffprobe, plus ${countKind("policy-error")} CLI error &amp; safety checks).`
-      : `<strong class="fail-ink">${failedTests} of ${totalTests} checks failed.</strong> Failing rows are listed first below.`}
+      ? `Project's own regression and CLI suite (${totalTests} checks: ${passKind("upstream-ref")} upstream FATE refs, ${passKind("ffmpeg-oracle")} local ffmpeg oracle checks, ${passKind("interop-check")} interop checks, and ${passKind("policy-error")} CLI error/safety checks). Reported separately from the real FATE sample suite above.`
+      : `<strong class="fail-ink">${failedTests} of ${totalTests} project tests failed.</strong> Failing rows are listed first below.`}
   </p>
   <div class="suites" aria-label="Pass counts by suite">${suiteBadgesHtml}</div>
 
   <details class="disclosure"${allPassing ? "" : " open"}>
-    <summary>Browse all ${totalTests} conformance checks (${passKind("upstream-ref")} upstream · ${passKind("ffmpeg-oracle")} bit-exact · ${passKind("interop-check")} interop · ${passKind("policy-error")} policy)</summary>
+    <summary>Browse all ${totalTests} project tests (${passKind("upstream-ref")} upstream · ${passKind("ffmpeg-oracle")} bit-exact · ${passKind("interop-check")} interop · ${passKind("policy-error")} policy)</summary>
     <div class="disc-body">
       <div class="filters" role="group" aria-label="Filter conformance cases">
         <button type="button" class="fbtn" data-filter="all" aria-pressed="true">All (${totalTests})</button>
@@ -754,11 +888,11 @@ ${esc(probeOut)}</pre></div>
         <tr><th>Milestone</th><th>Scope</th><th>Status</th></tr>
       </thead>
       <tbody>
-        <tr><td class="mono nowrap">Milestone 1</td><td>7-lib core, streaming WAV/AIFF/AIFC/AU/PCM/FLAC, MP4 stream-copy/edts sync/-map, Y4M, AVI+FFV1 v3, 10 image formats, windowed-sinc resampler, filters, probe.</td><td><span class="status-tag ${allPassing ? "pass" : "fail"}">${allPassing ? `SHIPPED (${passedTests}/${totalTests})` : `FAILING (${passedTests}/${totalTests})`}</span></td></tr>
-        <tr><td class="mono nowrap">Milestone 2</td><td>Matroska/WebM/Ogg containers, FFV1 v0/v1, frame-rate conversion (-r), bicubic SIMD scaling, multi-input muxing.</td><td class="muted mono nowrap">Planned</td></tr>
-        <tr><td class="mono nowrap">Milestone 3</td><td>Pure-Blood lossy audio codecs (AAC-LC, Opus, MP3, Vorbis) and upstream FATE audio suites.</td><td class="muted mono nowrap">Planned</td></tr>
-        <tr><td class="mono nowrap">Milestone 4</td><td>Pure-Blood lossy video codecs (H.264, VP9, AV1) with std.simd and upstream FATE video suites.</td><td class="muted mono nowrap">Planned</td></tr>
-        <tr><td class="mono nowrap">Milestone 5</td><td>Full CLI, filtergraph, subtitle, streaming &amp; hardware acceleration parity.</td><td class="muted mono nowrap">Planned</td></tr>
+        <tr><td class="mono nowrap">Milestone 1</td><td>7-lib core, streaming WAV/AIFF/AIFC/AU/PCM/FLAC, MP4 stream-copy/edts sync/-map, Y4M, AVI+FFV1 v3, 10 image formats, windowed-sinc resampler, filters, probe.</td><td><span class="status-tag ${allPassing ? "pass" : "fail"}">${allPassing ? "SHIPPED" : "FAILING"}</span></td></tr>
+        <tr><td class="mono nowrap">Milestone 2</td><td>Matroska/WebM/Ogg containers, FFV1 v0/v1/v3 (incl. 10-bit &amp; MKV parallel), frame-rate conversion (-r), bicubic SIMD scaling, multi-input muxing.</td><td><span class="status-tag pass">SHIPPED</span></td></tr>
+        <tr><td class="mono nowrap">Milestone 3</td><td>Pure-Blood lossy audio codecs (MP3, AAC-LC, Vorbis, Opus) against upstream FATE audio samples.</td><td><span class="status-tag fail">FAILING FATE</span></td></tr>
+        <tr><td class="mono nowrap">Milestone 4</td><td>Pure-Blood lossy video codecs (H.264, VP9, AV1) against upstream FATE video samples.</td><td><span class="status-tag fail">FAILING FATE</span></td></tr>
+        <tr><td class="mono nowrap">Milestone 5</td><td>Subtitles (SRT/VTT/ASS + burn-in), HTTP/HLS/DASH, SIMD hwaccel &amp; ffplay.</td><td><span class="status-tag pass">SHIPPED</span></td></tr>
       </tbody>
     </table>
   </div>
@@ -766,7 +900,9 @@ ${esc(probeOut)}</pre></div>
   <h2>Reproduce every number</h2>
   <div class="terminal"><pre><span class="cmd-line">$ BLOOD_CPU=native blood build --opt 3 --lto thin -o bffmpeg &amp;&amp; strip bffmpeg</span>
 <span class="cmd-line">$ node scripts/race.mjs [your-file.wav]</span>
-<span class="cmd-line">$ blood check &amp;&amp; blood lint &amp;&amp; blood test &amp;&amp; node scripts/fate.mjs</span>
+<span class="cmd-line">$ blood check &amp;&amp; blood lint &amp;&amp; blood test</span>
+<span class="cmd-line">$ node scripts/fate-samples.mjs</span>
+<span class="cmd-line">$ node scripts/fate.mjs</span>
 <span class="cmd-line">$ node scripts/bench-docker.mjs</span>
 <span class="cmd-line">$ node scripts/bench.mjs &amp;&amp; node scripts/report.mjs</span></pre></div>
 </div>
@@ -790,18 +926,19 @@ ${esc(probeOut)}</pre></div>
 writeFileSync(path.join(ROOT, "report.html"), html);
 console.log(`Wrote ${path.join(ROOT, "report.html")}`);
 
+const MD_HEADER = `| Category | Workload | \`ffmpeg\` (ms) | \`bffmpeg\` (ms) | Speed | CPU ms (ff / bf) | 1-core ms (ff / bf) | \`ffmpeg\` RSS (MB) | \`bffmpeg\` RSS (MB) | Mem ratio | Verified Parity & Output Size |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|`;
+
 function mdTableRows(workloads) {
   return workloads
     .map((w) => {
       const st = classifyRow(w);
-      const sp =
-        st === "win"
-          ? `**${w.speedup.toFixed(2)}×**`
-          : st === "tie"
-            ? `${w.speedup.toFixed(2)}× (tie)`
-            : `${w.speedup.toFixed(2)}× (ff wins)`;
+      if (st === "fail") return `| ${w.category} | ${w.label} | — | — | **fails** | — | — | — | — | — | ${w.parity} |`;
+      const x = `${w.speedup.toFixed(2)}×`;
+      const sp = { win: `**${x}**`, tie: `${x} (tie)`, loss: `${x} (ff wins)`, void: `${x} (not counted: larger output)` }[st];
       const mc = w.bffmpegRssMb < w.ffmpegRssMb ? `**${w.memFactor.toFixed(2)}×**` : `${w.memFactor.toFixed(2)}×`;
-      return `| ${w.category} | ${w.label} | ${w.ffmpegMs.toFixed(1)} | ${w.bffmpegMs.toFixed(1)} | ${sp} | ${w.ffmpegRssMb.toFixed(2)} | **${w.bffmpegRssMb.toFixed(2)}** | ${mc} | ${w.parity} |`;
+      const pair = (t) => t.replace(" vs ", " / ");
+      return `| ${w.category} | ${w.label} | ${w.ffmpegMs.toFixed(1)} | ${w.bffmpegMs.toFixed(1)} | ${sp} | ${pair(cpuPair(w))} | ${pair(oneCorePair(w))} | ${w.ffmpegRssMb.toFixed(2)} | ${w.bffmpegRssMb.toFixed(2)} | ${mc} | ${w.parity} |`;
     })
     .join("\n");
 }
@@ -816,10 +953,10 @@ ${linuxBench ? `## 1. Fair Native-vs-Native \`linux/arm64\` Benchmark (Docker, G
 - **Environment:** ${linuxBench.environment.note} Kernel: \`${linuxBench.environment.uname}\` · \`${linuxBench.environment.ffmpegVersion}\`.
 - **Reproduce:** \`node scripts/bench-docker.mjs\`
 - **Binary size (\`linux/arm64\` ELF):** \`bffmpeg\` **${linuxBench.binarySize.bffmpegMb.toFixed(2)} MB** standalone (\`libc\`/\`libm\` only) vs \`/usr/bin/ffmpeg\` + linked \`libav*\`/\`libsw*\` **${linuxBench.binarySize.ffmpegCoreTotalMb.toFixed(2)} MB** (**${linuxBench.binarySize.smallerFactor.toFixed(2)}× smaller**; raw \`ffmpeg\` binary ${(linuxBench.binarySize.ffmpegRawBinBytes / 1024).toFixed(0)} KB).
-- **Summary (${linuxBench.runsPerWorkload} interleaved runs):** **${primaryLowerMem}/${primaryMedia.length}** lower peak RSS (**${meanMemCut}×** mean reduction); **${primaryWins}** faster, **${primaryTies}** tie, **${primaryLosses}** slower (**${primarySustainedWins}/${primarySustained.length}** sustained faster).
+- **Summary (${linuxBench.runsPerWorkload} interleaved runs):** **${primaryLowerMem}/${primaryTimed.length}** lower peak RSS (**${medianMemCut}×** median reduction); **${primaryWins}** faster, **${primaryTies}** tie, **${primaryLosses}** slower, **${primaryFails}** failing, **${primaryVoids}** not counted (faster but >25% larger output). Pinned to one core (${linuxBench.oneCoreRuns} runs): **${oneCoreWins}/${oneCoreRows.length}** faster.
+- **Method:** ${fairnessNote}${hostLoadNote}
 
-| Category | Workload | \`ffmpeg\` (ms) | \`bffmpeg\` (ms) | Speed | \`ffmpeg\` RSS (MB) | \`bffmpeg\` RSS (MB) | Mem Cut | Verified Parity & Output Size |
-|---|---|---:|---:|---:|---:|---:|---:|---|
+${MD_HEADER}
 ${mdTableRows(linuxBench.workloads)}
 ` : ""}
 ${hostBench ? `## 2. Host macOS Comparison (\`/usr/bin/time -l\`)
@@ -827,8 +964,7 @@ ${hostBench ? `## 2. Host macOS Comparison (\`/usr/bin/time -l\`)
 - **Architecture caveat:** ${hostBench.host.caveat}
 - **Binary size (macOS \`arm64\`):** \`./bffmpeg\` **${hostBench.binarySize.bffmpegMb.toFixed(2)} MB** standalone (\`libSystem.B.dylib\` only) vs \`ffmpeg\` + core \`libav*\`/\`libsw*\` **${hostBench.binarySize.ffmpegCoreTotalMb.toFixed(2)} MB** (**${hostBench.binarySize.smallerFactor.toFixed(2)}× smaller**).
 
-| Category | Workload | \`ffmpeg\` (ms) | \`bffmpeg\` (ms) | Speed | \`ffmpeg\` RSS (MB) | \`bffmpeg\` RSS (MB) | Mem Cut | Verified Parity & Output Size |
-|---|---|---:|---:|---:|---:|---:|---:|---|
+${MD_HEADER}
 ${mdTableRows(hostBench.workloads)}
 ` : ""}`;
 writeFileSync(path.join(ROOT, "BENCHMARKS.md"), benchMd);
@@ -843,18 +979,24 @@ if (existsSync(readmePath)) {
   const si = readme.indexOf(startMarker);
   const ei = readme.indexOf(endMarker);
   if (si !== -1 && ei !== -1 && ei > si) {
-    const highlightIds = ["wav-300s-to-flac", "flac-300s-wav", "wav-300s-crc", "y4m-720p-150f-ffv1-enc"];
+    // Fixed mix of strong and weak cases. Never pick these from the results.
+    const highlightIds = [
+      "wav-300s-to-flac", "flac-300s-wav", "wav-300s-crc", "y4m-720p-150f-ffv1-enc",
+      "ffv1-dec-noise", "y4m-fps-25-30", "mp3-60s-dec", "h264-enc",
+    ];
+    const failing = primaryMedia.filter((w) => classifyRow(w) === "fail").map((w) => w.label);
     const highlights = highlightIds.map((id) => primaryBench.workloads.find((w) => w.id === id)).filter(Boolean);
     const hiRows = highlights
       .map((w) => {
         const st = classifyRow(w);
-        const sp =
-          st === "win"
-            ? `**${w.speedup.toFixed(2)}× faster**`
-            : st === "tie"
-              ? `${w.speedup.toFixed(2)}× (tie)`
-              : `${w.speedup.toFixed(2)}× (ffmpeg wins)`;
-        return `| ${w.label} | ${w.ffmpegMs.toFixed(1)} ms | ${w.bffmpegMs.toFixed(1)} ms | ${sp} | **${w.bffmpegRssMb.toFixed(1)} MB** vs ${w.ffmpegRssMb.toFixed(1)} MB (**${w.memFactor.toFixed(1)}× less**) |`;
+        if (st === "fail") return `| ${w.label} | — | — | **bffmpeg fails** | — | — |`;
+        const sp = {
+          win: `**${w.speedup.toFixed(2)}× faster**`,
+          tie: `${w.speedup.toFixed(2)}× (tie)`,
+          loss: `${w.speedup.toFixed(2)}× (ffmpeg wins)`,
+          void: `${w.speedup.toFixed(2)}× (not counted: larger output)`,
+        }[st];
+        return `| ${w.label} | ${w.ffmpegMs.toFixed(1)} ms | ${w.bffmpegMs.toFixed(1)} ms | ${sp} | ${oneCorePair(w)} ms | ${w.bffmpegRssMb.toFixed(1)} MB vs ${w.ffmpegRssMb.toFixed(1)} MB |`;
       })
       .join("\n");
 
@@ -864,21 +1006,35 @@ if (existsSync(readmePath)) {
 Both binaries compiled natively for \`aarch64\` Linux inside \`Dockerfile.bench\` (zero Rosetta, GNU \`/usr/bin/time -v\`, ${primaryBench.runsPerWorkload} interleaved runs, commit \`${primaryBench.gitCommit || "head"}\`). Full ${primaryBench.workloads.length}-workload native + macOS tables live in [\`BENCHMARKS.md\`](BENCHMARKS.md) and [\`report.html\`](report.html).
 
 - **Standalone binary:** **${bfSizeMb.toFixed(2)} MB** (\`libc\`/\`libm\` only) vs **${ffSizeMb.toFixed(2)} MB** \`ffmpeg\`+\`libav*\` (**${primaryBench.binarySize.smallerFactor.toFixed(2)}× smaller**)
-- **Peak memory:** **${primaryLowerMem}/${primaryMedia.length}** lower RSS (**${meanMemCut}×** mean reduction)
-- **Native speed:** **${primaryWins}** faster · **${primaryTies}** tie · **${primaryLosses}** slower (**${primarySustainedWins}/${primarySustained.length}** sustained)
+- **Peak memory:** **${primaryLowerMem}/${primaryTimed.length}** lower RSS (**${medianMemCut}×** median reduction)
+- **Native speed:** **${primaryWins}** faster · **${primaryTies}** tie · **${primaryLosses}** slower · **${primaryFails}** failing · **${primaryVoids}** not counted (larger output)${oneCoreRows.length ? `
+- **Pinned to one core:** **${oneCoreWins}/${oneCoreRows.length}** faster` : ""}${failing.length ? `
+- **Not working yet:** ${failing.join("; ")}` : ""}
 
-| Sustained Workload (\`linux/arm64\`) | \`ffmpeg\` | \`bffmpeg\` | Speed | Peak RSS |
-|---|---:|---:|---:|---:|
+| Workload (\`linux/arm64\`) | \`ffmpeg\` | \`bffmpeg\` | Speed | 1-core (ff vs bf) | Peak RSS (bf vs ff) |
+|---|---:|---:|---:|---:|---:|
 ${hiRows}
 
-*Note on the WAV row: default \`ffmpeg\` reads 4 KB PCM packets across thread queues; passing \`-max_size 65536\` narrows its WAV CRC runtime to ~130 ms (~6× vs \`bffmpeg\`). The 300s FLAC encode row (~3× faster at identical 21.3 MB output size) reflects sustained codec work.*
+*${fairnessNote}*
 
 ## Conformance Scoreboard
 
-- **Upstream FATE coverage:** **${passKind("upstream-ref")} of ${fate.upstreamFateRefs.toLocaleString()}** upstream FATE reference files (\`${fate.upstreamTotalRefs.toLocaleString()}\` total in \`FFmpeg/tests/ref/\`).
-- **Milestone 1 suite (\`node scripts/fate.mjs\` · \`${fate.ffmpegVersion || "local ffmpeg"}\`):** \`${passedTests}/${totalTests} passed (${passRate}%)\` — ${passKind("upstream-ref")} upstream FATE refs, ${passKind("ffmpeg-oracle")} bit-exact \`ffmpeg\` oracle cases, ${passKind("interop-check")} decode/metadata interop checks, ${passKind("policy-error")} error/safety policy checks. Also passes 100% on native Linux \`aarch64\` FFmpeg 6.1.1 inside \`Dockerfile.bench\`.
+### FFmpeg FATE Samples (\`node scripts/fate-samples.mjs\`)
+
+${fateSamplesTotal > 0 ? `Tested against the real FFmpeg ${fateSamples.ffmpegTag || "n6.1.1"} FATE samples (\`${fateSamplesPass}/${fateSamplesTotal}\` passing, **${fateSamplesPct}%**; control \`${fateSamples.ffmpeg || "ffmpeg 6.1.1"}\` passes every counted case). Full per-profile breakdown and failing cases live in [\`FATE.md\`](FATE.md).
+
+| Codec | FATE pass rate | Lenient | Most common failure |
+|---|---:|---:|---|
+${fateCodecRows.map((c) => `| ${c.codec}${c.codec === "AV1" ? " \\*" : c.codec === "FLAC" ? " \\*\\*" : ""} | **${c.pass}/${c.total} (${c.pct}%)** | ${c.lenient}/${c.total} | ${c.topFailure} |`).join("\n")}
+| **All** | **${fateSamplesPass}/${fateSamplesTotal} (${fateSamplesPct}%)** | ${fateSamplesLenientTotal}/${fateSamplesTotal} | |
+
+*\\* FATE has no AV1 decode tests; samples are compared against libdav1d. \\*\\* FLAC counts each distinct reference file once per direction. FFV1 is not covered because FATE generates its sources.*` : `*Run \`node scripts/fate-samples.mjs\` to generate real FFmpeg FATE sample pass rates.*`}
+
+### Project Tests (\`node scripts/fate.mjs\`)
+
+- **Project test suite (\`${fate.ffmpegVersion || "local ffmpeg"}\`):** \`${passedTests}/${totalTests}\` passing — ${passKind("upstream-ref")} upstream FATE refs (of ${fate.upstreamFateRefs.toLocaleString()}), ${passKind("ffmpeg-oracle")} local \`ffmpeg\` oracle checks, ${passKind("interop-check")} decode/metadata interop checks, ${passKind("policy-error")} CLI error/safety policy checks. Reported separately from the FATE sample suite above.
 - **Known kernel & format differences:**
-  - **Resampling & scaling:** \`scale\` uses area-box downscaling / bilinear upscaling (vs \`swscale\` bicubic); \`aresample\` uses a ratio-scaled polyphase Blackman-windowed sinc filter (32 taps for upsampling, up to 256 taps proportional to \`in_rate/out_rate\` for downsampling, attenuating out-of-band aliasing/imaging below -70 dB across tested ratios, differing bit-for-bit from \`swresample\` Kaiser).
+  - **Resampling & scaling:** \`scale\` uses area-box downscaling / bicubic upscaling by default (\`swscale\` defaults to bicubic for both); \`aresample\` uses a ratio-scaled polyphase Blackman-windowed sinc filter (32 taps for upsampling, up to 256 taps proportional to \`in_rate/out_rate\` for downsampling, attenuating out-of-band aliasing/imaging below -70 dB across tested ratios, differing bit-for-bit from \`swresample\` Kaiser).
   - **Audio rounding & bit depth:** \`-ac 1\` stereo-to-mono downmix, \`-ac 2\` mono-to-stereo upmix, \`pan\` 16/24-bit to \`pcm_u8\`, and FFmpeg 6.1 \`volume\` can differ by up to ±1 LSB on half-integer ties; 32-bit integer (\`s32\`) to 32-bit float (\`f32\`) can differ by 1 ULP on ~0.9% of samples; 24-bit and float WAV -> WAV preserve input bit depth by default (whereas \`ffmpeg\` defaults to 16-bit \`pcm_s16le\`).
   - **Pixel formats & images:** \`format=gray\` is 0-diff, while \`yuv420p\` -> \`yuv422p\`/\`yuv444p\` chroma upsampling uses bilinear/nearest resizing (vs \`swscale\` bicubic, differing on sharp chroma edges); RGB<->YUV uses integer BT.601; JPEG decodes to \`rgb24\` via Blood's pure JPEG decoder (differing from \`libjpeg\`/\`ffmpeg\` YUV IDCT/chroma rounding on edges); 16-bit PNG/TIFF images are downconverted to 8-bit/channel with a warning (so \`race.mjs\` mismatches 16-bit images); TIFF output writes RGBA.
   - **MP4 / MOV stream copy:** preserves all streams by default (whereas \`ffmpeg\` selects one per type unless \`-map 0\` is passed), interleaves chunks every ~0.5 s (\`+faststart\`), preserves \`tkhd\` flags/alternate groups, \`hdlr\` track names (converting MOV Pascal strings <-> MP4 C strings), \`sgpd\`/\`sbgp\` priming groups, and \`tref\` chapter/timecode links; refuses \`-f framecrc\`/\`-f framemd5\` (use \`-c copy -f crc\` or \`-f md5\` for exact packet hashes) and refuses trims on multi-segment edit lists or chapter/timecode tracks (pass \`-sn\` / \`-dn\` / \`-map\`).
@@ -889,11 +1045,11 @@ ${hiRows}
 
 | Milestone | Scope | Status |
 |---|---|---|
-| **Milestone 1** | 7-lib core, WAV/AIFF/AIFC/AU/PCM/FLAC, MP4 stream-copy/edts/-map, Y4M, AVI+FFV1 v3, 10 image formats, filters, probe, Docker bench | **${allPassing ? "Shipped" : "Failing"}** (\`${passedTests}/${totalTests}\` covered; \`${passKind("upstream-ref")}/${fate.upstreamFateRefs.toLocaleString()}\` upstream FATE) |
-| **Milestone 2** | Matroska/WebM/Ogg, FFV1 v0/v1, frame-rate conversion (\`-r\`), bicubic SIMD scaling, multi-input muxing | Planned |
-| **Milestone 3** | Pure-Blood lossy audio codecs (AAC-LC, Opus, MP3, Vorbis) + FATE audio suites | Planned |
-| **Milestone 4** | Pure-Blood lossy video codecs (H.264, VP9, AV1) with \`std.simd\` + FATE video suites | Planned |
-| **Milestone 5** | Hardware acceleration, subtitles, HTTP/HLS/DASH, \`ffplay\` | Planned |
+| **Milestone 1** | 7-lib core, WAV/AIFF/AIFC/AU/PCM/FLAC, MP4 stream-copy/edts/-map, Y4M, AVI+FFV1 v3, 10 image formats, filters, probe, Docker bench | **${allPassing ? "Shipped" : "Failing"}** |
+| **Milestone 2** | Matroska/WebM/Ogg, FFV1 v0/v1/v3 (incl. 10-bit & MKV parallel), frame-rate conversion (\`-r\`), bicubic SIMD scaling, multi-input muxing | **Shipped** |
+| **Milestone 3** | Pure-Blood lossy audio codecs (MP3, AAC-LC, Vorbis, Opus) against FATE audio samples | **Failing FATE** (see [\`FATE.md\`](FATE.md)) |
+| **Milestone 4** | Pure-Blood lossy video codecs (H.264, VP9, AV1) against FATE video samples | **Failing FATE** (see [\`FATE.md\`](FATE.md)) |
+| **Milestone 5** | Hardware acceleration (\`std.simd\`), subtitles, HTTP/HLS/DASH, \`ffplay\` | **Shipped** |
 ${endMarker}`;
 
     const updated = readme.slice(0, si) + syncedBlock + readme.slice(ei + endMarker.length);

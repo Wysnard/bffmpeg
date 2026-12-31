@@ -234,6 +234,24 @@ priv fn sample_clamped(src: [u8], w: i64, h: i64, stride: u64, x: i64, y: i64) -
     src[cy * stride + cx].to_i32()
 }
 
+priv fn h264_h6_raw(src: [u8], wi: i64, hi: i64, stride: u64, sx: i64, sy: i64) -> i32 {
+    sample_clamped(src, wi, hi, stride, sx - 2i64, sy)
+        - 5i32 * sample_clamped(src, wi, hi, stride, sx - 1i64, sy)
+        + 20i32 * sample_clamped(src, wi, hi, stride, sx, sy)
+        + 20i32 * sample_clamped(src, wi, hi, stride, sx + 1i64, sy)
+        - 5i32 * sample_clamped(src, wi, hi, stride, sx + 2i64, sy)
+        + sample_clamped(src, wi, hi, stride, sx + 3i64, sy)
+}
+
+priv fn h264_v6_raw(src: [u8], wi: i64, hi: i64, stride: u64, sx: i64, sy: i64) -> i32 {
+    sample_clamped(src, wi, hi, stride, sx, sy - 2i64)
+        - 5i32 * sample_clamped(src, wi, hi, stride, sx, sy - 1i64)
+        + 20i32 * sample_clamped(src, wi, hi, stride, sx, sy)
+        + 20i32 * sample_clamped(src, wi, hi, stride, sx, sy + 1i64)
+        - 5i32 * sample_clamped(src, wi, hi, stride, sx, sy + 2i64)
+        + sample_clamped(src, wi, hi, stride, sx, sy + 3i64)
+}
+
 pub fn h264_mc_luma(
     src: [u8]
     w: u32
@@ -263,43 +281,92 @@ pub fn h264_mc_luma(
         return
     }
 
-    // 6-tap filter helper: (p[-2] - 5*p[-1] + 20*p[0] + 20*p[1] - 5*p[2] + p[3] + 16) >> 5
+    if dy == 0i32 {
+        for y in 0u64..bh {
+            let sy = iy + y.to_i64()
+            for x in 0u64..bw {
+                let sx = ix + x.to_i64()
+                let b = clip_u8((h264_h6_raw(src, wi, hi, stride, sx, sy) + 16i32) >> 5i32).to_i32()
+                let val = if dx == 2i32 {
+                    b
+                } else if dx == 1i32 {
+                    (sample_clamped(src, wi, hi, stride, sx, sy) + b + 1i32) >> 1i32
+                } else {
+                    (sample_clamped(src, wi, hi, stride, sx + 1i64, sy) + b + 1i32) >> 1i32
+                }
+                dst[dst_off + y * dst_stride + x] = val.to_u8()
+            }
+        }
+        return
+    }
+
+    if dx == 0i32 {
+        for y in 0u64..bh {
+            let sy = iy + y.to_i64()
+            for x in 0u64..bw {
+                let sx = ix + x.to_i64()
+                let hp = clip_u8((h264_v6_raw(src, wi, hi, stride, sx, sy) + 16i32) >> 5i32).to_i32()
+                let val = if dy == 2i32 {
+                    hp
+                } else if dy == 1i32 {
+                    (sample_clamped(src, wi, hi, stride, sx, sy) + hp + 1i32) >> 1i32
+                } else {
+                    (sample_clamped(src, wi, hi, stride, sx, sy + 1i64) + hp + 1i32) >> 1i32
+                }
+                dst[dst_off + y * dst_stride + x] = val.to_u8()
+            }
+        }
+        return
+    }
+
+    // Diagonal quarter-pel (e, g, p, r) using horizontal + vertical half-pels (no j needed)
+    if (dx == 1i32 || dx == 3i32) && (dy == 1i32 || dy == 3i32) {
+        let bx_off: i64 = if dx == 3i32 { 1i64 } else { 0i64 }
+        let by_off: i64 = if dy == 3i32 { 1i64 } else { 0i64 }
+        for y in 0u64..bh {
+            let sy = iy + y.to_i64()
+            for x in 0u64..bw {
+                let sx = ix + x.to_i64()
+                let b = clip_u8((h264_h6_raw(src, wi, hi, stride, sx, sy + by_off) + 16i32) >> 5i32).to_i32()
+                let hp = clip_u8((h264_v6_raw(src, wi, hi, stride, sx + bx_off, sy) + 16i32) >> 5i32).to_i32()
+                dst[dst_off + y * dst_stride + x] = ((b + hp + 1i32) >> 1i32).to_u8()
+            }
+        }
+        return
+    }
+
+    // Center half-pel j and adjacent quarter-pels (f, q, i, k): precompute unclipped h6 over bh+5 rows
+    let rows = bh + 5u64
+    let h6 = Vec.filled<i32>(rows * bw, 0i32)
+    for ry in 0u64..rows {
+        let sy = iy + ry.to_i64() - 2i64
+        for x in 0u64..bw {
+            h6[ry * bw + x] = h264_h6_raw(src, wi, hi, stride, ix + x.to_i64(), sy)
+        }
+    }
     for y in 0u64..bh {
+        let sy = iy + y.to_i64()
         for x in 0u64..bw {
             let sx = ix + x.to_i64()
-            let sy = iy + y.to_i64()
-            let g00 = sample_clamped(src, wi, hi, stride, sx, sy)
-            let g10 = sample_clamped(src, wi, hi, stride, sx + 1i64, sy)
-            let g01 = sample_clamped(src, wi, hi, stride, sx, sy + 1i64)
-            let g11 = sample_clamped(src, wi, hi, stride, sx + 1i64, sy + 1i64)
-            // Half-pel horizontal
-            let h_top = clip_u8((
-                sample_clamped(src, wi, hi, stride, sx - 2i64, sy)
-                - 5i32 * sample_clamped(src, wi, hi, stride, sx - 1i64, sy)
-                + 20i32 * g00 + 20i32 * g10
-                - 5i32 * sample_clamped(src, wi, hi, stride, sx + 2i64, sy)
-                + sample_clamped(src, wi, hi, stride, sx + 3i64, sy) + 16i32
-            ) >> 5i32).to_i32()
-            // Half-pel vertical
-            let v_left = clip_u8((
-                sample_clamped(src, wi, hi, stride, sx, sy - 2i64)
-                - 5i32 * sample_clamped(src, wi, hi, stride, sx, sy - 1i64)
-                + 20i32 * g00 + 20i32 * g01
-                - 5i32 * sample_clamped(src, wi, hi, stride, sx, sy + 2i64)
-                + sample_clamped(src, wi, hi, stride, sx, sy + 3i64) + 16i32
-            ) >> 5i32).to_i32()
-
-            let val: i32 = if dy == 0i32 {
-                if dx == 2i32 { h_top } else if dx == 1i32 { (g00 + h_top + 1i32) >> 1i32 } else { (g10 + h_top + 1i32) >> 1i32 }
-            } else if dx == 0i32 {
-                if dy == 2i32 { v_left } else if dy == 1i32 { (g00 + v_left + 1i32) >> 1i32 } else { (g01 + v_left + 1i32) >> 1i32 }
+            let j_raw = h6[y * bw + x]
+                - 5i32 * h6[(y + 1u64) * bw + x]
+                + 20i32 * h6[(y + 2u64) * bw + x]
+                + 20i32 * h6[(y + 3u64) * bw + x]
+                - 5i32 * h6[(y + 4u64) * bw + x]
+                + h6[(y + 5u64) * bw + x]
+            let j = clip_u8((j_raw + 512i32) >> 10i32).to_i32()
+            let val = if dx == 2i32 && dy == 2i32 {
+                j
+            } else if dx == 2i32 {
+                let row_idx = if dy == 1i32 { y + 2u64 } else { y + 3u64 }
+                let b = clip_u8((h6[row_idx * bw + x] + 16i32) >> 5i32).to_i32()
+                (b + j + 1i32) >> 1i32
             } else {
-                // Bilinear blend for quarter/diagonal positions
-                let wy0 = 4i32 - dy
-                let wx0 = 4i32 - dx
-                (g00 * wx0 * wy0 + g10 * dx * wy0 + g01 * wx0 * dy + g11 * dx * dy + 8i32) >> 4i32
+                let vx = if dx == 1i32 { sx } else { sx + 1i64 }
+                let hp = clip_u8((h264_v6_raw(src, wi, hi, stride, vx, sy) + 16i32) >> 5i32).to_i32()
+                (hp + j + 1i32) >> 1i32
             }
-            dst[dst_off + y * dst_stride + x] = clip_u8(val)
+            dst[dst_off + y * dst_stride + x] = val.to_u8()
         }
     }
 }

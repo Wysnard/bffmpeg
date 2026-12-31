@@ -256,6 +256,22 @@ pub fn emit_hash_or_wav(
         }
         return
     }
+    if out_fmt == "s16le" && bits == 16u16 {
+        if out_path == "-" || out_path.is_empty() {
+            std.sys.Stdio.write_out(pcm_le)?
+        } else {
+            write_all_file(out_path, pcm_le)?
+        }
+        return
+    }
+    if out_fmt == "f32le" && bits == 32u16 {
+        if out_path == "-" || out_path.is_empty() {
+            std.sys.Stdio.write_out(pcm_le)?
+        } else {
+            write_all_file(out_path, pcm_le)?
+        }
+        return
+    }
     if out_fmt == "wav" {
         let hdr = std.bytes.Bytes.with_capacity(44u64 + pcm_le.len())
         let fmt_tag: u16 = if bits == 32u16 && opts.codec_audio == "pcm_f32le" { 3u16 } else { 1u16 }
@@ -283,9 +299,7 @@ pub fn emit_hash_or_wav(
         return
     }
     if out_fmt == "opus" {
-        let opus_bytes = bffmpeg.avcodec.opus.encode_opus_ogg(pcm_le, sample_rate, channels)
-        write_all_file(out_path, opus_bytes.view_of())?
-        return
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "Opus encoding is not yet implemented (use flac, mp3, aac, or vorbis; OggOpus probe and -c copy are supported)" }
     }
     if out_fmt == "ogg" || out_fmt == "oga" {
         let ac = std.text.ascii_lower_str(opts.codec_audio)
@@ -295,9 +309,7 @@ pub fn emit_hash_or_wav(
             return
         }
         if ac == "opus" || ac == "libopus" {
-            let ob = bffmpeg.avcodec.opus.encode_opus_ogg(pcm_le, sample_rate, channels)
-            write_all_file(out_path, ob.view_of())?
-            return
+            fail bffmpeg.avutil.error.AvError.Unsupported { msg: "Opus encoding is not yet implemented (use flac, mp3, aac, or vorbis; OggOpus probe and -c copy are supported)" }
         }
         let ffmt = flac.Format { sample_rate, channels: channels.to_u8(), bits_per_sample: bits.to_u8() }
         let enc = flac.Encoder.new(ffmt) catch {
@@ -389,7 +401,7 @@ pub fn emit_hash_or_wav(
 pub fn run_mkv_source(
     opts: bffmpeg.cli.args.CliOptions
     out_fmt: str
-) needs { std.sys.Fs, std.sys.Stdio } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
     let raw = read_all_file(opts.input_path)?
     let mkv = bffmpeg.avformat.mkv.parse_mkv(raw.view_of(), true)?
     let is_copy = opts.codec_all == "copy" || (opts.codec_video == "copy" && opts.codec_audio == "copy")
@@ -487,10 +499,198 @@ pub fn run_mkv_source(
         return
     }
 
-    // Decode first video track if FFV1 -> Y4M/AVI/CRC/MD5/MKV
+    // Decode first video track if FFV1 (V_FFV1 or V_MS/VFW/FOURCC with biCompression="FFV1")
     for t in kept_tracks {
-        if t.track_type == bffmpeg.avformat.mkv.TRACK_VIDEO && t.codec_id == "V_FFV1" {
-            let use_v1 = t.codec_private.len() == 0u64
+        let is_vfw_ffv1 = t.codec_id == "V_MS/VFW/FOURCC" && t.codec_private.len() >= 40u64
+            && t.codec_private[16] == 'F' && t.codec_private[17] == 'F' && t.codec_private[18] == 'V' && t.codec_private[19] == '1'
+        if t.track_type == bffmpeg.avformat.mkv.TRACK_VIDEO && (t.codec_id == "V_FFV1" || is_vfw_ffv1) {
+            let extra: Vec<u8> = if is_vfw_ffv1 {
+                t.codec_private.slice(40u64, t.codec_private.len())
+            } else {
+                t.codec_private.clone()
+            }
+            let use_v1 = extra.len() == 0u64
+            let fps_num: i64 = if t.default_duration_ns > 0u64 { (1000000000u64 / t.default_duration_ns).to_i64() } else { 25i64 }
+            if !use_v1 && opts.video_filter.is_empty() && opts.pix_fmt.is_empty() && opts.out_fps_spec.is_empty()
+                && (out_fmt == "crc" || out_fmt == "md5" || out_fmt == "framecrc" || out_fmt == "framemd5" || out_fmt == "null" || out_fmt == "y4m" || out_fmt == "yuv4mpegpipe" || out_fmt == "rawvideo")
+            {
+                let dec0 = bffmpeg.avcodec.ffv1_codec.make_decoder(t.width, t.height, extra.view_of())?
+                let fbytes = dec0.frame_bytes()
+                let pf_opt = bffmpeg.avcodec.ffv1_codec.try_from_ffv1_pix_fmt(dec0.format())
+                let is_y4m = out_fmt == "y4m" || out_fmt == "yuv4mpegpipe"
+                if !(is_y4m && pf_opt is .None) {
+                    let vpkts: Vec<Vec<u8>> = []
+                    for p in mkv.packets {
+                        if p.track_number == t.track_number { vpkts.push(p.data.clone()) }
+                    }
+                    let nframes = vpkts.len()
+                    if nframes == 0u64 {
+                        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "no FFV1 packets found in Matroska track" }
+                    }
+                    // Detect GOP boundaries (RFC 9043 §4.5)
+                    let gstarts: Vec<u64> = []
+                    let gends: Vec<u64> = []
+                    for fi in 0u64..nframes {
+                        let pv = vpkts[fi].view_of()
+                        let is_kf = pv.len() >= 2u64 && std.bytes.load_u16_be(pv, 0u64) >= 32640u16
+                        if fi == 0u64 || is_kf {
+                            if gstarts.len() > 0u64 { gends.push(fi) }
+                            gstarts.push(fi)
+                        }
+                    }
+                    gends.push(nframes)
+                    let ngops = gstarts.len()
+                    let req_t: u64 = if opts.threads_requested.is_empty() || opts.threads_requested == "auto" || opts.threads_requested == "0" {
+                        0u64
+                    } else {
+                        std.num.parse_u64(opts.threads_requested) catch {
+                            std.Malformed { .. } => 0u64
+                            std.Overflow { .. } => 0u64
+                        }
+                    }
+                    let wcap: u64 = if req_t > 0u64 && req_t < 8u64 { req_t } else { 8u64 }
+                    let sz = ffv1.Size { width: t.width.to_u64(), height: t.height.to_u64() }
+                    let extra_v = extra.view_of()
+
+                    if out_fmt == "md5" && ngops >= 2u64 && req_t != 1u64 {
+                        let raw_win = if fbytes > 0u64 { 36000000u64 / fbytes } else { 16u64 }
+                        let win: u64 = if raw_win < 4u64 { 4u64 } else if raw_win > 24u64 { 24u64 } else { raw_win }
+                        let pool_n = win + 4u64
+                        let free_ch = std.sync.Channel.new<Vec<u8>>(pool_n + 2u64)
+                        let done_ch = std.sync.Channel.new<(u64, Vec<u8>)>(pool_n + 2u64)
+                        for _ in 0u64..pool_n { let _ = free_ch.send(Vec.zeroed_u8(fbytes)) }
+                        let cpos = std.sync.Atomic.new<u64>(0u64)
+                        let next_g = std.sync.Atomic.new<u64>(0u64)
+                        let err_f = std.sync.Atomic.new<u32>(0u32)
+                        let md5_out = std.Vec.zeroed_atomic_u32(4u64)
+                        let dcap = if wcap > 6u64 { 6u64 } else { wcap }
+                        let dw = if ngops > dcap { dcap } else { ngops }
+                        let gs_v = gstarts.view_of()
+                        let ge_v = gends.view_of()
+                        let vp_v = vpkts.view_of()
+                        std.tasks.parallel_for(dw + 1u64) { wid =>
+                            if wid == 0u64 {
+                                let st = bffmpeg.avutil.md5.new()
+                                let pend = Map.new<u64, Vec<u8>>()
+                                let want: u64 = 0u64
+                                while want < nframes {
+                                    if pend.contains(want) {
+                                        if pend.remove(want) is .Some(buf) {
+                                            bffmpeg.avutil.md5.update(mut st, buf.view_of())
+                                            want += 1u64
+                                            cpos.store(want, std.sync.Ordering.Release)
+                                            let _ = free_ch.send(move buf)
+                                        }
+                                        continue
+                                    }
+                                    let mr = try done_ch.recv()
+                                    let .Ok((idx, data)) = mr else { err_f.store(1u32, std.sync.Ordering.Release); break }
+                                    if idx == want {
+                                        bffmpeg.avutil.md5.update(mut st, data.view_of())
+                                        want += 1u64
+                                        cpos.store(want, std.sync.Ordering.Release)
+                                        let _ = free_ch.send(move data)
+                                    } else {
+                                        pend.insert(idx, move data)
+                                    }
+                                }
+                                if err_f.load(std.sync.Ordering.Acquire) == 0u32 {
+                                    let dig = bffmpeg.avutil.md5.finish(mut st)
+                                    for wi in 0u64..4u64 {
+                                        md5_out[wi].store(std.bytes.load_u32_le(dig, wi * 4u64), std.sync.Ordering.Release)
+                                    }
+                                }
+                                return
+                            }
+                            let dr0 = try ffv1.Decoder.new(sz, extra_v)
+                            let .Ok(dec) = dr0 else { err_f.store(1u32, std.sync.Ordering.Release); done_ch.close(); free_ch.close(); return }
+                            loop {
+                                if err_f.load(std.sync.Ordering.Acquire) != 0u32 { break }
+                                let g = next_g.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                                if g >= ngops { break }
+                                dec.reset()
+                                let bad = false
+                                for fi in gs_v[g]..ge_v[g] {
+                                    while fi >= cpos.load(std.sync.Ordering.Acquire) + win {
+                                        if err_f.load(std.sync.Ordering.Acquire) != 0u32 { bad = true; break }
+                                        std.tasks.sleep(std.time.Duration { ns: 50000i64 }) catch { std.tasks.Cancelled => { bad = true; break } }
+                                    }
+                                    if bad { break }
+                                    let br = try free_ch.recv()
+                                    let .Ok(buf) = br else { bad = true; break }
+                                    let dr = try dec.decode_into(vp_v[fi].view_of(), mut buf.view_of_mut())
+                                    if dr is .Err(_) { err_f.store(1u32, std.sync.Ordering.Release); done_ch.close(); free_ch.close(); bad = true; break }
+                                    if done_ch.send((fi, move buf)) is .Err(_) { bad = true; break }
+                                }
+                                if bad { break }
+                            }
+                        }
+                        std.sync.Channel.release(move free_ch)
+                        std.sync.Channel.release(move done_ch)
+                        if err_f.load(std.sync.Ordering.Acquire) != 0u32 {
+                            fail bffmpeg.avutil.error.AvError.BadHeader { msg: "MKV FFV1 parallel decode failed" }
+                        }
+                        let dig: [u8; 16] = [0u8; 16]
+                        for wi in 0u64..4u64 {
+                            let w = md5_out[wi].load(std.sync.Ordering.Acquire)
+                            dig[wi * 4u64] = (w & 0xffu32).to_u8()
+                            dig[wi * 4u64 + 1u64] = ((w >> 8u32) & 0xffu32).to_u8()
+                            dig[wi * 4u64 + 2u64] = ((w >> 16u32) & 0xffu32).to_u8()
+                            dig[wi * 4u64 + 3u64] = ((w >> 24u32) & 0xffu32).to_u8()
+                        }
+                        let b = std.bytes.Bytes.with_capacity(48u64)
+                        bffmpeg.avformat.hash_muxer.format_md5_line(mut b, dig)
+                        if opts.output_path == "-" || opts.output_path.is_empty() {
+                            std.sys.Stdio.write_out(b.view_of())?
+                        } else {
+                            write_all_file(opts.output_path, b.view_of())?
+                        }
+                        return
+                    }
+
+                    // Sequential streaming fallback for single-GOP / crc / framemd5 / framecrc / y4m / rawvideo / null
+                    let px = Vec.zeroed_u8(fbytes)
+                    let crc: u32 = 1u32
+                    let md5_st = bffmpeg.avutil.md5.new()
+                    let text_out = std.bytes.Bytes.with_capacity(2048u64)
+                    if out_fmt == "framecrc" || out_fmt == "framemd5" {
+                        let hk = if out_fmt == "framemd5" { bffmpeg.avformat.hash_muxer.FrameHashKind.FrameMd5 } else { bffmpeg.avformat.hash_muxer.FrameHashKind.FrameCrc }
+                        bffmpeg.avformat.hash_muxer.write_framehash_video_header(mut text_out, hk, opts.bitexact, 1i64, fps_num, "rawvideo", t.width, t.height, 1i64, 1i64)
+                    }
+                    let raw_out = std.bytes.Bytes.new()
+                    if is_y4m {
+                        if pf_opt is .Some(pf) {
+                            bffmpeg.avformat.y4m.write_header(mut raw_out, t.width, t.height, fps_num, 1i64, 1i64, 1i64, 'p', pf)?
+                        }
+                    }
+                    for fi in 0u64..nframes {
+                        dec0.decode_into(vpkts[fi].view_of(), mut px.view_of_mut()) catch {
+                            e => fail bffmpeg.avutil.error.AvError.BadHeader { msg: "MKV FFV1 decode: $e" }
+                        }
+                        if out_fmt == "crc" { crc = bffmpeg.avutil.adler32.update(crc, px.view_of()) }
+                        else if out_fmt == "md5" { bffmpeg.avutil.md5.update(mut md5_st, px.view_of()) }
+                        else if out_fmt == "framemd5" { bffmpeg.avformat.hash_muxer.write_framemd5_packet(mut text_out, 0u64, fi.to_i64(), fi.to_i64(), 1i64, px.view_of()) }
+                        else if out_fmt == "framecrc" { bffmpeg.avformat.hash_muxer.write_framecrc_packet(mut text_out, 0u64, fi.to_i64(), fi.to_i64(), 1i64, px.view_of()) }
+                        else if is_y4m { raw_out.push_bytes(b"FRAME\n"); raw_out.push_bytes(px.view_of()) }
+                        else if out_fmt == "rawvideo" { raw_out.push_bytes(px.view_of()) }
+                    }
+                    if out_fmt == "null" { return }
+                    if out_fmt == "crc" {
+                        let b = std.bytes.Bytes.with_capacity(20u64)
+                        bffmpeg.avformat.hash_muxer.format_crc_line(mut b, crc)
+                        if opts.output_path == "-" || opts.output_path.is_empty() { std.sys.Stdio.write_out(b.view_of())? } else { write_all_file(opts.output_path, b.view_of())? }
+                    } else if out_fmt == "md5" {
+                        let b = std.bytes.Bytes.with_capacity(48u64)
+                        bffmpeg.avformat.hash_muxer.format_md5_line(mut b, bffmpeg.avutil.md5.finish(mut md5_st))
+                        if opts.output_path == "-" || opts.output_path.is_empty() { std.sys.Stdio.write_out(b.view_of())? } else { write_all_file(opts.output_path, b.view_of())? }
+                    } else if out_fmt == "framecrc" || out_fmt == "framemd5" {
+                        if opts.output_path == "-" || opts.output_path.is_empty() { std.sys.Stdio.write_out(text_out.view_of())? } else { write_all_file(opts.output_path, text_out.view_of())? }
+                    } else {
+                        if opts.output_path == "-" || opts.output_path.is_empty() { std.sys.Stdio.write_out(raw_out.view_of())? } else { write_all_file(opts.output_path, raw_out.view_of())? }
+                    }
+                    return
+                }
+            }
             let frames: Vec<bffmpeg.avutil.frame.VideoFrame> = []
             if use_v1 {
                 let dec = bffmpeg.avcodec.ffv1_v1.make_v1_decoder(t.width, t.height)
@@ -499,7 +699,7 @@ pub fn run_mkv_source(
                     frames.push(bffmpeg.avcodec.ffv1_v1.decode_v1_frame(mut dec, p.data.view_of())?)
                 }
             } else {
-                let dec = bffmpeg.avcodec.ffv1_codec.make_decoder(t.width, t.height, t.codec_private.view_of())?
+                let dec = bffmpeg.avcodec.ffv1_codec.make_decoder(t.width, t.height, extra.view_of())?
                 let pf = bffmpeg.avcodec.ffv1_codec.from_ffv1_pix_fmt(dec.format())?
                 for p in mkv.packets {
                     if p.track_number != t.track_number { continue }
@@ -509,7 +709,6 @@ pub fn run_mkv_source(
                     frames.push(bffmpeg.avutil.frame.VideoFrame { width: t.width, height: t.height, fmt: pf, pts: p.pts_ns, data: pix })
                 }
             }
-            let fps_num: i64 = if t.default_duration_ns > 0u64 { (1000000000u64 / t.default_duration_ns).to_i64() } else { 25i64 }
             emit_video_frames(frames, fps_num, 1i64, out_fmt, opts)?
             return
         }
@@ -617,13 +816,7 @@ pub fn run_ogg_source(
     }
 
     if s.codec_name == "opus" {
-        let dec = bffmpeg.avcodec.opus.make_decoder(s.channels, s.pre_skip)
-        let pcm = std.bytes.Bytes.new()
-        for i in 2u64..s.packets.len() {
-            bffmpeg.avcodec.opus.decode_packet(mut dec, s.packets[i].data.view_of(), mut pcm)
-        }
-        emit_hash_or_wav(pcm.view_of(), 48000u32, dec.channels, 16u16, out_fmt, opts.output_path, opts)?
-        return
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "Opus decoding is not yet implemented (OggOpus probe and -c copy stream copy are supported)" }
     }
 
     fail bffmpeg.avutil.error.AvError.Unsupported { msg: "Ogg codec '${s.codec_name}' decode not supported" }
@@ -658,6 +851,11 @@ pub fn probe_mp3(path: str, file_size: u64, json_output: bool) -> std.bytes.Byte
 
 pub fn run_mp3_source(opts: bffmpeg.cli.args.CliOptions, out_fmt: str) needs { std.sys.Fs, std.sys.Stdio } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
     let raw = read_all_file(opts.input_path)?
+    if out_fmt == "f32le" || opts.codec_audio == "pcm_f32le" {
+        let (pcm, sr, ch) = bffmpeg.avcodec.mp3.decode_mp3_file_f32le(raw.view_of())?
+        emit_hash_or_wav(pcm.view_of(), sr, ch, 32u16, out_fmt, opts.output_path, opts)?
+        return
+    }
     let (pcm, sr, ch) = bffmpeg.avcodec.mp3.decode_mp3_file(raw.view_of())?
     emit_hash_or_wav(pcm.view_of(), sr, ch, 16u16, out_fmt, opts.output_path, opts)?
 }
