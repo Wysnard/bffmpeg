@@ -597,11 +597,75 @@ priv fn search_candidates(f: FrameRec, mx: u64, my: u64, smv: (i32, i32)) -> [(i
     c
 }
 
-// Predict and code the whole macroblock with one vector, in e.cur
-priv fn code_inter16(mut e: Enc, mx: u64, my: u64, mv: (i32, i32), qp: i32) {
-    predict_inter(mut e, mx, my, 0u64, 0u64, 16u64, 16u64, mv)
+// Motion of an inter macroblock split as mb_type says: per 8x8 quadrant, repeated over larger partitions
+@derive(Copy)
+pub struct PartMotion {
+    pub cost: i32 // SATD cost of the whole macroblock, type bits included
+    pub mv: [(i32, i32); 4]
+    pub mvd: [(i32, i32); 4]
+}
+
+// Number and size of the partitions of an inter type; partition i starts at quadrant part_quad(t, i)
+priv fn part_shape(t: u8) -> (u64, u64, u64) {
+    match t {
+        1u8 => (1u64, 16u64, 16u64) // MB_P16
+        2u8 => (2u64, 16u64, 8u64)  // MB_P16X8
+        3u8 => (2u64, 8u64, 16u64)  // MB_P8X16
+        _ => (4u64, 8u64, 8u64)
+    }
+}
+
+@inline(always)
+priv fn part_quad(t: u8, i: u64) -> u64 { if t == MB_P16X8 { i * 2u64 } else { i } }
+
+// mb_type, and sub_mb_type where there is one
+@inline(always)
+priv fn part_type_bits(t: u8) -> i32 { if t == MB_P16 { 1i32 } else if t == MB_P8X8 { 9i32 } else { 3i32 } }
+
+// Record one partition's motion in the picture grid, where prediction of the following ones finds it
+priv fn set_part(mut f: FrameRec, mx: u64, my: u64, t: u8, i: u64, m: PartMotion) {
+    let (_, w, h) = part_shape(t)
+    let q = part_quad(t, i)
+    set_motion(mut f, mx * 4u64 + (q & 1u64) * 2u64, my * 4u64 + (q >> 1u64) * 2u64, w / 4u64, h / 4u64, m.mv[q], m.mvd[q], 0i8)
+}
+
+// Find the motion of every partition of type t, in decoding order
+priv fn search_parts(mut e: Enc, mx: u64, my: u64, t: u8, cands: [(i32, i32)], qp: i32) -> PartMotion {
+    let (n, w, h) = part_shape(t)
+    let r = PartMotion { cost: (LAMBDA16[qp.to_u64()] * part_type_bits(t)) >> 4i32, mv: [(0i32, 0i32); 4], mvd: [(0i32, 0i32); 4] }
+    for i in 0u64..n {
+        let q = part_quad(t, i)
+        let ox = (q & 1u64) * 8u64
+        let oy = (q >> 1u64) * 8u64
+        let pmv = pred_mv(e.f, mx * 4u64 + ox / 4u64, my * 4u64 + oy / 4u64, w / 4u64, h / 4u64)
+        let m = motion_search(e, mx, my, ox, oy, w, h, pmv, cands, qp)
+        r.cost += m.cost
+        for y in 0u64..(h / 8u64) {
+            for x in 0u64..(w / 8u64) {
+                r.mv[q + y * 2u64 + x] = m.mv
+                r.mvd[q + y * 2u64 + x] = (m.mv.0 - pmv.0, m.mv.1 - pmv.1)
+            }
+        }
+        set_part(mut e.f, mx, my, t, i, r)
+    }
+    r
+}
+
+// Predict and code the macroblock in e.cur with this motion; returns its cost J
+priv fn code_inter(mut e: Enc, mx: u64, my: u64, t: u8, m: PartMotion, qp: i32) -> i32 {
+    let (n, w, h) = part_shape(t)
+    let bits = 1i32 + part_type_bits(t) // skip run and type
+    for i in 0u64..n {
+        let q = part_quad(t, i)
+        predict_inter(mut e, mx, my, (q & 1u64) * 8u64, (q >> 1u64) * 8u64, w, h, m.mv[q])
+        bits += se_bits(m.mvd[q].0) + se_bits(m.mvd[q].1)
+    }
+    e.cur.mv = m.mv
+    e.cur.mvd = m.mvd
     code_luma_inter(e.f, mut e.cur, e.fenc.view_of(), mx, my, qp)
     code_chroma(e.f, mut e.cur, e.fenc.view_of(), mx, my, qp, false)
+    bits += residual_bits(e.f, e.cur, mx, my, t)
+    mb_ssd(e.fenc.view_of(), e.cur) + rate_cost(bits, qp)
 }
 
 priv fn inter_mb(mut e: Enc, mx: u64, my: u64, qp: i32) {
@@ -610,10 +674,11 @@ priv fn inter_mb(mut e: Enc, mx: u64, my: u64, qp: i32) {
     let pmv = pred_mv(e.f, mx * 4u64, my * 4u64, 4u64, 4u64)
     let smv = skip_mv(e.f, mx, my, pmv)
     // P_Skip at once when nothing of its residual survives quantisation; otherwise remember what skipping costs
-    let j_skip = std.i32.MAX
+    e.best_j = std.i32.MAX
+    e.best_type = MB_P_SKIP
     if mv_ok(e, x0, y0, 16u64, 16u64, smv) {
         predict_inter(mut e, mx, my, 0u64, 0u64, 16u64, 16u64, smv)
-        j_skip = mb_ssd(e.fenc.view_of(), e.cur)
+        e.best_j = mb_ssd(e.fenc.view_of(), e.cur)
         code_luma_inter(e.f, mut e.cur, e.fenc.view_of(), mx, my, qp)
         code_chroma(e.f, mut e.cur, e.fenc.view_of(), mx, my, qp, false)
         if e.cur.cbp == 0u8 {
@@ -622,20 +687,25 @@ priv fn inter_mb(mut e: Enc, mx: u64, my: u64, qp: i32) {
         }
     }
 
-    let m = motion_search(e, mx, my, 0u64, 0u64, 16u64, 16u64, pmv, search_candidates(e.f, mx, my, smv), qp)
-    let mv = m.mv
-    code_inter16(mut e, mx, my, mv, qp)
-    let mvd = (mv.0 - pmv.0, mv.1 - pmv.1)
-    let bits = 2i32 + se_bits(mvd.0) + se_bits(mvd.1) + residual_bits(e.f, e.cur, mx, my, MB_P16) // skip run, mb_type
-    let j_inter = mb_ssd(e.fenc.view_of(), e.cur) + rate_cost(bits, qp)
-    e.best_j = j_skip
-    e.best_type = MB_P_SKIP
-    let _ = consider(mut e, MB_P16, j_inter)
+    // Motion for each partitioning; the splits start from what the larger blocks found
+    let near = search_candidates(e.f, mx, my, smv)
+    let m16 = search_parts(mut e, mx, my, MB_P16, near, qp)
+    let m8 = search_parts(mut e, mx, my, MB_P8X8, [m16.mv[0], smv, near[1], near[2]], qp)
+    let split = [m16.mv[0], m8.mv[0], m8.mv[1], m8.mv[2], m8.mv[3]]
+    let m16x8 = search_parts(mut e, mx, my, MB_P16X8, split, qp)
+    let m8x16 = search_parts(mut e, mx, my, MB_P8X16, split, qp)
+    let low = std.num.min(std.num.min(m16.cost, m8.cost), std.num.min(m16x8.cost, m8x16.cost))
+    let trial = [(MB_P16, m16), (MB_P16X8, m16x8), (MB_P8X16, m8x16), (MB_P8X8, m8)]
+    for (t, m) in trial {
+        if m.cost > low + low / 16i32 { continue }
+        let j = code_inter(mut e, mx, my, t, m, qp)
+        let _ = consider(mut e, t, j)
+    }
 
     // Intra when its prediction is in the running at all, then on the full cost
     load_borders(e, mut e.cur, mx, my)
     let icost = choose_i16(mut e, mx, my, qp)
-    if icost < m.cost + m.cost / 2i32 {
+    if icost < low + low / 2i32 {
         consider_intra(mut e, mx, my, qp)
         if e.best_type >= MB_I16 {
             commit_intra(mut e, mx, my, qp)
@@ -648,8 +718,11 @@ priv fn inter_mb(mut e: Enc, mx: u64, my: u64, qp: i32) {
         return
     }
     std.mem.swap<MbBuf>(mut e.cur, mut e.best)
-    commit(mut e, mx, my, MB_P16, qp)
-    set_motion(mut e.f, mx * 4u64, my * 4u64, 4u64, 4u64, mv, mvd, 0i8)
+    let t = e.best_type
+    commit(mut e, mx, my, t, qp)
+    let (n, _, _) = part_shape(t)
+    let m = PartMotion { cost: 0i32, mv: e.cur.mv, mvd: e.cur.mvd }
+    for i in 0u64..n { set_part(mut e.f, mx, my, t, i, m) }
 }
 
 // First pass over a frame. Fills every field of e.f and e.rec_*.

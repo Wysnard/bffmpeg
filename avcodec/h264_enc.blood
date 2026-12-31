@@ -110,6 +110,8 @@ pub struct MbBuf {
     pub i16_mode: u8
     pub chroma_mode: u8
     pub i4_mode: [u8; 16] // blkIdx order
+    pub mv: [(i32, i32); 4] // per 8x8 quadrant
+    pub mvd: [(i32, i32); 4]
 }
 
 pub const YO: u64 = 36u64
@@ -158,6 +160,7 @@ priv fn mbbuf_new() -> MbBuf {
     MbBuf {
         y: Vec.filled<u8>(YS * 17u64, 128u8), u: Vec.filled<u8>(CS * 9u64, 128u8), v: Vec.filled<u8>(CS * 9u64, 128u8)
         coef: Vec.filled<i16>(MB_COEFS, 0i16), nz: [0u8; 24], cbp: 0u8, i16_mode: 0u8, chroma_mode: 0u8, i4_mode: [2u8; 16]
+        mv: [(0i32, 0i32); 4], mvd: [(0i32, 0i32); 4]
     }
 }
 
