@@ -1079,6 +1079,7 @@ priv fn decode_mp3_file_fmt(data: [u8], as_f32: bool) -> (Vec<u8>, u32, u16) fai
                     if w != 0i32 && bffmpeg.avcodec.audio_dsp.br_msb_read(mut mbr, md, 1u32) != 0u32 { w = -w }
                     if x != 0i32 && bffmpeg.avcodec.audio_dsp.br_msb_read(mut mbr, md, 1u32) != 0u32 { x = -x }
                     if y != 0i32 && bffmpeg.avcodec.audio_dsp.br_msb_read(mut mbr, md, 1u32) != 0u32 { y = -y }
+                    if mbr.pos_bits > end_bit { break } // runs past the granule: stuffing bits, not a quad
                     is_vals[idx] = v
                     is_vals[idx + 1u64] = w
                     is_vals[idx + 2u64] = x
