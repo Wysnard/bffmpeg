@@ -719,6 +719,23 @@ priv fn prefer_dual_stereo(coeffs: [f32], energy: [f32]) -> bool {
     gain <= 0.0f64
 }
 
+// Tilt of the bit allocation (0..10, 5 = neutral): larger values move bits towards low bands.
+priv fn choose_alloc_trim(st: CeltEncState) -> i32 {
+    let ch = st.channels
+    // Below 80 kb/s the high bands need relatively more help
+    let rate = (st.framebits.to_f64() * 50.0f64 / 1000.0f64)
+    let trim = 4.0f64 + std.f64.clamp((rate - 64.0f64) / 16.0f64, 0.0f64, 1.0f64)
+    let tilt: f64 = 0.0f64
+    for c in 0u64..ch {
+        for b in 0u64..(CELT_MAX_BANDS - 1u64) {
+            tilt += st.energy[c * CELT_MAX_BANDS + b].to_f64() * (2.0f64 * b.to_f64() - 19.0f64)
+        }
+    }
+    tilt = tilt / (ch * (CELT_MAX_BANDS - 1u64)).to_f64()
+    trim -= std.f64.clamp((tilt + 1.0f64) / 6.0f64, -2.0f64, 2.0f64)
+    std.f64.clamp(std.f64.floor(trim + 0.5f64), 0.0f64, 10.0f64).to_i32()
+}
+
 @overflow(wrap)
 priv fn celt_encode_one_frame(
     mut st: CeltEncState
@@ -869,7 +886,7 @@ priv fn celt_encode_one_frame(
         tf_bits = 5u32
     }
 
-    // 5. Bit allocation (exact mirror of celt_bitalloc with spread=0, boost=0, alloc_trim=5)
+    // 5. Bit allocation (exact mirror of celt_bitalloc with spread=0, boost=0)
     if rc_enc_tell(st.rc).to_i32() + 4i32 <= st.framebits {
         rc_enc_cdf(mut st.rc, 0u32, bffmpeg.avcodec.opus_tables.CELT_MODEL_SPREAD)
     }
@@ -889,7 +906,8 @@ priv fn celt_encode_one_frame(
 
     let alloc_trim: i32 = 5i32
     if rc_enc_tell_frac(st.rc).to_i32() + 48i32 <= tbits_8ths {
-        rc_enc_cdf(mut st.rc, 5u32, bffmpeg.avcodec.opus_tables.CELT_MODEL_ALLOC_TRIM)
+        alloc_trim = choose_alloc_trim(st)
+        rc_enc_cdf(mut st.rc, alloc_trim.to_u32(), bffmpeg.avcodec.opus_tables.CELT_MODEL_ALLOC_TRIM)
     }
 
     tbits_8ths = (st.framebits << 3i32) - rc_enc_tell_frac(st.rc).to_i32() - 1i32
