@@ -3545,6 +3545,27 @@ pub fn encode_aac_raw_packets_bitrate(pcm_s16le: [u8], sample_rate: u32, channel
     (packets, sr_idx)
 }
 
+// Raw AAC-LC frames for containers that carry the configuration out of band.
+// `priming` counts the samples per channel a decoder outputs before the first real one.
+pub struct AacStream {
+    pub frames: Vec<Vec<u8>>
+    pub config: Vec<u8> // AudioSpecificConfig
+    pub priming: u32
+}
+
+pub fn encode_aac_stream(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rate: u32) -> AacStream fails { bffmpeg.avutil.error.AvError } {
+    if channels != 1u16 && channels != 2u16 {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "AAC encoding of $channels channels" }
+    }
+    if AAC_SAMPLE_RATES[find_sr_idx(sample_rate).to_u64()] != sample_rate {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "AAC sample rate $sample_rate" }
+    }
+    let (frames, sr_idx) = encode_aac_raw_packets_bitrate(pcm_s16le, sample_rate, channels, bit_rate)
+    // Object type 2 (AAC-LC), rate index, channel configuration, 1024-sample frames.
+    let bits: u16 = (2u16 << 11u16) | (sr_idx.to_u16() << 7u16) | (channels << 3u16)
+    AacStream { frames, config: [(bits >> 8u16).to_u8(), (bits & 0xffu16).to_u8()], priming: 1024u32 }
+}
+
 pub fn wrap_adts_frame(raw: [u8], sr_idx: u8, channels: u16, mut out: std.bytes.Bytes) {
     let flen = raw.len() + 7u64
     let ch = channels.to_u8() & 0x07u8
