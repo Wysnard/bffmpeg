@@ -134,18 +134,52 @@ priv fn store_levels(qz: [i32; 16], first: u64, mut coef: [i16], co: u64) -> u8 
     n
 }
 
+@overflow(wrap)
+priv fn clear_levels(mut coef: [i16], at: u64, n: u64) { std.slice.fill<i16>(mut coef[at..(at + n)], 0i16) }
+
 // Inter luma: b.y holds the prediction on entry and the reconstruction on return. Sets the luma bits of cbp.
-priv fn code_luma_inter(mut b: MbBuf, fenc: [u8], qp: i32) {
+// A 4x4 block, then an 8x8 block, keeps its levels only when the distortion they remove is worth their bits.
+priv fn code_luma_inter(f: FrameRec, mut b: MbBuf, fenc: [u8], mx: u64, my: u64, qp: i32) {
     let cbp: u8 = 0u8
-    for k in 0u64..16u64 {
-        let so = BLK4_Y[k] * 64u64 + BLK4_X[k] * 4u64
-        let po = YO + BLK4_Y[k] * 4u64 * YS + BLK4_X[k] * 4u64
-        let qz: [i32; 16] = [0i32; 16]
-        let any = quant4x4(fdct_diff(fenc, so, 16u64, b.y.view_of(), po, YS), qp, false, mut qz)
-        b.nz[k] = store_levels(qz, 0u64, mut b.coef.items.slice_mut(0u64, MB_COEFS), k * 16u64)
-        if any {
-            cbp = cbp | (1u8 << (k >> 2u64).to_u8())
-            add_residual(b.coef.view_of(), k * 16u64, qp, false, 0i32, mut b.y.items.slice_mut(0u64, YS * 17u64), po, YS)
+    b.nz = [0u8; 24]
+    for g in 0u64..4u64 {
+        let gain8: i32 = 0i32 // distortion removed by the coded blocks of this 8x8
+        let bits8: i32 = 0i32 // bits of all four blocks
+        let po8 = YO + (g >> 1u64) * 8u64 * YS + (g & 1u64) * 8u64
+        let saved: [u8; 64] = [0u8; 64]
+        for k in (g * 4u64)..(g * 4u64 + 4u64) {
+            let so = BLK4_Y[k] * 64u64 + BLK4_X[k] * 4u64
+            let po = YO + BLK4_Y[k] * 4u64 * YS + BLK4_X[k] * 4u64
+            let at = (k & 3u64) * 16u64
+            let nc = luma_nc(f, b, mx, my, k)
+            let qz: [i32; 16] = [0i32; 16]
+            let any = quant4x4(fdct_diff(fenc, so, 16u64, b.y.view_of(), po, YS), qp, false, mut qz)
+            b.nz[k] = store_levels(qz, 0u64, mut b.coef.items.slice_mut(0u64, MB_COEFS), k * 16u64)
+            let empty = if nc < 2i32 { 1i32 } else if nc < 4i32 { 2i32 } else if nc < 8i32 { 4i32 } else { 6i32 }
+            copy_block(b.y.view_of(), po, YS, mut saved, at, 4u64, 4u64, 4u64)
+            if any {
+                let before = ssd(fenc, so, 16u64, saved, at, 4u64, 4u64, 4u64)
+                add_residual(b.coef.view_of(), k * 16u64, qp, false, 0i32, mut b.y.items.slice_mut(0u64, YS * 17u64), po, YS)
+                let gain = before - ssd(fenc, so, 16u64, b.y.view_of(), po, YS, 4u64, 4u64)
+                let bits = cavlc_block_bits(nc, 16u64, b.coef.view_of(), k * 16u64)
+                if gain > rate_cost(bits - empty, qp) {
+                    gain8 += gain
+                    bits8 += bits
+                    continue
+                }
+                copy_block(saved, at, 4u64, mut b.y.items.slice_mut(0u64, YS * 17u64), po, YS, 4u64, 4u64)
+                clear_levels(mut b.coef.items.slice_mut(0u64, MB_COEFS), k * 16u64, 16u64)
+                b.nz[k] = 0u8
+            }
+            bits8 += empty
+        }
+        if gain8 > rate_cost(bits8, qp) {
+            cbp = cbp | (1u8 << g.to_u8())
+        } else {
+            for k in 0u64..4u64 {
+                copy_block(saved, k * 16u64, 4u64, mut b.y.items.slice_mut(0u64, YS * 17u64), po8 + (k >> 1u64) * 4u64 * YS + (k & 1u64) * 4u64, YS, 4u64, 4u64)
+                b.nz[g * 4u64 + k] = 0u8
+            }
         }
     }
     b.cbp = (b.cbp & 0xf0u8) | cbp
@@ -220,30 +254,58 @@ priv fn quant_chroma(pred: [u8], src: [u8], cqp: i32, is_intra: bool, mut coef: 
 }
 
 @overflow(wrap)
-priv fn recon_chroma(mut rec: [u8], cqp: i32, coef: [i16], dc_at: u64, ac_at: u64) {
+priv fn recon_chroma(mut rec: [u8], cqp: i32, coef: [i16], dc_at: u64, ac_at: u64, with_ac: bool) {
+    let none: [i16; 16] = [0i16; 16]
     let inv = hadamard2x2([coef[dc_at].to_i32(), coef[dc_at + 1u64].to_i32(), coef[dc_at + 2u64].to_i32(), coef[dc_at + 3u64].to_i32()])
     let vf = bffmpeg.avcodec.h264.dequant_factor(cqp, 0u64)
     for k in 0u64..4u64 {
         let d = ((inv[k] * vf) << (cqp / 6i32)) >> 1i32
-        add_residual(coef, ac_at + k * 16u64, cqp, true, d, mut rec, CO + (k >> 1u64) * 4u64 * CS + (k & 1u64) * 4u64, CS)
+        let at = CO + (k >> 1u64) * 4u64 * CS + (k & 1u64) * 4u64
+        if with_ac { add_residual(coef, ac_at + k * 16u64, cqp, true, d, mut rec, at, CS) }
+        else { add_residual(none, 0u64, cqp, true, d, mut rec, at, CS) }
     }
 }
 
-// Both chroma planes: prediction in, reconstruction out. Sets the chroma bits of cbp.
-priv fn code_chroma(mut b: MbBuf, fenc: [u8], qp: i32, is_intra: bool) {
+// Both chroma planes: prediction in, reconstruction out. Sets the chroma bits of cbp, coding AC levels,
+// DC only or nothing, whichever has the lowest cost.
+priv fn code_chroma(f: FrameRec, mut b: MbBuf, fenc: [u8], mx: u64, my: u64, qp: i32, is_intra: bool) {
     let cqp = bffmpeg.avcodec.h264.CHROMA_QP_TAB[qp.to_u64()]
     let ru = quant_chroma(b.u.view_of(), fenc[SRC_U..SRC_V], cqp, is_intra, mut b.coef.items.slice_mut(0u64, MB_COEFS), COEF_CDC, COEF_CAC)
     let rv = quant_chroma(b.v.view_of(), fenc[SRC_V..384u64], cqp, is_intra, mut b.coef.items.slice_mut(0u64, MB_COEFS), COEF_CDC + 4u64, COEF_CAC + 64u64)
     let r = std.num.max(ru, rv)
-    b.cbp = (b.cbp & 15u8) | (r << 4u8)
     for k in 0u64..8u64 {
         let n: u8 = 0u8
         for i in 1u64..16u64 { if b.coef[COEF_CAC + k * 16u64 + i] != 0i16 { n += 1u8 } }
         b.nz[16u64 + k] = n
     }
+    b.cbp = b.cbp & 15u8
     if r == 0u8 { return }
-    recon_chroma(mut b.u.items.slice_mut(0u64, CS * 9u64), cqp, b.coef.view_of(), COEF_CDC, COEF_CAC)
-    recon_chroma(mut b.v.items.slice_mut(0u64, CS * 9u64), cqp, b.coef.view_of(), COEF_CDC + 4u64, COEF_CAC + 64u64)
+    let pu = b.u.view_of().to_vec()
+    let pv = b.v.view_of().to_vec()
+    let best = chroma_ssd(fenc, b) // cost of coding nothing
+    let choice: u8 = 0u8
+    for t in 1u8..=r {
+        // DC first, with the AC levels hidden; then everything
+        b.cbp = (b.cbp & 15u8) | (t << 4u8)
+        if t == 2u8 {
+            let _ = std.slice.copy_bytes(mut b.u.items.slice_mut(0u64, CS * 9u64), pu.view_of())
+            let _ = std.slice.copy_bytes(mut b.v.items.slice_mut(0u64, CS * 9u64), pv.view_of())
+        }
+        recon_chroma(mut b.u.items.slice_mut(0u64, CS * 9u64), cqp, b.coef.view_of(), COEF_CDC, COEF_CAC, t == 2u8)
+        recon_chroma(mut b.v.items.slice_mut(0u64, CS * 9u64), cqp, b.coef.view_of(), COEF_CDC + 4u64, COEF_CAC + 64u64, t == 2u8)
+        let j = chroma_ssd(fenc, b) + rate_cost(chroma_bits(f, b, mx, my), qp)
+        if j < best { best = j; choice = t }
+    }
+    if choice != r {
+        let _ = std.slice.copy_bytes(mut b.u.items.slice_mut(0u64, CS * 9u64), pu.view_of())
+        let _ = std.slice.copy_bytes(mut b.v.items.slice_mut(0u64, CS * 9u64), pv.view_of())
+        if choice == 1u8 {
+            recon_chroma(mut b.u.items.slice_mut(0u64, CS * 9u64), cqp, b.coef.view_of(), COEF_CDC, COEF_CAC, false)
+            recon_chroma(mut b.v.items.slice_mut(0u64, CS * 9u64), cqp, b.coef.view_of(), COEF_CDC + 4u64, COEF_CAC + 64u64, false)
+        }
+    }
+    if choice != 2u8 { for k in 16u64..24u64 { b.nz[k] = 0u8 } }
+    b.cbp = (b.cbp & 15u8) | (choice << 4u8)
 }
 
 // ---- Intra ----
@@ -282,7 +344,7 @@ priv fn choose_i16(mut e: Enc, mx: u64, my: u64, qp: i32) -> (u8, i32) {
 priv fn code_i16(mut e: Enc, mx: u64, my: u64, mode: u8, qp: i32) -> i32 {
     pred_chroma(mut e.cur, 0u8, my > 0u64, mx > 0u64)
     code_luma_i16(mut e.cur, e.fenc.view_of(), qp)
-    code_chroma(mut e.cur, e.fenc.view_of(), qp, true)
+    code_chroma(e.f, mut e.cur, e.fenc.view_of(), mx, my, qp, true)
     let bits = i16_type_bits(e.f.is_idr, mode, e.cur.cbp) + 1i32 + residual_bits(e.f, e.cur, mx, my, MB_I16)
     mb_ssd(e.fenc.view_of(), e.cur) + rate_cost(bits, qp)
 }
@@ -378,8 +440,8 @@ priv fn search_candidates(f: FrameRec, mx: u64, my: u64, smv: (i32, i32)) -> [(i
 // Predict and code the whole macroblock with one vector, in e.cur
 priv fn code_inter16(mut e: Enc, mx: u64, my: u64, mv: (i32, i32), qp: i32) {
     predict_inter(mut e, mx, my, 0u64, 0u64, 16u64, 16u64, mv)
-    code_luma_inter(mut e.cur, e.fenc.view_of(), qp)
-    code_chroma(mut e.cur, e.fenc.view_of(), qp, false)
+    code_luma_inter(e.f, mut e.cur, e.fenc.view_of(), mx, my, qp)
+    code_chroma(e.f, mut e.cur, e.fenc.view_of(), mx, my, qp, false)
 }
 
 priv fn inter_mb(mut e: Enc, mx: u64, my: u64, qp: i32) {
@@ -392,8 +454,8 @@ priv fn inter_mb(mut e: Enc, mx: u64, my: u64, qp: i32) {
     if mv_ok(e, x0, y0, 16u64, 16u64, smv) {
         predict_inter(mut e, mx, my, 0u64, 0u64, 16u64, 16u64, smv)
         j_skip = mb_ssd(e.fenc.view_of(), e.cur)
-        code_luma_inter(mut e.cur, e.fenc.view_of(), qp)
-        code_chroma(mut e.cur, e.fenc.view_of(), qp, false)
+        code_luma_inter(e.f, mut e.cur, e.fenc.view_of(), mx, my, qp)
+        code_chroma(e.f, mut e.cur, e.fenc.view_of(), mx, my, qp, false)
         if e.cur.cbp == 0u8 {
             commit_skip(mut e, mx, my, smv, qp)
             return
