@@ -223,6 +223,7 @@ priv fn ec_enc_carry(mut e: EcEnc, c: u32) {
 
 @overflow(wrap)
 priv fn ec_enc_norm(mut e: EcEnc) {
+    if e.rng == 0u32 { e.rng = 1u32 }
     while e.rng <= OPUS_RC_BOT {
         ec_enc_carry(mut e, e.val >> 23u32)
         e.val = (e.val << 8u32) & (OPUS_RC_TOP - 1u32)
@@ -283,7 +284,9 @@ pub fn ec_enc_laplace(mut e: EcEnc, val_in: i32, fs_in: u32, decay: u32) {
             fl += fs
         }
     }
-    let high = if fl + fs < ft { fl + fs } else { ft }
+    if fl >= ft { fl = ft - 1u32 }
+    let high = if fl + fs <= ft { fl + fs } else { ft }
+    if high <= fl { high = fl + 1u32 }
     let s = e.rng >> 15u32
     if fl > 0u32 {
         e.val += e.rng - s * (ft - fl)
@@ -320,11 +323,13 @@ pub fn ec_enc_finish(mut e: EcEnc, target_bytes: u64) -> Vec<u8> {
         let msk2 = msk >> 1u32
         end = (e.val + msk2) & (0xffffffffu32 ^ msk2)
     }
-    while e.rng < OPUS_RC_TOP {
+    let rng_fin: u64 = if e.rng > 0u32 { e.rng.to_u64() } else { 1u64 }
+    while rng_fin < OPUS_RC_TOP.to_u64() {
         ec_enc_carry(mut e, end >> 23u32)
         end = (end << 8u32) & (OPUS_RC_TOP - 1u32)
-        e.rng = e.rng << 8u32
+        rng_fin = rng_fin << 8u64
     }
+    e.rng = OPUS_RC_TOP
     if e.rem >= 0i32 { e.out.push(e.rem.to_u8()) }
     while e.ext > 0u64 { e.out.push(0xffu8); e.ext -= 1u64 }
 

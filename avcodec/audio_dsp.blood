@@ -235,8 +235,63 @@ priv fn is_pow2(n: u64) -> bool {
     n > 0u64 && (n & (n - 1u64)) == 0u64
 }
 
+// O(N log N) arbitrary-length DFT via Bluestein's chirp-z algorithm (exact for non-power-of-2 N like 240/480/960/1920).
+priv fn dft_any_inplace(mut re: [f64], mut im: [f64], inverse: bool) {
+    let n = re.len()
+    if n <= 1u64 { return }
+    if is_pow2(n) {
+        fft_inplace(mut re, mut im, inverse)
+        return
+    }
+    let m: u64 = 1u64
+    let need = 2u64 * n - 1u64
+    while m < need { m = m << 1u64 }
+    let sign = if inverse { 1.0f64 } else { -1.0f64 }
+    let nf = n.to_f64()
+
+    let wr = Vec.with_capacity<f64>(n)
+    let wi = Vec.with_capacity<f64>(n)
+    let ar = Vec.filled<f64>(m, 0.0f64)
+    let ai = Vec.filled<f64>(m, 0.0f64)
+    let br = Vec.filled<f64>(m, 0.0f64)
+    let bi = Vec.filled<f64>(m, 0.0f64)
+
+    for k in 0u64..n {
+        let km = (k * k) % (2u64 * n)
+        let ang = sign * std.f64.PI * km.to_f64() / nf
+        let c = std.f64.cos(ang)
+        let s = std.f64.sin(ang)
+        wr.push(c)
+        wi.push(s)
+        ar[k] = re[k] * c - im[k] * s
+        ai[k] = re[k] * s + im[k] * c
+        br[k] = c
+        bi[k] = -s
+        if k > 0u64 {
+            br[m - k] = c
+            bi[m - k] = -s
+        }
+    }
+    fft_inplace(mut ar.items.slice_mut(0u64, m), mut ai.items.slice_mut(0u64, m), false)
+    fft_inplace(mut br.items.slice_mut(0u64, m), mut bi.items.slice_mut(0u64, m), false)
+    for i in 0u64..m {
+        let tr = ar[i] * br[i] - ai[i] * bi[i]
+        let ti = ar[i] * bi[i] + ai[i] * br[i]
+        ar[i] = tr
+        ai[i] = ti
+    }
+    fft_inplace(mut ar.items.slice_mut(0u64, m), mut ai.items.slice_mut(0u64, m), true)
+    let inv_scale = if inverse { 1.0f64 / nf } else { 1.0f64 }
+    for k in 0u64..n {
+        let tr = ar[k] * wr[k] - ai[k] * wi[k]
+        let ti = ar[k] * wi[k] + ai[k] * wr[k]
+        re[k] = tr * inv_scale
+        im[k] = ti * inv_scale
+    }
+}
+
 // Standard IMDCT: takes N/2 spectral coefficients `spec`, returns N time-domain samples.
-// Uses O(N log N) N/4-point FFT when N is a power of 2 >= 16, and exact direct formula otherwise!
+// Uses O(N log N) FFT/Bluestein for N >= 64 (or power-of-2 >= 16), and exact direct formula for small N (MP3 12/36).
 // Formula: out[n] = (2 / N) * sum_{k=0}^{N/2-1} spec[k] * cos(pi / (N/2) * (n + 0.5 + N/4) * (k + 0.5))
 pub fn imdct(spec: [f64], scale: f64) -> Vec<f64> {
     let half = spec.len()
@@ -244,12 +299,12 @@ pub fn imdct(spec: [f64], scale: f64) -> Vec<f64> {
     let out = Vec.filled<f64>(n, 0.0f64)
     if half == 0u64 { return out }
 
-    if n >= 16u64 && is_pow2(n) {
+    if (n >= 16u64 && is_pow2(n)) || n >= 64u64 {
         let n4 = n >> 2u64
         let n2 = half
         let phase0 = std.f64.TAU / n.to_f64()
         let n4_f = n4.to_f64() + 0.5f64
-        // Use N-point FFT of zero-padded length-N array (100% algebraically exact O(N log N)):
+        // Use N-point DFT of zero-padded length-N array (100% algebraically exact O(N log N)):
         let gre = Vec.filled<f64>(n, 0.0f64)
         let gim = Vec.filled<f64>(n, 0.0f64)
         for k in 0u64..n2 {
@@ -257,7 +312,7 @@ pub fn imdct(spec: [f64], scale: f64) -> Vec<f64> {
             gre[k] = spec[k] * std.f64.cos(ang)
             gim[k] = spec[k] * std.f64.sin(ang)
         }
-        fft_inplace(mut gre.items.slice_mut(0u64, n), mut gim.items.slice_mut(0u64, n), true)
+        dft_any_inplace(mut gre.items.slice_mut(0u64, n), mut gim.items.slice_mut(0u64, n), true)
         // Inverse FFT divided by N, so multiply by N * scale, and apply post-twiddle exp(+j * pi/N * n)
         let mult = n.to_f64() * scale
         for idx in 0u64..n {
@@ -291,7 +346,7 @@ pub fn mdct(samples: [f64], scale: f64) -> Vec<f64> {
     let out = Vec.filled<f64>(half, 0.0f64)
     if half == 0u64 { return out }
 
-    if n >= 16u64 && is_pow2(n) {
+    if (n >= 16u64 && is_pow2(n)) || n >= 64u64 {
         let n4_f = (n / 4u64).to_f64() + 0.5f64
         let phase0 = std.f64.TAU / n.to_f64()
         let gre = Vec.filled<f64>(n, 0.0f64)
@@ -302,7 +357,7 @@ pub fn mdct(samples: [f64], scale: f64) -> Vec<f64> {
             gre[idx] = samples[idx] * std.f64.cos(ang)
             gim[idx] = samples[idx] * std.f64.sin(ang)
         }
-        fft_inplace(mut gre.items.slice_mut(0u64, n), mut gim.items.slice_mut(0u64, n), false)
+        dft_any_inplace(mut gre.items.slice_mut(0u64, n), mut gim.items.slice_mut(0u64, n), false)
         for k in 0u64..half {
             let ang = -phase0 * n4_f * (k.to_f64() + 0.5f64)
             let c = std.f64.cos(ang)
