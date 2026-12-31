@@ -116,7 +116,7 @@ priv fn check_video(label: str, dir: str, name: str, file: str)
 
 priv fn check_audio(label: str, dir: str, file: str, pcm: [u8], rate: u32, channels: u16)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.test.Asserts }
-    fails { std.sys.IoError, std.Malformed, std.Overflow, bffmpeg.avutil.error.AvError }
+    fails { std.sys.IoError, std.Malformed, std.Overflow }
 {
     let frames = pcm.len() / (2u64 * channels.to_u64())
     std.test.assert_eq_str("$label stream fields", probe("stream=codec_name,codec_tag_string,profile,sample_rate,channels,start_pts,duration_ts", "a", file)?, "aac,LC,mp4a,$rate,$channels,0,$frames")
