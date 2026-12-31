@@ -161,8 +161,12 @@ pub struct Enc {
     pub intra: Vec<u8> // per macroblock, for the deblocking filter
     pub prev_mv: Vec<(i16, i16)> // per macroblock, motion of the previous frame
     pub memo: Memo // distances of the macroblock at hand found so far
-    pub ref_rows: u64 // macroblock rows of the reference in `r` so far
-    pub ref_end: i32 // luma lines of the picture from here on are not in `r` yet
+    // How much of the reference is in `r`: every luma line above ref_end, and of those above part_end the columns left of
+    // part_x. The bands so far, counted as in Feed, are ref_bands.
+    pub ref_bands: u64
+    pub ref_end: i32
+    pub part_end: i32
+    pub part_x: i32
     pub top_y: Vec<u8> // last lines of the macroblock row above, as they were before deblocking
     pub top_u: Vec<u8>
     pub top_v: Vec<u8>
@@ -209,7 +213,7 @@ priv fn enc_new(cfg: Cfg) -> Enc {
     let est = bffmpeg.avcodec.h264_enc_cabac.CabacEnc.new()
     est.counting = true
     Enc {
-        intra: Vec.filled<u8>(n, 0u8), prev_mv: Vec.filled<(i16, i16)>(n, (0i16, 0i16)), ref_rows: 0u64, ref_end: 0i32, memo: memo_new()
+        intra: Vec.filled<u8>(n, 0u8), prev_mv: Vec.filled<(i16, i16)>(n, (0i16, 0i16)), ref_bands: 0u64, ref_end: 0i32, part_end: 0i32, part_x: 0i32, memo: memo_new()
         top_y: Vec.filled<u8>(pw, 0u8), top_u: Vec.filled<u8>(cw, 0u8), top_v: Vec.filled<u8>(cw, 0u8)
         cabac: bffmpeg.avcodec.h264_enc_cabac.CabacEnc.new(), est: est, flags: bffmpeg.avcodec.h264_enc_cabac.FlagCosts.new()
         sc: SliceCtx { dc: Vec.filled<u8>(n, 0u8), prev_qp: 0i32, prev_dqp: false }
@@ -363,22 +367,22 @@ priv fn load_source(mut e: Enc, yuv: [u8]) {
     pad_plane(yuv[(yn + cn)..(yn + 2u64 * cn)], ocw, och, mut e.src_v.items.slice_mut(0u64, e.cw * e.ch), e.cw, e.ch)
 }
 
-// In-loop deblocking of one coded macroblock row in e.rec_*, from the record. The row below is not touched; it is
-// predicted from the unfiltered last lines, which are kept in e.top_*.
-priv fn finish_row(mut e: Enc, my: u64) {
-    let l = (my * 16u64 + 15u64) * e.pw
-    let c = (my * 8u64 + 7u64) * e.cw
-    let _ = std.slice.copy_bytes(mut e.top_y.items.slice_mut(0u64, e.pw), e.rec_y.view_of()[l..(l + e.pw)])
-    let _ = std.slice.copy_bytes(mut e.top_u.items.slice_mut(0u64, e.cw), e.rec_u.view_of()[c..(c + e.cw)])
-    let _ = std.slice.copy_bytes(mut e.top_v.items.slice_mut(0u64, e.cw), e.rec_v.view_of()[c..(c + e.cw)])
+// In-loop deblocking of one macroblock in e.rec_*, from the record. The one to its right must be coded already: it is predicted
+// from samples as they were before. For the row below those are kept in e.top_*, in place of the row above's.
+priv fn filter_mb(mut e: Enc, mx: u64, my: u64) {
     if e.cfg.lossless { return } // PCM is never filtered: its QP counts as 0
+    let l = (my * 16u64 + 15u64) * e.pw + mx * 16u64
+    let c = (my * 8u64 + 7u64) * e.cw + mx * 8u64
+    let _ = std.slice.copy_bytes(mut e.top_y.items.slice_mut(mx * 16u64, mx * 16u64 + 16u64), e.rec_y.view_of()[l..(l + 16u64)])
+    let _ = std.slice.copy_bytes(mut e.top_u.items.slice_mut(mx * 8u64, mx * 8u64 + 8u64), e.rec_u.view_of()[c..(c + 8u64)])
+    let _ = std.slice.copy_bytes(mut e.top_v.items.slice_mut(mx * 8u64, mx * 8u64 + 8u64), e.rec_v.view_of()[c..(c + 8u64)])
     let p = bffmpeg.avcodec.h264_enc_lf.LfParams {
         mb_w: e.f.mb_w, mb_h: e.f.mb_h, y_stride: e.pw, uv_stride: e.cw, alpha_off: 0i32, beta_off: 0i32, cb_qp_off: 0i32, cr_qp_off: 0i32
     }
     let no_ref: [i8] = []
     let no_mv: [i16] = []
-    bffmpeg.avcodec.h264_enc_lf.deblock_rows(
-        p, my, my + 1u64, e.f.mb_qp.view_of(), e.intra.view_of(), e.f.nz_y.view_of()
+    bffmpeg.avcodec.h264_enc_lf.deblock_mb(
+        p, mx, my, e.f.mb_qp.view_of(), e.intra.view_of(), e.f.nz_y.view_of()
         e.f.ref_idx.view_of(), e.f.mvx.view_of(), e.f.mvy.view_of(), no_ref, no_mv, no_mv
         mut e.rec_y.items.slice_mut(0u64, e.pw * e.ph), mut e.rec_u.items.slice_mut(0u64, e.cw * e.ch), mut e.rec_v.items.slice_mut(0u64, e.cw * e.ch)
     )

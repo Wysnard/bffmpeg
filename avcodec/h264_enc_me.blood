@@ -41,53 +41,40 @@ priv fn centre_half(a: simd<i16, 8>, b: simd<i16, 8>, c: simd<i16, 8>) -> [i32; 
 @overflow(wrap)
 priv fn sum8(a: [i16], at: u64, bt: u64) -> simd<i16, 8> { std.simd.i16x8.load_slice(a, at) + std.simd.i16x8.load_slice(a, bt) }
 
-// One row of the three half-sample planes from six rows of whole samples. Columns 0..2 and the last three are not set.
+// Fill the half samples of planes 1..3 from plane 0, in lines `from` .. `to` and columns x0 .. x1 (at least 16) of the
+// extended picture. The samples two before to three after must be there.
 @overflow(wrap)
-priv fn hpel_row(r0: [u8], r1: [u8], r2: [u8], r3: [u8], r4: [u8], r5: [u8], mut t: [i16], mut b: [u8], mut h: [u8], mut j: [u8], n: u64) {
+priv fn build_hpel(mut r: RefPic, from: u64, to: u64, x0: u64, x1: u64) {
+    let n = r.ys
+    let w = x1 - x0
+    let steps = (w + 15u64) / 16u64
     let half = std.simd.i16x16.splat(16i16)
     let sh = std.simd.i16x16.splat(5i16)
-    // n is a multiple of 16
-    for k in 0u64..(n / 16u64) {
-        let x = k * 16u64
-        let v = tap6_lanes(load_i16(r0, x), load_i16(r1, x), load_i16(r2, x), load_i16(r3, x), load_i16(r4, x), load_i16(r5, x))
-        std.simd.i16x16.store_slice(v, mut t, x)
-        std.simd.u8x16.store_slice(to_pixels((v + half) >> sh), mut h, x)
-    }
-    // The last step overlaps the one before to end on the last column that can be set
-    let m = n - 5u64
-    let steps = (m + 15u64) / 16u64
-    for k in 0u64..steps {
-        let x = if k + 1u64 == steps { m - 16u64 } else { k * 16u64 }
-        let v = tap6_lanes(load_i16(r2, x), load_i16(r2, x + 1u64), load_i16(r2, x + 2u64), load_i16(r2, x + 3u64), load_i16(r2, x + 4u64), load_i16(r2, x + 5u64))
-        std.simd.u8x16.store_slice(to_pixels((v + half) >> sh), mut b, x + 2u64)
-        let p = centre_half(sum8(t, x, x + 5u64), sum8(t, x + 1u64, x + 4u64), sum8(t, x + 2u64, x + 3u64))
-        let q = centre_half(sum8(t, x + 8u64, x + 13u64), sum8(t, x + 9u64, x + 12u64), sum8(t, x + 10u64, x + 11u64))
-        let c = std.simd.i16x16.from_array([
-            p[0].to_i16(), p[1].to_i16(), p[2].to_i16(), p[3].to_i16(), p[4].to_i16(), p[5].to_i16(), p[6].to_i16(), p[7].to_i16(),
-            q[0].to_i16(), q[1].to_i16(), q[2].to_i16(), q[3].to_i16(), q[4].to_i16(), q[5].to_i16(), q[6].to_i16(), q[7].to_i16(),
-        ])
-        std.simd.u8x16.store_slice(to_pixels(c), mut j, x + 2u64)
-    }
-}
-
-// Fill rows from .. to (lines of the extended picture) of planes 1..3 from plane 0
-@overflow(wrap)
-priv fn build_hpel_rows(mut r: RefPic, from: u64, to: u64) {
-    let n = r.ys
-    let t = Vec.filled<i16>(n, 0i16)
-    let b = Vec.filled<u8>(n, 0u8)
-    let h = Vec.filled<u8>(n, 0u8)
-    let j = Vec.filled<u8>(n, 0u8)
+    let t = Vec.filled<i16>(w + 32u64, 0i16) // filtered down the columns from x0 - 2 on
     for y in from..to {
-        let o = y * n
-        let s = r.y.view_of()
-        hpel_row(
-            s[(o - 2u64 * n)..(o - n)], s[(o - n)..o], s[o..(o + n)], s[(o + n)..(o + 2u64 * n)], s[(o + 2u64 * n)..(o + 3u64 * n)], s[(o + 3u64 * n)..(o + 4u64 * n)]
-            mut t.items.slice_mut(0u64, n), mut b.items.slice_mut(0u64, n), mut h.items.slice_mut(0u64, n), mut j.items.slice_mut(0u64, n), n
-        )
-        let _ = std.slice.copy_bytes(mut r.y.items.slice_mut(r.yp + o, r.yp + o + n), b.view_of())
-        let _ = std.slice.copy_bytes(mut r.y.items.slice_mut(2u64 * r.yp + o, 2u64 * r.yp + o + n), h.view_of())
-        let _ = std.slice.copy_bytes(mut r.y.items.slice_mut(3u64 * r.yp + o, 3u64 * r.yp + o + n), j.view_of())
+        let o = y * n + x0
+        for k in 0u64..((w + 20u64) / 16u64) {
+            let s = r.y.view_of()
+            let at = o - 2u64 + k * 16u64
+            std.simd.i16x16.store_slice(tap6_lanes(load_i16(s, at - 2u64 * n), load_i16(s, at - n), load_i16(s, at), load_i16(s, at + n), load_i16(s, at + 2u64 * n), load_i16(s, at + 3u64 * n)), mut t, k * 16u64)
+        }
+        // The last step overlaps the one before to end on the last column
+        for k in 0u64..steps {
+            let i = if k + 1u64 == steps { w - 16u64 } else { k * 16u64 }
+            let s = r.y.view_of()
+            let at = o + i
+            let across = tap6_lanes(load_i16(s, at - 2u64), load_i16(s, at - 1u64), load_i16(s, at), load_i16(s, at + 1u64), load_i16(s, at + 2u64), load_i16(s, at + 3u64))
+            let p = centre_half(sum8(t, i, i + 5u64), sum8(t, i + 1u64, i + 4u64), sum8(t, i + 2u64, i + 3u64))
+            let q = centre_half(sum8(t, i + 8u64, i + 13u64), sum8(t, i + 9u64, i + 12u64), sum8(t, i + 10u64, i + 11u64))
+            let c = std.simd.i16x16.from_array([
+                p[0].to_i16(), p[1].to_i16(), p[2].to_i16(), p[3].to_i16(), p[4].to_i16(), p[5].to_i16(), p[6].to_i16(), p[7].to_i16(),
+                q[0].to_i16(), q[1].to_i16(), q[2].to_i16(), q[3].to_i16(), q[4].to_i16(), q[5].to_i16(), q[6].to_i16(), q[7].to_i16(),
+            ])
+            let down = to_pixels((std.simd.i16x16.load_slice(t, i + 2u64) + half) >> sh)
+            std.simd.u8x16.store_slice(to_pixels((across + half) >> sh), mut r.y, r.yp + at)
+            std.simd.u8x16.store_slice(down, mut r.y, 2u64 * r.yp + at)
+            std.simd.u8x16.store_slice(to_pixels(c), mut r.y, 3u64 * r.yp + at)
+        }
     }
 }
 
@@ -237,12 +224,12 @@ pub struct Motion {
     pub cost: i32 // SATD plus lambda times the vector's bits
 }
 
-// Wait for the reference lines that a block of h lines at line y displaced by mv reads. The four beyond the block are
-// those of the 6-tap filter and its rounding.
+// Wait for the part of the reference that the w x h block at (x, y) displaced by mv reads. The four lines and columns
+// beyond the block are those of the 6-tap filter and its rounding.
 @inline(always)
-priv fn await_ref(mut e: Enc, feed: Feed, y: i32, h: u64, mv: (i32, i32)) {
+priv fn await_ref(mut e: Enc, feed: Feed, x: i32, y: i32, w: u64, h: u64, mv: (i32, i32)) {
     let end = y + (mv.1 >> 2i32) + h.to_i32() + 4i32
-    if end > e.ref_end { fetch_ref(mut e, feed, end) }
+    if end > e.ref_end { fetch_ref(mut e, feed, x + (mv.0 >> 2i32) + w.to_i32() + 4i32, end) }
 }
 
 // Distances of a macroblock under one vector, per 8x8 quadrant. Every way to split the macroblock adds up the same four, so
@@ -319,7 +306,7 @@ priv fn sub_cost(mut e: Enc, feed: Feed, p: Part, mv: (i32, i32), pmv: (i32, i32
 @inline(never)
 @overflow(wrap)
 priv fn find_sad(mut e: Enc, feed: Feed, p: Part, mv: (i32, i32), at: u64) -> i32 {
-    await_ref(mut e, feed, p.y, p.h, mv)
+    await_ref(mut e, feed, p.x, p.y, p.w, p.h, mv)
     let o = qpel_at(e.r, p.x, p.y, mv).0
     let first = std.u32.trailing_zeros(p.quads).to_u64()
     let d: [i32; 4] = [0i32; 4]
@@ -339,7 +326,7 @@ priv fn find_sad(mut e: Enc, feed: Feed, p: Part, mv: (i32, i32), at: u64) -> i3
 @inline(never)
 @overflow(wrap)
 priv fn find_satd(mut e: Enc, feed: Feed, p: Part, mv: (i32, i32), at: u64) -> i32 {
-    await_ref(mut e, feed, p.y, p.h, mv)
+    await_ref(mut e, feed, p.x, p.y, p.w, p.h, mv)
     let (o, o2) = qpel_at(e.r, p.x, p.y, mv)
     let first = std.u32.trailing_zeros(p.quads).to_u64()
     let d: [i32; 4] = [0i32; 4]
