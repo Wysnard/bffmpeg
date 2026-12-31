@@ -235,16 +235,8 @@ priv fn make_plan(look: [LookFrame], n: u64, cfg: Cfg) -> Vec<FramePlan> {
     plan
 }
 
-priv fn plan_qps(look: [LookFrame], plan: [FramePlan], cfg: Cfg) -> Vec<Vec<u8>> {
-    let out: Vec<Vec<u8>> = []
-    if cfg.lossless {
-        for _ in plan { out.push(Vec.filled<u8>(mb_cols(cfg) * mb_rows(cfg), 26u8)) } // unused by PCM, but in the slice header
-        return out
-    }
-    let tree = tree_offsets(look, plan, mb_cols(cfg), mb_rows(cfg))
-    for i in 0u64..look.len() { out.push(qp_map(cfg, plan[i].idr, look[i], tree[i].view_of())) }
-    out
-}
+// Quantisers of a frame of lossless coding: unused by PCM, but in the slice header
+priv fn no_qps(cfg: Cfg) -> Vec<u8> { Vec.filled<u8>(mb_cols(cfg) * mb_rows(cfg), 26u8) }
 
 // ---- Driver ----
 
@@ -296,7 +288,12 @@ priv fn encode_all(yuv: [bffmpeg.avutil.frame.VideoFrame], cfg: Cfg, keep_recon:
         for i in 0u64..n { look.push(look_of(yuv, half.view_of(), i, cfg)) }
     }
     let plan = make_plan(look.view_of(), n, cfg)
-    let qps = plan_qps(look.view_of(), plan.view_of(), cfg)
+    let qps: Vec<Vec<u8>> = []
+    if cfg.lossless { for _ in 0u64..n { qps.push(no_qps(cfg)) } }
+    else {
+        let passed = tree_passed(look.view_of(), plan.view_of(), mb_cols(cfg), mb_rows(cfg))
+        for i in 0u64..n { qps.push(qp_map(cfg, plan[i].idr, look[i], passed[i].view_of())) }
+    }
     let bands = Vec.new_linear<std.sync.Mutex<Band>>()
     defer bands.drain_with({ move m => let _ = std.sync.Mutex.into_inner(move m) })
     let ready: Vec<std.sync.Latch> = Vec.with_capacity<std.sync.Latch>(n * bands_per_frame(cfg))
@@ -322,7 +319,13 @@ priv fn encode_all_par(yuv: [bffmpeg.avutil.frame.VideoFrame], cfg: Cfg) -> Vec<
         std.tasks.par_for_chunks_mut<LookFrame>(mut look.items.slice_mut(0u64, n), 1u64, { i, mut slot => slot[0] = look_of(yuv, halves, i, cfg) })
     }
     let plan = make_plan(look.view_of(), n, cfg)
-    let qps = plan_qps(look.view_of(), plan.view_of(), cfg)
+    let qps: Vec<Vec<u8>> = []
+    for _ in 0u64..n { qps.push([]) }
+    if cfg.lossless { for i in 0u64..n { qps[i] = no_qps(cfg) } }
+    else {
+        let passed = tree_passed(look.view_of(), plan.view_of(), mb_cols(cfg), mb_rows(cfg))
+        std.tasks.par_for_chunks_mut<Vec<u8>>(mut qps.items.slice_mut(0u64, n), 1u64, { i, mut slot => slot[0] = qp_map(cfg, plan[i].idr, look[i], passed[i].view_of()) })
+    }
     let bands = Vec.new_linear<std.sync.Mutex<Band>>()
     defer bands.drain_with({ move m => let _ = std.sync.Mutex.into_inner(move m) })
     let ready: Vec<std.sync.Latch> = Vec.with_capacity<std.sync.Latch>(n * bands_per_frame(cfg))
