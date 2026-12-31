@@ -39,8 +39,8 @@ priv fn load_border(plane: [u8], top: [u8], stride: u64, x0: u64, y0: u64, w: u6
 
 priv fn load_borders(e: Enc, mut b: MbBuf, mx: u64, my: u64) {
     load_border(e.rec_y.view_of(), e.top_y.view_of(), e.pw, mx * 16u64, my * 16u64, 16u64, 4u64, mut b.y.items.slice_mut(0u64, YS * 17u64), YO, YS)
-    load_border(e.rec_u.view_of(), e.top_u.view_of(), e.cw, mx * 8u64, my * 8u64, 8u64, 0u64, mut b.u.items.slice_mut(0u64, CS * 9u64), CO, CS)
-    load_border(e.rec_v.view_of(), e.top_v.view_of(), e.cw, mx * 8u64, my * 8u64, 8u64, 0u64, mut b.v.items.slice_mut(0u64, CS * 9u64), CO, CS)
+    load_border(e.rec_u.view_of(), e.top_u.view_of(), e.cw, mx * 8u64, my * 8u64, 8u64, 0u64, mut b.u.items.slice_mut(0u64, CHROMA_BUF), CO, CS)
+    load_border(e.rec_v.view_of(), e.top_v.view_of(), e.cw, mx * 8u64, my * 8u64, 8u64, 0u64, mut b.v.items.slice_mut(0u64, CHROMA_BUF), CO, CS)
 }
 
 // Put the macroblock in e.cur into the record, but for its motion and modes
@@ -315,20 +315,20 @@ priv fn code_chroma(rate: Rate, f: FrameRec, mut b: MbBuf, fenc: [u8], mx: u64, 
         // DC first, with the AC levels hidden; then everything
         b.cbp = (b.cbp & 15u8) | (t << 4u8)
         if t == 2u8 {
-            let _ = std.slice.copy_bytes(mut b.u.items.slice_mut(0u64, CS * 9u64), pu.view_of())
-            let _ = std.slice.copy_bytes(mut b.v.items.slice_mut(0u64, CS * 9u64), pv.view_of())
+            let _ = std.slice.copy_bytes(mut b.u.items.slice_mut(0u64, CHROMA_BUF), pu.view_of())
+            let _ = std.slice.copy_bytes(mut b.v.items.slice_mut(0u64, CHROMA_BUF), pv.view_of())
         }
-        recon_chroma(mut b.u.items.slice_mut(0u64, CS * 9u64), cqp, b.coef.view_of(), COEF_CDC, COEF_CAC, t == 2u8)
-        recon_chroma(mut b.v.items.slice_mut(0u64, CS * 9u64), cqp, b.coef.view_of(), COEF_CDC + 4u64, COEF_CAC + 64u64, t == 2u8)
+        recon_chroma(mut b.u.items.slice_mut(0u64, CHROMA_BUF), cqp, b.coef.view_of(), COEF_CDC, COEF_CAC, t == 2u8)
+        recon_chroma(mut b.v.items.slice_mut(0u64, CHROMA_BUF), cqp, b.coef.view_of(), COEF_CDC + 4u64, COEF_CAC + 64u64, t == 2u8)
         let j = chroma_ssd(fenc, b) + rate_cost(chroma_bits(rate, f, b, mx, my, is_intra), qp)
         if j < best { best = j; choice = t }
     }
     if choice != r {
-        let _ = std.slice.copy_bytes(mut b.u.items.slice_mut(0u64, CS * 9u64), pu.view_of())
-        let _ = std.slice.copy_bytes(mut b.v.items.slice_mut(0u64, CS * 9u64), pv.view_of())
+        let _ = std.slice.copy_bytes(mut b.u.items.slice_mut(0u64, CHROMA_BUF), pu.view_of())
+        let _ = std.slice.copy_bytes(mut b.v.items.slice_mut(0u64, CHROMA_BUF), pv.view_of())
         if choice == 1u8 {
-            recon_chroma(mut b.u.items.slice_mut(0u64, CS * 9u64), cqp, b.coef.view_of(), COEF_CDC, COEF_CAC, false)
-            recon_chroma(mut b.v.items.slice_mut(0u64, CS * 9u64), cqp, b.coef.view_of(), COEF_CDC + 4u64, COEF_CAC + 64u64, false)
+            recon_chroma(mut b.u.items.slice_mut(0u64, CHROMA_BUF), cqp, b.coef.view_of(), COEF_CDC, COEF_CAC, false)
+            recon_chroma(mut b.v.items.slice_mut(0u64, CHROMA_BUF), cqp, b.coef.view_of(), COEF_CDC + 4u64, COEF_CAC + 64u64, false)
         }
     }
     if choice != 2u8 { for k in 16u64..24u64 { b.nz[k] = 0u8 } }
@@ -342,8 +342,8 @@ priv fn pred_i16(mut b: MbBuf, mode: u8, top: bool, left: bool) {
 }
 
 priv fn pred_chroma(mut b: MbBuf, mode: u8, top: bool, left: bool) {
-    bffmpeg.avcodec.h264.pred8x8_chroma(mut b.u.items.slice_mut(0u64, CS * 9u64), 4u64, 1u64, CS, mode.to_u32(), top, left)
-    bffmpeg.avcodec.h264.pred8x8_chroma(mut b.v.items.slice_mut(0u64, CS * 9u64), 4u64, 1u64, CS, mode.to_u32(), top, left)
+    bffmpeg.avcodec.h264.pred8x8_chroma(mut b.u.items.slice_mut(0u64, CHROMA_BUF), 4u64, 1u64, CS, mode.to_u32(), top, left)
+    bffmpeg.avcodec.h264.pred8x8_chroma(mut b.v.items.slice_mut(0u64, CHROMA_BUF), 4u64, 1u64, CS, mode.to_u32(), top, left)
 }
 
 // Has Intra16x16 mode m (0 V, 1 H, 2 DC, 3 plane) the neighbours it reads?
@@ -521,8 +521,8 @@ priv fn consider_intra(mut e: Enc, mx: u64, my: u64, qp: i32) {
     if consider(mut e, MB_I16, j16) {
         // The chroma just coded serves Intra4x4 too
         load_borders(e, mut e.cur, mx, my)
-        copy_block(e.best.u.view_of(), CO, CS, mut e.cur.u.items.slice_mut(0u64, CS * 9u64), CO, CS, 8u64, 8u64)
-        copy_block(e.best.v.view_of(), CO, CS, mut e.cur.v.items.slice_mut(0u64, CS * 9u64), CO, CS, 8u64, 8u64)
+        copy_block(e.best.u.view_of(), CO, CS, mut e.cur.u.items.slice_mut(0u64, CHROMA_BUF), CO, CS, 8u64, 8u64)
+        copy_block(e.best.v.view_of(), CO, CS, mut e.cur.v.items.slice_mut(0u64, CHROMA_BUF), CO, CS, 8u64, 8u64)
         for i in COEF_CDC..MB_COEFS { e.cur.coef[i] = e.best.coef[i] }
         for k in 16u64..24u64 { e.cur.nz[k] = e.best.nz[k] }
         e.cur.chroma_mode = e.best.chroma_mode

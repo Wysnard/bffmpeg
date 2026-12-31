@@ -28,20 +28,6 @@ priv fn rate_cost(bits: i32, qp: i32) -> i32 {
     ((l * l * bits.to_i64() * 217i64 + 8388608i64) >> 24i64).to_i32()
 }
 
-@overflow(wrap)
-priv fn ssd(a: [u8], ao: u64, ast: u64, b: [u8], bo: u64, bst: u64, w: u64, h: u64) -> i32 {
-    let sum: i32 = 0i32
-    for y in 0u64..h {
-        let p = a[(ao + y * ast)..(ao + y * ast + w)]
-        let q = b[(bo + y * bst)..(bo + y * bst + w)]
-        for i in 0u64..w {
-            let d = p[i].to_i32() - q[i].to_i32()
-            sum += d * d
-        }
-    }
-    sum
-}
-
 priv fn mb_ssd(fenc: [u8], b: MbBuf) -> i32 {
     ssd(fenc, 0u64, 16u64, b.y.view_of(), YO, YS, 16u64, 16u64) + chroma_ssd(fenc, b)
 }

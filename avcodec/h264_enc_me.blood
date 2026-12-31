@@ -133,141 +133,14 @@ priv fn predict_inter(mut e: Enc, mx: u64, my: u64, ox: u64, oy: u64, w: u64, h:
     let y = (my * 16u64 + oy).to_i32()
     let co = CO + oy / 2u64 * CS + ox / 2u64
     mc_luma(e.r, x, y, mv, mut e.cur.y.items.slice_mut(0u64, YS * 17u64), YO + oy * YS + ox, w, h)
-    mc_chroma(e.r.u.view_of(), e.r.cs, x / 2i32, y / 2i32, mv, mut e.cur.u.items.slice_mut(0u64, CS * 9u64), co, w / 2u64, h / 2u64)
-    mc_chroma(e.r.v.view_of(), e.r.cs, x / 2i32, y / 2i32, mv, mut e.cur.v.items.slice_mut(0u64, CS * 9u64), co, w / 2u64, h / 2u64)
-}
-
-// ---- Block distances ----
-
-@overflow(wrap)
-priv fn sad8(a: [u8], ao: u64, ast: u64, b: [u8], bo: u64, bst: u64, h: u64) -> i32 {
-    let sum: i32 = 0i32
-    for y in 0u64..h {
-        let p = a[(ao + y * ast)..(ao + y * ast + 8u64)]
-        let q = b[(bo + y * bst)..(bo + y * bst + 8u64)]
-        for i in 0u64..8u64 {
-            let d = p[i].to_i32() - q[i].to_i32()
-            sum += if d < 0i32 { -d } else { d }
-        }
-    }
-    sum
-}
-
-@overflow(wrap)
-priv fn sad16(a: [u8], ao: u64, ast: u64, b: [u8], bo: u64, bst: u64, h: u64) -> i32 {
-    let sum: i32 = 0i32
-    for y in 0u64..h {
-        let va = std.simd.u8x16.load_slice(a, ao + y * ast)
-        let vb = std.simd.u8x16.load_slice(b, bo + y * bst)
-        let d = std.simd.u8x16.sat_sub(va, vb) | std.simd.u8x16.sat_sub(vb, va)
-        sum += std.simd.i16x16.reduce_add(std.simd.i16x16.widen_u8(d)).to_i32()
-    }
-    sum
-}
-
-@inline(always)
-priv fn sad_wh(a: [u8], ao: u64, ast: u64, b: [u8], bo: u64, bst: u64, w: u64, h: u64) -> i32 {
-    if w == 16u64 { sad16(a, ao, ast, b, bo, bst, h) } else { sad8(a, ao, ast, b, bo, bst, h) }
+    mc_chroma(e.r.u.view_of(), e.r.cs, x / 2i32, y / 2i32, mv, mut e.cur.u.items.slice_mut(0u64, CHROMA_BUF), co, w / 2u64, h / 2u64)
+    mc_chroma(e.r.v.view_of(), e.r.cs, x / 2i32, y / 2i32, mv, mut e.cur.v.items.slice_mut(0u64, CHROMA_BUF), co, w / 2u64, h / 2u64)
 }
 
 @inline(always)
 priv fn iabs(v: i16) -> i32 {
     let x = v.to_i32()
     if x < 0i32 { -x } else { x }
-}
-
-// Sum of absolute 4x4 Hadamard coefficients, halved, of `a` minus the rounded mean of `b` at bo and bo2.
-@overflow(wrap)
-priv fn satd16x8(a: [u8], ao: u64, ast: u64, b: [u8], bo: u64, bo2: u64, bst: u64) -> i32 {
-    let d: [i16; 128] = [0i16; 128]
-    for y in 0u64..8u64 {
-        let p = a[(ao + y * ast)..(ao + y * ast + 16u64)]
-        let q = b[(bo + y * bst)..(bo + y * bst + 16u64)]
-        let r = b[(bo2 + y * bst)..(bo2 + y * bst + 16u64)]
-        for i in 0u64..16u64 { d[y * 16u64 + i] = p[i].to_i16() - ((q[i].to_u16() + r[i].to_u16() + 1u16) >> 1u16).to_i16() }
-    }
-    let u: [i16; 128] = [0i16; 128]
-    for g in 0u64..2u64 {
-        let k = g * 64u64
-        for i in 0u64..16u64 {
-            let s0 = d[k + i] + d[k + 48u64 + i]
-            let s1 = d[k + 16u64 + i] + d[k + 32u64 + i]
-            let d0 = d[k + i] - d[k + 48u64 + i]
-            let d1 = d[k + 16u64 + i] - d[k + 32u64 + i]
-            u[k + i] = s0 + s1
-            u[k + 16u64 + i] = d0 + d1
-            u[k + 32u64 + i] = s0 - s1
-            u[k + 48u64 + i] = d0 - d1
-        }
-    }
-    let sum: i32 = 0i32
-    for i in 0u64..32u64 {
-        let s0 = u[i * 4u64] + u[i * 4u64 + 3u64]
-        let s1 = u[i * 4u64 + 1u64] + u[i * 4u64 + 2u64]
-        let d0 = u[i * 4u64] - u[i * 4u64 + 3u64]
-        let d1 = u[i * 4u64 + 1u64] - u[i * 4u64 + 2u64]
-        sum += iabs(s0 + s1) + iabs(d0 + d1) + iabs(s0 - s1) + iabs(d0 - d1)
-    }
-    sum >> 1i32
-}
-
-@overflow(wrap)
-priv fn satd8x8(a: [u8], ao: u64, ast: u64, b: [u8], bo: u64, bo2: u64, bst: u64) -> i32 {
-    let d: [i16; 64] = [0i16; 64]
-    for y in 0u64..8u64 {
-        let p = a[(ao + y * ast)..(ao + y * ast + 8u64)]
-        let q = b[(bo + y * bst)..(bo + y * bst + 8u64)]
-        let r = b[(bo2 + y * bst)..(bo2 + y * bst + 8u64)]
-        for i in 0u64..8u64 { d[y * 8u64 + i] = p[i].to_i16() - ((q[i].to_u16() + r[i].to_u16() + 1u16) >> 1u16).to_i16() }
-    }
-    let u: [i16; 64] = [0i16; 64]
-    for g in 0u64..2u64 {
-        let k = g * 32u64
-        for i in 0u64..8u64 {
-            let s0 = d[k + i] + d[k + 24u64 + i]
-            let s1 = d[k + 8u64 + i] + d[k + 16u64 + i]
-            let d0 = d[k + i] - d[k + 24u64 + i]
-            let d1 = d[k + 8u64 + i] - d[k + 16u64 + i]
-            u[k + i] = s0 + s1
-            u[k + 8u64 + i] = d0 + d1
-            u[k + 16u64 + i] = s0 - s1
-            u[k + 24u64 + i] = d0 - d1
-        }
-    }
-    let sum: i32 = 0i32
-    for i in 0u64..16u64 {
-        let s0 = u[i * 4u64] + u[i * 4u64 + 3u64]
-        let s1 = u[i * 4u64 + 1u64] + u[i * 4u64 + 2u64]
-        let d0 = u[i * 4u64] - u[i * 4u64 + 3u64]
-        let d1 = u[i * 4u64 + 1u64] - u[i * 4u64 + 2u64]
-        sum += iabs(s0 + s1) + iabs(d0 + d1) + iabs(s0 - s1) + iabs(d0 - d1)
-    }
-    sum >> 1i32
-}
-
-// Same measure for one 4x4 block against one prediction
-@overflow(wrap)
-priv fn satd4x4(a: [u8], ao: u64, ast: u64, b: [u8], bo: u64, bst: u64) -> i32 {
-    let d: [i32; 16] = [0i32; 16]
-    for y in 0u64..4u64 {
-        let p = a[(ao + y * ast)..(ao + y * ast + 4u64)]
-        let q = b[(bo + y * bst)..(bo + y * bst + 4u64)]
-        for i in 0u64..4u64 { d[y * 4u64 + i] = p[i].to_i32() - q[i].to_i32() }
-    }
-    let h = hadamard4x4(d)
-    let sum: i32 = 0i32
-    for v in h { sum += if v < 0i32 { -v } else { v } }
-    sum >> 1i32
-}
-
-priv fn satd_wh(a: [u8], ao: u64, ast: u64, b: [u8], bo: u64, bo2: u64, bst: u64, w: u64, h: u64) -> i32 {
-    let sum: i32 = 0i32
-    for k in 0u64..(h / 8u64) {
-        let o = k * 8u64
-        sum += if w == 16u64 { satd16x8(a, ao + o * ast, ast, b, bo + o * bst, bo2 + o * bst, bst) }
-            else { satd8x8(a, ao + o * ast, ast, b, bo + o * bst, bo2 + o * bst, bst) }
-    }
-    sum
 }
 
 // ---- Rate ----

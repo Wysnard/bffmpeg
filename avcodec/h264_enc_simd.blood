@@ -1,0 +1,223 @@
+namespace bffmpeg.avcodec.h264_enc
+
+// H.264 encoder: vector kernels for block distances. Rows are gathered two or four at a time into 16 lanes, so that the
+// one kernel serves 16 and 8 samples of width.
+
+// Rows of 8 samples at `o` and `p`. Reads 16 of each, one check a row, so planes must go on for 8 more.
+@inline(always)
+priv fn load8x2(a: [u8], o: u64, p: u64) -> simd<u8, 16> {
+    let x = std.simd.u8x16.to_array(std.simd.u8x16.load_slice(a, o))
+    let y = std.simd.u8x16.to_array(std.simd.u8x16.load_slice(a, p))
+    std.simd.u8x16.from_array([x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7]])
+}
+
+// Four rows of 4 samples
+@inline(always)
+@overflow(wrap)
+priv fn load4x4(a: [u8], o: u64, st: u64) -> simd<u8, 16> {
+    let r = a[o..(o + 4u64)]
+    let s = a[(o + st)..(o + st + 4u64)]
+    let t = a[(o + 2u64 * st)..(o + 2u64 * st + 4u64)]
+    let u = a[(o + 3u64 * st)..(o + 3u64 * st + 4u64)]
+    std.simd.u8x16.from_array([r[0], r[1], r[2], r[3], s[0], s[1], s[2], s[3], t[0], t[1], t[2], t[3], u[0], u[1], u[2], u[3]])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn abs_diff(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<i16, 16> { std.simd.i16x16.widen_u8(std.simd.u8x16.max(a, b) - std.simd.u8x16.min(a, b)) }
+
+@inline(always)
+@overflow(wrap)
+priv fn diff16(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<i16, 16> { std.simd.i16x16.widen_u8(a) - std.simd.i16x16.widen_u8(b) }
+
+// Rounded mean of the lanes
+@inline(always)
+@overflow(wrap)
+priv fn mean_u8(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> { (a | b) - ((a ^ b) >> std.simd.u8x16.splat(1u8)) }
+
+@inline(always)
+@overflow(wrap)
+priv fn abs16(v: simd<i16, 16>) -> simd<i16, 16> { std.simd.i16x16.max(v, std.simd.i16x16.splat(0i16) - v) }
+
+@inline(always)
+priv fn sum16(v: simd<i16, 16>) -> i32 { std.simd.i32x8.reduce_add(std.simd.i16x16.madd(v, std.simd.i16x16.splat(1i16))) }
+
+// Within each group of four lanes, the even lanes of a and b interleaved, and the odd ones
+@inline(always)
+priv fn trn_even(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let x = std.simd.i16x16.to_array(a)
+    let y = std.simd.i16x16.to_array(b)
+    std.simd.i16x16.from_array([x[0], y[0], x[2], y[2], x[4], y[4], x[6], y[6], x[8], y[8], x[10], y[10], x[12], y[12], x[14], y[14]])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn trn_odd(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    // As 32-bit lanes, which gives one shift-and-insert where the shuffle would go lane by lane
+    let t: [u8; 32] = [0u8; 32]
+    std.simd.u32x8.store((bits32(b) & std.simd.u32x8.splat(0xffff0000u32)) | (bits32(a) >> std.simd.u32x8.splat(16u32)), mut t, 0u64)
+    std.simd.i16x16.load(t, 0u64)
+}
+
+@inline(always)
+priv fn bits32(v: simd<i16, 16>) -> simd<u32, 8> {
+    let t: [u8; 32] = [0u8; 32]
+    std.simd.i16x16.store(v, mut t, 0u64)
+    std.simd.u32x8.load(t, 0u64)
+}
+
+// The same with pairs of lanes
+@inline(always)
+priv fn trn2_even(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let x = std.simd.i16x16.to_array(a)
+    let y = std.simd.i16x16.to_array(b)
+    std.simd.i16x16.from_array([x[0], x[1], y[0], y[1], x[4], x[5], y[4], y[5], x[8], x[9], y[8], y[9], x[12], x[13], y[12], y[13]])
+}
+
+@inline(always)
+priv fn trn2_odd(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let x = std.simd.i16x16.to_array(a)
+    let y = std.simd.i16x16.to_array(b)
+    std.simd.i16x16.from_array([x[2], x[3], y[2], y[3], x[6], x[7], y[6], y[7], x[10], x[11], y[10], y[11], x[14], x[15], y[14], y[15]])
+}
+
+// Sum of the absolute 4x4 Hadamard coefficients, halved, of four blocks whose rows of differences are r0..r3, as
+// lanes to add up. The last butterfly is |a + b| + |a - b| = 2 max(|a|, |b|), so the halving is exact.
+@inline(always)
+@overflow(wrap)
+priv fn satd_lanes(r0: simd<i16, 16>, r1: simd<i16, 16>, r2: simd<i16, 16>, r3: simd<i16, 16>) -> simd<i16, 16> {
+    let a = r0 + r1
+    let b = r0 - r1
+    let c = r2 + r3
+    let d = r2 - r3
+    satd_pair(a + c, b + d) + satd_pair(a - c, b - d)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn satd_pair(v: simd<i16, 16>, w: simd<i16, 16>) -> simd<i16, 16> {
+    let t = trn_even(v, w)
+    let u = trn_odd(v, w)
+    let p = t + u
+    let m = t - u
+    std.simd.i16x16.max(abs16(trn2_even(p, m)), abs16(trn2_odd(p, m)))
+}
+
+@overflow(wrap)
+priv fn sad8(a: [u8], ao: u64, ast: u64, b: [u8], bo: u64, bst: u64, h: u64) -> i32 {
+    let sum = std.simd.i16x16.splat(0i16)
+    for k in 0u64..(h / 2u64) {
+        let o = ao + 2u64 * k * ast
+        let p = bo + 2u64 * k * bst
+        sum = sum + abs_diff(load8x2(a, o, o + ast), load8x2(b, p, p + bst))
+    }
+    sum16(sum)
+}
+
+@overflow(wrap)
+priv fn sad16(a: [u8], ao: u64, ast: u64, b: [u8], bo: u64, bst: u64, h: u64) -> i32 {
+    let sum = std.simd.i16x16.splat(0i16)
+    for y in 0u64..h {
+        sum = sum + abs_diff(std.simd.u8x16.load_slice(a, ao + y * ast), std.simd.u8x16.load_slice(b, bo + y * bst))
+    }
+    sum16(sum)
+}
+
+@inline(always)
+priv fn sad_wh(a: [u8], ao: u64, ast: u64, b: [u8], bo: u64, bst: u64, w: u64, h: u64) -> i32 {
+    if w == 16u64 { sad16(a, ao, ast, b, bo, bst, h) } else { sad8(a, ao, ast, b, bo, bst, h) }
+}
+
+// Sum of absolute 4x4 Hadamard coefficients, halved, of `a` minus the rounded mean of `b` at bo and bo2.
+@inline(always)
+@overflow(wrap)
+priv fn satd16x8_lanes(a: [u8], ao: u64, ast: u64, b: [u8], bo: u64, bo2: u64, bst: u64) -> simd<i16, 16> {
+    let sum = std.simd.i16x16.splat(0i16)
+    for g in 0u64..2u64 {
+        let o = ao + g * 4u64 * ast
+        let p = bo + g * 4u64 * bst
+        let q = bo2 + g * 4u64 * bst
+        sum = sum + satd_lanes(
+            diff16(std.simd.u8x16.load_slice(a, o), mean_u8(std.simd.u8x16.load_slice(b, p), std.simd.u8x16.load_slice(b, q)))
+            diff16(std.simd.u8x16.load_slice(a, o + ast), mean_u8(std.simd.u8x16.load_slice(b, p + bst), std.simd.u8x16.load_slice(b, q + bst)))
+            diff16(std.simd.u8x16.load_slice(a, o + 2u64 * ast), mean_u8(std.simd.u8x16.load_slice(b, p + 2u64 * bst), std.simd.u8x16.load_slice(b, q + 2u64 * bst)))
+            diff16(std.simd.u8x16.load_slice(a, o + 3u64 * ast), mean_u8(std.simd.u8x16.load_slice(b, p + 3u64 * bst), std.simd.u8x16.load_slice(b, q + 3u64 * bst)))
+        )
+    }
+    sum
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn satd8x8_lanes(a: [u8], ao: u64, ast: u64, b: [u8], bo: u64, bo2: u64, bst: u64) -> simd<i16, 16> {
+    let l = 4u64 * ast
+    let m = 4u64 * bst
+    satd_lanes(
+        diff16(load8x2(a, ao, ao + l), mean_u8(load8x2(b, bo, bo + m), load8x2(b, bo2, bo2 + m)))
+        diff16(load8x2(a, ao + ast, ao + ast + l), mean_u8(load8x2(b, bo + bst, bo + bst + m), load8x2(b, bo2 + bst, bo2 + bst + m)))
+        diff16(load8x2(a, ao + 2u64 * ast, ao + 2u64 * ast + l), mean_u8(load8x2(b, bo + 2u64 * bst, bo + 2u64 * bst + m), load8x2(b, bo2 + 2u64 * bst, bo2 + 2u64 * bst + m)))
+        diff16(load8x2(a, ao + 3u64 * ast, ao + 3u64 * ast + l), mean_u8(load8x2(b, bo + 3u64 * bst, bo + 3u64 * bst + m), load8x2(b, bo2 + 3u64 * bst, bo2 + 3u64 * bst + m)))
+    )
+}
+
+priv fn satd8x8(a: [u8], ao: u64, ast: u64, b: [u8], bo: u64, bo2: u64, bst: u64) -> i32 { sum16(satd8x8_lanes(a, ao, ast, b, bo, bo2, bst)) }
+
+// Same measure for one 4x4 block against one prediction
+@overflow(wrap)
+priv fn satd4x4(a: [u8], ao: u64, ast: u64, b: [u8], bo: u64, bst: u64) -> i32 { satd_4x4(diff16(load4x4(a, ao, ast), load4x4(b, bo, bst))) }
+
+// Of one block of differences, row by row
+@inline(always)
+@overflow(wrap)
+priv fn satd_4x4(v: simd<i16, 16>) -> i32 {
+    let x = std.simd.i16x16.to_array(v)
+    // Rows 0 and 2 against rows 1 and 3
+    let e = std.simd.i16x8.from_array([x[0], x[1], x[2], x[3], x[8], x[9], x[10], x[11]])
+    let f = std.simd.i16x8.from_array([x[4], x[5], x[6], x[7], x[12], x[13], x[14], x[15]])
+    let s = std.simd.i16x8.to_array(e + f)
+    let d = std.simd.i16x8.to_array(e - f)
+    let g = std.simd.i16x8.from_array([s[0], s[1], s[2], s[3], d[0], d[1], d[2], d[3]])
+    let h = std.simd.i16x8.from_array([s[4], s[5], s[6], s[7], d[4], d[5], d[6], d[7]])
+    let p = std.simd.i16x8.to_array(g + h)
+    let q = std.simd.i16x8.to_array(g - h)
+    let t = std.simd.i16x8.from_array([p[0], q[0], p[2], q[2], p[4], q[4], p[6], q[6]])
+    let u = std.simd.i16x8.from_array([p[1], q[1], p[3], q[3], p[5], q[5], p[7], q[7]])
+    let y = std.simd.i16x8.to_array(t + u)
+    let z = std.simd.i16x8.to_array(t - u)
+    let i = std.simd.i16x8.from_array([y[0], y[1], z[0], z[1], y[4], y[5], z[4], z[5]])
+    let j = std.simd.i16x8.from_array([y[2], y[3], z[2], z[3], y[6], y[7], z[6], z[7]])
+    let zero = std.simd.i16x8.splat(0i16)
+    std.simd.i16x8.reduce_add(std.simd.i16x8.max(std.simd.i16x8.max(i, zero - i), std.simd.i16x8.max(j, zero - j))).to_i32()
+}
+
+@overflow(wrap)
+priv fn satd_wh(a: [u8], ao: u64, ast: u64, b: [u8], bo: u64, bo2: u64, bst: u64, w: u64, h: u64) -> i32 {
+    // A lane takes eight terms of at most 2040 in a 16x16 block
+    let sum = std.simd.i16x16.splat(0i16)
+    for k in 0u64..(h / 8u64) {
+        let o = k * 8u64
+        sum = sum + (if w == 16u64 { satd16x8_lanes(a, ao + o * ast, ast, b, bo + o * bst, bo2 + o * bst, bst) }
+            else { satd8x8_lanes(a, ao + o * ast, ast, b, bo + o * bst, bo2 + o * bst, bst) })
+    }
+    sum16(sum)
+}
+
+// Sum of squared differences, w being 16, 8 or 4
+@inline(always)
+@overflow(wrap)
+priv fn ssd(a: [u8], ao: u64, ast: u64, b: [u8], bo: u64, bst: u64, w: u64, h: u64) -> i32 {
+    if w == 4u64 { return ssd_lanes(diff16(load4x4(a, ao, ast), load4x4(b, bo, bst))) }
+    let sum = std.simd.i32x8.splat(0i32)
+    for k in 0u64..(if w == 16u64 { h } else { h / 2u64 }) {
+        let d = if w == 16u64 { diff16(std.simd.u8x16.load_slice(a, ao + k * ast), std.simd.u8x16.load_slice(b, bo + k * bst)) } else {
+            let o = ao + 2u64 * k * ast
+            let p = bo + 2u64 * k * bst
+            diff16(load8x2(a, o, o + ast), load8x2(b, p, p + bst))
+        }
+        sum = sum + std.simd.i16x16.madd(d, d)
+    }
+    std.simd.i32x8.reduce_add(sum)
+}
+
+@inline(always)
+priv fn ssd_lanes(d: simd<i16, 16>) -> i32 { std.simd.i32x8.reduce_add(std.simd.i16x16.madd(d, d)) }

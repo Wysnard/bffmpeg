@@ -119,8 +119,9 @@ pub const YO: u64 = 36u64
 pub const YS: u64 = 32u64
 pub const CO: u64 = 20u64
 pub const CS: u64 = 16u64
+pub const CHROMA_BUF: u64 = CS * 10u64 // the last row is there because rows of 8 are read as 16 (load8x2)
 
-// Source macroblock: luma stride 16 at 0, Cb stride 8 at 256, Cr stride 8 at 320.
+// Source macroblock: luma stride 16 at 0, Cb stride 8 at 256, Cr stride 8 at 320. Some more follows for load8x2.
 pub const SRC_U: u64 = 256u64
 pub const SRC_V: u64 = 320u64
 
@@ -171,7 +172,7 @@ pub struct Enc {
 
 priv fn mbbuf_new() -> MbBuf {
     MbBuf {
-        y: Vec.filled<u8>(YS * 17u64, 128u8), u: Vec.filled<u8>(CS * 9u64, 128u8), v: Vec.filled<u8>(CS * 9u64, 128u8)
+        y: Vec.filled<u8>(YS * 17u64, 128u8), u: Vec.filled<u8>(CHROMA_BUF, 128u8), v: Vec.filled<u8>(CHROMA_BUF, 128u8)
         coef: Vec.filled<i16>(MB_COEFS, 0i16), nz: [0u8; 24], cbp: 0u8, i16_mode: 0u8, chroma_mode: 0u8, i4_mode: [2u8; 16]
         mv: [(0i32, 0i32); 4], mvd: [(0i32, 0i32); 4]
     }
@@ -213,7 +214,7 @@ priv fn enc_new(cfg: Cfg) -> Enc {
         cfg: cfg, pw: pw, ph: ph, cw: cw, ch: ch
         src_y: Vec.filled<u8>(pw * ph, 128u8), src_u: Vec.filled<u8>(cw * ch, 128u8), src_v: Vec.filled<u8>(cw * ch, 128u8)
         rec_y: Vec.filled<u8>(pw * ph, 128u8), rec_u: Vec.filled<u8>(cw * ch, 128u8), rec_v: Vec.filled<u8>(cw * ch, 128u8)
-        f: f, r: r, fenc: Vec.filled<u8>(384u64, 0u8), cur: mbbuf_new(), best: mbbuf_new(), best_type: 0u8, best_j: 0i32
+        f: f, r: r, fenc: Vec.filled<u8>(400u64, 0u8), cur: mbbuf_new(), best: mbbuf_new(), best_type: 0u8, best_j: 0i32
     }
 }
 
