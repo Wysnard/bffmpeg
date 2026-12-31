@@ -4675,6 +4675,7 @@ priv struct Mp4VideoStream {
     pub piped: bool
     pub last_pts: i64  // of the last frame that left `pipe`
     pub begun: bool
+    pub run_limit: u64 // most frames to get ready at once, so that none lie around
     pub made: u64      // frames that `pipe` got ready
     pub skip: u64      // the same frames, which `vd` repeats after taking over
     pub range: Mp4Range
@@ -4760,6 +4761,7 @@ priv fn mp4_video_stream_new(
         piped: true
         last_pts: std.i64.MIN
         begun: false
+        run_limit: std.u64.MAX
         made: 0u64
         skip: 0u64
         range
@@ -4878,7 +4880,7 @@ priv fn mp4_run_pipe(
     let wanted: Vec<(i64, i64)> = []
     let released: Vec<bffmpeg.avcodec.h264_dec.H264Released> = []
     while !vs.eof && !bffmpeg.avcodec.h264_dec.h264_pipe_is_full(vs.pipe) {
-        let limit = bffmpeg.avcodec.h264_dec.h264_pipe_run_len(vs.pipe)
+        let limit = std.num.min(bffmpeg.avcodec.h264_dec.h264_pipe_run_len(vs.pipe), vs.run_limit)
         // Usually every frame decoded gives one frame of output.
         if vs.max_frames >= 0i64 { limit = std.num.clamp((vs.max_frames - vs.sync.emitted).to_u64(), 1u64, limit) }
         if wanted.len() >= limit { break }
@@ -5516,7 +5518,12 @@ priv fn mp4_encode_h264(
         bffmpeg.avcodec.h264_dec.h264_pipe_limit(mut vs.pipe, 7u64)
     }
     loop {
-        while more && (batch.len() == 0u64 || batch.len() < bffmpeg.cli.encode_tracks.h264_batch_len(batch[0].data.len())) {
+        while more {
+            if batch.len() > 0u64 {
+                let full = bffmpeg.cli.encode_tracks.h264_batch_len(batch[0].data.len())
+                if batch.len() >= full { break }
+                vs.run_limit = full - batch.len()
+            }
             more = mp4_gather_frame(mut vs, fd, tr, mut enc, step, mut batch, sig_w)?
         }
         if batch.len() == 0u64 { break }
@@ -5531,6 +5538,7 @@ priv fn mp4_encode_h264(
         let encoded = scope {
             let job = fork { bffmpeg.cli.encode_tracks.h264_encode_frames(batch, crf, fps_num, fps_den)? }
             while more && failure.is_none() && ahead.len() < ahead_max && !std.tasks.Task.is_finished(job) {
+                vs.run_limit = ahead_max - ahead.len()
                 more = mp4_gather_frame(mut vs, fd, tr, mut enc, step, mut ahead, sig_w) catch {
                     std.sys.IoError { path, kind } => { failure = .Some(Mp4GatherError.Io(std.sys.IoError { path, kind })); false }
                     e => { failure = .Some(Mp4GatherError.Av(e)); false }
