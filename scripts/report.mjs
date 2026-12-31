@@ -972,7 +972,7 @@ ${mdTableRows(hostBench.workloads)}
 writeFileSync(path.join(ROOT, "BENCHMARKS.md"), benchMd);
 console.log(`Wrote ${path.join(ROOT, "BENCHMARKS.md")}`);
 
-// Auto-sync concise 4-row highlight + conformance summary in README.md
+// Keep the media benchmark separate from synthetic performance totals.
 const readmePath = path.join(ROOT, "README.md");
 if (existsSync(readmePath)) {
   const readme = readFileSync(readmePath, "utf8");
@@ -981,43 +981,12 @@ if (existsSync(readmePath)) {
   const si = readme.indexOf(startMarker);
   const ei = readme.indexOf(endMarker);
   if (si !== -1 && ei !== -1 && ei > si) {
-    // Fixed mix of strong and weak cases. Never pick these from the results.
-    const highlightIds = [
-      "wav-300s-to-flac", "flac-300s-wav", "wav-300s-crc", "y4m-720p-150f-ffv1-enc",
-      "ffv1-dec-noise", "y4m-fps-25-30", "mp3-60s-dec", "h264-enc",
-    ];
-    const failing = primaryMedia.filter((w) => classifyRow(w) === "fail").map((w) => w.label);
-    const highlights = highlightIds.map((id) => primaryBench.workloads.find((w) => w.id === id)).filter(Boolean);
-    const hiRows = highlights
-      .map((w) => {
-        const st = classifyRow(w);
-        if (st === "fail") return `| ${w.label} | — | — | **bffmpeg fails** | — | — |`;
-        const sp = {
-          win: `**${w.speedup.toFixed(2)}× faster**`,
-          tie: `${w.speedup.toFixed(2)}× (tie)`,
-          loss: `${w.speedup.toFixed(2)}× (ffmpeg wins)`,
-          void: `${w.speedup.toFixed(2)}× (not counted: larger output)`,
-        }[st];
-        return `| ${w.label} | ${w.ffmpegMs.toFixed(1)} ms | ${w.bffmpegMs.toFixed(1)} ms | ${sp} | ${oneCorePair(w)} ms | ${w.bffmpegRssMb.toFixed(1)} MB vs ${w.ffmpegRssMb.toFixed(1)} MB |`;
-      })
-      .join("\n");
-
     const syncedBlock = `${startMarker}
-## Native \`linux/arm64\` Snapshot (Wins & Losses)
+## Performance
 
-Both binaries compiled natively for \`aarch64\` Linux inside \`Dockerfile.bench\` (zero Rosetta, GNU \`/usr/bin/time -v\`, ${primaryBench.runsPerWorkload} interleaved runs, commit \`${primaryBench.gitCommit || "head"}\`). Full ${primaryBench.workloads.length}-workload native + macOS tables live in [\`BENCHMARKS.md\`](BENCHMARKS.md) and [\`report.html\`](report.html).
+[Camera footage, speech and FATE results](benchmarks/MEDIA.md) compare native Linux ARM64 builds on the same machine. The [method](benchmarks/README.md) separates startup, verified processing, unsupported workflows and lossy quality trade-offs. [Raw measurements](benchmarks/media.json) include every timed run.
 
-- **Standalone binary:** **${bfSizeMb.toFixed(2)} MB** (\`libc\`/\`libm\` only) vs **${ffSizeMb.toFixed(2)} MB** \`ffmpeg\`+\`libav*\` (**${primaryBench.binarySize.smallerFactor.toFixed(2)}× smaller**)
-- **Peak memory:** **${primaryLowerMem}/${primaryTimed.length}** lower RSS (**${medianMemCut}×** median reduction)
-- **Native speed:** **${primaryWins}** faster · **${primaryTies}** tie · **${primaryLosses}** slower · **${primaryFails}** failing · **${primaryVoids}** not counted (larger output)${oneCoreRows.length ? `
-- **Pinned to one core:** **${oneCoreWins}/${oneCoreRows.length}** faster` : ""}${failing.length ? `
-- **Not working yet:** ${failing.join("; ")}` : ""}
-
-| Workload (\`linux/arm64\`) | \`ffmpeg\` | \`bffmpeg\` | Speed | 1-core (ff vs bf) | Peak RSS (bf vs ff) |
-|---|---:|---:|---:|---:|---:|
-${hiRows}
-
-*${fairnessNote}*
+The [synthetic regression suite](BENCHMARKS.md) and [interactive report](report.html) cover individual operations. Their win counts include unmatched lossy encodes and should not be used to predict equivalent-quality transcode speed.
 
 ## Conformance Scoreboard
 

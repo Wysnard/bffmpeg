@@ -1,0 +1,5145 @@
+{
+  "meta": {
+    "runs": 7,
+    "inputs": [
+      [
+        "park.y4m",
+        "https://media.xiph.org/video/derf/y4m/park_joy_420_720p50.y4m",
+        "b1e3784a6c74e07d53dd7077737b5a6edcd53e5ea07e4718c9affbe0ec36536f"
+      ],
+      [
+        "people.y4m",
+        "https://media.xiph.org/video/derf/y4m/FourPeople_1280x720_60.y4m",
+        "c8877dab4220847942eba4ab57ac36b4a0509694d25c42fe67a641ddbfa5cfe8"
+      ],
+      [
+        "speech.wav",
+        "https://raw.githubusercontent.com/ggml-org/whisper.cpp/v1.7.6/samples/jfk.wav",
+        "59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e"
+      ],
+      [
+        "fate.264",
+        "https://fate-suite.ffmpeg.org/h264-conformance/BA1_FT_C.264",
+        "1bd3abeea6a5612602556a455cd2c59f235cba23e09a1a5556641296324c0bb7"
+      ],
+      [
+        "fate.webm",
+        "https://fate-suite.ffmpeg.org/vp9-test-vectors/vp90-2-01-sharpness-1.webm",
+        "30ae54e9b44b1ad7f77459f4816e762e7e205441ecd4b55a266298d67178d352"
+      ],
+      [
+        "fate.ivf",
+        "https://fate-suite.ffmpeg.org/av1-test-vectors/av1-1-b8-05-mv.ivf",
+        "222a9050059b254dab17cfb802ff829c778e3f93af18961a622c8268576c1395"
+      ]
+    ],
+    "cpu": "Apple M3 Max",
+    "commit": "0dbac7dd2db26cfdb73f7610c070793b21e29416",
+    "dirty": false,
+    "image": "sha256:a6304e13d1d8ea4889edf640dc8b0aeb15d4b660c0680ee834804ab0fb7157bf",
+    "kernel": "6.12.76-linuxkit",
+    "cores": 14,
+    "started": "2026-12-31T17:15:06.498Z",
+    "versions": [
+      "ffmpeg version 6.1.1-3ubuntu5 Copyright (c) 2000-2023 the FFmpeg developers",
+      "bffmpeg version 0.2.0 (pure Blood 0.0.28, zero C/libav* dependencies)"
+    ],
+    "hashes": "dbb8cc21c4b4e0e9bbb750cf74f7af6b023199e1b311eb2f6aec31c9722ceb88  /usr/bin/ffmpeg\n01161cff45ace07cd5ce7e433b15220aed581e46a943a40833774bfc33fe1339  ./bffmpeg\nfeef2abcd33582ad67abb9d7d3ee56da0c5bc655e2c5ef1e855b69791599f615  /suite/media-linux.mjs\n8776a6be6563eed50dd00306321ed2425ab1e1517cfbcc47c3836b1d60d04aaa  /suite/media-check.mjs\n"
+  },
+  "rows": [
+    {
+      "name": "CLI startup",
+      "kind": "startup",
+      "args": [
+        [
+          "-version"
+        ],
+        [
+          "-version"
+        ]
+      ],
+      "samples": [
+        [
+          {
+            "ms": 24.86,
+            "cpuMs": 10,
+            "rssKiB": 46172,
+            "bytes": 0
+          },
+          {
+            "ms": 26.48,
+            "cpuMs": 10,
+            "rssKiB": 46172,
+            "bytes": 0
+          },
+          {
+            "ms": 26.6,
+            "cpuMs": 10,
+            "rssKiB": 46172,
+            "bytes": 0
+          },
+          {
+            "ms": 24.7,
+            "cpuMs": 10,
+            "rssKiB": 46172,
+            "bytes": 0
+          },
+          {
+            "ms": 25.56,
+            "cpuMs": 10,
+            "rssKiB": 46172,
+            "bytes": 0
+          },
+          {
+            "ms": 26.09,
+            "cpuMs": 10,
+            "rssKiB": 46172,
+            "bytes": 0
+          },
+          {
+            "ms": 24.05,
+            "cpuMs": 10,
+            "rssKiB": 46156,
+            "bytes": 0
+          }
+        ],
+        [
+          {
+            "ms": 1.08,
+            "cpuMs": 0,
+            "rssKiB": 2696,
+            "bytes": 0
+          },
+          {
+            "ms": 1.01,
+            "cpuMs": 0,
+            "rssKiB": 2700,
+            "bytes": 0
+          },
+          {
+            "ms": 0.99,
+            "cpuMs": 0,
+            "rssKiB": 2708,
+            "bytes": 0
+          },
+          {
+            "ms": 0.8,
+            "cpuMs": 0,
+            "rssKiB": 2672,
+            "bytes": 0
+          },
+          {
+            "ms": 1.06,
+            "cpuMs": 0,
+            "rssKiB": 2708,
+            "bytes": 0
+          },
+          {
+            "ms": 0.78,
+            "cpuMs": 0,
+            "rssKiB": 2708,
+            "bytes": 0
+          },
+          {
+            "ms": 1,
+            "cpuMs": 0,
+            "rssKiB": 2700,
+            "bytes": 0
+          }
+        ]
+      ],
+      "errors": [
+        null,
+        null
+      ]
+    },
+    {
+      "name": "FATE H.264",
+      "kind": "pixels",
+      "input": "src-fate.264",
+      "args": [
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "src-fate.264",
+          "out0.y4m"
+        ],
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "src-fate.264",
+          "out1.y4m"
+        ]
+      ],
+      "samples": [
+        [
+          {
+            "ms": 54.19,
+            "cpuMs": 120,
+            "rssKiB": 78336,
+            "bytes": 45468988
+          },
+          {
+            "ms": 56.09,
+            "cpuMs": 120,
+            "rssKiB": 76212,
+            "bytes": 45468988
+          },
+          {
+            "ms": 59.06,
+            "cpuMs": 120,
+            "rssKiB": 76160,
+            "bytes": 45468988
+          },
+          {
+            "ms": 66.61,
+            "cpuMs": 200,
+            "rssKiB": 76692,
+            "bytes": 45468988
+          },
+          {
+            "ms": 56.28,
+            "cpuMs": 120,
+            "rssKiB": 76276,
+            "bytes": 45468988
+          },
+          {
+            "ms": 56.5,
+            "cpuMs": 120,
+            "rssKiB": 76152,
+            "bytes": 45468988
+          },
+          {
+            "ms": 56.87,
+            "cpuMs": 120,
+            "rssKiB": 76168,
+            "bytes": 45468988
+          }
+        ],
+        [
+          {
+            "ms": 140.67,
+            "cpuMs": 130,
+            "rssKiB": 6668,
+            "bytes": 45468973
+          },
+          {
+            "ms": 138.38,
+            "cpuMs": 120,
+            "rssKiB": 6676,
+            "bytes": 45468973
+          },
+          {
+            "ms": 138.4,
+            "cpuMs": 120,
+            "rssKiB": 6676,
+            "bytes": 45468973
+          },
+          {
+            "ms": 138.18,
+            "cpuMs": 130,
+            "rssKiB": 6676,
+            "bytes": 45468973
+          },
+          {
+            "ms": 140.72,
+            "cpuMs": 130,
+            "rssKiB": 6676,
+            "bytes": 45468973
+          },
+          {
+            "ms": 139.28,
+            "cpuMs": 120,
+            "rssKiB": 6676,
+            "bytes": 45468973
+          },
+          {
+            "ms": 139.35,
+            "cpuMs": 120,
+            "rssKiB": 6676,
+            "bytes": 45468973
+          }
+        ]
+      ],
+      "errors": [
+        null,
+        null
+      ],
+      "check": {
+        "exact": true,
+        "rate": true,
+        "different": 0,
+        "frames": 299
+      }
+    },
+    {
+      "name": "FATE VP9",
+      "kind": "pixels",
+      "input": "src-fate.webm",
+      "args": [
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "src-fate.webm",
+          "out0.y4m"
+        ],
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "src-fate.webm",
+          "out1.y4m"
+        ]
+      ],
+      "samples": [
+        [
+          {
+            "ms": 32.75,
+            "cpuMs": 30,
+            "rssKiB": 55328,
+            "bytes": 1520784
+          },
+          {
+            "ms": 32.65,
+            "cpuMs": 20,
+            "rssKiB": 55336,
+            "bytes": 1520784
+          },
+          {
+            "ms": 32.24,
+            "cpuMs": 30,
+            "rssKiB": 55576,
+            "bytes": 1520784
+          },
+          {
+            "ms": 32.85,
+            "cpuMs": 30,
+            "rssKiB": 55344,
+            "bytes": 1520784
+          },
+          {
+            "ms": 32.52,
+            "cpuMs": 20,
+            "rssKiB": 55328,
+            "bytes": 1520784
+          },
+          {
+            "ms": 32.93,
+            "cpuMs": 20,
+            "rssKiB": 55444,
+            "bytes": 1520784
+          },
+          {
+            "ms": 35.18,
+            "cpuMs": 30,
+            "rssKiB": 55456,
+            "bytes": 1520784
+          }
+        ],
+        [
+          {
+            "ms": 13.52,
+            "cpuMs": 0,
+            "rssKiB": 11064,
+            "bytes": 1520743
+          },
+          {
+            "ms": 14.03,
+            "cpuMs": 0,
+            "rssKiB": 11064,
+            "bytes": 1520743
+          },
+          {
+            "ms": 13.01,
+            "cpuMs": 0,
+            "rssKiB": 11052,
+            "bytes": 1520743
+          },
+          {
+            "ms": 14.63,
+            "cpuMs": 0,
+            "rssKiB": 11064,
+            "bytes": 1520743
+          },
+          {
+            "ms": 13.33,
+            "cpuMs": 0,
+            "rssKiB": 11056,
+            "bytes": 1520743
+          },
+          {
+            "ms": 14.99,
+            "cpuMs": 0,
+            "rssKiB": 11064,
+            "bytes": 1520743
+          },
+          {
+            "ms": 14.45,
+            "cpuMs": 0,
+            "rssKiB": 11064,
+            "bytes": 1520743
+          }
+        ]
+      ],
+      "errors": [
+        null,
+        null
+      ],
+      "check": {
+        "exact": false,
+        "rate": false,
+        "different": 0,
+        "frames": 10
+      }
+    },
+    {
+      "name": "FATE AV1",
+      "kind": "pixels",
+      "input": "src-fate.ivf",
+      "args": [
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "src-fate.ivf",
+          "out0.y4m"
+        ],
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "src-fate.ivf",
+          "out1.y4m"
+        ]
+      ],
+      "samples": [
+        [
+          {
+            "ms": 34.52,
+            "cpuMs": 30,
+            "rssKiB": 54288,
+            "bytes": 608358
+          },
+          {
+            "ms": 33.53,
+            "cpuMs": 30,
+            "rssKiB": 56064,
+            "bytes": 608358
+          },
+          {
+            "ms": 37.31,
+            "cpuMs": 40,
+            "rssKiB": 54420,
+            "bytes": 608358
+          },
+          {
+            "ms": 34.23,
+            "cpuMs": 40,
+            "rssKiB": 54092,
+            "bytes": 608358
+          },
+          {
+            "ms": 36.54,
+            "cpuMs": 40,
+            "rssKiB": 54332,
+            "bytes": 608358
+          },
+          {
+            "ms": 35.25,
+            "cpuMs": 30,
+            "rssKiB": 54376,
+            "bytes": 608358
+          },
+          {
+            "ms": 36.26,
+            "cpuMs": 30,
+            "rssKiB": 54252,
+            "bytes": 608358
+          }
+        ],
+        [
+          {
+            "ms": 24,
+            "cpuMs": 20,
+            "rssKiB": 10772,
+            "bytes": 608323
+          },
+          {
+            "ms": 23.99,
+            "cpuMs": 20,
+            "rssKiB": 10772,
+            "bytes": 608323
+          },
+          {
+            "ms": 25.5,
+            "cpuMs": 20,
+            "rssKiB": 10772,
+            "bytes": 608323
+          },
+          {
+            "ms": 24.83,
+            "cpuMs": 20,
+            "rssKiB": 10772,
+            "bytes": 608323
+          },
+          {
+            "ms": 24.93,
+            "cpuMs": 20,
+            "rssKiB": 10772,
+            "bytes": 608323
+          },
+          {
+            "ms": 24.82,
+            "cpuMs": 20,
+            "rssKiB": 10756,
+            "bytes": 608323
+          },
+          {
+            "ms": 24.3,
+            "cpuMs": 20,
+            "rssKiB": 10764,
+            "bytes": 608323
+          }
+        ]
+      ],
+      "errors": [
+        null,
+        null
+      ],
+      "check": {
+        "exact": true,
+        "rate": true,
+        "different": 0,
+        "frames": 4
+      }
+    },
+    {
+      "name": "Decode people.mp4",
+      "kind": "pixels",
+      "input": "people.mp4",
+      "args": [
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "people.mp4",
+          "out0.y4m"
+        ],
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "people.mp4",
+          "out1.y4m"
+        ]
+      ],
+      "samples": [
+        [
+          {
+            "ms": 76.71,
+            "cpuMs": 280,
+            "rssKiB": 122760,
+            "bytes": 138240659
+          },
+          {
+            "ms": 75.13,
+            "cpuMs": 270,
+            "rssKiB": 118276,
+            "bytes": 138240659
+          },
+          {
+            "ms": 75.99,
+            "cpuMs": 260,
+            "rssKiB": 116992,
+            "bytes": 138240659
+          },
+          {
+            "ms": 77.39,
+            "cpuMs": 280,
+            "rssKiB": 115464,
+            "bytes": 138240659
+          },
+          {
+            "ms": 78.26,
+            "cpuMs": 270,
+            "rssKiB": 118664,
+            "bytes": 138240659
+          },
+          {
+            "ms": 92.3,
+            "cpuMs": 260,
+            "rssKiB": 115716,
+            "bytes": 138240659
+          },
+          {
+            "ms": 77.42,
+            "cpuMs": 260,
+            "rssKiB": 122500,
+            "bytes": 138240659
+          }
+        ],
+        [
+          {
+            "ms": 90.64,
+            "cpuMs": 640,
+            "rssKiB": 300292,
+            "bytes": 138240644
+          },
+          {
+            "ms": 82.53,
+            "cpuMs": 600,
+            "rssKiB": 299412,
+            "bytes": 138240644
+          },
+          {
+            "ms": 73.44,
+            "cpuMs": 580,
+            "rssKiB": 300148,
+            "bytes": 138240644
+          },
+          {
+            "ms": 73.97,
+            "cpuMs": 580,
+            "rssKiB": 295700,
+            "bytes": 138240644
+          },
+          {
+            "ms": 71.62,
+            "cpuMs": 580,
+            "rssKiB": 301972,
+            "bytes": 138240644
+          },
+          {
+            "ms": 69.24,
+            "cpuMs": 560,
+            "rssKiB": 296724,
+            "bytes": 138240644
+          },
+          {
+            "ms": 75.1,
+            "cpuMs": 600,
+            "rssKiB": 314388,
+            "bytes": 138240644
+          }
+        ]
+      ],
+      "errors": [
+        null,
+        null
+      ],
+      "check": {
+        "exact": true,
+        "rate": true,
+        "different": 0,
+        "frames": 100
+      }
+    },
+    {
+      "name": "Decode park.ivf",
+      "kind": "pixels",
+      "input": "park.ivf",
+      "args": [
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "park.ivf",
+          "out0.y4m"
+        ],
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "park.ivf",
+          "out1.y4m"
+        ]
+      ],
+      "samples": [
+        [
+          {
+            "ms": 407.34,
+            "cpuMs": 1170,
+            "rssKiB": 85876,
+            "bytes": 138240679
+          },
+          {
+            "ms": 452.9,
+            "cpuMs": 1160,
+            "rssKiB": 86092,
+            "bytes": 138240679
+          },
+          {
+            "ms": 523.3,
+            "cpuMs": 1170,
+            "rssKiB": 86112,
+            "bytes": 138240679
+          },
+          {
+            "ms": 410.99,
+            "cpuMs": 1180,
+            "rssKiB": 85856,
+            "bytes": 138240679
+          },
+          {
+            "ms": 410.18,
+            "cpuMs": 1170,
+            "rssKiB": 86172,
+            "bytes": 138240679
+          },
+          {
+            "ms": 408.4,
+            "cpuMs": 1170,
+            "rssKiB": 88060,
+            "bytes": 138240679
+          },
+          {
+            "ms": 408.59,
+            "cpuMs": 1170,
+            "rssKiB": 87972,
+            "bytes": 138240679
+          }
+        ],
+        [
+          {
+            "ms": 454.99,
+            "cpuMs": 1670,
+            "rssKiB": 205296,
+            "bytes": 138240644
+          },
+          {
+            "ms": 452.76,
+            "cpuMs": 1670,
+            "rssKiB": 205276,
+            "bytes": 138240644
+          },
+          {
+            "ms": 454.17,
+            "cpuMs": 1660,
+            "rssKiB": 205488,
+            "bytes": 138240644
+          },
+          {
+            "ms": 451.37,
+            "cpuMs": 1650,
+            "rssKiB": 205388,
+            "bytes": 138240644
+          },
+          {
+            "ms": 451.3,
+            "cpuMs": 1660,
+            "rssKiB": 205092,
+            "bytes": 138240644
+          },
+          {
+            "ms": 449.51,
+            "cpuMs": 1650,
+            "rssKiB": 205104,
+            "bytes": 138240644
+          },
+          {
+            "ms": 457.34,
+            "cpuMs": 1680,
+            "rssKiB": 205092,
+            "bytes": 138240644
+          }
+        ]
+      ],
+      "errors": [
+        null,
+        null
+      ],
+      "check": {
+        "exact": true,
+        "rate": true,
+        "different": 0,
+        "frames": 100
+      }
+    },
+    {
+      "name": "Decode people.ivf",
+      "kind": "pixels",
+      "input": "people.ivf",
+      "args": [
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "people.ivf",
+          "out0.y4m"
+        ],
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "people.ivf",
+          "out1.y4m"
+        ]
+      ],
+      "samples": [
+        [
+          {
+            "ms": 115.83,
+            "cpuMs": 320,
+            "rssKiB": 88424,
+            "bytes": 138240679
+          },
+          {
+            "ms": 115.23,
+            "cpuMs": 320,
+            "rssKiB": 88480,
+            "bytes": 138240679
+          },
+          {
+            "ms": 113.83,
+            "cpuMs": 320,
+            "rssKiB": 88500,
+            "bytes": 138240679
+          },
+          {
+            "ms": 112.05,
+            "cpuMs": 320,
+            "rssKiB": 88680,
+            "bytes": 138240679
+          },
+          {
+            "ms": 113.36,
+            "cpuMs": 320,
+            "rssKiB": 88328,
+            "bytes": 138240679
+          },
+          {
+            "ms": 114.39,
+            "cpuMs": 320,
+            "rssKiB": 88656,
+            "bytes": 138240679
+          },
+          {
+            "ms": 114.03,
+            "cpuMs": 320,
+            "rssKiB": 88632,
+            "bytes": 138240679
+          }
+        ],
+        [
+          {
+            "ms": 206.33,
+            "cpuMs": 450,
+            "rssKiB": 101396,
+            "bytes": 138240644
+          },
+          {
+            "ms": 214.15,
+            "cpuMs": 470,
+            "rssKiB": 101524,
+            "bytes": 138240644
+          },
+          {
+            "ms": 207.5,
+            "cpuMs": 460,
+            "rssKiB": 101128,
+            "bytes": 138240644
+          },
+          {
+            "ms": 207.17,
+            "cpuMs": 460,
+            "rssKiB": 101624,
+            "bytes": 138240644
+          },
+          {
+            "ms": 207.77,
+            "cpuMs": 450,
+            "rssKiB": 101524,
+            "bytes": 138240644
+          },
+          {
+            "ms": 206.17,
+            "cpuMs": 460,
+            "rssKiB": 102536,
+            "bytes": 138240644
+          },
+          {
+            "ms": 204.58,
+            "cpuMs": 450,
+            "rssKiB": 101644,
+            "bytes": 138240644
+          }
+        ]
+      ],
+      "errors": [
+        null,
+        null
+      ],
+      "check": {
+        "exact": true,
+        "rate": true,
+        "different": 0,
+        "frames": 100
+      }
+    },
+    {
+      "name": "25 to 30 fps",
+      "kind": "pixels",
+      "input": "park.y4m",
+      "args": [
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "park.y4m",
+          "-r",
+          "30",
+          "out0.y4m"
+        ],
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "park.y4m",
+          "-r",
+          "30",
+          "out1.y4m"
+        ]
+      ],
+      "samples": [
+        [
+          {
+            "ms": 103.73,
+            "cpuMs": 70,
+            "rssKiB": 61964,
+            "bytes": 165888779
+          },
+          {
+            "ms": 51.05,
+            "cpuMs": 60,
+            "rssKiB": 61792,
+            "bytes": 165888779
+          },
+          {
+            "ms": 54.26,
+            "cpuMs": 60,
+            "rssKiB": 61964,
+            "bytes": 165888779
+          },
+          {
+            "ms": 51.62,
+            "cpuMs": 60,
+            "rssKiB": 61876,
+            "bytes": 165888779
+          },
+          {
+            "ms": 50.61,
+            "cpuMs": 60,
+            "rssKiB": 61892,
+            "bytes": 165888779
+          },
+          {
+            "ms": 50.66,
+            "cpuMs": 60,
+            "rssKiB": 61960,
+            "bytes": 165888779
+          },
+          {
+            "ms": 52.23,
+            "cpuMs": 60,
+            "rssKiB": 61840,
+            "bytes": 165888779
+          }
+        ],
+        [
+          {
+            "ms": 27.11,
+            "cpuMs": 20,
+            "rssKiB": 5268,
+            "bytes": 165888764
+          },
+          {
+            "ms": 27.57,
+            "cpuMs": 20,
+            "rssKiB": 5252,
+            "bytes": 165888764
+          },
+          {
+            "ms": 26.92,
+            "cpuMs": 20,
+            "rssKiB": 5260,
+            "bytes": 165888764
+          },
+          {
+            "ms": 25.04,
+            "cpuMs": 20,
+            "rssKiB": 5268,
+            "bytes": 165888764
+          },
+          {
+            "ms": 26.17,
+            "cpuMs": 20,
+            "rssKiB": 5268,
+            "bytes": 165888764
+          },
+          {
+            "ms": 26,
+            "cpuMs": 20,
+            "rssKiB": 5268,
+            "bytes": 165888764
+          },
+          {
+            "ms": 27.56,
+            "cpuMs": 20,
+            "rssKiB": 5260,
+            "bytes": 165888764
+          }
+        ]
+      ],
+      "errors": [
+        null,
+        null
+      ],
+      "check": {
+        "exact": false,
+        "rate": true,
+        "different": 40,
+        "frames": 120
+      }
+    },
+    {
+      "name": "Bicubic 360p",
+      "kind": "pixels",
+      "input": "park.y4m",
+      "args": [
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "park.y4m",
+          "-vf",
+          "scale=640:360:flags=bicubic",
+          "out0.y4m"
+        ],
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "park.y4m",
+          "-vf",
+          "scale=640:360:flags=bicubic",
+          "out1.y4m"
+        ]
+      ],
+      "samples": [
+        [
+          {
+            "ms": 53.22,
+            "cpuMs": 110,
+            "rssKiB": 58280,
+            "bytes": 34560678
+          },
+          {
+            "ms": 55.04,
+            "cpuMs": 120,
+            "rssKiB": 58036,
+            "bytes": 34560678
+          },
+          {
+            "ms": 55.65,
+            "cpuMs": 130,
+            "rssKiB": 58152,
+            "bytes": 34560678
+          },
+          {
+            "ms": 54.51,
+            "cpuMs": 120,
+            "rssKiB": 58036,
+            "bytes": 34560678
+          },
+          {
+            "ms": 55.06,
+            "cpuMs": 120,
+            "rssKiB": 58152,
+            "bytes": 34560678
+          },
+          {
+            "ms": 54.58,
+            "cpuMs": 120,
+            "rssKiB": 58280,
+            "bytes": 34560678
+          },
+          {
+            "ms": 53.75,
+            "cpuMs": 110,
+            "rssKiB": 58144,
+            "bytes": 34560678
+          }
+        ],
+        [
+          {
+            "ms": 52.84,
+            "cpuMs": 40,
+            "rssKiB": 7060,
+            "bytes": 34560643
+          },
+          {
+            "ms": 51.1,
+            "cpuMs": 40,
+            "rssKiB": 7060,
+            "bytes": 34560643
+          },
+          {
+            "ms": 52.96,
+            "cpuMs": 40,
+            "rssKiB": 7056,
+            "bytes": 34560643
+          },
+          {
+            "ms": 51.41,
+            "cpuMs": 40,
+            "rssKiB": 7060,
+            "bytes": 34560643
+          },
+          {
+            "ms": 51.36,
+            "cpuMs": 40,
+            "rssKiB": 7052,
+            "bytes": 34560643
+          },
+          {
+            "ms": 52.48,
+            "cpuMs": 40,
+            "rssKiB": 7060,
+            "bytes": 34560643
+          },
+          {
+            "ms": 52.5,
+            "cpuMs": 40,
+            "rssKiB": 7052,
+            "bytes": 34560643
+          }
+        ]
+      ],
+      "errors": [
+        null,
+        null
+      ],
+      "check": {
+        "exact": false,
+        "rate": true,
+        "different": 100,
+        "frames": 100
+      }
+    },
+    {
+      "name": "Speech to FLAC",
+      "kind": "pcm",
+      "input": "speech.wav",
+      "args": [
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "speech.wav",
+          "-c:a",
+          "flac",
+          "out0.flac"
+        ],
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "speech.wav",
+          "-c:a",
+          "flac",
+          "out1.flac"
+        ]
+      ],
+      "samples": [
+        [
+          {
+            "ms": 365.08,
+            "cpuMs": 320,
+            "rssKiB": 53716,
+            "bytes": 2491700
+          },
+          {
+            "ms": 376.01,
+            "cpuMs": 350,
+            "rssKiB": 53780,
+            "bytes": 2491700
+          },
+          {
+            "ms": 368.85,
+            "cpuMs": 320,
+            "rssKiB": 53508,
+            "bytes": 2491700
+          },
+          {
+            "ms": 362.94,
+            "cpuMs": 320,
+            "rssKiB": 53780,
+            "bytes": 2491700
+          },
+          {
+            "ms": 379.84,
+            "cpuMs": 340,
+            "rssKiB": 53780,
+            "bytes": 2491700
+          },
+          {
+            "ms": 369.11,
+            "cpuMs": 330,
+            "rssKiB": 53652,
+            "bytes": 2491700
+          },
+          {
+            "ms": 365.03,
+            "cpuMs": 320,
+            "rssKiB": 53716,
+            "bytes": 2491700
+          }
+        ],
+        [
+          {
+            "ms": 111.99,
+            "cpuMs": 100,
+            "rssKiB": 4884,
+            "bytes": 2408270
+          },
+          {
+            "ms": 110.05,
+            "cpuMs": 90,
+            "rssKiB": 4884,
+            "bytes": 2408270
+          },
+          {
+            "ms": 110.82,
+            "cpuMs": 100,
+            "rssKiB": 4884,
+            "bytes": 2408270
+          },
+          {
+            "ms": 117.41,
+            "cpuMs": 110,
+            "rssKiB": 4884,
+            "bytes": 2408270
+          },
+          {
+            "ms": 110.2,
+            "cpuMs": 100,
+            "rssKiB": 4880,
+            "bytes": 2408270
+          },
+          {
+            "ms": 108.4,
+            "cpuMs": 100,
+            "rssKiB": 4884,
+            "bytes": 2408270
+          },
+          {
+            "ms": 111.97,
+            "cpuMs": 100,
+            "rssKiB": 4884,
+            "bytes": 2408270
+          }
+        ]
+      ],
+      "errors": [
+        null,
+        null
+      ],
+      "check": {
+        "exact": true,
+        "diff": {
+          "frames": 5280000,
+          "delta": 0,
+          "delay": 0,
+          "max": 0,
+          "snr": "inf"
+        }
+      }
+    },
+    {
+      "name": "FLAC to WAV",
+      "kind": "pcm",
+      "input": "speech.flac",
+      "args": [
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "speech.flac",
+          "out0.wav"
+        ],
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "speech.flac",
+          "out1.wav"
+        ]
+      ],
+      "samples": [
+        [
+          {
+            "ms": 90.71,
+            "cpuMs": 150,
+            "rssKiB": 52632,
+            "bytes": 21120078
+          },
+          {
+            "ms": 91.07,
+            "cpuMs": 150,
+            "rssKiB": 52504,
+            "bytes": 21120078
+          },
+          {
+            "ms": 103.95,
+            "cpuMs": 160,
+            "rssKiB": 52656,
+            "bytes": 21120078
+          },
+          {
+            "ms": 85.07,
+            "cpuMs": 140,
+            "rssKiB": 52580,
+            "bytes": 21120078
+          },
+          {
+            "ms": 83.31,
+            "cpuMs": 140,
+            "rssKiB": 52520,
+            "bytes": 21120078
+          },
+          {
+            "ms": 97.66,
+            "cpuMs": 150,
+            "rssKiB": 52492,
+            "bytes": 21120078
+          },
+          {
+            "ms": 99.9,
+            "cpuMs": 160,
+            "rssKiB": 52612,
+            "bytes": 21120078
+          }
+        ],
+        [
+          {
+            "ms": 14.1,
+            "cpuMs": 30,
+            "rssKiB": 10132,
+            "bytes": 21120044
+          },
+          {
+            "ms": 14.84,
+            "cpuMs": 30,
+            "rssKiB": 10128,
+            "bytes": 21120044
+          },
+          {
+            "ms": 14.87,
+            "cpuMs": 30,
+            "rssKiB": 10988,
+            "bytes": 21120044
+          },
+          {
+            "ms": 14.3,
+            "cpuMs": 40,
+            "rssKiB": 10132,
+            "bytes": 21120044
+          },
+          {
+            "ms": 14.04,
+            "cpuMs": 30,
+            "rssKiB": 11300,
+            "bytes": 21120044
+          },
+          {
+            "ms": 13.93,
+            "cpuMs": 30,
+            "rssKiB": 11172,
+            "bytes": 21120044
+          },
+          {
+            "ms": 14.57,
+            "cpuMs": 30,
+            "rssKiB": 10120,
+            "bytes": 21120044
+          }
+        ]
+      ],
+      "errors": [
+        null,
+        null
+      ],
+      "check": {
+        "exact": true,
+        "diff": {
+          "frames": 5280000,
+          "delta": 0,
+          "delay": 0,
+          "max": 0,
+          "snr": "inf"
+        }
+      }
+    },
+    {
+      "name": "MP3 to WAV",
+      "kind": "pcm",
+      "input": "speech.mp3",
+      "args": [
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "speech.mp3",
+          "out0.wav"
+        ],
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "speech.mp3",
+          "out1.wav"
+        ]
+      ],
+      "samples": [
+        [
+          {
+            "ms": 296.91,
+            "cpuMs": 270,
+            "rssKiB": 52600,
+            "bytes": 21120078
+          },
+          {
+            "ms": 302.51,
+            "cpuMs": 280,
+            "rssKiB": 52692,
+            "bytes": 21120078
+          },
+          {
+            "ms": 302.54,
+            "cpuMs": 280,
+            "rssKiB": 52588,
+            "bytes": 21120078
+          },
+          {
+            "ms": 311.74,
+            "cpuMs": 290,
+            "rssKiB": 52584,
+            "bytes": 21120078
+          },
+          {
+            "ms": 305.81,
+            "cpuMs": 280,
+            "rssKiB": 52592,
+            "bytes": 21120078
+          },
+          {
+            "ms": 298.58,
+            "cpuMs": 270,
+            "rssKiB": 52564,
+            "bytes": 21120078
+          },
+          {
+            "ms": 297.21,
+            "cpuMs": 270,
+            "rssKiB": 52592,
+            "bytes": 21120078
+          }
+        ],
+        [
+          {
+            "ms": 148,
+            "cpuMs": 120,
+            "rssKiB": 84144,
+            "bytes": 21127724
+          },
+          {
+            "ms": 150.67,
+            "cpuMs": 130,
+            "rssKiB": 82816,
+            "bytes": 21127724
+          },
+          {
+            "ms": 149,
+            "cpuMs": 120,
+            "rssKiB": 81612,
+            "bytes": 21127724
+          },
+          {
+            "ms": 146.04,
+            "cpuMs": 120,
+            "rssKiB": 81868,
+            "bytes": 21127724
+          },
+          {
+            "ms": 150.81,
+            "cpuMs": 130,
+            "rssKiB": 83148,
+            "bytes": 21127724
+          },
+          {
+            "ms": 149.13,
+            "cpuMs": 120,
+            "rssKiB": 82332,
+            "bytes": 21127724
+          },
+          {
+            "ms": 153.79,
+            "cpuMs": 120,
+            "rssKiB": 81652,
+            "bytes": 21127724
+          }
+        ]
+      ],
+      "errors": [
+        null,
+        null
+      ],
+      "check": {
+        "exact": false,
+        "diff": {
+          "frames": 5281920,
+          "delta": 1920,
+          "delay": 0,
+          "max": 31945,
+          "snr": -2.82
+        }
+      }
+    },
+    {
+      "name": "Speech to 44.1 kHz",
+      "kind": "pcm",
+      "input": "speech.wav",
+      "args": [
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "speech.wav",
+          "-ar",
+          "44100",
+          "out0.wav"
+        ],
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "speech.wav",
+          "-ar",
+          "44100",
+          "out1.wav"
+        ]
+      ],
+      "samples": [
+        [
+          {
+            "ms": 343.72,
+            "cpuMs": 320,
+            "rssKiB": 52532,
+            "bytes": 19404078
+          },
+          {
+            "ms": 339.03,
+            "cpuMs": 320,
+            "rssKiB": 52504,
+            "bytes": 19404078
+          },
+          {
+            "ms": 341.02,
+            "cpuMs": 330,
+            "rssKiB": 52516,
+            "bytes": 19404078
+          },
+          {
+            "ms": 331.98,
+            "cpuMs": 320,
+            "rssKiB": 52516,
+            "bytes": 19404078
+          },
+          {
+            "ms": 336.71,
+            "cpuMs": 320,
+            "rssKiB": 52388,
+            "bytes": 19404078
+          },
+          {
+            "ms": 304.26,
+            "cpuMs": 300,
+            "rssKiB": 52516,
+            "bytes": 19404078
+          },
+          {
+            "ms": 336.25,
+            "cpuMs": 310,
+            "rssKiB": 52464,
+            "bytes": 19404078
+          }
+        ],
+        [
+          {
+            "ms": 38.49,
+            "cpuMs": 90,
+            "rssKiB": 5524,
+            "bytes": 19404044
+          },
+          {
+            "ms": 38.03,
+            "cpuMs": 90,
+            "rssKiB": 5524,
+            "bytes": 19404044
+          },
+          {
+            "ms": 38.14,
+            "cpuMs": 90,
+            "rssKiB": 5512,
+            "bytes": 19404044
+          },
+          {
+            "ms": 37.4,
+            "cpuMs": 90,
+            "rssKiB": 5520,
+            "bytes": 19404044
+          },
+          {
+            "ms": 37.8,
+            "cpuMs": 90,
+            "rssKiB": 5524,
+            "bytes": 19404044
+          },
+          {
+            "ms": 37.52,
+            "cpuMs": 90,
+            "rssKiB": 5496,
+            "bytes": 19404044
+          },
+          {
+            "ms": 37.91,
+            "cpuMs": 90,
+            "rssKiB": 5516,
+            "bytes": 19404044
+          }
+        ]
+      ],
+      "errors": [
+        null,
+        null
+      ],
+      "check": {
+        "exact": false,
+        "diff": {
+          "frames": 4851000,
+          "delta": 0,
+          "delay": 0,
+          "max": 3,
+          "snr": 73.17
+        }
+      }
+    },
+    {
+      "name": "60 s MP4 remux",
+      "kind": "packets",
+      "input": "long.mp4",
+      "args": [
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "long.mp4",
+          "-c",
+          "copy",
+          "-movflags",
+          "+faststart",
+          "out0.mp4"
+        ],
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "long.mp4",
+          "-c",
+          "copy",
+          "out1.mp4"
+        ]
+      ],
+      "samples": [
+        [
+          {
+            "ms": 175.17,
+            "cpuMs": 180,
+            "rssKiB": 57708,
+            "bytes": 111770854
+          },
+          {
+            "ms": 175.74,
+            "cpuMs": 180,
+            "rssKiB": 57700,
+            "bytes": 111770854
+          },
+          {
+            "ms": 174.99,
+            "cpuMs": 180,
+            "rssKiB": 59736,
+            "bytes": 111770854
+          },
+          {
+            "ms": 172.85,
+            "cpuMs": 170,
+            "rssKiB": 57708,
+            "bytes": 111770854
+          },
+          {
+            "ms": 175.06,
+            "cpuMs": 180,
+            "rssKiB": 57700,
+            "bytes": 111770854
+          },
+          {
+            "ms": 176.96,
+            "cpuMs": 180,
+            "rssKiB": 57704,
+            "bytes": 111770854
+          },
+          {
+            "ms": 176.95,
+            "cpuMs": 170,
+            "rssKiB": 57712,
+            "bytes": 111770854
+          }
+        ],
+        [
+          {
+            "ms": 22.42,
+            "cpuMs": 20,
+            "rssKiB": 4244,
+            "bytes": 111756254
+          },
+          {
+            "ms": 21.41,
+            "cpuMs": 10,
+            "rssKiB": 4244,
+            "bytes": 111756254
+          },
+          {
+            "ms": 21.7,
+            "cpuMs": 10,
+            "rssKiB": 4244,
+            "bytes": 111756254
+          },
+          {
+            "ms": 22.58,
+            "cpuMs": 20,
+            "rssKiB": 4244,
+            "bytes": 111756254
+          },
+          {
+            "ms": 21.99,
+            "cpuMs": 20,
+            "rssKiB": 4244,
+            "bytes": 111756254
+          },
+          {
+            "ms": 22.69,
+            "cpuMs": 20,
+            "rssKiB": 4244,
+            "bytes": 111756254
+          },
+          {
+            "ms": 22.79,
+            "cpuMs": 20,
+            "rssKiB": 4244,
+            "bytes": 111756254
+          }
+        ]
+      ],
+      "errors": [
+        null,
+        null
+      ],
+      "check": {
+        "exact": true,
+        "payload": true,
+        "streams": [
+          [
+            {
+              "codec_name": "h264",
+              "codec_type": "video",
+              "width": 1280,
+              "height": 720,
+              "pix_fmt": "yuv420p",
+              "avg_frame_rate": "3840000/153983",
+              "start_time": "0.000000",
+              "duration": "60.149609",
+              "nb_read_frames": "1500"
+            },
+            {
+              "codec_name": "aac",
+              "codec_type": "audio",
+              "sample_rate": "48000",
+              "channels": 2,
+              "avg_frame_rate": "0/0",
+              "start_time": "0.000000",
+              "duration": "60.149000",
+              "nb_read_frames": "2834"
+            }
+          ],
+          [
+            {
+              "codec_name": "h264",
+              "codec_type": "video",
+              "width": 1280,
+              "height": 720,
+              "pix_fmt": "yuv420p",
+              "avg_frame_rate": "3840000/153983",
+              "start_time": "0.000000",
+              "duration": "60.149609",
+              "nb_read_frames": "1500"
+            },
+            {
+              "codec_name": "aac",
+              "codec_type": "audio",
+              "sample_rate": "48000",
+              "channels": 2,
+              "avg_frame_rate": "0/0",
+              "start_time": "0.000000",
+              "duration": "60.149000",
+              "nb_read_frames": "2834"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "name": "Trim MP4",
+      "kind": "packets",
+      "input": "long.mp4",
+      "args": [
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "long.mp4",
+          "-ss",
+          "8",
+          "-t",
+          "12",
+          "-c",
+          "copy",
+          "out0.mp4"
+        ],
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "long.mp4",
+          "-ss",
+          "8",
+          "-t",
+          "12",
+          "-c",
+          "copy",
+          "out1.mp4"
+        ]
+      ],
+      "samples": [
+        [
+          {
+            "ms": 80.31,
+            "cpuMs": 70,
+            "rssKiB": 57388,
+            "bytes": 15080759
+          },
+          {
+            "ms": 73.82,
+            "cpuMs": 70,
+            "rssKiB": 57372,
+            "bytes": 15080759
+          },
+          {
+            "ms": 82.8,
+            "cpuMs": 70,
+            "rssKiB": 57376,
+            "bytes": 15080759
+          },
+          {
+            "ms": 77.97,
+            "cpuMs": 70,
+            "rssKiB": 57380,
+            "bytes": 15080759
+          },
+          {
+            "ms": 78.88,
+            "cpuMs": 70,
+            "rssKiB": 57384,
+            "bytes": 15080759
+          },
+          {
+            "ms": 77.54,
+            "cpuMs": 70,
+            "rssKiB": 57376,
+            "bytes": 15080759
+          },
+          {
+            "ms": 77,
+            "cpuMs": 60,
+            "rssKiB": 57344,
+            "bytes": 15080759
+          }
+        ],
+        [
+          {
+            "ms": 6.81,
+            "cpuMs": 0,
+            "rssKiB": 4244,
+            "bytes": 22464303
+          },
+          {
+            "ms": 5.87,
+            "cpuMs": 0,
+            "rssKiB": 4244,
+            "bytes": 22464303
+          },
+          {
+            "ms": 6.39,
+            "cpuMs": 0,
+            "rssKiB": 4244,
+            "bytes": 22464303
+          },
+          {
+            "ms": 6.5,
+            "cpuMs": 0,
+            "rssKiB": 4244,
+            "bytes": 22464303
+          },
+          {
+            "ms": 6.26,
+            "cpuMs": 0,
+            "rssKiB": 4244,
+            "bytes": 22464303
+          },
+          {
+            "ms": 6.57,
+            "cpuMs": 0,
+            "rssKiB": 4244,
+            "bytes": 22464303
+          },
+          {
+            "ms": 6.33,
+            "cpuMs": 0,
+            "rssKiB": 4244,
+            "bytes": 22464303
+          }
+        ]
+      ],
+      "errors": [
+        null,
+        null
+      ],
+      "check": {
+        "exact": false,
+        "payload": false,
+        "streams": [
+          [
+            {
+              "codec_name": "h264",
+              "codec_type": "video",
+              "width": 1280,
+              "height": 720,
+              "pix_fmt": "yuv420p",
+              "avg_frame_rate": "1286400/51593",
+              "start_time": "4.032031",
+              "duration": "8.061406",
+              "nb_read_frames": "201"
+            },
+            {
+              "codec_name": "aac",
+              "codec_type": "audio",
+              "sample_rate": "48000",
+              "channels": 2,
+              "avg_frame_rate": "0/0",
+              "start_time": "0.000000",
+              "duration": "12.010729",
+              "nb_read_frames": "566"
+            }
+          ],
+          [
+            {
+              "codec_name": "h264",
+              "codec_type": "video",
+              "width": 1280,
+              "height": 720,
+              "pix_fmt": "yuv420p",
+              "avg_frame_rate": "1926400/77261",
+              "start_time": "0.000000",
+              "duration": "12.000000",
+              "nb_read_frames": "299"
+            },
+            {
+              "codec_name": "aac",
+              "codec_type": "audio",
+              "sample_rate": "48000",
+              "channels": 2,
+              "avg_frame_rate": "0/0",
+              "start_time": "0.000000",
+              "duration": "12.000000",
+              "nb_read_frames": "567"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "name": "Thumbnail at 2 s",
+      "kind": "pixels",
+      "input": "av.mp4",
+      "args": [
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "av.mp4",
+          "-ss",
+          "2",
+          "-frames:v",
+          "1",
+          "out0.png"
+        ],
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "av.mp4",
+          "-ss",
+          "2",
+          "-frames:v",
+          "1",
+          "out1.png"
+        ]
+      ],
+      "samples": [
+        [
+          {
+            "ms": 186.93,
+            "cpuMs": 780,
+            "rssKiB": 174244,
+            "bytes": 2160981
+          },
+          {
+            "ms": 195.04,
+            "cpuMs": 810,
+            "rssKiB": 174096,
+            "bytes": 2160981
+          },
+          {
+            "ms": 186.12,
+            "cpuMs": 780,
+            "rssKiB": 174116,
+            "bytes": 2160981
+          },
+          {
+            "ms": 189.76,
+            "cpuMs": 780,
+            "rssKiB": 173872,
+            "bytes": 2160981
+          },
+          {
+            "ms": 195.72,
+            "cpuMs": 820,
+            "rssKiB": 173920,
+            "bytes": 2160981
+          },
+          {
+            "ms": 185.73,
+            "cpuMs": 790,
+            "rssKiB": 173876,
+            "bytes": 2160981
+          },
+          {
+            "ms": 191.61,
+            "cpuMs": 800,
+            "rssKiB": 174060,
+            "bytes": 2160981
+          }
+        ],
+        []
+      ],
+      "errors": [
+        null,
+        "bffmpeg: unsupported: MP4 output format 'png' not supported in Milestone 1 (use .mp4/.mov or -c copy -f crc/md5/null)"
+      ]
+    },
+    {
+      "name": "Web export 360p",
+      "kind": "export",
+      "input": "av.mp4",
+      "args": [
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "av.mp4",
+          "-vf",
+          "scale=640:360",
+          "-c:v",
+          "libx264",
+          "-crf",
+          "23",
+          "-c:a",
+          "aac",
+          "-b:a",
+          "128k",
+          "out0.mp4"
+        ],
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "av.mp4",
+          "-vf",
+          "scale=640:360",
+          "-c:v",
+          "h264",
+          "-crf",
+          "23",
+          "-c:a",
+          "aac",
+          "-b:a",
+          "128k",
+          "out1.mp4"
+        ]
+      ],
+      "samples": [
+        [
+          {
+            "ms": 397.82,
+            "cpuMs": 2620,
+            "rssKiB": 214676,
+            "bytes": 1743386
+          },
+          {
+            "ms": 411.84,
+            "cpuMs": 2640,
+            "rssKiB": 214204,
+            "bytes": 1743386
+          },
+          {
+            "ms": 411.3,
+            "cpuMs": 2650,
+            "rssKiB": 214392,
+            "bytes": 1743386
+          },
+          {
+            "ms": 413,
+            "cpuMs": 2630,
+            "rssKiB": 214592,
+            "bytes": 1743386
+          },
+          {
+            "ms": 429.24,
+            "cpuMs": 2760,
+            "rssKiB": 214456,
+            "bytes": 1743386
+          },
+          {
+            "ms": 396,
+            "cpuMs": 2560,
+            "rssKiB": 214592,
+            "bytes": 1743386
+          },
+          {
+            "ms": 402.28,
+            "cpuMs": 2630,
+            "rssKiB": 214300,
+            "bytes": 1743386
+          }
+        ],
+        []
+      ],
+      "errors": [
+        null,
+        "bffmpeg: unsupported: video filters (-vf 'scale=640:360') cannot be applied to compressed MP4 streams in Milestone 1 (only lossless stream-copy `-c copy` is supported on MP4)"
+      ]
+    },
+    {
+      "name": "Video transcode",
+      "kind": "video",
+      "input": "people.mp4",
+      "args": [
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "people.mp4",
+          "-c:v",
+          "libx264",
+          "-crf",
+          "23",
+          "out0.h264"
+        ],
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "people.mp4",
+          "-c:v",
+          "h264",
+          "-crf",
+          "23",
+          "out1.h264"
+        ]
+      ],
+      "samples": [
+        [
+          {
+            "ms": 330.43,
+            "cpuMs": 2450,
+            "rssKiB": 476252,
+            "bytes": 642489
+          },
+          {
+            "ms": 338.99,
+            "cpuMs": 2490,
+            "rssKiB": 475232,
+            "bytes": 642489
+          },
+          {
+            "ms": 323.5,
+            "cpuMs": 2370,
+            "rssKiB": 481964,
+            "bytes": 642489
+          },
+          {
+            "ms": 341.15,
+            "cpuMs": 2510,
+            "rssKiB": 480292,
+            "bytes": 642489
+          },
+          {
+            "ms": 326.13,
+            "cpuMs": 2400,
+            "rssKiB": 474248,
+            "bytes": 642489
+          },
+          {
+            "ms": 360.3,
+            "cpuMs": 2640,
+            "rssKiB": 483856,
+            "bytes": 642489
+          },
+          {
+            "ms": 328.03,
+            "cpuMs": 2410,
+            "rssKiB": 478292,
+            "bytes": 642489
+          }
+        ],
+        []
+      ],
+      "errors": [
+        null,
+        "bffmpeg: unsupported: video codec 'h264' is not implemented in Milestone 1 (supported: copy, rawvideo, ffv1, png, bmp, ppm, pgm, mjpeg, webp, qoi, targa, tiff; see `bffmpeg -codecs`)"
+      ]
+    },
+    {
+      "name": "park H.264 13",
+      "kind": "video",
+      "input": "park.y4m",
+      "args": [
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "park.y4m",
+          "-c:v",
+          "libx264",
+          "-crf",
+          "13",
+          "out0.h264"
+        ],
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "park.y4m",
+          "-c:v",
+          "h264",
+          "-crf",
+          "13",
+          "out1.h264"
+        ]
+      ],
+      "samples": [
+        [
+          {
+            "ms": 1158.47,
+            "cpuMs": 12560,
+            "rssKiB": 458372,
+            "bytes": 26217254
+          },
+          {
+            "ms": 1207.51,
+            "cpuMs": 13200,
+            "rssKiB": 426372,
+            "bytes": 26217254
+          },
+          {
+            "ms": 1292.81,
+            "cpuMs": 13910,
+            "rssKiB": 427536,
+            "bytes": 26217254
+          },
+          {
+            "ms": 1221.54,
+            "cpuMs": 13360,
+            "rssKiB": 427004,
+            "bytes": 26217254
+          },
+          {
+            "ms": 1229.55,
+            "cpuMs": 13400,
+            "rssKiB": 437388,
+            "bytes": 26217254
+          },
+          {
+            "ms": 1241.97,
+            "cpuMs": 13680,
+            "rssKiB": 424900,
+            "bytes": 26217254
+          },
+          {
+            "ms": 1237.11,
+            "cpuMs": 13660,
+            "rssKiB": 427348,
+            "bytes": 26217254
+          }
+        ],
+        [
+          {
+            "ms": 245.98,
+            "cpuMs": 1170,
+            "rssKiB": 273436,
+            "bytes": 19213177
+          },
+          {
+            "ms": 241.94,
+            "cpuMs": 1180,
+            "rssKiB": 273436,
+            "bytes": 19213177
+          },
+          {
+            "ms": 250.98,
+            "cpuMs": 1200,
+            "rssKiB": 273432,
+            "bytes": 19213177
+          },
+          {
+            "ms": 246.38,
+            "cpuMs": 1170,
+            "rssKiB": 273420,
+            "bytes": 19213177
+          },
+          {
+            "ms": 247.97,
+            "cpuMs": 1190,
+            "rssKiB": 273436,
+            "bytes": 19213177
+          },
+          {
+            "ms": 246.27,
+            "cpuMs": 1180,
+            "rssKiB": 273432,
+            "bytes": 19213177
+          },
+          {
+            "ms": 250.69,
+            "cpuMs": 1200,
+            "rssKiB": 273436,
+            "bytes": 19213177
+          }
+        ]
+      ],
+      "errors": [
+        null,
+        null
+      ],
+      "check": {
+        "video": [
+          {
+            "psnr": 42.064949,
+            "ssim": 0.983539
+          },
+          {
+            "psnr": 35.812288,
+            "ssim": 0.938827
+          }
+        ],
+        "streams": [
+          [
+            {
+              "codec_name": "h264",
+              "codec_type": "video",
+              "width": 1280,
+              "height": 720,
+              "pix_fmt": "yuv420p",
+              "avg_frame_rate": "25/1",
+              "nb_read_frames": "100"
+            }
+          ],
+          [
+            {
+              "codec_name": "h264",
+              "codec_type": "video",
+              "width": 1280,
+              "height": 720,
+              "pix_fmt": "yuv420p",
+              "avg_frame_rate": "25/1",
+              "nb_read_frames": "100"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "name": "park H.264 18",
+      "kind": "video",
+      "input": "park.y4m",
+      "args": [
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "park.y4m",
+          "-c:v",
+          "libx264",
+          "-crf",
+          "18",
+          "out0.h264"
+        ],
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "park.y4m",
+          "-c:v",
+          "h264",
+          "-crf",
+          "18",
+          "out1.h264"
+        ]
+      ],
+      "samples": [
+        [
+          {
+            "ms": 955.25,
+            "cpuMs": 9930,
+            "rssKiB": 425316,
+            "bytes": 14315802
+          },
+          {
+            "ms": 973.88,
+            "cpuMs": 9930,
+            "rssKiB": 422732,
+            "bytes": 14315802
+          },
+          {
+            "ms": 968.33,
+            "cpuMs": 9970,
+            "rssKiB": 426664,
+            "bytes": 14315802
+          },
+          {
+            "ms": 1031.53,
+            "cpuMs": 10580,
+            "rssKiB": 424712,
+            "bytes": 14315802
+          },
+          {
+            "ms": 988.13,
+            "cpuMs": 10260,
+            "rssKiB": 422712,
+            "bytes": 14315802
+          },
+          {
+            "ms": 1034.14,
+            "cpuMs": 10570,
+            "rssKiB": 426896,
+            "bytes": 14315802
+          },
+          {
+            "ms": 981.16,
+            "cpuMs": 10180,
+            "rssKiB": 424580,
+            "bytes": 14315802
+          }
+        ],
+        [
+          {
+            "ms": 200.03,
+            "cpuMs": 930,
+            "rssKiB": 273436,
+            "bytes": 11614767
+          },
+          {
+            "ms": 202.9,
+            "cpuMs": 940,
+            "rssKiB": 273436,
+            "bytes": 11614767
+          },
+          {
+            "ms": 199.01,
+            "cpuMs": 930,
+            "rssKiB": 273424,
+            "bytes": 11614767
+          },
+          {
+            "ms": 195.56,
+            "cpuMs": 910,
+            "rssKiB": 273436,
+            "bytes": 11614767
+          },
+          {
+            "ms": 207.04,
+            "cpuMs": 950,
+            "rssKiB": 273432,
+            "bytes": 11614767
+          },
+          {
+            "ms": 196.44,
+            "cpuMs": 920,
+            "rssKiB": 273428,
+            "bytes": 11614767
+          },
+          {
+            "ms": 208.12,
+            "cpuMs": 950,
+            "rssKiB": 273436,
+            "bytes": 11614767
+          }
+        ]
+      ],
+      "errors": [
+        null,
+        null
+      ],
+      "check": {
+        "video": [
+          {
+            "psnr": 37.561406,
+            "ssim": 0.961533
+          },
+          {
+            "psnr": 32.200194,
+            "ssim": 0.89272
+          }
+        ],
+        "streams": [
+          [
+            {
+              "codec_name": "h264",
+              "codec_type": "video",
+              "width": 1280,
+              "height": 720,
+              "pix_fmt": "yuv420p",
+              "avg_frame_rate": "25/1",
+              "nb_read_frames": "100"
+            }
+          ],
+          [
+            {
+              "codec_name": "h264",
+              "codec_type": "video",
+              "width": 1280,
+              "height": 720,
+              "pix_fmt": "yuv420p",
+              "avg_frame_rate": "25/1",
+              "nb_read_frames": "100"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "name": "park H.264 23",
+      "kind": "video",
+      "input": "park.y4m",
+      "args": [
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "park.y4m",
+          "-c:v",
+          "libx264",
+          "-crf",
+          "23",
+          "out0.h264"
+        ],
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "park.y4m",
+          "-c:v",
+          "h264",
+          "-crf",
+          "23",
+          "out1.h264"
+        ]
+      ],
+      "samples": [
+        [
+          {
+            "ms": 781.29,
+            "cpuMs": 7720,
+            "rssKiB": 420112,
+            "bytes": 7383844
+          },
+          {
+            "ms": 786.88,
+            "cpuMs": 7690,
+            "rssKiB": 425132,
+            "bytes": 7383844
+          },
+          {
+            "ms": 812.09,
+            "cpuMs": 7960,
+            "rssKiB": 419360,
+            "bytes": 7383844
+          },
+          {
+            "ms": 793.18,
+            "cpuMs": 7750,
+            "rssKiB": 424660,
+            "bytes": 7383844
+          },
+          {
+            "ms": 797.26,
+            "cpuMs": 7800,
+            "rssKiB": 417464,
+            "bytes": 7383844
+          },
+          {
+            "ms": 789.91,
+            "cpuMs": 7850,
+            "rssKiB": 425440,
+            "bytes": 7383844
+          },
+          {
+            "ms": 812.3,
+            "cpuMs": 8010,
+            "rssKiB": 422560,
+            "bytes": 7383844
+          }
+        ],
+        [
+          {
+            "ms": 158.51,
+            "cpuMs": 690,
+            "rssKiB": 273436,
+            "bytes": 6014901
+          },
+          {
+            "ms": 160.04,
+            "cpuMs": 700,
+            "rssKiB": 273420,
+            "bytes": 6014901
+          },
+          {
+            "ms": 163.15,
+            "cpuMs": 740,
+            "rssKiB": 273424,
+            "bytes": 6014901
+          },
+          {
+            "ms": 155.36,
+            "cpuMs": 700,
+            "rssKiB": 273420,
+            "bytes": 6014901
+          },
+          {
+            "ms": 156.33,
+            "cpuMs": 710,
+            "rssKiB": 273436,
+            "bytes": 6014901
+          },
+          {
+            "ms": 156.67,
+            "cpuMs": 700,
+            "rssKiB": 273436,
+            "bytes": 6014901
+          },
+          {
+            "ms": 157.49,
+            "cpuMs": 720,
+            "rssKiB": 273436,
+            "bytes": 6014901
+          }
+        ]
+      ],
+      "errors": [
+        null,
+        null
+      ],
+      "check": {
+        "video": [
+          {
+            "psnr": 33.593107,
+            "ssim": 0.92568
+          },
+          {
+            "psnr": 28.611638,
+            "ssim": 0.821764
+          }
+        ],
+        "streams": [
+          [
+            {
+              "codec_name": "h264",
+              "codec_type": "video",
+              "width": 1280,
+              "height": 720,
+              "pix_fmt": "yuv420p",
+              "avg_frame_rate": "25/1",
+              "nb_read_frames": "100"
+            }
+          ],
+          [
+            {
+              "codec_name": "h264",
+              "codec_type": "video",
+              "width": 1280,
+              "height": 720,
+              "pix_fmt": "yuv420p",
+              "avg_frame_rate": "25/1",
+              "nb_read_frames": "100"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "name": "park H.264 28",
+      "kind": "video",
+      "input": "park.y4m",
+      "args": [
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "park.y4m",
+          "-c:v",
+          "libx264",
+          "-crf",
+          "28",
+          "out0.h264"
+        ],
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "park.y4m",
+          "-c:v",
+          "h264",
+          "-crf",
+          "28",
+          "out1.h264"
+        ]
+      ],
+      "samples": [
+        [
+          {
+            "ms": 647.63,
+            "cpuMs": 6020,
+            "rssKiB": 422008,
+            "bytes": 3479885
+          },
+          {
+            "ms": 662.11,
+            "cpuMs": 6220,
+            "rssKiB": 420788,
+            "bytes": 3479885
+          },
+          {
+            "ms": 640.12,
+            "cpuMs": 6130,
+            "rssKiB": 420424,
+            "bytes": 3479885
+          },
+          {
+            "ms": 635.89,
+            "cpuMs": 6070,
+            "rssKiB": 419352,
+            "bytes": 3479885
+          },
+          {
+            "ms": 645.89,
+            "cpuMs": 6120,
+            "rssKiB": 421500,
+            "bytes": 3479885
+          },
+          {
+            "ms": 639.82,
+            "cpuMs": 6090,
+            "rssKiB": 420836,
+            "bytes": 3479885
+          },
+          {
+            "ms": 650.88,
+            "cpuMs": 6110,
+            "rssKiB": 423600,
+            "bytes": 3479885
+          }
+        ],
+        [
+          {
+            "ms": 133.21,
+            "cpuMs": 540,
+            "rssKiB": 273436,
+            "bytes": 2883110
+          },
+          {
+            "ms": 125.68,
+            "cpuMs": 530,
+            "rssKiB": 273436,
+            "bytes": 2883110
+          },
+          {
+            "ms": 131.59,
+            "cpuMs": 550,
+            "rssKiB": 273428,
+            "bytes": 2883110
+          },
+          {
+            "ms": 129.05,
+            "cpuMs": 540,
+            "rssKiB": 273436,
+            "bytes": 2883110
+          },
+          {
+            "ms": 133.51,
+            "cpuMs": 560,
+            "rssKiB": 273436,
+            "bytes": 2883110
+          },
+          {
+            "ms": 127.52,
+            "cpuMs": 530,
+            "rssKiB": 273436,
+            "bytes": 2883110
+          },
+          {
+            "ms": 129.33,
+            "cpuMs": 540,
+            "rssKiB": 273424,
+            "bytes": 2883110
+          }
+        ]
+      ],
+      "errors": [
+        null,
+        null
+      ],
+      "check": {
+        "video": [
+          {
+            "psnr": 30.038889,
+            "ssim": 0.871535
+          },
+          {
+            "psnr": 25.721275,
+            "ssim": 0.740088
+          }
+        ],
+        "streams": [
+          [
+            {
+              "codec_name": "h264",
+              "codec_type": "video",
+              "width": 1280,
+              "height": 720,
+              "pix_fmt": "yuv420p",
+              "avg_frame_rate": "25/1",
+              "nb_read_frames": "100"
+            }
+          ],
+          [
+            {
+              "codec_name": "h264",
+              "codec_type": "video",
+              "width": 1280,
+              "height": 720,
+              "pix_fmt": "yuv420p",
+              "avg_frame_rate": "25/1",
+              "nb_read_frames": "100"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "name": "park H.264 fast",
+      "kind": "video",
+      "input": "park.y4m",
+      "args": [
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "park.y4m",
+          "-c:v",
+          "libx264",
+          "-preset",
+          "ultrafast",
+          "-crf",
+          "30",
+          "out0.h264"
+        ],
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "park.y4m",
+          "-c:v",
+          "h264",
+          "-crf",
+          "13",
+          "out1.h264"
+        ]
+      ],
+      "samples": [
+        [
+          {
+            "ms": 109.35,
+            "cpuMs": 600,
+            "rssKiB": 165528,
+            "bytes": 5274578
+          },
+          {
+            "ms": 124.66,
+            "cpuMs": 600,
+            "rssKiB": 165440,
+            "bytes": 5274578
+          },
+          {
+            "ms": 112.66,
+            "cpuMs": 590,
+            "rssKiB": 165912,
+            "bytes": 5274578
+          },
+          {
+            "ms": 110.04,
+            "cpuMs": 600,
+            "rssKiB": 165668,
+            "bytes": 5274578
+          },
+          {
+            "ms": 120.1,
+            "cpuMs": 720,
+            "rssKiB": 165628,
+            "bytes": 5274578
+          },
+          {
+            "ms": 117.85,
+            "cpuMs": 610,
+            "rssKiB": 165916,
+            "bytes": 5274578
+          },
+          {
+            "ms": 126.44,
+            "cpuMs": 610,
+            "rssKiB": 165616,
+            "bytes": 5274578
+          }
+        ],
+        [
+          {
+            "ms": 257.66,
+            "cpuMs": 1240,
+            "rssKiB": 273436,
+            "bytes": 19213177
+          },
+          {
+            "ms": 249.34,
+            "cpuMs": 1200,
+            "rssKiB": 273436,
+            "bytes": 19213177
+          },
+          {
+            "ms": 253.33,
+            "cpuMs": 1220,
+            "rssKiB": 273436,
+            "bytes": 19213177
+          },
+          {
+            "ms": 258.71,
+            "cpuMs": 1240,
+            "rssKiB": 273436,
+            "bytes": 19213177
+          },
+          {
+            "ms": 258.37,
+            "cpuMs": 1230,
+            "rssKiB": 273436,
+            "bytes": 19213177
+          },
+          {
+            "ms": 250.52,
+            "cpuMs": 1210,
+            "rssKiB": 273420,
+            "bytes": 19213177
+          },
+          {
+            "ms": 253.86,
+            "cpuMs": 1210,
+            "rssKiB": 273436,
+            "bytes": 19213177
+          }
+        ]
+      ],
+      "errors": [
+        null,
+        null
+      ],
+      "check": {
+        "video": [
+          {
+            "psnr": 28.365334,
+            "ssim": 0.802546
+          },
+          {
+            "psnr": 35.812288,
+            "ssim": 0.938827
+          }
+        ],
+        "streams": [
+          [
+            {
+              "codec_name": "h264",
+              "codec_type": "video",
+              "width": 1280,
+              "height": 720,
+              "pix_fmt": "yuv420p",
+              "avg_frame_rate": "25/1",
+              "nb_read_frames": "100"
+            }
+          ],
+          [
+            {
+              "codec_name": "h264",
+              "codec_type": "video",
+              "width": 1280,
+              "height": 720,
+              "pix_fmt": "yuv420p",
+              "avg_frame_rate": "25/1",
+              "nb_read_frames": "100"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "name": "park VP9 30",
+      "kind": "video",
+      "input": "park.y4m",
+      "args": [
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "park.y4m",
+          "-c:v",
+          "libvpx-vp9",
+          "-deadline",
+          "realtime",
+          "-cpu-used",
+          "8",
+          "-crf",
+          "30",
+          "-b:v",
+          "0",
+          "out0.ivf"
+        ],
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "park.y4m",
+          "-c:v",
+          "vp9",
+          "-crf",
+          "30",
+          "out1.ivf"
+        ]
+      ],
+      "samples": [
+        [
+          {
+            "ms": 677.91,
+            "cpuMs": 2210,
+            "rssKiB": 219480,
+            "bytes": 14228338
+          },
+          {
+            "ms": 682.47,
+            "cpuMs": 2220,
+            "rssKiB": 219420,
+            "bytes": 14228338
+          },
+          {
+            "ms": 675.47,
+            "cpuMs": 2200,
+            "rssKiB": 219548,
+            "bytes": 14228338
+          },
+          {
+            "ms": 678.99,
+            "cpuMs": 2220,
+            "rssKiB": 219460,
+            "bytes": 14228338
+          },
+          {
+            "ms": 675.01,
+            "cpuMs": 2200,
+            "rssKiB": 219500,
+            "bytes": 14228338
+          },
+          {
+            "ms": 673.91,
+            "cpuMs": 2210,
+            "rssKiB": 219388,
+            "bytes": 14228338
+          },
+          {
+            "ms": 675.17,
+            "cpuMs": 2210,
+            "rssKiB": 219544,
+            "bytes": 14228338
+          }
+        ],
+        [
+          {
+            "ms": 423.94,
+            "cpuMs": 2280,
+            "rssKiB": 273436,
+            "bytes": 15184989
+          },
+          {
+            "ms": 423.3,
+            "cpuMs": 2280,
+            "rssKiB": 273436,
+            "bytes": 15184989
+          },
+          {
+            "ms": 424.49,
+            "cpuMs": 2280,
+            "rssKiB": 273436,
+            "bytes": 15184989
+          },
+          {
+            "ms": 422.56,
+            "cpuMs": 2270,
+            "rssKiB": 273436,
+            "bytes": 15184989
+          },
+          {
+            "ms": 423.72,
+            "cpuMs": 2280,
+            "rssKiB": 273428,
+            "bytes": 15184989
+          },
+          {
+            "ms": 424.85,
+            "cpuMs": 2280,
+            "rssKiB": 273436,
+            "bytes": 15184989
+          },
+          {
+            "ms": 422.32,
+            "cpuMs": 2280,
+            "rssKiB": 273432,
+            "bytes": 15184989
+          }
+        ]
+      ],
+      "errors": [
+        null,
+        null
+      ],
+      "check": {
+        "video": [
+          {
+            "psnr": 35.969888,
+            "ssim": 0.944837
+          },
+          {
+            "psnr": 31.977062,
+            "ssim": 0.87787
+          }
+        ],
+        "streams": [
+          [
+            {
+              "codec_name": "vp9",
+              "codec_type": "video",
+              "width": 1280,
+              "height": 720,
+              "pix_fmt": "yuv420p",
+              "avg_frame_rate": "0/0",
+              "start_time": "0.000000",
+              "duration": "4.000000",
+              "nb_read_frames": "100"
+            }
+          ],
+          [
+            {
+              "codec_name": "vp9",
+              "codec_type": "video",
+              "width": 1280,
+              "height": 720,
+              "pix_fmt": "yuv420p",
+              "avg_frame_rate": "0/0",
+              "start_time": "0.000000",
+              "duration": "4.000000",
+              "nb_read_frames": "100"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "name": "park AV1 35",
+      "kind": "video",
+      "input": "park.y4m",
+      "args": [
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "park.y4m",
+          "-c:v",
+          "libsvtav1",
+          "-preset",
+          "10",
+          "-crf",
+          "35",
+          "out0.ivf"
+        ],
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "park.y4m",
+          "-c:v",
+          "av1",
+          "-crf",
+          "35",
+          "out1.ivf"
+        ]
+      ],
+      "samples": [
+        [
+          {
+            "ms": 6344.1,
+            "cpuMs": 75620,
+            "rssKiB": 946492,
+            "bytes": 8270091
+          },
+          {
+            "ms": 6570.6,
+            "cpuMs": 78260,
+            "rssKiB": 945680,
+            "bytes": 8270091
+          },
+          {
+            "ms": 6563.46,
+            "cpuMs": 78760,
+            "rssKiB": 946312,
+            "bytes": 8270091
+          },
+          {
+            "ms": 6538.86,
+            "cpuMs": 78450,
+            "rssKiB": 946732,
+            "bytes": 8270091
+          },
+          {
+            "ms": 6694.87,
+            "cpuMs": 80940,
+            "rssKiB": 946384,
+            "bytes": 8270091
+          },
+          {
+            "ms": 6863.95,
+            "cpuMs": 82980,
+            "rssKiB": 946876,
+            "bytes": 8270091
+          },
+          {
+            "ms": 7109.04,
+            "cpuMs": 86360,
+            "rssKiB": 945580,
+            "bytes": 8270091
+          }
+        ],
+        [
+          {
+            "ms": 300.52,
+            "cpuMs": 1500,
+            "rssKiB": 273436,
+            "bytes": 6490250
+          },
+          {
+            "ms": 298.49,
+            "cpuMs": 1530,
+            "rssKiB": 273432,
+            "bytes": 6490250
+          },
+          {
+            "ms": 303.17,
+            "cpuMs": 1560,
+            "rssKiB": 273436,
+            "bytes": 6490250
+          },
+          {
+            "ms": 296.08,
+            "cpuMs": 1510,
+            "rssKiB": 273436,
+            "bytes": 6490250
+          },
+          {
+            "ms": 284.57,
+            "cpuMs": 1470,
+            "rssKiB": 273436,
+            "bytes": 6490250
+          },
+          {
+            "ms": 299.84,
+            "cpuMs": 1560,
+            "rssKiB": 273420,
+            "bytes": 6490250
+          },
+          {
+            "ms": 296.82,
+            "cpuMs": 1520,
+            "rssKiB": 273436,
+            "bytes": 6490250
+          }
+        ]
+      ],
+      "errors": [
+        null,
+        null
+      ],
+      "check": {
+        "video": [
+          {
+            "psnr": 33.774858,
+            "ssim": 0.922783
+          },
+          {
+            "psnr": 27.545919,
+            "ssim": 0.768112
+          }
+        ],
+        "streams": [
+          [
+            {
+              "codec_name": "av1",
+              "codec_type": "video",
+              "width": 1280,
+              "height": 720,
+              "pix_fmt": "yuv420p",
+              "avg_frame_rate": "0/0",
+              "start_time": "0.000000",
+              "duration": "4.000000",
+              "nb_read_frames": "100"
+            }
+          ],
+          [
+            {
+              "codec_name": "av1",
+              "codec_type": "video",
+              "width": 1280,
+              "height": 720,
+              "pix_fmt": "yuv420p",
+              "avg_frame_rate": "0/0",
+              "start_time": "0.000000",
+              "duration": "4.000000",
+              "nb_read_frames": "100"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "name": "people H.264 13",
+      "kind": "video",
+      "input": "people.y4m",
+      "args": [
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "people.y4m",
+          "-c:v",
+          "libx264",
+          "-crf",
+          "13",
+          "out0.h264"
+        ],
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "people.y4m",
+          "-c:v",
+          "h264",
+          "-crf",
+          "13",
+          "out1.h264"
+        ]
+      ],
+      "samples": [
+        [
+          {
+            "ms": 796.67,
+            "cpuMs": 8360,
+            "rssKiB": 434828,
+            "bytes": 6880956
+          },
+          {
+            "ms": 793.32,
+            "cpuMs": 8370,
+            "rssKiB": 414692,
+            "bytes": 6880956
+          },
+          {
+            "ms": 802.8,
+            "cpuMs": 8420,
+            "rssKiB": 416184,
+            "bytes": 6880956
+          },
+          {
+            "ms": 800.11,
+            "cpuMs": 8410,
+            "rssKiB": 415720,
+            "bytes": 6880956
+          },
+          {
+            "ms": 804.77,
+            "cpuMs": 8430,
+            "rssKiB": 415200,
+            "bytes": 6880956
+          },
+          {
+            "ms": 816.98,
+            "cpuMs": 8460,
+            "rssKiB": 416744,
+            "bytes": 6880956
+          },
+          {
+            "ms": 842.54,
+            "cpuMs": 8870,
+            "rssKiB": 413296,
+            "bytes": 6880956
+          }
+        ],
+        [
+          {
+            "ms": 112.78,
+            "cpuMs": 430,
+            "rssKiB": 273424,
+            "bytes": 1977440
+          },
+          {
+            "ms": 111.95,
+            "cpuMs": 420,
+            "rssKiB": 273428,
+            "bytes": 1977440
+          },
+          {
+            "ms": 111.65,
+            "cpuMs": 430,
+            "rssKiB": 273436,
+            "bytes": 1977440
+          },
+          {
+            "ms": 112.5,
+            "cpuMs": 420,
+            "rssKiB": 273420,
+            "bytes": 1977440
+          },
+          {
+            "ms": 109.47,
+            "cpuMs": 420,
+            "rssKiB": 273432,
+            "bytes": 1977440
+          },
+          {
+            "ms": 111.8,
+            "cpuMs": 430,
+            "rssKiB": 273408,
+            "bytes": 1977440
+          },
+          {
+            "ms": 109,
+            "cpuMs": 430,
+            "rssKiB": 273436,
+            "bytes": 1977440
+          }
+        ]
+      ],
+      "errors": [
+        null,
+        null
+      ],
+      "check": {
+        "video": [
+          {
+            "psnr": 46.171597,
+            "ssim": 0.987374
+          },
+          {
+            "psnr": 41.345591,
+            "ssim": 0.968828
+          }
+        ],
+        "streams": [
+          [
+            {
+              "codec_name": "h264",
+              "codec_type": "video",
+              "width": 1280,
+              "height": 720,
+              "pix_fmt": "yuv420p",
+              "avg_frame_rate": "25/1",
+              "nb_read_frames": "100"
+            }
+          ],
+          [
+            {
+              "codec_name": "h264",
+              "codec_type": "video",
+              "width": 1280,
+              "height": 720,
+              "pix_fmt": "yuv420p",
+              "avg_frame_rate": "25/1",
+              "nb_read_frames": "100"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "name": "people H.264 18",
+      "kind": "video",
+      "input": "people.y4m",
+      "args": [
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "people.y4m",
+          "-c:v",
+          "libx264",
+          "-crf",
+          "18",
+          "out0.h264"
+        ],
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "people.y4m",
+          "-c:v",
+          "h264",
+          "-crf",
+          "18",
+          "out1.h264"
+        ]
+      ],
+      "samples": [
+        [
+          {
+            "ms": 532.24,
+            "cpuMs": 5060,
+            "rssKiB": 416916,
+            "bytes": 2029530
+          },
+          {
+            "ms": 529.52,
+            "cpuMs": 5060,
+            "rssKiB": 417636,
+            "bytes": 2029530
+          },
+          {
+            "ms": 533.69,
+            "cpuMs": 5100,
+            "rssKiB": 416440,
+            "bytes": 2029530
+          },
+          {
+            "ms": 531.94,
+            "cpuMs": 5030,
+            "rssKiB": 416640,
+            "bytes": 2029530
+          },
+          {
+            "ms": 531.62,
+            "cpuMs": 5100,
+            "rssKiB": 415620,
+            "bytes": 2029530
+          },
+          {
+            "ms": 532.6,
+            "cpuMs": 5090,
+            "rssKiB": 415916,
+            "bytes": 2029530
+          },
+          {
+            "ms": 562,
+            "cpuMs": 5360,
+            "rssKiB": 414960,
+            "bytes": 2029530
+          }
+        ],
+        [
+          {
+            "ms": 98.96,
+            "cpuMs": 350,
+            "rssKiB": 273436,
+            "bytes": 1133835
+          },
+          {
+            "ms": 101.85,
+            "cpuMs": 370,
+            "rssKiB": 273428,
+            "bytes": 1133835
+          },
+          {
+            "ms": 101.44,
+            "cpuMs": 360,
+            "rssKiB": 273436,
+            "bytes": 1133835
+          },
+          {
+            "ms": 102.84,
+            "cpuMs": 370,
+            "rssKiB": 273436,
+            "bytes": 1133835
+          },
+          {
+            "ms": 99.61,
+            "cpuMs": 360,
+            "rssKiB": 273436,
+            "bytes": 1133835
+          },
+          {
+            "ms": 100.67,
+            "cpuMs": 370,
+            "rssKiB": 273436,
+            "bytes": 1133835
+          },
+          {
+            "ms": 102.44,
+            "cpuMs": 370,
+            "rssKiB": 273436,
+            "bytes": 1133835
+          }
+        ]
+      ],
+      "errors": [
+        null,
+        null
+      ],
+      "check": {
+        "video": [
+          {
+            "psnr": 43.980828,
+            "ssim": 0.980023
+          },
+          {
+            "psnr": 38.823977,
+            "ssim": 0.955147
+          }
+        ],
+        "streams": [
+          [
+            {
+              "codec_name": "h264",
+              "codec_type": "video",
+              "width": 1280,
+              "height": 720,
+              "pix_fmt": "yuv420p",
+              "avg_frame_rate": "25/1",
+              "nb_read_frames": "100"
+            }
+          ],
+          [
+            {
+              "codec_name": "h264",
+              "codec_type": "video",
+              "width": 1280,
+              "height": 720,
+              "pix_fmt": "yuv420p",
+              "avg_frame_rate": "25/1",
+              "nb_read_frames": "100"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "name": "people H.264 23",
+      "kind": "video",
+      "input": "people.y4m",
+      "args": [
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "people.y4m",
+          "-c:v",
+          "libx264",
+          "-crf",
+          "23",
+          "out0.h264"
+        ],
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "people.y4m",
+          "-c:v",
+          "h264",
+          "-crf",
+          "23",
+          "out1.h264"
+        ]
+      ],
+      "samples": [
+        [
+          {
+            "ms": 362.48,
+            "cpuMs": 2760,
+            "rssKiB": 415980,
+            "bytes": 674143
+          },
+          {
+            "ms": 350.32,
+            "cpuMs": 2780,
+            "rssKiB": 420240,
+            "bytes": 674143
+          },
+          {
+            "ms": 356.06,
+            "cpuMs": 2770,
+            "rssKiB": 414364,
+            "bytes": 674143
+          },
+          {
+            "ms": 358.31,
+            "cpuMs": 2750,
+            "rssKiB": 421760,
+            "bytes": 674143
+          },
+          {
+            "ms": 354.43,
+            "cpuMs": 2770,
+            "rssKiB": 412976,
+            "bytes": 674143
+          },
+          {
+            "ms": 357.29,
+            "cpuMs": 2760,
+            "rssKiB": 416320,
+            "bytes": 674143
+          },
+          {
+            "ms": 361.52,
+            "cpuMs": 2790,
+            "rssKiB": 413712,
+            "bytes": 674143
+          }
+        ],
+        [
+          {
+            "ms": 90.44,
+            "cpuMs": 300,
+            "rssKiB": 273436,
+            "bytes": 666080
+          },
+          {
+            "ms": 96.98,
+            "cpuMs": 300,
+            "rssKiB": 273436,
+            "bytes": 666080
+          },
+          {
+            "ms": 91.23,
+            "cpuMs": 300,
+            "rssKiB": 273436,
+            "bytes": 666080
+          },
+          {
+            "ms": 91.74,
+            "cpuMs": 310,
+            "rssKiB": 273436,
+            "bytes": 666080
+          },
+          {
+            "ms": 90.17,
+            "cpuMs": 300,
+            "rssKiB": 273424,
+            "bytes": 666080
+          },
+          {
+            "ms": 91.33,
+            "cpuMs": 300,
+            "rssKiB": 273436,
+            "bytes": 666080
+          },
+          {
+            "ms": 87.78,
+            "cpuMs": 290,
+            "rssKiB": 273436,
+            "bytes": 666080
+          }
+        ]
+      ],
+      "errors": [
+        null,
+        null
+      ],
+      "check": {
+        "video": [
+          {
+            "psnr": 42.199287,
+            "ssim": 0.97459
+          },
+          {
+            "psnr": 36.050486,
+            "ssim": 0.933315
+          }
+        ],
+        "streams": [
+          [
+            {
+              "codec_name": "h264",
+              "codec_type": "video",
+              "width": 1280,
+              "height": 720,
+              "pix_fmt": "yuv420p",
+              "avg_frame_rate": "25/1",
+              "nb_read_frames": "100"
+            }
+          ],
+          [
+            {
+              "codec_name": "h264",
+              "codec_type": "video",
+              "width": 1280,
+              "height": 720,
+              "pix_fmt": "yuv420p",
+              "avg_frame_rate": "25/1",
+              "nb_read_frames": "100"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "name": "people H.264 28",
+      "kind": "video",
+      "input": "people.y4m",
+      "args": [
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "people.y4m",
+          "-c:v",
+          "libx264",
+          "-crf",
+          "28",
+          "out0.h264"
+        ],
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "people.y4m",
+          "-c:v",
+          "h264",
+          "-crf",
+          "28",
+          "out1.h264"
+        ]
+      ],
+      "samples": [
+        [
+          {
+            "ms": 302.92,
+            "cpuMs": 2170,
+            "rssKiB": 417160,
+            "bytes": 337013
+          },
+          {
+            "ms": 303.36,
+            "cpuMs": 2160,
+            "rssKiB": 415900,
+            "bytes": 337013
+          },
+          {
+            "ms": 308.96,
+            "cpuMs": 2170,
+            "rssKiB": 418100,
+            "bytes": 337013
+          },
+          {
+            "ms": 302.5,
+            "cpuMs": 2160,
+            "rssKiB": 416784,
+            "bytes": 337013
+          },
+          {
+            "ms": 303.61,
+            "cpuMs": 2160,
+            "rssKiB": 415816,
+            "bytes": 337013
+          },
+          {
+            "ms": 306.92,
+            "cpuMs": 2150,
+            "rssKiB": 419172,
+            "bytes": 337013
+          },
+          {
+            "ms": 306.67,
+            "cpuMs": 2160,
+            "rssKiB": 413716,
+            "bytes": 337013
+          }
+        ],
+        [
+          {
+            "ms": 88.96,
+            "cpuMs": 290,
+            "rssKiB": 273436,
+            "bytes": 448160
+          },
+          {
+            "ms": 91.43,
+            "cpuMs": 300,
+            "rssKiB": 273436,
+            "bytes": 448160
+          },
+          {
+            "ms": 90.35,
+            "cpuMs": 300,
+            "rssKiB": 273436,
+            "bytes": 448160
+          },
+          {
+            "ms": 89.83,
+            "cpuMs": 300,
+            "rssKiB": 273436,
+            "bytes": 448160
+          },
+          {
+            "ms": 88.78,
+            "cpuMs": 290,
+            "rssKiB": 273416,
+            "bytes": 448160
+          },
+          {
+            "ms": 91.37,
+            "cpuMs": 300,
+            "rssKiB": 273436,
+            "bytes": 448160
+          },
+          {
+            "ms": 86.79,
+            "cpuMs": 290,
+            "rssKiB": 273436,
+            "bytes": 448160
+          }
+        ]
+      ],
+      "errors": [
+        null,
+        null
+      ],
+      "check": {
+        "video": [
+          {
+            "psnr": 39.929617,
+            "ssim": 0.96561
+          },
+          {
+            "psnr": 33.362464,
+            "ssim": 0.904116
+          }
+        ],
+        "streams": [
+          [
+            {
+              "codec_name": "h264",
+              "codec_type": "video",
+              "width": 1280,
+              "height": 720,
+              "pix_fmt": "yuv420p",
+              "avg_frame_rate": "25/1",
+              "nb_read_frames": "100"
+            }
+          ],
+          [
+            {
+              "codec_name": "h264",
+              "codec_type": "video",
+              "width": 1280,
+              "height": 720,
+              "pix_fmt": "yuv420p",
+              "avg_frame_rate": "25/1",
+              "nb_read_frames": "100"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "name": "people H.264 fast",
+      "kind": "video",
+      "input": "people.y4m",
+      "args": [
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "people.y4m",
+          "-c:v",
+          "libx264",
+          "-preset",
+          "ultrafast",
+          "-crf",
+          "30",
+          "out0.h264"
+        ],
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "people.y4m",
+          "-c:v",
+          "h264",
+          "-crf",
+          "13",
+          "out1.h264"
+        ]
+      ],
+      "samples": [
+        [
+          {
+            "ms": 111.13,
+            "cpuMs": 430,
+            "rssKiB": 164504,
+            "bytes": 628766
+          },
+          {
+            "ms": 112.78,
+            "cpuMs": 410,
+            "rssKiB": 164260,
+            "bytes": 628766
+          },
+          {
+            "ms": 105.36,
+            "cpuMs": 430,
+            "rssKiB": 164028,
+            "bytes": 628766
+          },
+          {
+            "ms": 109.65,
+            "cpuMs": 410,
+            "rssKiB": 164508,
+            "bytes": 628766
+          },
+          {
+            "ms": 98.07,
+            "cpuMs": 440,
+            "rssKiB": 164220,
+            "bytes": 628766
+          },
+          {
+            "ms": 108.36,
+            "cpuMs": 420,
+            "rssKiB": 164380,
+            "bytes": 628766
+          },
+          {
+            "ms": 103.4,
+            "cpuMs": 430,
+            "rssKiB": 164108,
+            "bytes": 628766
+          }
+        ],
+        [
+          {
+            "ms": 110.17,
+            "cpuMs": 410,
+            "rssKiB": 273428,
+            "bytes": 1977440
+          },
+          {
+            "ms": 109.42,
+            "cpuMs": 400,
+            "rssKiB": 273436,
+            "bytes": 1977440
+          },
+          {
+            "ms": 110.26,
+            "cpuMs": 410,
+            "rssKiB": 273424,
+            "bytes": 1977440
+          },
+          {
+            "ms": 110.61,
+            "cpuMs": 420,
+            "rssKiB": 273428,
+            "bytes": 1977440
+          },
+          {
+            "ms": 110.58,
+            "cpuMs": 410,
+            "rssKiB": 273436,
+            "bytes": 1977440
+          },
+          {
+            "ms": 108.45,
+            "cpuMs": 410,
+            "rssKiB": 273436,
+            "bytes": 1977440
+          },
+          {
+            "ms": 106.88,
+            "cpuMs": 410,
+            "rssKiB": 273436,
+            "bytes": 1977440
+          }
+        ]
+      ],
+      "errors": [
+        null,
+        null
+      ],
+      "check": {
+        "video": [
+          {
+            "psnr": 38.369539,
+            "ssim": 0.952369
+          },
+          {
+            "psnr": 41.345591,
+            "ssim": 0.968828
+          }
+        ],
+        "streams": [
+          [
+            {
+              "codec_name": "h264",
+              "codec_type": "video",
+              "width": 1280,
+              "height": 720,
+              "pix_fmt": "yuv420p",
+              "avg_frame_rate": "25/1",
+              "nb_read_frames": "100"
+            }
+          ],
+          [
+            {
+              "codec_name": "h264",
+              "codec_type": "video",
+              "width": 1280,
+              "height": 720,
+              "pix_fmt": "yuv420p",
+              "avg_frame_rate": "25/1",
+              "nb_read_frames": "100"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "name": "people VP9 30",
+      "kind": "video",
+      "input": "people.y4m",
+      "args": [
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "people.y4m",
+          "-c:v",
+          "libvpx-vp9",
+          "-deadline",
+          "realtime",
+          "-cpu-used",
+          "8",
+          "-crf",
+          "30",
+          "-b:v",
+          "0",
+          "out0.ivf"
+        ],
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "people.y4m",
+          "-c:v",
+          "vp9",
+          "-crf",
+          "30",
+          "out1.ivf"
+        ]
+      ],
+      "samples": [
+        [
+          {
+            "ms": 308.6,
+            "cpuMs": 760,
+            "rssKiB": 214772,
+            "bytes": 1067037
+          },
+          {
+            "ms": 305.35,
+            "cpuMs": 750,
+            "rssKiB": 214628,
+            "bytes": 1067037
+          },
+          {
+            "ms": 300.62,
+            "cpuMs": 740,
+            "rssKiB": 214632,
+            "bytes": 1067037
+          },
+          {
+            "ms": 283.18,
+            "cpuMs": 690,
+            "rssKiB": 214848,
+            "bytes": 1067037
+          },
+          {
+            "ms": 278.38,
+            "cpuMs": 690,
+            "rssKiB": 214668,
+            "bytes": 1067037
+          },
+          {
+            "ms": 285.97,
+            "cpuMs": 710,
+            "rssKiB": 214704,
+            "bytes": 1067037
+          },
+          {
+            "ms": 285.76,
+            "cpuMs": 700,
+            "rssKiB": 214636,
+            "bytes": 1067037
+          }
+        ],
+        [
+          {
+            "ms": 140.6,
+            "cpuMs": 600,
+            "rssKiB": 273436,
+            "bytes": 1489461
+          },
+          {
+            "ms": 141.89,
+            "cpuMs": 600,
+            "rssKiB": 273436,
+            "bytes": 1489461
+          },
+          {
+            "ms": 137.28,
+            "cpuMs": 590,
+            "rssKiB": 273436,
+            "bytes": 1489461
+          },
+          {
+            "ms": 136.22,
+            "cpuMs": 580,
+            "rssKiB": 273436,
+            "bytes": 1489461
+          },
+          {
+            "ms": 137.5,
+            "cpuMs": 590,
+            "rssKiB": 273436,
+            "bytes": 1489461
+          },
+          {
+            "ms": 136.46,
+            "cpuMs": 590,
+            "rssKiB": 273436,
+            "bytes": 1489461
+          },
+          {
+            "ms": 136.08,
+            "cpuMs": 590,
+            "rssKiB": 273436,
+            "bytes": 1489461
+          }
+        ]
+      ],
+      "errors": [
+        null,
+        null
+      ],
+      "check": {
+        "video": [
+          {
+            "psnr": 42.730623,
+            "ssim": 0.975619
+          },
+          {
+            "psnr": 38.515925,
+            "ssim": 0.951753
+          }
+        ],
+        "streams": [
+          [
+            {
+              "codec_name": "vp9",
+              "codec_type": "video",
+              "width": 1280,
+              "height": 720,
+              "pix_fmt": "yuv420p",
+              "avg_frame_rate": "0/0",
+              "start_time": "0.000000",
+              "duration": "4.000000",
+              "nb_read_frames": "100"
+            }
+          ],
+          [
+            {
+              "codec_name": "vp9",
+              "codec_type": "video",
+              "width": 1280,
+              "height": 720,
+              "pix_fmt": "yuv420p",
+              "avg_frame_rate": "0/0",
+              "start_time": "0.000000",
+              "duration": "4.000000",
+              "nb_read_frames": "100"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "name": "people AV1 35",
+      "kind": "video",
+      "input": "people.y4m",
+      "args": [
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "people.y4m",
+          "-c:v",
+          "libsvtav1",
+          "-preset",
+          "10",
+          "-crf",
+          "35",
+          "out0.ivf"
+        ],
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "people.y4m",
+          "-c:v",
+          "av1",
+          "-crf",
+          "35",
+          "out1.ivf"
+        ]
+      ],
+      "samples": [
+        [
+          {
+            "ms": 2181.27,
+            "cpuMs": 21720,
+            "rssKiB": 929556,
+            "bytes": 437087
+          },
+          {
+            "ms": 2227.57,
+            "cpuMs": 22280,
+            "rssKiB": 923412,
+            "bytes": 437087
+          },
+          {
+            "ms": 2215.67,
+            "cpuMs": 21930,
+            "rssKiB": 927824,
+            "bytes": 437087
+          },
+          {
+            "ms": 2242.88,
+            "cpuMs": 22440,
+            "rssKiB": 928760,
+            "bytes": 437087
+          },
+          {
+            "ms": 2303.15,
+            "cpuMs": 23190,
+            "rssKiB": 927736,
+            "bytes": 437087
+          },
+          {
+            "ms": 2286.78,
+            "cpuMs": 22740,
+            "rssKiB": 923968,
+            "bytes": 437087
+          },
+          {
+            "ms": 2310.24,
+            "cpuMs": 23000,
+            "rssKiB": 927180,
+            "bytes": 437087
+          }
+        ],
+        [
+          {
+            "ms": 103.96,
+            "cpuMs": 400,
+            "rssKiB": 273432,
+            "bytes": 888136
+          },
+          {
+            "ms": 107.67,
+            "cpuMs": 400,
+            "rssKiB": 273424,
+            "bytes": 888136
+          },
+          {
+            "ms": 139.56,
+            "cpuMs": 580,
+            "rssKiB": 273436,
+            "bytes": 888136
+          },
+          {
+            "ms": 107.23,
+            "cpuMs": 400,
+            "rssKiB": 273436,
+            "bytes": 888136
+          },
+          {
+            "ms": 105.73,
+            "cpuMs": 410,
+            "rssKiB": 273436,
+            "bytes": 888136
+          },
+          {
+            "ms": 107.05,
+            "cpuMs": 400,
+            "rssKiB": 273436,
+            "bytes": 888136
+          },
+          {
+            "ms": 111.71,
+            "cpuMs": 420,
+            "rssKiB": 273432,
+            "bytes": 888136
+          }
+        ]
+      ],
+      "errors": [
+        null,
+        null
+      ],
+      "check": {
+        "video": [
+          {
+            "psnr": 42.503842,
+            "ssim": 0.975829
+          },
+          {
+            "psnr": 35.432033,
+            "ssim": 0.925354
+          }
+        ],
+        "streams": [
+          [
+            {
+              "codec_name": "av1",
+              "codec_type": "video",
+              "width": 1280,
+              "height": 720,
+              "pix_fmt": "yuv420p",
+              "avg_frame_rate": "0/0",
+              "start_time": "0.000000",
+              "duration": "4.000000",
+              "nb_read_frames": "100"
+            }
+          ],
+          [
+            {
+              "codec_name": "av1",
+              "codec_type": "video",
+              "width": 1280,
+              "height": 720,
+              "pix_fmt": "yuv420p",
+              "avg_frame_rate": "0/0",
+              "start_time": "0.000000",
+              "duration": "4.000000",
+              "nb_read_frames": "100"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "name": "mp3 128k",
+      "kind": "audio",
+      "input": "speech.wav",
+      "args": [
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "speech.wav",
+          "-c:a",
+          "libmp3lame",
+          "-b:a",
+          "128k",
+          "out0.mp3"
+        ],
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "speech.wav",
+          "-c:a",
+          "mp3",
+          "-b:a",
+          "128k",
+          "out1.mp3"
+        ]
+      ],
+      "samples": [
+        [
+          {
+            "ms": 914.99,
+            "cpuMs": 900,
+            "rssKiB": 53220,
+            "bytes": 1761069
+          },
+          {
+            "ms": 902.48,
+            "cpuMs": 880,
+            "rssKiB": 53168,
+            "bytes": 1761069
+          },
+          {
+            "ms": 897.4,
+            "cpuMs": 880,
+            "rssKiB": 53280,
+            "bytes": 1761069
+          },
+          {
+            "ms": 903.39,
+            "cpuMs": 880,
+            "rssKiB": 53220,
+            "bytes": 1761069
+          },
+          {
+            "ms": 906.93,
+            "cpuMs": 880,
+            "rssKiB": 53168,
+            "bytes": 1761069
+          },
+          {
+            "ms": 897.47,
+            "cpuMs": 880,
+            "rssKiB": 53152,
+            "bytes": 1761069
+          },
+          {
+            "ms": 906.81,
+            "cpuMs": 880,
+            "rssKiB": 53220,
+            "bytes": 1761069
+          }
+        ],
+        [
+          {
+            "ms": 72.35,
+            "cpuMs": 400,
+            "rssKiB": 109312,
+            "bytes": 1760640
+          },
+          {
+            "ms": 68.65,
+            "cpuMs": 400,
+            "rssKiB": 109440,
+            "bytes": 1760640
+          },
+          {
+            "ms": 75.17,
+            "cpuMs": 420,
+            "rssKiB": 109436,
+            "bytes": 1760640
+          },
+          {
+            "ms": 57.61,
+            "cpuMs": 380,
+            "rssKiB": 109324,
+            "bytes": 1760640
+          },
+          {
+            "ms": 74.37,
+            "cpuMs": 450,
+            "rssKiB": 109308,
+            "bytes": 1760640
+          },
+          {
+            "ms": 73.25,
+            "cpuMs": 440,
+            "rssKiB": 109568,
+            "bytes": 1760640
+          },
+          {
+            "ms": 74.43,
+            "cpuMs": 420,
+            "rssKiB": 109428,
+            "bytes": 1760640
+          }
+        ]
+      ],
+      "errors": [
+        null,
+        null
+      ],
+      "check": {
+        "audio": [
+          {
+            "frames": 5280000,
+            "delta": 0,
+            "delay": 0,
+            "max": 916,
+            "snr": 26.01
+          },
+          {
+            "frames": 5281920,
+            "delta": 1920,
+            "delay": 1057,
+            "max": 8278,
+            "snr": 10.98
+          }
+        ],
+        "referenceFrames": 5280000
+      }
+    },
+    {
+      "name": "aac 128k",
+      "kind": "audio",
+      "input": "speech.wav",
+      "args": [
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "speech.wav",
+          "-c:a",
+          "aac",
+          "-b:a",
+          "128k",
+          "out0.aac"
+        ],
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "speech.wav",
+          "-c:a",
+          "aac",
+          "-b:a",
+          "128k",
+          "out1.aac"
+        ]
+      ],
+      "samples": [
+        [
+          {
+            "ms": 1568.08,
+            "cpuMs": 1550,
+            "rssKiB": 55388,
+            "bytes": 1793694
+          },
+          {
+            "ms": 1564.31,
+            "cpuMs": 1540,
+            "rssKiB": 55396,
+            "bytes": 1793694
+          },
+          {
+            "ms": 1574.94,
+            "cpuMs": 1560,
+            "rssKiB": 55316,
+            "bytes": 1793694
+          },
+          {
+            "ms": 1567.8,
+            "cpuMs": 1540,
+            "rssKiB": 55400,
+            "bytes": 1793694
+          },
+          {
+            "ms": 1570.18,
+            "cpuMs": 1550,
+            "rssKiB": 55400,
+            "bytes": 1793694
+          },
+          {
+            "ms": 1562.12,
+            "cpuMs": 1540,
+            "rssKiB": 55388,
+            "bytes": 1793694
+          },
+          {
+            "ms": 1564.05,
+            "cpuMs": 1540,
+            "rssKiB": 55396,
+            "bytes": 1793694
+          }
+        ],
+        [
+          {
+            "ms": 159.84,
+            "cpuMs": 140,
+            "rssKiB": 108972,
+            "bytes": 1588744
+          },
+          {
+            "ms": 163.21,
+            "cpuMs": 140,
+            "rssKiB": 108980,
+            "bytes": 1588744
+          },
+          {
+            "ms": 156.29,
+            "cpuMs": 140,
+            "rssKiB": 108980,
+            "bytes": 1588744
+          },
+          {
+            "ms": 157.75,
+            "cpuMs": 140,
+            "rssKiB": 108968,
+            "bytes": 1588744
+          },
+          {
+            "ms": 160.5,
+            "cpuMs": 140,
+            "rssKiB": 108980,
+            "bytes": 1588744
+          },
+          {
+            "ms": 158.26,
+            "cpuMs": 150,
+            "rssKiB": 108980,
+            "bytes": 1588744
+          },
+          {
+            "ms": 165.4,
+            "cpuMs": 150,
+            "rssKiB": 108980,
+            "bytes": 1588744
+          }
+        ]
+      ],
+      "errors": [
+        null,
+        null
+      ],
+      "check": {
+        "audio": [
+          {
+            "frames": 5281792,
+            "delta": 1792,
+            "delay": 1024,
+            "max": 990,
+            "snr": 41.87
+          },
+          {
+            "frames": 5281792,
+            "delta": 1792,
+            "delay": 1024,
+            "max": 843,
+            "snr": 40.35
+          }
+        ],
+        "referenceFrames": 5280000
+      }
+    },
+    {
+      "name": "vorbis 128k",
+      "kind": "audio",
+      "input": "speech.wav",
+      "args": [
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "speech.wav",
+          "-c:a",
+          "libvorbis",
+          "-b:a",
+          "128k",
+          "out0.ogg"
+        ],
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "speech.wav",
+          "-c:a",
+          "vorbis",
+          "-b:a",
+          "128k",
+          "out1.ogg"
+        ]
+      ],
+      "samples": [
+        [
+          {
+            "ms": 902.75,
+            "cpuMs": 900,
+            "rssKiB": 53752,
+            "bytes": 954209
+          },
+          {
+            "ms": 897.55,
+            "cpuMs": 880,
+            "rssKiB": 53752,
+            "bytes": 954209
+          },
+          {
+            "ms": 903.99,
+            "cpuMs": 890,
+            "rssKiB": 53752,
+            "bytes": 954209
+          },
+          {
+            "ms": 898.64,
+            "cpuMs": 880,
+            "rssKiB": 53752,
+            "bytes": 954209
+          },
+          {
+            "ms": 903.55,
+            "cpuMs": 900,
+            "rssKiB": 53752,
+            "bytes": 954209
+          },
+          {
+            "ms": 903.97,
+            "cpuMs": 880,
+            "rssKiB": 53620,
+            "bytes": 954209
+          },
+          {
+            "ms": 906.59,
+            "cpuMs": 890,
+            "rssKiB": 53840,
+            "bytes": 954209
+          }
+        ],
+        [
+          {
+            "ms": 145.3,
+            "cpuMs": 130,
+            "rssKiB": 108200,
+            "bytes": 804669
+          },
+          {
+            "ms": 146.43,
+            "cpuMs": 130,
+            "rssKiB": 108200,
+            "bytes": 804669
+          },
+          {
+            "ms": 144.72,
+            "cpuMs": 130,
+            "rssKiB": 108200,
+            "bytes": 804669
+          },
+          {
+            "ms": 146.99,
+            "cpuMs": 140,
+            "rssKiB": 108200,
+            "bytes": 804669
+          },
+          {
+            "ms": 147.25,
+            "cpuMs": 130,
+            "rssKiB": 108200,
+            "bytes": 804669
+          },
+          {
+            "ms": 150.07,
+            "cpuMs": 130,
+            "rssKiB": 108196,
+            "bytes": 804669
+          },
+          {
+            "ms": 145.4,
+            "cpuMs": 130,
+            "rssKiB": 108196,
+            "bytes": 804669
+          }
+        ]
+      ],
+      "errors": [
+        null,
+        null
+      ],
+      "check": {
+        "audio": [
+          {
+            "frames": 5280000,
+            "delta": 0,
+            "delay": 0,
+            "max": 4060,
+            "snr": 23.39
+          },
+          {
+            "frames": 5280256,
+            "delta": 256,
+            "delay": 0,
+            "max": 2609,
+            "snr": 22.94
+          }
+        ],
+        "referenceFrames": 5280000
+      }
+    },
+    {
+      "name": "opus 128k",
+      "kind": "audio",
+      "input": "speech.wav",
+      "args": [
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "speech.wav",
+          "-c:a",
+          "libopus",
+          "-b:a",
+          "128k",
+          "out0.opus"
+        ],
+        [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          "speech.wav",
+          "-c:a",
+          "opus",
+          "-b:a",
+          "128k",
+          "out1.opus"
+        ]
+      ],
+      "samples": [
+        [
+          {
+            "ms": 917.73,
+            "cpuMs": 900,
+            "rssKiB": 53012,
+            "bytes": 1380711
+          },
+          {
+            "ms": 942.93,
+            "cpuMs": 930,
+            "rssKiB": 53016,
+            "bytes": 1380711
+          },
+          {
+            "ms": 932.27,
+            "cpuMs": 920,
+            "rssKiB": 53016,
+            "bytes": 1380711
+          },
+          {
+            "ms": 965.04,
+            "cpuMs": 950,
+            "rssKiB": 53016,
+            "bytes": 1380711
+          },
+          {
+            "ms": 957.75,
+            "cpuMs": 950,
+            "rssKiB": 53000,
+            "bytes": 1380711
+          },
+          {
+            "ms": 949.6,
+            "cpuMs": 940,
+            "rssKiB": 53008,
+            "bytes": 1380711
+          },
+          {
+            "ms": 987.81,
+            "cpuMs": 970,
+            "rssKiB": 53004,
+            "bytes": 1380711
+          }
+        ],
+        [
+          {
+            "ms": 46.25,
+            "cpuMs": 260,
+            "rssKiB": 67924,
+            "bytes": 1779837
+          },
+          {
+            "ms": 46.35,
+            "cpuMs": 270,
+            "rssKiB": 67960,
+            "bytes": 1779837
+          },
+          {
+            "ms": 43.47,
+            "cpuMs": 260,
+            "rssKiB": 67676,
+            "bytes": 1779837
+          },
+          {
+            "ms": 46.06,
+            "cpuMs": 250,
+            "rssKiB": 67824,
+            "bytes": 1779837
+          },
+          {
+            "ms": 46.56,
+            "cpuMs": 260,
+            "rssKiB": 67984,
+            "bytes": 1779837
+          },
+          {
+            "ms": 45,
+            "cpuMs": 250,
+            "rssKiB": 68032,
+            "bytes": 1779837
+          },
+          {
+            "ms": 52.89,
+            "cpuMs": 300,
+            "rssKiB": 67936,
+            "bytes": 1779837
+          }
+        ]
+      ],
+      "errors": [
+        null,
+        null
+      ],
+      "check": {
+        "audio": [
+          {
+            "frames": 5280000,
+            "delta": 0,
+            "delay": 0,
+            "max": 1489,
+            "snr": 29.6
+          },
+          {
+            "frames": 5280000,
+            "delta": 0,
+            "delay": 0,
+            "max": 2679,
+            "snr": 20.64
+          }
+        ],
+        "referenceFrames": 5280000
+      }
+    }
+  ]
+}
