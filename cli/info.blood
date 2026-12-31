@@ -4,7 +4,7 @@ namespace bffmpeg.cli.info
 
 pub fn print_version() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let s = """
-bffmpeg version 1.0.0 (Milestones 1–5 complete — pure Blood 0.0.28, zero C/libav* dependencies)
+bffmpeg version 0.2.0 (pure Blood 0.0.28, zero C/libav* dependencies)
 built with Blood native backend (--opt 3 --lto thin)
 architecture: avutil | avcodec | avformat | avfilter | swscale | swresample | hwaccel | cli
 libavutil      59. 0.100 (pure Blood)
@@ -20,7 +20,7 @@ libswresample   5. 0.100 (pure Blood)
 
 pub fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let s = """
-bffmpeg 1.0.0 — Pure-Blood FFmpeg Rewrite (Milestones 1–5 Complete)
+bffmpeg 0.2.0 — Pure-Blood FFmpeg Rewrite (lossless audio/video, containers, filters & probe)
 
 USAGE
   bffmpeg [in-opts] -i <input> [-i <input2> ...] [out-opts] <output>
@@ -87,7 +87,7 @@ File formats (Milestones 1–5 — pure Blood):
  DE mp4             MP4 / ISO BMFF (demux, probe, stream-copy remux & trim, fMP4)
  DE mpegts          MPEG-TS (MPEG-2 Transport Stream, 188-byte PAT/PMT/PES)
   E null            raw null video/audio sink
- DE ogg             Ogg (OggFLAC, OggVorbis, OggOpus, RFC 3533)
+ DE ogg             Ogg (OggFLAC, OggVorbis; OggOpus probe & -c copy, RFC 3533)
  DE s16le/be/s24/s32/f32/u8/s8  Raw PCM formats
  DE srt             SubRip subtitle (.srt)
  DE wav             WAV / WAVE (Waveform Audio)
@@ -100,7 +100,7 @@ File formats (Milestones 1–5 — pure Blood):
 
 pub fn print_codecs() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let s = """
-Codecs (Milestones 1–5 — pure Blood):
+Shipped codecs (pure Blood; codecs failing FFmpeg FATE samples are excluded — see FATE.md):
  D..... = Decoding supported
  .E.... = Encoding supported
  ..V... = Video codec
@@ -110,20 +110,16 @@ Codecs (Milestones 1–5 — pure Blood):
  ....L. = Lossy compression
  .....S = Lossless compression
  -------
- DEAI.S flac                 FLAC (Free Lossless Audio Codec, RFC 9639)
- DEA.L. aac                  AAC-LC (MPEG-4 Advanced Audio Coding)
- DEA.L. mp3                  MP3 (MPEG-1/2 Audio Layer III)
- DEA.L. opus                 Opus (RFC 6716 CELT + Range Coder)
- DEA.L. vorbis               Vorbis (Xiph Vorbis I)
+ DEAI.S flac                 FLAC (Free Lossless Audio Codec, RFC 9639, 16/24/32-bit)
  DEAI.S pcm_u8/s8/s16/s24/s32/f32  Uncompressed PCM family
  DEV..S ffv1                 FFmpeg video codec #1 (v0/v1/v3, RFC 9043)
- DEV.LS h264                 H.264 / AVC (Baseline CAVLC + I_PCM lossless, std.simd)
- DEV.LS vp9                  Google VP9 (Profile 0, std.simd)
- DEV.L. av1                  AOMedia AV1 (Profile 0 OBU + Daala EC, std.simd)
  DEVI.S rawvideo             raw video (rgb24, rgba, bgr24, gray, yuv420p/422p/444p)
  DEVI.S png/bmp/ppm/pgm/qoi/targa/tiff  Lossless image codecs
  DEVI.L mjpeg/webp           Lossy image codecs (D.VI.L gif decode)
  DES... srt/webvtt/ass/tx3g  Text & timed subtitle codecs
+
+Note: Experimental lossy codecs (h264, mp3, aac, vorbis, vp9, av1) fail parts of the
+FFmpeg FATE conformance suite and are not listed as shipped (see FATE.md for pass rates).
 """
     std.sys.Stdio.write_out(s)?
     std.sys.Stdio.write_out("\n")?

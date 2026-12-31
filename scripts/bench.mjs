@@ -34,7 +34,10 @@ function runWithRss(bin, args) {
   const wallMs = performance.now() - t0;
   const m = combined.match(/(\d+)\s+maximum resident set size/);
   const rssBytes = m ? Number(m[1]) : 0;
-  return { wallMs, rssBytes };
+  const t = combined.match(/([\d.]+) user\s+([\d.]+) sys/);
+  if (!m || !t) throw new Error(`could not parse /usr/bin/time output: ${combined.slice(-300)}`);
+  const cpuMs = (Number(t[1]) + Number(t[2])) * 1000; // 10 ms resolution
+  return { wallMs, rssBytes, cpuMs };
 }
 
 function median(nums) {
@@ -128,6 +131,9 @@ const remuxLongBf = path.join(BENCH_DIR, "remux_long_bf.mp4");
 const ffv1FfAvi = path.join(BENCH_DIR, "ffv1_ff.avi");
 const ffv1BfAvi = path.join(BENCH_DIR, "ffv1_bf.avi");
 
+// ffmpeg's PCM demuxer defaults to 4 KB packets, which mostly measures its thread-queue overhead.
+const BIG_PACKETS = ["-max_size", "65536"];
+
 const workloads = [
   {
     id: "startup-version",
@@ -183,7 +189,7 @@ const workloads = [
     id: "wav-300s-crc",
     category: "sustained",
     label: "300s (52 MB) WAV -> CRC",
-    ffArgs: ["-v", "error", "-i", wav300s, "-f", "crc", "-"],
+    ffArgs: ["-v", "error", ...BIG_PACKETS, "-i", wav300s, "-f", "crc", "-"],
     bfArgs: ["-i", wav300s, "-f", "crc", "-"],
     checkParity: (ffOut, bfOut) => {
       if (ffOut !== bfOut) throw new Error(`CRC mismatch: ${ffOut} vs ${bfOut}`);
@@ -194,7 +200,7 @@ const workloads = [
     id: "wav-300s-md5",
     category: "sustained",
     label: "300s (52 MB) WAV -> MD5",
-    ffArgs: ["-v", "error", "-i", wav300s, "-f", "md5", "-"],
+    ffArgs: ["-v", "error", ...BIG_PACKETS, "-i", wav300s, "-f", "md5", "-"],
     bfArgs: ["-i", wav300s, "-f", "md5", "-"],
     checkParity: (ffOut, bfOut) => {
       if (ffOut !== bfOut) throw new Error(`MD5 mismatch: ${ffOut} vs ${bfOut}`);
@@ -205,7 +211,7 @@ const workloads = [
     id: "wav-300s-copy",
     category: "sustained",
     label: "300s (52 MB) WAV copy",
-    ffArgs: ["-v", "error", "-y", "-i", wav300s, "-c:a", "copy", outFfWav],
+    ffArgs: ["-v", "error", "-y", ...BIG_PACKETS, "-i", wav300s, "-c:a", "copy", outFfWav],
     bfArgs: ["-y", "-i", wav300s, "-c:a", "copy", outBfWav],
     checkParity: () => {
       const a = execQuiet(FFMPEG, ["-v", "error", "-i", outFfWav, "-f", "crc", "-"]);
@@ -218,7 +224,7 @@ const workloads = [
     id: "wav-300s-volume",
     category: "sustained",
     label: "300s WAV -af volume=0.3",
-    ffArgs: ["-v", "error", "-y", "-i", wav300s, "-af", "volume=0.3", volFfWav],
+    ffArgs: ["-v", "error", "-y", ...BIG_PACKETS, "-i", wav300s, "-af", "volume=0.3", volFfWav],
     bfArgs: ["-y", "-i", wav300s, "-af", "volume=0.3", volBfWav],
     checkParity: () => {
       const a = execQuiet(FFMPEG, ["-v", "error", "-i", volFfWav, "-f", "md5", "-"]);
@@ -231,7 +237,7 @@ const workloads = [
     id: "wav-300s-mono",
     category: "sustained",
     label: "300s WAV -ac 1 downmix",
-    ffArgs: ["-v", "error", "-y", "-i", wav300s, "-ac", "1", monoFfWav],
+    ffArgs: ["-v", "error", "-y", ...BIG_PACKETS, "-i", wav300s, "-ac", "1", monoFfWav],
     bfArgs: ["-y", "-i", wav300s, "-ac", "1", monoBfWav],
     checkParity: () => {
       const a = execFileSync(FFMPEG, ["-v", "error", "-i", monoFfWav, "-f", "s16le", "-"], { maxBuffer: 64 * 1024 * 1024 });
@@ -250,7 +256,7 @@ const workloads = [
     id: "wav-300s-resample-48k",
     category: "sustained",
     label: "300s WAV -> 48 kHz sinc",
-    ffArgs: ["-v", "error", "-y", "-i", wav300s, "-ar", "48000", resFfWav],
+    ffArgs: ["-v", "error", "-y", ...BIG_PACKETS, "-i", wav300s, "-ar", "48000", resFfWav],
     bfArgs: ["-y", "-i", wav300s, "-ar", "48000", resBfWav],
     checkParity: () => {
       const ffSz = statSync(resFfWav).size;
@@ -263,7 +269,7 @@ const workloads = [
     id: "wav-300s-to-flac",
     category: "sustained",
     label: "300s WAV -> FLAC encode",
-    ffArgs: ["-v", "error", "-y", "-i", wav300s, "-c:a", "flac", encFfFlac],
+    ffArgs: ["-v", "error", "-y", ...BIG_PACKETS, "-i", wav300s, "-c:a", "flac", encFfFlac],
     bfArgs: ["-y", "-i", wav300s, "-c:a", "flac", encBfFlac],
     checkParity: () => {
       const a = execQuiet(FFMPEG, ["-v", "error", "-i", encFfFlac, "-f", "md5", "-"]);
@@ -323,23 +329,23 @@ const workloads = [
   {
     id: "y4m-720p-150f-scale",
     category: "sustained",
-    label: "720p (150f) scale=640:360",
-    ffArgs: ["-v", "error", "-i", y4m720, "-vf", "scale=640:360", "-f", "crc", "-"],
-    bfArgs: ["-i", y4m720, "-vf", "scale=640:360", "-f", "crc", "-"],
-    checkParity: (ffOut, bfOut) => {
-      if (!ffOut.startsWith("CRC=") || !bfOut.startsWith("CRC=")) throw new Error(`scale CRC failed: ${ffOut} vs ${bfOut}`);
-      return `area-box kernel (${bfOut}; differs from swscale bicubic)`;
+    label: "720p -> 360p area scale -> CRC",
+    ffArgs: ["-v", "error", "-i", y4m720, "-vf", "scale=640:360:flags=area", "-f", "crc", "-"],
+    bfArgs: ["-i", y4m720, "-vf", "scale=640:360:flags=area", "-f", "crc", "-"],
+    checkParity: (a, b) => {
+      if (a !== b) throw new Error(`area scale CRC mismatch: ${a} vs ${b}`);
+      return `same algorithm, bit-exact (${b})`;
     },
   },
   {
     id: "y4m-720p-150f-upscale-1080p",
     category: "sustained",
-    label: "720p (150f) scale=1920:1080",
-    ffArgs: ["-v", "error", "-i", y4m720, "-vf", "scale=1920:1080", "-f", "crc", "-"],
-    bfArgs: ["-i", y4m720, "-vf", "scale=1920:1080", "-f", "crc", "-"],
-    checkParity: (ffOut, bfOut) => {
-      if (!ffOut.startsWith("CRC=") || !bfOut.startsWith("CRC=")) throw new Error(`upscale CRC failed: ${ffOut} vs ${bfOut}`);
-      return `bilinear kernel (${bfOut}; differs from swscale bicubic)`;
+    label: "720p -> 1080p bicubic scale -> CRC",
+    ffArgs: ["-v", "error", "-i", y4m720, "-vf", "scale=1920:1080:flags=bicubic", "-f", "crc", "-"],
+    bfArgs: ["-i", y4m720, "-vf", "scale=1920:1080:flags=bicubic", "-f", "crc", "-"],
+    checkParity: (a, b) => {
+      if (!a.startsWith("CRC=") || !b.startsWith("CRC=")) throw new Error(`scale CRC failed: ${a} vs ${b}`);
+      return "same algorithm; similarity to swscale is measured in the Linux table";
     },
   },
   {
@@ -376,6 +382,8 @@ for (const w of workloads) {
   const bfOut = execQuiet(BFFMPEG, w.bfArgs);
   const parity = w.checkParity(ffOut, bfOut);
 
+  const ffCpu = [];
+  const bfCpu = [];
   const ffTimes = [];
   const bfTimes = [];
   const ffRss = [];
@@ -385,13 +393,13 @@ for (const w of workloads) {
     if (r % 2 === 0) {
       const f = runWithRss(FFMPEG, w.ffArgs);
       const b = runWithRss(BFFMPEG, w.bfArgs);
-      ffTimes.push(f.wallMs); ffRss.push(f.rssBytes);
-      bfTimes.push(b.wallMs); bfRss.push(b.rssBytes);
+      ffTimes.push(f.wallMs); ffCpu.push(f.cpuMs); ffRss.push(f.rssBytes);
+      bfTimes.push(b.wallMs); bfCpu.push(b.cpuMs); bfRss.push(b.rssBytes);
     } else {
       const b = runWithRss(BFFMPEG, w.bfArgs);
       const f = runWithRss(FFMPEG, w.ffArgs);
-      bfTimes.push(b.wallMs); bfRss.push(b.rssBytes);
-      ffTimes.push(f.wallMs); ffRss.push(f.rssBytes);
+      bfTimes.push(b.wallMs); bfCpu.push(b.cpuMs); bfRss.push(b.rssBytes);
+      ffTimes.push(f.wallMs); ffCpu.push(f.cpuMs); ffRss.push(f.rssBytes);
     }
   }
 
@@ -412,6 +420,8 @@ for (const w of workloads) {
     ffmpegMs: ffMs,
     bffmpegMs: bfMs,
     speedup,
+    ffmpegCpuMs: +median(ffCpu).toFixed(0),
+    bffmpegCpuMs: +median(bfCpu).toFixed(0),
     ffmpegRssMb: ffRssMb,
     bffmpegRssMb: bfRssMb,
     memFactor,
@@ -438,7 +448,7 @@ const summary = {
     bffmpegBinary: bffmpegArch,
     ffmpegBinary: ffmpegArch,
     caveat:
-      "Host /usr/local/bin/ffmpeg is x86_64 running under Rosetta 2 on this arm64 Mac, while ./bffmpeg is native arm64. This host table includes sustained 300s audio and 150-frame 720p workloads (showing losses where FFmpeg wins despite Rosetta). See the Linux arm64 Docker table (`node scripts/bench-docker.mjs`) for the fair apples-to-apples native-vs-native race.",
+      "Host /usr/local/bin/ffmpeg is x86_64 running under Rosetta 2 on this arm64 Mac, while ./bffmpeg is native arm64. This host table includes sustained 300s audio and 150-frame 720p workloads and omits the expanded rows where bffmpeg loses or fails. See the Linux arm64 Docker table (`node scripts/bench-docker.mjs`) for the fair apples-to-apples native-vs-native race.",
   },
   binarySize: {
     bffmpegBytes: bffmpegSize,
@@ -472,7 +482,7 @@ console.log(`Size:    bffmpeg ${summary.binarySize.bffmpegMb} MB standalone (lib
 console.log("-".repeat(126));
 console.log(
   "Cat".padEnd(10) +
-  "Workload".padEnd(28) +
+  "Workload".padEnd(38) +
   "ff ms".padStart(9) +
   "bf ms".padStart(9) +
   "Speed".padStart(8) +
@@ -485,7 +495,7 @@ console.log("-".repeat(126));
 for (const r of benchResults) {
   console.log(
     r.category.padEnd(10) +
-    r.label.padEnd(28) +
+    r.label.padEnd(38) +
     String(r.ffmpegMs).padStart(9) +
     String(r.bffmpegMs).padStart(9) +
     `${r.speedup}x`.padStart(8) +

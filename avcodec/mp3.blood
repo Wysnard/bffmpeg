@@ -425,6 +425,14 @@ priv fn is_xing_or_info_frame(frame: [u8]) -> bool {
 }
 
 pub fn decode_mp3_file(data: [u8]) -> (Vec<u8>, u32, u16) fails { bffmpeg.avutil.error.AvError } {
+    decode_mp3_file_fmt(data, false)?
+}
+
+pub fn decode_mp3_file_f32le(data: [u8]) -> (Vec<u8>, u32, u16) fails { bffmpeg.avutil.error.AvError } {
+    decode_mp3_file_fmt(data, true)?
+}
+
+priv fn decode_mp3_file_fmt(data: [u8], as_f32: bool) -> (Vec<u8>, u32, u16) fails { bffmpeg.avutil.error.AvError } {
     let trees = build_all_huff_trees()
     let d_win = build_synth_window()
     let cos_mat = Vec.with_capacity<f64>(64u64 * 32u64)
@@ -834,10 +842,18 @@ pub fn decode_mp3_file(data: [u8]) -> (Vec<u8>, u32, u16) fails { bffmpeg.avutil
                 }
             }
 
-            if hdr.channels == 1u16 {
-                bffmpeg.avcodec.audio_dsp.f64_planar_to_s16le([gr_pcm0], mut pcm_out)
+            if as_f32 {
+                if hdr.channels == 1u16 {
+                    bffmpeg.avcodec.audio_dsp.f64_planar_to_f32le([gr_pcm0], mut pcm_out)
+                } else {
+                    bffmpeg.avcodec.audio_dsp.f64_planar_to_f32le([gr_pcm0, gr_pcm1], mut pcm_out)
+                }
             } else {
-                bffmpeg.avcodec.audio_dsp.f64_planar_to_s16le([gr_pcm0, gr_pcm1], mut pcm_out)
+                if hdr.channels == 1u16 {
+                    bffmpeg.avcodec.audio_dsp.f64_planar_to_s16le([gr_pcm0], mut pcm_out)
+                } else {
+                    bffmpeg.avcodec.audio_dsp.f64_planar_to_s16le([gr_pcm0, gr_pcm1], mut pcm_out)
+                }
             }
         }
 

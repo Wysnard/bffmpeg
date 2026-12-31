@@ -247,8 +247,10 @@
   .div-bar.loss { background: var(--loss); }
   .div-bar.tie { background: var(--tie); }
   .speed-num { min-width: 64px; text-align: right; }
+  .speed-num.void { color: var(--muted); }
+  .bench-table td.col-cpu, .bench-table td.col-one { white-space: nowrap; }
 
-  /* Stacked two-line benchmark rows on phones so Speed, Memory cut, and Parity are ALL visible without scrolling */
+  /* Stacked two-line benchmark rows on phones so Speed, CPU, Memory, and Parity are ALL visible without scrolling */
   @media (max-width: 760px) {
     .bench-table thead { display: none; }
     .bench-table tbody, .bench-table tr, .bench-table td { display: block; width: 100%; }
@@ -263,7 +265,10 @@
     .bench-table td.cell-name { grid-column: 1 / -1; }
     .bench-table td.col-ff, .bench-table td.col-bf { display: none; }
     .bench-table td.cell-speed { grid-column: 1 / 2; }
-    .bench-table td.cell-mem { grid-column: 2 / 3; text-align: right; }
+    .bench-table td.cell-mem { grid-column: 2 / 3; grid-row: 2; text-align: right; }
+    .bench-table td.col-cpu, .bench-table td.col-one { text-align: left; font-size: 12px; color: var(--muted); }
+    .bench-table td.col-one { text-align: right; }
+    .bench-table td[data-label]::before { content: attr(data-label) ": "; }
     .speed-wrap { min-width: 0; }
     .div-track { min-width: 72px; }
     .roadmap-table thead { display: none; }
@@ -368,13 +373,14 @@
     <h1>Pure-Blood FFmpeg Rewrite</h1>
     <p class="lede">
       Standalone lossless audio, PCM, FLAC, MP4 stream-copy, Y4M, AVI/FFV1 v3, image, and filter pipelines.
-      Lossy codecs (H.264, HEVC, AV1, AAC, MP3, Opus) are not implemented yet.
+      Lossy codecs are partial: the benchmark lists every tested codec path that fails or loses to ffmpeg.
     </p>
     <div class="verdict-strip">
-      <div class="verdict-item">Binary: <strong class="win">3.26 MB</strong> <span class="muted">vs 30.72 MB ffmpeg+libav* (9.43× smaller)</span></div>
-      <div class="verdict-item">Memory: <strong class="win">18/18 lower RSS</strong> <span class="muted">(9.9× mean cut)</span></div>
-      <div class="verdict-item">Native speed: <strong class="win">18 faster</strong> · <strong class="tie">0 tie</strong> · <strong class="loss">0 slower</strong> <span class="muted">(16/16 sustained)</span></div>
-      <div class="verdict-item">Conformance: <strong class="win">127/127 (100%)</strong> <span class="muted">· 3 of 4,947 upstream FATE refs · ffmpeg 5.0</span></div>
+      <div class="verdict-item">Binary: <strong class="win">3.37 MB</strong> <span class="muted">vs 30.72 MB ffmpeg+libav* (9.11× smaller)</span></div>
+      <div class="verdict-item">Memory: <strong class="win">28/36 lower RSS</strong> <span class="muted">(2.5× median cut)</span></div>
+      <div class="verdict-item">Native speed: <strong class="win">22 faster</strong> · <strong class="tie">1 tie</strong> · <strong class="loss">11 slower</strong> · <strong class="fail-ink">6 fail</strong> <span class="muted">(+2 not counted: larger output)</span></div>
+      <div class="verdict-item">FFmpeg FATE samples: <strong class="fail-ink">37/521 (7%)</strong> <span class="muted">· AAC 0/28 · AV1 0/19 · FLAC 8/8 · H.264 23/200 · MP3 5/8 · Opus 0/14 · Vorbis 1/20 · VP9 0/224</span></div>
+      <div class="verdict-item">Project tests: <strong class="win">127/127</strong> <span class="muted">(scripts/fate.mjs · 3 upstream FATE refs · ffmpeg 5.0)</span></div>
     </div>
   </header>
 
@@ -400,8 +406,8 @@
     <div class="panel">
       <div class="panel-title">Binary footprint drawn to scale (linux/arm64 ELF)</div>
       <div class="scale-row">
-        <div class="scale-meta"><span>bffmpeg standalone (libc/libm only)</span><strong class="win">3.26 MB</strong></div>
-        <div class="scale-track"><div class="scale-bar bf" style="width:10.6%"></div></div>
+        <div class="scale-meta"><span>bffmpeg standalone (libc/libm only)</span><strong class="win">3.37 MB</strong></div>
+        <div class="scale-track"><div class="scale-bar bf" style="width:11.0%"></div></div>
       </div>
       <div class="scale-row">
         <div class="scale-meta"><span>ffmpeg + required libav*/libsw* libraries</span><span class="muted">30.72 MB</span></div>
@@ -412,15 +418,15 @@
 Input:   .tmp/race/sample_10s.wav (1.68 MB)
 ffmpeg:  MD5=4cd6a69f0fc668e18668624189b1ac37
 bffmpeg: MD5=4cd6a69f0fc668e18668624189b1ac37  [IDENTICAL · BIT-EXACT]
-Size:    3.13 MB standalone vs 17.84 MB ffmpeg+libav* (5.71× smaller)
-Time:    9.1 ms vs 82.6 ms (9.08×)
-Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
+Size:    3.43 MB standalone vs 17.84 MB ffmpeg+libav* (5.21× smaller)
+Time:    9.9 ms vs 89.4 ms (9.03×)
+Memory:  2.89 MB vs 16.63 MB peak RSS (5.75× less RAM)</pre></div>
     </div>
   </section>
 
   <h2>Native Linux arm64 benchmark (GNU /usr/bin/time -v)</h2>
   <p class="section-note">
-    Both binaries are native ELF aarch64 executables on the same Linux kernel (Linux 6.12.76-linuxkit aarch64 GNU/Linux, ffmpeg version 6.1.1-3ubuntu5 Copyright (c) 2000-2023 the FFmpeg developers), zero Rosetta emulation, 7 interleaved runs per workload. Reproduce with <code>node scripts/bench-docker.mjs</code>.
+    Both binaries are native ELF aarch64 executables on the same Linux kernel (Linux 6.12.76-linuxkit aarch64 GNU/Linux, ffmpeg version 6.1.1-3ubuntu5 Copyright (c) 2000-2023 the FFmpeg developers), zero Rosetta emulation, 7 interleaved runs per workload. Reproduce with <code>node scripts/bench-docker.mjs</code>. Host load average at start: 7.9. WAV inputs give ffmpeg 64 KB packets (its 4 KB default has its own uncounted row), and scaling uses the same algorithm on both sides. CPU time is user+sys over all threads; the 1-core columns pin each process to one core. The expanded rows were chosen because ffmpeg could win them. Unstable rows are remeasured and labelled NOISY if they never settle. Rows where bffmpeg fails are listed but not timed, and a faster encode that writes over 25% more bytes than ffmpeg is not counted as a win.
   </p>
   <div class="legend" role="note" aria-label="Benchmark chart key">
     <span><span class="swatch loss"></span>Bar left of 1× = ffmpeg faster</span>
@@ -435,7 +441,9 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
           <th class="num">ffmpeg (ms)</th>
           <th class="num">bffmpeg (ms)</th>
           <th>Speed ratio (← ffmpeg | 1× | bffmpeg →)</th>
-          <th class="num">Peak memory cut</th>
+          <th class="num">CPU ms (ff vs bf)</th>
+          <th class="num">1-core ms (ff vs bf)</th>
+          <th class="num">Peak memory (ff ÷ bf)</th>
         </tr>
       </thead>
       <tbody><tr class="bench-row">
@@ -443,20 +451,22 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div class="row-title mono">Process startup (-version)</div>
         <div class="row-sub mono">startup · startup overhead baseline</div>
       </td>
-      <td class="num col-ff">47.6</td>
-      <td class="num col-bf">2.9</td>
+      <td class="num col-ff">22.8</td>
+      <td class="num col-bf">1.4</td>
       <td class="cell-speed">
         <div class="speed-wrap">
           <div class="div-track" aria-hidden="true">
             <div class="div-axis"></div>
-            <div class="div-bar win" style="left:50%;width:42.1%"></div>
+            <div class="div-bar win" style="left:50%;width:41.9%"></div>
           </div>
-          <span class="num speed-num win">16.41×</span>
+          <span class="num speed-num win">16.29×</span>
         </div>
       </td>
+      <td class="num col-cpu" data-label="CPU ms">10 vs &lt;10</td>
+      <td class="num col-one" data-label="1-core ms">22 vs 2</td>
       <td class="cell-mem">
-        <div class="num win">21.18× less</div>
-        <div class="mem-detail mono">2.2 vs 45.7 MB</div>
+        <div class="num win">19.84×</div>
+        <div class="mem-detail mono">2.3 vs 45.0 MB</div>
       </td>
     </tr>
 <tr class="bench-row">
@@ -464,20 +474,22 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div class="row-title mono">MP4 H.264+AAC -c copy (6s)</div>
         <div class="row-sub mono">short · bit-exact V+A packets</div>
       </td>
-      <td class="num col-ff">93.7</td>
-      <td class="num col-bf">6.1</td>
+      <td class="num col-ff">41.2</td>
+      <td class="num col-bf">2.0</td>
       <td class="cell-speed">
         <div class="speed-wrap">
           <div class="div-track" aria-hidden="true">
             <div class="div-axis"></div>
-            <div class="div-bar win" style="left:50%;width:41.1%"></div>
+            <div class="div-bar win" style="left:50%;width:45.5%"></div>
           </div>
-          <span class="num speed-num win">15.36×</span>
+          <span class="num speed-num win">20.60×</span>
         </div>
       </td>
+      <td class="num col-cpu" data-label="CPU ms">30 vs &lt;10</td>
+      <td class="num col-one" data-label="1-core ms">30 vs 3</td>
       <td class="cell-mem">
-        <div class="num win">17.13× less</div>
-        <div class="mem-detail mono">3.3 vs 56.4 MB</div>
+        <div class="num win">17.66×</div>
+        <div class="mem-detail mono">3.1 vs 55.5 MB</div>
       </td>
     </tr>
 <tr class="bench-row">
@@ -485,20 +497,22 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div class="row-title mono">60s 720p MP4 -c copy</div>
         <div class="row-sub mono">sustained · bit-exact interleaved +faststart (77.2MB)</div>
       </td>
-      <td class="num col-ff">1083.2</td>
-      <td class="num col-bf">53.9</td>
+      <td class="num col-ff">192.2</td>
+      <td class="num col-bf">21.0</td>
       <td class="cell-speed">
         <div class="speed-wrap">
           <div class="div-track" aria-hidden="true">
             <div class="div-axis"></div>
-            <div class="div-bar win" style="left:50%;width:45.1%"></div>
+            <div class="div-bar win" style="left:50%;width:33.3%"></div>
           </div>
-          <span class="num speed-num win">20.10×</span>
+          <span class="num speed-num win">9.15×</span>
         </div>
       </td>
+      <td class="num col-cpu" data-label="CPU ms">180 vs 10</td>
+      <td class="num col-one" data-label="1-core ms">81 vs 22</td>
       <td class="cell-mem">
-        <div class="num win">15.05× less</div>
-        <div class="mem-detail mono">3.8 vs 57.0 MB</div>
+        <div class="num win">15.41×</div>
+        <div class="mem-detail mono">3.6 vs 56.1 MB</div>
       </td>
     </tr>
 <tr class="bench-row">
@@ -506,104 +520,137 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div class="row-title mono">1080p PNG decode -&gt; CRC</div>
         <div class="row-sub mono">short · bit-exact (CRC=0x21f12646)</div>
       </td>
-      <td class="num col-ff">94.0</td>
-      <td class="num col-bf">17.3</td>
+      <td class="num col-ff">40.3</td>
+      <td class="num col-bf">7.1</td>
       <td class="cell-speed">
         <div class="speed-wrap">
           <div class="div-track" aria-hidden="true">
             <div class="div-axis"></div>
-            <div class="div-bar win" style="left:50%;width:25.4%"></div>
+            <div class="div-bar win" style="left:50%;width:26.1%"></div>
           </div>
-          <span class="num speed-num win">5.43×</span>
+          <span class="num speed-num win">5.68×</span>
         </div>
       </td>
+      <td class="num col-cpu" data-label="CPU ms">30 vs &lt;10</td>
+      <td class="num col-one" data-label="1-core ms">37 vs 7</td>
       <td class="cell-mem">
-        <div class="num win">3.55× less</div>
-        <div class="mem-detail mono">17.9 vs 63.5 MB</div>
+        <div class="num win">3.50×</div>
+        <div class="mem-detail mono">17.9 vs 62.6 MB</div>
       </td>
     </tr>
 <tr class="bench-row">
       <td class="cell-name">
         <div class="row-title mono">300s (52 MB) WAV -&gt; CRC</div>
-        <div class="row-sub mono">sustained · bit-exact (CRC=0x8c0372f7)</div>
+        <div class="row-sub mono">sustained · bit-exact (CRC=0x25c8baf9)</div>
       </td>
-      <td class="num col-ff">6351.0</td>
-      <td class="num col-bf">27.6</td>
+      <td class="num col-ff">124.7</td>
+      <td class="num col-bf">15.0</td>
+      <td class="cell-speed">
+        <div class="speed-wrap">
+          <div class="div-track" aria-hidden="true">
+            <div class="div-axis"></div>
+            <div class="div-bar win" style="left:50%;width:31.8%"></div>
+          </div>
+          <span class="num speed-num win">8.31×</span>
+        </div>
+      </td>
+      <td class="num col-cpu" data-label="CPU ms">130 vs &lt;10</td>
+      <td class="num col-one" data-label="1-core ms">109 vs 15</td>
+      <td class="cell-mem">
+        <div class="num win">15.03×</div>
+        <div class="mem-detail mono">3.5 vs 52.9 MB</div>
+      </td>
+    </tr>
+<tr class="bench-row">
+      <td class="cell-name">
+        <div class="row-title mono">300s WAV -&gt; CRC (ffmpeg default 4KB packets)</div>
+        <div class="row-sub mono">untuned · bit-exact (CRC=0x25c8baf9); same work as the row above, untuned ffmpeg</div>
+      </td>
+      <td class="num col-ff">614.2</td>
+      <td class="num col-bf">15.4</td>
       <td class="cell-speed">
         <div class="speed-wrap">
           <div class="div-track" aria-hidden="true">
             <div class="div-axis"></div>
             <div class="div-bar win" style="left:50%;width:50.0%"></div>
           </div>
-          <span class="num speed-num win">230.11×</span>
+          <span class="num speed-num win">39.88×</span>
         </div>
       </td>
+      <td class="num col-cpu" data-label="CPU ms">570 vs &lt;10</td>
+      <td class="num col-one" data-label="1-core ms">125 vs 15</td>
       <td class="cell-mem">
-        <div class="num win">14.24× less</div>
-        <div class="mem-detail mono">3.7 vs 52.1 MB</div>
+        <div class="num win">14.52×</div>
+        <div class="mem-detail mono">3.5 vs 51.1 MB</div>
       </td>
     </tr>
 <tr class="bench-row">
       <td class="cell-name">
         <div class="row-title mono">300s (52 MB) WAV -&gt; MD5</div>
-        <div class="row-sub mono">sustained · bit-exact (MD5=0c02a5ef)</div>
+        <div class="row-sub mono">sustained · bit-exact (MD5=5ee8f1c0)</div>
       </td>
-      <td class="num col-ff">665.0</td>
-      <td class="num col-bf">80.9</td>
+      <td class="num col-ff">185.1</td>
+      <td class="num col-bf">77.3</td>
       <td class="cell-speed">
         <div class="speed-wrap">
           <div class="div-track" aria-hidden="true">
             <div class="div-axis"></div>
-            <div class="div-bar win" style="left:50%;width:31.7%"></div>
+            <div class="div-bar win" style="left:50%;width:13.1%"></div>
           </div>
-          <span class="num speed-num win">8.22×</span>
+          <span class="num speed-num win">2.39×</span>
         </div>
       </td>
+      <td class="num col-cpu" data-label="CPU ms">220 vs 70</td>
+      <td class="num col-one" data-label="1-core ms">197 vs 77</td>
       <td class="cell-mem">
-        <div class="num win">14.72× less</div>
-        <div class="mem-detail mono">3.5 vs 52.1 MB</div>
+        <div class="num win">15.04×</div>
+        <div class="mem-detail mono">3.5 vs 52.9 MB</div>
       </td>
     </tr>
 <tr class="bench-row">
       <td class="cell-name">
         <div class="row-title mono">300s (52 MB) WAV copy</div>
-        <div class="row-sub mono">sustained · bit-exact (CRC=0x8c0372f7)</div>
+        <div class="row-sub mono">sustained · bit-exact (CRC=0x25c8baf9)</div>
       </td>
-      <td class="num col-ff">296.1</td>
-      <td class="num col-bf">18.9</td>
+      <td class="num col-ff">110.1</td>
+      <td class="num col-bf">17.7</td>
       <td class="cell-speed">
         <div class="speed-wrap">
           <div class="div-track" aria-hidden="true">
             <div class="div-axis"></div>
-            <div class="div-bar win" style="left:50%;width:41.4%"></div>
+            <div class="div-bar win" style="left:50%;width:27.5%"></div>
           </div>
-          <span class="num speed-num win">15.67×</span>
+          <span class="num speed-num win">6.22×</span>
         </div>
       </td>
+      <td class="num col-cpu" data-label="CPU ms">110 vs 10</td>
+      <td class="num col-one" data-label="1-core ms">116 vs 20</td>
       <td class="cell-mem">
-        <div class="num win">14.97× less</div>
-        <div class="mem-detail mono">3.4 vs 51.0 MB</div>
+        <div class="num win">15.53×</div>
+        <div class="mem-detail mono">3.4 vs 52.6 MB</div>
       </td>
     </tr>
 <tr class="bench-row">
       <td class="cell-name">
         <div class="row-title mono">300s WAV -af volume=0.3</div>
-        <div class="row-sub mono">sustained · exact within ±1 LSB (max=1, 3.82% half-ties)</div>
+        <div class="row-sub mono">sustained · exact within ±1 LSB (max=1, 3.81% half-ties)</div>
       </td>
-      <td class="num col-ff">657.3</td>
-      <td class="num col-bf">21.5</td>
+      <td class="num col-ff">148.8</td>
+      <td class="num col-bf">22.4</td>
       <td class="cell-speed">
         <div class="speed-wrap">
           <div class="div-track" aria-hidden="true">
             <div class="div-axis"></div>
-            <div class="div-bar win" style="left:50%;width:50.0%"></div>
+            <div class="div-bar win" style="left:50%;width:28.5%"></div>
           </div>
-          <span class="num speed-num win">30.57×</span>
+          <span class="num speed-num win">6.64×</span>
         </div>
       </td>
+      <td class="num col-cpu" data-label="CPU ms">150 vs 10</td>
+      <td class="num col-one" data-label="1-core ms">127 vs 27</td>
       <td class="cell-mem">
-        <div class="num win">13.80× less</div>
-        <div class="mem-detail mono">3.8 vs 52.3 MB</div>
+        <div class="num win">14.23×</div>
+        <div class="mem-detail mono">3.8 vs 53.6 MB</div>
       </td>
     </tr>
 <tr class="bench-row">
@@ -611,20 +658,22 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div class="row-title mono">300s WAV -ac 1 downmix</div>
         <div class="row-sub mono">sustained · within ±1 LSB (rematrix rounding)</div>
       </td>
-      <td class="num col-ff">509.2</td>
-      <td class="num col-bf">17.6</td>
+      <td class="num col-ff">144.1</td>
+      <td class="num col-bf">16.7</td>
       <td class="cell-speed">
         <div class="speed-wrap">
           <div class="div-track" aria-hidden="true">
             <div class="div-axis"></div>
-            <div class="div-bar win" style="left:50%;width:50.0%"></div>
+            <div class="div-bar win" style="left:50%;width:32.4%"></div>
           </div>
-          <span class="num speed-num win">28.93×</span>
+          <span class="num speed-num win">8.63×</span>
         </div>
       </td>
+      <td class="num col-cpu" data-label="CPU ms">150 vs 10</td>
+      <td class="num col-one" data-label="1-core ms">123 vs 17</td>
       <td class="cell-mem">
-        <div class="num win">14.23× less</div>
-        <div class="mem-detail mono">3.7 vs 52.1 MB</div>
+        <div class="num win">14.72×</div>
+        <div class="mem-detail mono">3.6 vs 53.6 MB</div>
       </td>
     </tr>
 <tr class="bench-row">
@@ -632,20 +681,22 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div class="row-title mono">300s WAV -&gt; 48 kHz sinc</div>
         <div class="row-sub mono">sustained · 32-tap polyphase sinc (valid 48 kHz, 54.9MB)</div>
       </td>
-      <td class="num col-ff">1129.5</td>
-      <td class="num col-bf">113.9</td>
+      <td class="num col-ff">265.5</td>
+      <td class="num col-bf">95.0</td>
       <td class="cell-speed">
         <div class="speed-wrap">
           <div class="div-track" aria-hidden="true">
             <div class="div-axis"></div>
-            <div class="div-bar win" style="left:50%;width:34.5%"></div>
+            <div class="div-bar win" style="left:50%;width:15.4%"></div>
           </div>
-          <span class="num speed-num win">9.92×</span>
+          <span class="num speed-num win">2.79×</span>
         </div>
       </td>
+      <td class="num col-cpu" data-label="CPU ms">270 vs 240</td>
+      <td class="num col-one" data-label="1-core ms">256 vs 192</td>
       <td class="cell-mem">
-        <div class="num win">10.85× less</div>
-        <div class="mem-detail mono">4.8 vs 52.0 MB</div>
+        <div class="num win">11.73×</div>
+        <div class="mem-detail mono">4.6 vs 54.5 MB</div>
       </td>
     </tr>
 <tr class="bench-row">
@@ -653,62 +704,68 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div class="row-title mono">300s WAV -&gt; FLAC encode</div>
         <div class="row-sub mono">sustained · bit-exact (out: ff 21.3MB / bf 21.3MB)</div>
       </td>
-      <td class="num col-ff">934.1</td>
-      <td class="num col-bf">327.8</td>
+      <td class="num col-ff">512.2</td>
+      <td class="num col-bf">312.0</td>
       <td class="cell-speed">
         <div class="speed-wrap">
           <div class="div-track" aria-hidden="true">
             <div class="div-axis"></div>
-            <div class="div-bar win" style="left:50%;width:15.7%"></div>
+            <div class="div-bar win" style="left:50%;width:7.4%"></div>
           </div>
-          <span class="num speed-num win">2.85×</span>
+          <span class="num speed-num win">1.64×</span>
         </div>
       </td>
+      <td class="num col-cpu" data-label="CPU ms">530 vs 300</td>
+      <td class="num col-one" data-label="1-core ms">466 vs 311</td>
       <td class="cell-mem">
-        <div class="num win">12.80× less</div>
-        <div class="mem-detail mono">4.2 vs 53.2 MB</div>
+        <div class="num win">13.15×</div>
+        <div class="mem-detail mono">4.1 vs 54.4 MB</div>
       </td>
     </tr>
 <tr class="bench-row">
       <td class="cell-name">
         <div class="row-title mono">300s FLAC -&gt; CRC decode</div>
-        <div class="row-sub mono">sustained · bit-exact (CRC=0x8c0372f7)</div>
+        <div class="row-sub mono">sustained · bit-exact (CRC=0x25c8baf9)</div>
       </td>
-      <td class="num col-ff">186.1</td>
-      <td class="num col-bf">49.4</td>
+      <td class="num col-ff">199.2</td>
+      <td class="num col-bf">45.5</td>
       <td class="cell-speed">
         <div class="speed-wrap">
           <div class="div-track" aria-hidden="true">
             <div class="div-axis"></div>
-            <div class="div-bar win" style="left:50%;width:19.9%"></div>
+            <div class="div-bar win" style="left:50%;width:22.2%"></div>
           </div>
-          <span class="num speed-num win">3.77×</span>
+          <span class="num speed-num win">4.38×</span>
         </div>
       </td>
+      <td class="num col-cpu" data-label="CPU ms">490 vs 160</td>
+      <td class="num col-one" data-label="1-core ms">283 vs 151</td>
       <td class="cell-mem">
-        <div class="num win">8.14× less</div>
-        <div class="mem-detail mono">6.4 vs 52.2 MB</div>
+        <div class="num win">8.36×</div>
+        <div class="mem-detail mono">6.1 vs 51.3 MB</div>
       </td>
     </tr>
 <tr class="bench-row">
       <td class="cell-name">
         <div class="row-title mono">300s FLAC -&gt; WAV decode</div>
-        <div class="row-sub mono">sustained · bit-exact (CRC=0x8c0372f7)</div>
+        <div class="row-sub mono">sustained · bit-exact (CRC=0x25c8baf9)</div>
       </td>
-      <td class="num col-ff">197.5</td>
-      <td class="num col-bf">62.7</td>
+      <td class="num col-ff">202.3</td>
+      <td class="num col-bf">57.3</td>
       <td class="cell-speed">
         <div class="speed-wrap">
           <div class="div-track" aria-hidden="true">
             <div class="div-axis"></div>
-            <div class="div-bar win" style="left:50%;width:17.2%"></div>
+            <div class="div-bar win" style="left:50%;width:19.0%"></div>
           </div>
-          <span class="num speed-num win">3.15×</span>
+          <span class="num speed-num win">3.53×</span>
         </div>
       </td>
+      <td class="num col-cpu" data-label="CPU ms">500 vs 160</td>
+      <td class="num col-one" data-label="1-core ms">293 vs 165</td>
       <td class="cell-mem">
-        <div class="num win">5.55× less</div>
-        <div class="mem-detail mono">9.4 vs 52.3 MB</div>
+        <div class="num win">5.63×</div>
+        <div class="mem-detail mono">9.1 vs 51.5 MB</div>
       </td>
     </tr>
 <tr class="bench-row">
@@ -716,20 +773,22 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div class="row-title mono">720p Y4M (150f, 207MB) CRC</div>
         <div class="row-sub mono">sustained · bit-exact (CRC=0xc781157b)</div>
       </td>
-      <td class="num col-ff">54.5</td>
-      <td class="num col-bf">37.2</td>
+      <td class="num col-ff">48.7</td>
+      <td class="num col-bf">26.7</td>
       <td class="cell-speed">
         <div class="speed-wrap">
           <div class="div-track" aria-hidden="true">
             <div class="div-axis"></div>
-            <div class="div-bar win" style="left:50%;width:5.7%"></div>
+            <div class="div-bar win" style="left:50%;width:9.0%"></div>
           </div>
-          <span class="num speed-num win">1.47×</span>
+          <span class="num speed-num win">1.82×</span>
         </div>
       </td>
+      <td class="num col-cpu" data-label="CPU ms">70 vs 40</td>
+      <td class="num col-one" data-label="1-core ms">79 vs 51</td>
       <td class="cell-mem">
-        <div class="num win">8.75× less</div>
-        <div class="mem-detail mono">8.7 vs 75.7 MB</div>
+        <div class="num win">8.75×</div>
+        <div class="mem-detail mono">8.6 vs 74.9 MB</div>
       </td>
     </tr>
 <tr class="bench-row">
@@ -737,62 +796,91 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div class="row-title mono">720p Y4M (150f) hflip-&gt;CRC</div>
         <div class="row-sub mono">sustained · bit-exact (CRC=0x690f157b)</div>
       </td>
-      <td class="num col-ff">66.2</td>
-      <td class="num col-bf">34.3</td>
+      <td class="num col-ff">69.2</td>
+      <td class="num col-bf">35.5</td>
       <td class="cell-speed">
         <div class="speed-wrap">
           <div class="div-track" aria-hidden="true">
             <div class="div-axis"></div>
-            <div class="div-bar win" style="left:50%;width:9.9%"></div>
+            <div class="div-bar win" style="left:50%;width:10.0%"></div>
           </div>
-          <span class="num speed-num win">1.93×</span>
+          <span class="num speed-num win">1.95×</span>
         </div>
       </td>
+      <td class="num col-cpu" data-label="CPU ms">190 vs 60</td>
+      <td class="num col-one" data-label="1-core ms">136 vs 60</td>
       <td class="cell-mem">
-        <div class="num win">8.95× less</div>
-        <div class="mem-detail mono">8.7 vs 77.4 MB</div>
+        <div class="num win">8.77×</div>
+        <div class="mem-detail mono">8.6 vs 75.3 MB</div>
       </td>
     </tr>
 <tr class="bench-row">
       <td class="cell-name">
-        <div class="row-title mono">720p (150f) scale=640:360</div>
-        <div class="row-sub mono">sustained · area-box kernel (CRC=0x69c6edf3; differs from swscale bicubic)</div>
+        <div class="row-title mono">720p -&gt; 360p area scale -&gt; CRC</div>
+        <div class="row-sub mono">sustained · same algorithm, bit-exact (CRC=0x69c6edf3)</div>
       </td>
-      <td class="num col-ff">67.7</td>
-      <td class="num col-bf">29.7</td>
+      <td class="num col-ff">72.5</td>
+      <td class="num col-bf">30.4</td>
       <td class="cell-speed">
         <div class="speed-wrap">
           <div class="div-track" aria-hidden="true">
             <div class="div-axis"></div>
-            <div class="div-bar win" style="left:50%;width:12.4%"></div>
+            <div class="div-bar win" style="left:50%;width:13.1%"></div>
           </div>
-          <span class="num speed-num win">2.28×</span>
+          <span class="num speed-num win">2.38×</span>
         </div>
       </td>
+      <td class="num col-cpu" data-label="CPU ms">200 vs 50</td>
+      <td class="num col-one" data-label="1-core ms">147 vs 50</td>
       <td class="cell-mem">
-        <div class="num win">2.54× less</div>
-        <div class="mem-detail mono">24.3 vs 61.7 MB</div>
+        <div class="num win">2.47×</div>
+        <div class="mem-detail mono">24.3 vs 60.1 MB</div>
       </td>
     </tr>
 <tr class="bench-row">
       <td class="cell-name">
-        <div class="row-title mono">720p (150f) scale=1920:1080</div>
-        <div class="row-sub mono">sustained · bilinear kernel (CRC=0xf11bc2ec; differs from swscale bicubic)</div>
+        <div class="row-title mono">720p -&gt; 360p bicubic scale -&gt; CRC</div>
+        <div class="row-sub mono">sustained · same algorithm, 38.7 dB PSNR vs swscale</div>
       </td>
-      <td class="num col-ff">129.1</td>
-      <td class="num col-bf">91.6</td>
+      <td class="num col-ff">67.9</td>
+      <td class="num col-bf">34.7</td>
       <td class="cell-speed">
         <div class="speed-wrap">
           <div class="div-track" aria-hidden="true">
             <div class="div-axis"></div>
-            <div class="div-bar win" style="left:50%;width:5.2%"></div>
+            <div class="div-bar win" style="left:50%;width:10.1%"></div>
           </div>
-          <span class="num speed-num win">1.41×</span>
+          <span class="num speed-num win">1.96×</span>
         </div>
       </td>
+      <td class="num col-cpu" data-label="CPU ms">170 vs 90</td>
+      <td class="num col-one" data-label="1-core ms">106 vs 84</td>
       <td class="cell-mem">
-        <div class="num win">2.11× less</div>
-        <div class="mem-detail mono">48.2 vs 101.9 MB</div>
+        <div class="num win">2.44×</div>
+        <div class="mem-detail mono">24.3 vs 59.4 MB</div>
+      </td>
+    </tr>
+<tr class="bench-row">
+      <td class="cell-name">
+        <div class="row-title mono">720p -&gt; 1080p bicubic scale -&gt; CRC</div>
+        <div class="row-sub mono">sustained · same algorithm, 59.9 dB PSNR vs swscale</div>
+      </td>
+      <td class="num col-ff">121.1</td>
+      <td class="num col-bf">69.9</td>
+      <td class="cell-speed">
+        <div class="speed-wrap">
+          <div class="div-track" aria-hidden="true">
+            <div class="div-axis"></div>
+            <div class="div-bar win" style="left:50%;width:8.3%"></div>
+          </div>
+          <span class="num speed-num win">1.73×</span>
+        </div>
+      </td>
+      <td class="num col-cpu" data-label="CPU ms">540 vs 390</td>
+      <td class="num col-one" data-label="1-core ms">396 vs 365</td>
+      <td class="cell-mem">
+        <div class="num win">2.13×</div>
+        <div class="mem-detail mono">48.2 vs 102.6 MB</div>
       </td>
     </tr>
 <tr class="bench-row">
@@ -800,20 +888,22 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div class="row-title mono">720p (150f) -&gt; FFV1 AVI</div>
         <div class="row-sub mono">sustained · bit-exact (out: ff 7.6MB / bf 7.7MB)</div>
       </td>
-      <td class="num col-ff">275.1</td>
-      <td class="num col-bf">147.8</td>
+      <td class="num col-ff">277.3</td>
+      <td class="num col-bf">138.3</td>
       <td class="cell-speed">
         <div class="speed-wrap">
           <div class="div-track" aria-hidden="true">
             <div class="div-axis"></div>
-            <div class="div-bar win" style="left:50%;width:9.3%"></div>
+            <div class="div-bar win" style="left:50%;width:10.5%"></div>
           </div>
-          <span class="num speed-num win">1.86×</span>
+          <span class="num speed-num win">2.01×</span>
         </div>
       </td>
+      <td class="num col-cpu" data-label="CPU ms">650 vs 980</td>
+      <td class="num col-one" data-label="1-core ms">644 vs 874</td>
       <td class="cell-mem">
-        <div class="num win">8.94× less</div>
-        <div class="mem-detail mono">21.3 vs 190.0 MB</div>
+        <div class="num win">8.88×</div>
+        <div class="mem-detail mono">21.3 vs 189.3 MB</div>
       </td>
     </tr>
 <tr class="bench-row">
@@ -821,21 +911,486 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div class="row-title mono">720p FFV1 (150f) -&gt; MD5</div>
         <div class="row-sub mono">sustained · bit-exact (MD5=b53db81a)</div>
       </td>
-      <td class="num col-ff">391.0</td>
-      <td class="num col-bf">313.9</td>
+      <td class="num col-ff">382.4</td>
+      <td class="num col-bf">311.6</td>
       <td class="cell-speed">
         <div class="speed-wrap">
           <div class="div-track" aria-hidden="true">
             <div class="div-axis"></div>
-            <div class="div-bar win" style="left:50%;width:3.3%"></div>
+            <div class="div-bar win" style="left:50%;width:3.1%"></div>
           </div>
-          <span class="num speed-num win">1.25×</span>
+          <span class="num speed-num win">1.23×</span>
         </div>
       </td>
+      <td class="num col-cpu" data-label="CPU ms">760 vs 860</td>
+      <td class="num col-one" data-label="1-core ms">716 vs 838</td>
       <td class="cell-mem">
-        <div class="num win">1.92× less</div>
-        <div class="mem-detail mono">53.6 vs 102.8 MB</div>
+        <div class="num win">1.95×</div>
+        <div class="mem-detail mono">52.3 vs 102.1 MB</div>
       </td>
+    </tr>
+<tr class="bench-row">
+      <td class="cell-name">
+        <div class="row-title mono">720p FFV1 (150f) -&gt; framemd5</div>
+        <div class="row-sub mono">expanded · bit-exact</div>
+      </td>
+      <td class="num col-ff">383.4</td>
+      <td class="num col-bf">143.5</td>
+      <td class="cell-speed">
+        <div class="speed-wrap">
+          <div class="div-track" aria-hidden="true">
+            <div class="div-axis"></div>
+            <div class="div-bar win" style="left:50%;width:14.8%"></div>
+          </div>
+          <span class="num speed-num win">2.67×</span>
+        </div>
+      </td>
+      <td class="num col-cpu" data-label="CPU ms">760 vs 860</td>
+      <td class="num col-one" data-label="1-core ms">720 vs 859</td>
+      <td class="cell-mem">
+        <div class="num win">4.15×</div>
+        <div class="mem-detail mono">24.9 vs 103.3 MB</div>
+      </td>
+    </tr>
+<tr class="bench-row">
+      <td class="cell-name">
+        <div class="row-title mono">720p FFV1 single GOP -&gt; MD5</div>
+        <div class="row-sub mono">expanded · bit-exact</div>
+      </td>
+      <td class="num col-ff">379.6</td>
+      <td class="num col-bf">816.3</td>
+      <td class="cell-speed">
+        <div class="speed-wrap">
+          <div class="div-track" aria-hidden="true">
+            <div class="div-axis"></div>
+            <div class="div-bar loss" style="left:38.5%;width:11.5%"></div>
+          </div>
+          <span class="num speed-num loss">0.47×</span>
+        </div>
+      </td>
+      <td class="num col-cpu" data-label="CPU ms">740 vs 810</td>
+      <td class="num col-one" data-label="1-core ms">721 vs 828</td>
+      <td class="cell-mem">
+        <div class="num win">15.88×</div>
+        <div class="mem-detail mono">6.3 vs 99.6 MB</div>
+      </td>
+    </tr>
+<tr class="bench-row">
+      <td class="cell-name">
+        <div class="row-title mono">720p FFV1 noisy 90f (&gt;64MB) -&gt; MD5</div>
+        <div class="row-sub mono">expanded · bit-exact</div>
+      </td>
+      <td class="num col-ff">390.4</td>
+      <td class="num col-bf">832.9</td>
+      <td class="cell-speed">
+        <div class="speed-wrap">
+          <div class="div-track" aria-hidden="true">
+            <div class="div-axis"></div>
+            <div class="div-bar loss" style="left:38.6%;width:11.4%"></div>
+          </div>
+          <span class="num speed-num loss">0.47×</span>
+        </div>
+      </td>
+      <td class="num col-cpu" data-label="CPU ms">2110 vs 1950</td>
+      <td class="num col-one" data-label="1-core ms">2050 vs 1932</td>
+      <td class="cell-mem">
+        <div class="num win">1.59×</div>
+        <div class="mem-detail mono">78.0 vs 124.1 MB</div>
+      </td>
+    </tr>
+<tr class="bench-row">
+      <td class="cell-name">
+        <div class="row-title mono">720p FFV1 10-bit -&gt; MD5</div>
+        <div class="row-sub mono">expanded · bit-exact</div>
+      </td>
+      <td class="num col-ff">743.3</td>
+      <td class="num col-bf">738.4</td>
+      <td class="cell-speed">
+        <div class="speed-wrap">
+          <div class="div-track" aria-hidden="true">
+            <div class="div-axis"></div>
+            <div class="div-bar tie" style="left:49.2%;width:1.6%"></div>
+          </div>
+          <span class="num speed-num tie">1.01× tie</span>
+        </div>
+      </td>
+      <td class="num col-cpu" data-label="CPU ms">1950 vs 1900</td>
+      <td class="num col-one" data-label="1-core ms">1854 vs 1842</td>
+      <td class="cell-mem">
+        <div class="num win">2.42×</div>
+        <div class="mem-detail mono">63.4 vs 153.3 MB</div>
+      </td>
+    </tr>
+<tr class="bench-row">
+      <td class="cell-name">
+        <div class="row-title mono">720p FFV1 in MKV -&gt; MD5</div>
+        <div class="row-sub mono">expanded · bit-exact</div>
+      </td>
+      <td class="num col-ff">383.5</td>
+      <td class="num col-bf">316.6</td>
+      <td class="cell-speed">
+        <div class="speed-wrap">
+          <div class="div-track" aria-hidden="true">
+            <div class="div-axis"></div>
+            <div class="div-bar win" style="left:50%;width:3.0%"></div>
+          </div>
+          <span class="num speed-num win">1.21×</span>
+        </div>
+      </td>
+      <td class="num col-cpu" data-label="CPU ms">760 vs 860</td>
+      <td class="num col-one" data-label="1-core ms">738 vs 857</td>
+      <td class="cell-mem">
+        <div class="num win">2.08×</div>
+        <div class="mem-detail mono">49.0 vs 102.0 MB</div>
+      </td>
+    </tr>
+<tr class="bench-row">
+      <td class="cell-name">
+        <div class="row-title mono">720p FFV1 (150f) -&gt; Y4M file</div>
+        <div class="row-sub mono">expanded · identical to ffmpeg's decode</div>
+      </td>
+      <td class="num col-ff">154.3</td>
+      <td class="num col-bf">374.4</td>
+      <td class="cell-speed">
+        <div class="speed-wrap">
+          <div class="div-track" aria-hidden="true">
+            <div class="div-axis"></div>
+            <div class="div-bar loss" style="left:36.7%;width:13.3%"></div>
+          </div>
+          <span class="num speed-num loss">0.41×</span>
+        </div>
+      </td>
+      <td class="num col-cpu" data-label="CPU ms">450 vs 630</td>
+      <td class="num col-one" data-label="1-core ms">426 vs 654</td>
+      <td class="cell-mem">
+        <div class="num win">1.69×</div>
+        <div class="mem-detail mono">53.5 vs 90.3 MB</div>
+      </td>
+    </tr>
+<tr class="bench-row">
+      <td class="cell-name">
+        <div class="row-title mono">720p Y4M 25 -&gt; 30 fps</div>
+        <div class="row-sub mono">expanded · same frame count and size</div>
+      </td>
+      <td class="num col-ff">75.5</td>
+      <td class="num col-bf">320.5</td>
+      <td class="cell-speed">
+        <div class="speed-wrap">
+          <div class="div-track" aria-hidden="true">
+            <div class="div-axis"></div>
+            <div class="div-bar loss" style="left:28.3%;width:21.7%"></div>
+          </div>
+          <span class="num speed-num loss">0.24×</span>
+        </div>
+      </td>
+      <td class="num col-cpu" data-label="CPU ms">90 vs 190</td>
+      <td class="num col-one" data-label="1-core ms">103 vs 324</td>
+      <td class="cell-mem">
+        <div class="num loss">0.09×</div>
+        <div class="mem-detail mono">676.9 vs 60.4 MB</div>
+      </td>
+    </tr>
+<tr class="bench-row">
+      <td class="cell-name">
+        <div class="row-title mono">60s 720p MKV -c copy</div>
+        <div class="row-sub mono">expanded · bit-exact V+A packets</div>
+      </td>
+      <td class="num col-ff">244.6</td>
+      <td class="num col-bf">146.7</td>
+      <td class="cell-speed">
+        <div class="speed-wrap">
+          <div class="div-track" aria-hidden="true">
+            <div class="div-axis"></div>
+            <div class="div-bar win" style="left:50%;width:7.7%"></div>
+          </div>
+          <span class="num speed-num win">1.67×</span>
+        </div>
+      </td>
+      <td class="num col-cpu" data-label="CPU ms">240 vs 100</td>
+      <td class="num col-one" data-label="1-core ms">141 vs 138</td>
+      <td class="cell-mem">
+        <div class="num loss">0.18×</div>
+        <div class="mem-detail mono">313.2 vs 57.0 MB</div>
+      </td>
+    </tr>
+<tr class="bench-row">
+      <td class="cell-name">
+        <div class="row-title mono">60s MP3 -&gt; WAV decode</div>
+        <div class="row-sub mono">expanded · 69.4 dB SNR vs ffmpeg's decode</div>
+      </td>
+      <td class="num col-ff">178.4</td>
+      <td class="num col-bf">1101.9</td>
+      <td class="cell-speed">
+        <div class="speed-wrap">
+          <div class="div-track" aria-hidden="true">
+            <div class="div-axis"></div>
+            <div class="div-bar loss" style="left:22.6%;width:27.4%"></div>
+          </div>
+          <span class="num speed-num loss">0.16×</span>
+        </div>
+      </td>
+      <td class="num col-cpu" data-label="CPU ms">160 vs 1080</td>
+      <td class="num col-one" data-label="1-core ms">90 vs 1125</td>
+      <td class="cell-mem">
+        <div class="num win">1.39×</div>
+        <div class="mem-detail mono">36.8 vs 51.3 MB</div>
+      </td>
+    </tr>
+<tr class="bench-row">
+      <td class="cell-name">
+        <div class="row-title mono">60s AAC -&gt; WAV decode</div>
+        <div class="row-sub mono">expanded · 25.1 dB SNR vs ffmpeg's decode</div>
+      </td>
+      <td class="num col-ff">173.4</td>
+      <td class="num col-bf">364.8</td>
+      <td class="cell-speed">
+        <div class="speed-wrap">
+          <div class="div-track" aria-hidden="true">
+            <div class="div-axis"></div>
+            <div class="div-bar loss" style="left:38.8%;width:11.2%"></div>
+          </div>
+          <span class="num speed-num loss">0.48×</span>
+        </div>
+      </td>
+      <td class="num col-cpu" data-label="CPU ms">160 vs 340</td>
+      <td class="num col-one" data-label="1-core ms">80 vs 376</td>
+      <td class="cell-mem">
+        <div class="num win">1.47×</div>
+        <div class="mem-detail mono">37.0 vs 54.5 MB</div>
+      </td>
+    </tr>
+<tr class="bench-row">
+      <td class="cell-name">
+        <div class="row-title mono">60s Vorbis -&gt; WAV decode</div>
+        <div class="row-sub mono">expanded · 69.7 dB SNR vs ffmpeg's decode</div>
+      </td>
+      <td class="num col-ff">175.2</td>
+      <td class="num col-bf">395.3</td>
+      <td class="cell-speed">
+        <div class="speed-wrap">
+          <div class="div-track" aria-hidden="true">
+            <div class="div-axis"></div>
+            <div class="div-bar loss" style="left:37.8%;width:12.2%"></div>
+          </div>
+          <span class="num speed-num loss">0.44×</span>
+        </div>
+      </td>
+      <td class="num col-cpu" data-label="CPU ms">150 vs 370</td>
+      <td class="num col-one" data-label="1-core ms">76 vs 396</td>
+      <td class="cell-mem">
+        <div class="num win">1.44×</div>
+        <div class="mem-detail mono">37.2 vs 53.6 MB</div>
+      </td>
+    </tr>
+<tr class="bench-row">
+      <td class="cell-name">
+        <div class="row-title mono">60s Opus -&gt; WAV decode</div>
+        <div class="row-sub mono">expanded · FAILS: unsupported: Opus decoding is not yet implemented (OggOpus probe and -c copy stream copy are supported)</div>
+      </td>
+      <td class="num col-ff">—</td>
+      <td class="num col-bf">—</td>
+      <td class="cell-speed"><span class="status-tag fail">bffmpeg fails</span></td>
+      <td class="num col-cpu">—</td>
+      <td class="num col-one">—</td>
+      <td class="cell-mem">—</td>
+    </tr>
+<tr class="bench-row">
+      <td class="cell-name">
+        <div class="row-title mono">60s WAV -&gt; MP3 encode 128k</div>
+        <div class="row-sub mono">expanded · SNR vs source ff 19.8 dB / bf 15.3 dB; out ff 0.9MB / bf 0.9MB</div>
+      </td>
+      <td class="num col-ff">485.6</td>
+      <td class="num col-bf">2279.2</td>
+      <td class="cell-speed">
+        <div class="speed-wrap">
+          <div class="div-track" aria-hidden="true">
+            <div class="div-axis"></div>
+            <div class="div-bar loss" style="left:26.8%;width:23.2%"></div>
+          </div>
+          <span class="num speed-num loss">0.21×</span>
+        </div>
+      </td>
+      <td class="num col-cpu" data-label="CPU ms">490 vs 2260</td>
+      <td class="num col-one" data-label="1-core ms">463 vs 2324</td>
+      <td class="cell-mem">
+        <div class="num loss">0.99×</div>
+        <div class="mem-detail mono">54.6 vs 53.9 MB</div>
+      </td>
+    </tr>
+<tr class="bench-row">
+      <td class="cell-name">
+        <div class="row-title mono">60s WAV -&gt; AAC encode 128k</div>
+        <div class="row-sub mono">expanded · SNR vs source ff 18.6 dB / bf 43.6 dB; out ff 0.9MB / bf 2.9MB (3.1x larger)</div>
+      </td>
+      <td class="num col-ff">1004.4</td>
+      <td class="num col-bf">403.7</td>
+      <td class="cell-speed">
+        <div class="speed-wrap">
+          <div class="div-track" aria-hidden="true">
+            <div class="div-axis"></div>
+            <div class="div-bar tie" style="left:49.2%;width:1.6%"></div>
+          </div>
+          <span class="num speed-num void">2.49× not counted</span>
+        </div>
+      </td>
+      <td class="num col-cpu" data-label="CPU ms">1020 vs 390</td>
+      <td class="num col-one" data-label="1-core ms">985 vs 402</td>
+      <td class="cell-mem">
+        <div class="num loss">1.00×</div>
+        <div class="mem-detail mono">57.4 vs 57.3 MB</div>
+      </td>
+    </tr>
+<tr class="bench-row">
+      <td class="cell-name">
+        <div class="row-title mono">60s WAV -&gt; Vorbis encode 128k</div>
+        <div class="row-sub mono">expanded · SNR vs source ff 22.0 dB / bf 41.6 dB; out ff 0.7MB / bf 5.7MB (7.6x larger)</div>
+      </td>
+      <td class="num col-ff">431.7</td>
+      <td class="num col-bf">324.9</td>
+      <td class="cell-speed">
+        <div class="speed-wrap">
+          <div class="div-track" aria-hidden="true">
+            <div class="div-axis"></div>
+            <div class="div-bar tie" style="left:49.2%;width:1.6%"></div>
+          </div>
+          <span class="num speed-num void">1.33× not counted</span>
+        </div>
+      </td>
+      <td class="num col-cpu" data-label="CPU ms">440 vs 310</td>
+      <td class="num col-one" data-label="1-core ms">412 vs 324</td>
+      <td class="cell-mem">
+        <div class="num loss">0.88×</div>
+        <div class="mem-detail mono">62.2 vs 54.5 MB</div>
+      </td>
+    </tr>
+<tr class="bench-row">
+      <td class="cell-name">
+        <div class="row-title mono">60s WAV -&gt; Opus encode 128k</div>
+        <div class="row-sub mono">expanded · FAILS: unsupported: Opus encoding is not yet implemented (use flac, mp3, aac, or vorbis; OggOpus probe and -c copy are supported)</div>
+      </td>
+      <td class="num col-ff">—</td>
+      <td class="num col-bf">—</td>
+      <td class="cell-speed"><span class="status-tag fail">bffmpeg fails</span></td>
+      <td class="num col-cpu">—</td>
+      <td class="num col-one">—</td>
+      <td class="cell-mem">—</td>
+    </tr>
+<tr class="bench-row">
+      <td class="cell-name">
+        <div class="row-title mono">720p H.264 baseline decode</div>
+        <div class="row-sub mono">expanded · identical to ffmpeg's decode</div>
+      </td>
+      <td class="num col-ff">87.2</td>
+      <td class="num col-bf">1101.1</td>
+      <td class="cell-speed">
+        <div class="speed-wrap">
+          <div class="div-track" aria-hidden="true">
+            <div class="div-axis"></div>
+            <div class="div-bar loss" style="left:11.9%;width:38.1%"></div>
+          </div>
+          <span class="num speed-num loss">0.08×</span>
+        </div>
+      </td>
+      <td class="num col-cpu" data-label="CPU ms">220 vs 1010</td>
+      <td class="num col-one" data-label="1-core ms">187 vs 1091</td>
+      <td class="cell-mem">
+        <div class="num loss">0.19×</div>
+        <div class="mem-detail mono">609.2 vs 117.5 MB</div>
+      </td>
+    </tr>
+<tr class="bench-row">
+      <td class="cell-name">
+        <div class="row-title mono">720p H.264 High MP4 decode</div>
+        <div class="row-sub mono">expanded · FAILS: unsupported: H.264 CABAC stream detected; pure-Blood H.264 decoder supports Baseline/CAVLC (re-encode with -profile:v baseline)</div>
+      </td>
+      <td class="num col-ff">—</td>
+      <td class="num col-bf">—</td>
+      <td class="cell-speed"><span class="status-tag fail">bffmpeg fails</span></td>
+      <td class="num col-cpu">—</td>
+      <td class="num col-one">—</td>
+      <td class="cell-mem">—</td>
+    </tr>
+<tr class="bench-row">
+      <td class="cell-name">
+        <div class="row-title mono">720p VP9 decode</div>
+        <div class="row-sub mono">expanded · FAILS: unsupported: VP9 inter frame decode requires prior keyframe context</div>
+      </td>
+      <td class="num col-ff">—</td>
+      <td class="num col-bf">—</td>
+      <td class="cell-speed"><span class="status-tag fail">bffmpeg fails</span></td>
+      <td class="num col-cpu">—</td>
+      <td class="num col-one">—</td>
+      <td class="cell-mem">—</td>
+    </tr>
+<tr class="bench-row">
+      <td class="cell-name">
+        <div class="row-title mono">720p AV1 decode</div>
+        <div class="row-sub mono">expanded · FAILS: invalid header: AV1 stream missing Sequence Header OBU</div>
+      </td>
+      <td class="num col-ff">—</td>
+      <td class="num col-bf">—</td>
+      <td class="cell-speed"><span class="status-tag fail">bffmpeg fails</span></td>
+      <td class="num col-cpu">—</td>
+      <td class="num col-one">—</td>
+      <td class="cell-mem">—</td>
+    </tr>
+<tr class="bench-row">
+      <td class="cell-name">
+        <div class="row-title mono">720p H.264 encode crf 23</div>
+        <div class="row-sub mono">expanded · PSNR vs source ff 45.0 dB / bf 50.7 dB; out ff 2.0MB / bf 9.2MB (4.6x larger)</div>
+      </td>
+      <td class="num col-ff">322.2</td>
+      <td class="num col-bf">2503.6</td>
+      <td class="cell-speed">
+        <div class="speed-wrap">
+          <div class="div-track" aria-hidden="true">
+            <div class="div-axis"></div>
+            <div class="div-bar loss" style="left:19.2%;width:30.8%"></div>
+          </div>
+          <span class="num speed-num loss">0.13×</span>
+        </div>
+      </td>
+      <td class="num col-cpu" data-label="CPU ms">2260 vs 2480</td>
+      <td class="num col-one" data-label="1-core ms">1937 vs 2504</td>
+      <td class="cell-mem">
+        <div class="num loss">0.97×</div>
+        <div class="mem-detail mono">416.0 vs 404.3 MB</div>
+      </td>
+    </tr>
+<tr class="bench-row">
+      <td class="cell-name">
+        <div class="row-title mono">720p VP9 encode crf 30</div>
+        <div class="row-sub mono">expanded · PSNR vs source ff 45.6 dB / bf 44.5 dB; out ff 2.9MB / bf 6.0MB (2.1x larger)</div>
+      </td>
+      <td class="num col-ff">382.9</td>
+      <td class="num col-bf">2066.8</td>
+      <td class="cell-speed">
+        <div class="speed-wrap">
+          <div class="div-track" aria-hidden="true">
+            <div class="div-axis"></div>
+            <div class="div-bar loss" style="left:24.7%;width:25.3%"></div>
+          </div>
+          <span class="num speed-num loss">0.19×</span>
+        </div>
+      </td>
+      <td class="num col-cpu" data-label="CPU ms">870 vs 2050</td>
+      <td class="num col-one" data-label="1-core ms">763 vs 2044</td>
+      <td class="cell-mem">
+        <div class="num loss">0.51×</div>
+        <div class="mem-detail mono">407.9 vs 210.1 MB</div>
+      </td>
+    </tr>
+<tr class="bench-row">
+      <td class="cell-name">
+        <div class="row-title mono">720p AV1 encode crf 35</div>
+        <div class="row-sub mono">expanded · FAILS: ffmpeg cannot decode the output</div>
+      </td>
+      <td class="num col-ff">—</td>
+      <td class="num col-bf">—</td>
+      <td class="cell-speed"><span class="status-tag fail">bffmpeg fails</span></td>
+      <td class="num col-cpu">—</td>
+      <td class="num col-one">—</td>
+      <td class="cell-mem">—</td>
     </tr></tbody>
     </table>
   </div>
@@ -844,7 +1399,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
   <details class="disclosure">
     <summary>Host macOS comparison (arm64 bffmpeg vs Rosetta x86_64 ffmpeg · 7 interleaved runs)</summary>
     <div class="disc-body">
-      <p class="section-note">Host /usr/local/bin/ffmpeg is x86_64 running under Rosetta 2 on this arm64 Mac, while ./bffmpeg is native arm64. This host table includes sustained 300s audio and 150-frame 720p workloads (showing losses where FFmpeg wins despite Rosetta). See the Linux arm64 Docker table (`node scripts/bench-docker.mjs`) for the fair apples-to-apples native-vs-native race. Standalone macOS binary: 3.32 MB vs 17.84 MB (5.38× smaller).</p>
+      <p class="section-note">Host /usr/local/bin/ffmpeg is x86_64 running under Rosetta 2 on this arm64 Mac, while ./bffmpeg is native arm64. This host table includes sustained 300s audio and 150-frame 720p workloads and omits the expanded rows where bffmpeg loses or fails. See the Linux arm64 Docker table (`node scripts/bench-docker.mjs`) for the fair apples-to-apples native-vs-native race. Standalone macOS binary: 3.43 MB vs 17.84 MB (5.21× smaller).</p>
       <div class="table-frame">
         <table class="bench-table">
           <thead>
@@ -853,7 +1408,9 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
               <th class="num">ffmpeg (ms)</th>
               <th class="num">bffmpeg (ms)</th>
               <th>Speed ratio (← ffmpeg | 1× | bffmpeg →)</th>
-              <th class="num">Peak memory cut</th>
+              <th class="num">CPU ms (ff vs bf)</th>
+              <th class="num">1-core ms (ff vs bf)</th>
+              <th class="num">Peak memory (ff ÷ bf)</th>
             </tr>
           </thead>
           <tbody><tr class="bench-row">
@@ -861,20 +1418,22 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div class="row-title mono">Process startup (-version)</div>
         <div class="row-sub mono">startup · startup overhead baseline</div>
       </td>
-      <td class="num col-ff">77.9</td>
-      <td class="num col-bf">8.0</td>
+      <td class="num col-ff">73.0</td>
+      <td class="num col-bf">6.9</td>
       <td class="cell-speed">
         <div class="speed-wrap">
           <div class="div-track" aria-hidden="true">
             <div class="div-axis"></div>
-            <div class="div-bar win" style="left:50%;width:34.2%"></div>
+            <div class="div-bar win" style="left:50%;width:35.5%"></div>
           </div>
-          <span class="num speed-num win">9.74×</span>
+          <span class="num speed-num win">10.58×</span>
         </div>
       </td>
+      <td class="num col-cpu" data-label="CPU ms">40 vs &lt;10</td>
+      <td class="num col-one" data-label="1-core ms">—</td>
       <td class="cell-mem">
-        <div class="num win">7.82× less</div>
-        <div class="mem-detail mono">1.8 vs 14.4 MB</div>
+        <div class="num win">7.79×</div>
+        <div class="mem-detail mono">1.8 vs 14.3 MB</div>
       </td>
     </tr>
 <tr class="bench-row">
@@ -882,20 +1441,22 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div class="row-title mono">MP4 H.264+AAC -c copy (6s)</div>
         <div class="row-sub mono">short · bit-exact V+A packets</div>
       </td>
-      <td class="num col-ff">86.6</td>
-      <td class="num col-bf">9.3</td>
+      <td class="num col-ff">79.1</td>
+      <td class="num col-bf">8.2</td>
       <td class="cell-speed">
         <div class="speed-wrap">
           <div class="div-track" aria-hidden="true">
             <div class="div-axis"></div>
-            <div class="div-bar win" style="left:50%;width:33.5%"></div>
+            <div class="div-bar win" style="left:50%;width:34.1%"></div>
           </div>
-          <span class="num speed-num win">9.31×</span>
+          <span class="num speed-num win">9.65×</span>
         </div>
       </td>
+      <td class="num col-cpu" data-label="CPU ms">40 vs &lt;10</td>
+      <td class="num col-one" data-label="1-core ms">—</td>
       <td class="cell-mem">
-        <div class="num win">7.32× less</div>
-        <div class="mem-detail mono">2.7 vs 19.8 MB</div>
+        <div class="num win">7.20×</div>
+        <div class="mem-detail mono">2.8 vs 19.8 MB</div>
       </td>
     </tr>
 <tr class="bench-row">
@@ -903,125 +1464,137 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div class="row-title mono">60s 720p MP4 -c copy</div>
         <div class="row-sub mono">sustained · bit-exact interleaved +faststart (77.0MB)</div>
       </td>
-      <td class="num col-ff">273.4</td>
-      <td class="num col-bf">39.9</td>
+      <td class="num col-ff">133.9</td>
+      <td class="num col-bf">34.5</td>
       <td class="cell-speed">
         <div class="speed-wrap">
           <div class="div-track" aria-hidden="true">
             <div class="div-axis"></div>
-            <div class="div-bar win" style="left:50%;width:28.9%"></div>
+            <div class="div-bar win" style="left:50%;width:20.4%"></div>
           </div>
-          <span class="num speed-num win">6.85×</span>
+          <span class="num speed-num win">3.88×</span>
         </div>
       </td>
+      <td class="num col-cpu" data-label="CPU ms">90 vs 20</td>
+      <td class="num col-one" data-label="1-core ms">—</td>
       <td class="cell-mem">
-        <div class="num win">6.98× less</div>
-        <div class="mem-detail mono">3.3 vs 22.8 MB</div>
+        <div class="num win">6.87×</div>
+        <div class="mem-detail mono">3.3 vs 22.7 MB</div>
       </td>
     </tr>
 <tr class="bench-row">
       <td class="cell-name">
         <div class="row-title mono">1080p PNG decode -&gt; CRC</div>
-        <div class="row-sub mono">short · bit-exact (CRC=0xd57f8a89)</div>
+        <div class="row-sub mono">short · bit-exact (CRC=0x7b17f99a)</div>
       </td>
-      <td class="num col-ff">93.8</td>
-      <td class="num col-bf">12.6</td>
+      <td class="num col-ff">90.5</td>
+      <td class="num col-bf">12.7</td>
       <td class="cell-speed">
         <div class="speed-wrap">
           <div class="div-track" aria-hidden="true">
             <div class="div-axis"></div>
-            <div class="div-bar win" style="left:50%;width:30.2%"></div>
+            <div class="div-bar win" style="left:50%;width:29.5%"></div>
           </div>
-          <span class="num speed-num win">7.44×</span>
+          <span class="num speed-num win">7.13×</span>
         </div>
       </td>
+      <td class="num col-cpu" data-label="CPU ms">60 vs &lt;10</td>
+      <td class="num col-one" data-label="1-core ms">—</td>
       <td class="cell-mem">
-        <div class="num win">2.07× less</div>
-        <div class="mem-detail mono">16.8 vs 34.8 MB</div>
+        <div class="num win">1.69×</div>
+        <div class="mem-detail mono">17.3 vs 29.3 MB</div>
       </td>
     </tr>
 <tr class="bench-row">
       <td class="cell-name">
         <div class="row-title mono">300s (52 MB) WAV -&gt; CRC</div>
-        <div class="row-sub mono">sustained · bit-exact (CRC=0x37418808)</div>
+        <div class="row-sub mono">sustained · bit-exact (CRC=0x814bb47c)</div>
       </td>
-      <td class="num col-ff">152.1</td>
-      <td class="num col-bf">16.0</td>
+      <td class="num col-ff">192.2</td>
+      <td class="num col-bf">16.1</td>
       <td class="cell-speed">
         <div class="speed-wrap">
           <div class="div-track" aria-hidden="true">
             <div class="div-axis"></div>
-            <div class="div-bar win" style="left:50%;width:33.8%"></div>
+            <div class="div-bar win" style="left:50%;width:37.3%"></div>
           </div>
-          <span class="num speed-num win">9.51×</span>
+          <span class="num speed-num win">11.94×</span>
         </div>
       </td>
+      <td class="num col-cpu" data-label="CPU ms">160 vs &lt;10</td>
+      <td class="num col-one" data-label="1-core ms">—</td>
       <td class="cell-mem">
-        <div class="num win">5.93× less</div>
-        <div class="mem-detail mono">2.9 vs 16.9 MB</div>
+        <div class="num win">8.16×</div>
+        <div class="mem-detail mono">2.9 vs 23.6 MB</div>
       </td>
     </tr>
 <tr class="bench-row">
       <td class="cell-name">
         <div class="row-title mono">300s (52 MB) WAV -&gt; MD5</div>
-        <div class="row-sub mono">sustained · bit-exact (MD5=8586b152)</div>
+        <div class="row-sub mono">sustained · bit-exact (MD5=edc724e4)</div>
       </td>
-      <td class="num col-ff">226.1</td>
-      <td class="num col-bf">83.2</td>
+      <td class="num col-ff">281.8</td>
+      <td class="num col-bf">84.5</td>
       <td class="cell-speed">
         <div class="speed-wrap">
           <div class="div-track" aria-hidden="true">
             <div class="div-axis"></div>
-            <div class="div-bar win" style="left:50%;width:15.0%"></div>
+            <div class="div-bar win" style="left:50%;width:18.1%"></div>
           </div>
-          <span class="num speed-num win">2.72×</span>
+          <span class="num speed-num win">3.33×</span>
         </div>
       </td>
+      <td class="num col-cpu" data-label="CPU ms">240 vs 70</td>
+      <td class="num col-one" data-label="1-core ms">—</td>
       <td class="cell-mem">
-        <div class="num win">5.88× less</div>
-        <div class="mem-detail mono">2.9 vs 16.8 MB</div>
+        <div class="num win">8.22×</div>
+        <div class="mem-detail mono">2.9 vs 23.8 MB</div>
       </td>
     </tr>
 <tr class="bench-row">
       <td class="cell-name">
         <div class="row-title mono">300s (52 MB) WAV copy</div>
-        <div class="row-sub mono">sustained · bit-exact (CRC=0x37418808)</div>
+        <div class="row-sub mono">sustained · bit-exact (CRC=0x814bb47c)</div>
       </td>
-      <td class="num col-ff">116.2</td>
-      <td class="num col-bf">22.4</td>
+      <td class="num col-ff">185.6</td>
+      <td class="num col-bf">19.2</td>
       <td class="cell-speed">
         <div class="speed-wrap">
           <div class="div-track" aria-hidden="true">
             <div class="div-axis"></div>
-            <div class="div-bar win" style="left:50%;width:24.7%"></div>
+            <div class="div-bar win" style="left:50%;width:34.1%"></div>
           </div>
-          <span class="num speed-num win">5.19×</span>
+          <span class="num speed-num win">9.67×</span>
         </div>
       </td>
+      <td class="num col-cpu" data-label="CPU ms">150 vs 10</td>
+      <td class="num col-one" data-label="1-core ms">—</td>
       <td class="cell-mem">
-        <div class="num win">5.91× less</div>
-        <div class="mem-detail mono">2.8 vs 16.7 MB</div>
+        <div class="num win">7.58×</div>
+        <div class="mem-detail mono">2.8 vs 21.4 MB</div>
       </td>
     </tr>
 <tr class="bench-row">
       <td class="cell-name">
         <div class="row-title mono">300s WAV -af volume=0.3</div>
-        <div class="row-sub mono">sustained · bit-exact (MD5=647c38a7)</div>
+        <div class="row-sub mono">sustained · bit-exact (MD5=0c98ac16)</div>
       </td>
-      <td class="num col-ff">180.8</td>
-      <td class="num col-bf">29.1</td>
+      <td class="num col-ff">205.0</td>
+      <td class="num col-bf">24.2</td>
       <td class="cell-speed">
         <div class="speed-wrap">
           <div class="div-track" aria-hidden="true">
             <div class="div-axis"></div>
-            <div class="div-bar win" style="left:50%;width:27.5%"></div>
+            <div class="div-bar win" style="left:50%;width:32.1%"></div>
           </div>
-          <span class="num speed-num win">6.21×</span>
+          <span class="num speed-num win">8.47×</span>
         </div>
       </td>
+      <td class="num col-cpu" data-label="CPU ms">170 vs 10</td>
+      <td class="num col-one" data-label="1-core ms">—</td>
       <td class="cell-mem">
-        <div class="num win">5.59× less</div>
-        <div class="mem-detail mono">3.1 vs 17.5 MB</div>
+        <div class="num win">7.67×</div>
+        <div class="mem-detail mono">3.1 vs 24.0 MB</div>
       </td>
     </tr>
 <tr class="bench-row">
@@ -1029,20 +1602,22 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div class="row-title mono">300s WAV -ac 1 downmix</div>
         <div class="row-sub mono">sustained · within ±1 LSB (rematrix rounding)</div>
       </td>
-      <td class="num col-ff">175.8</td>
-      <td class="num col-bf">23.2</td>
+      <td class="num col-ff">205.2</td>
+      <td class="num col-bf">23.3</td>
       <td class="cell-speed">
         <div class="speed-wrap">
           <div class="div-track" aria-hidden="true">
             <div class="div-axis"></div>
-            <div class="div-bar win" style="left:50%;width:30.4%"></div>
+            <div class="div-bar win" style="left:50%;width:32.7%"></div>
           </div>
-          <span class="num speed-num win">7.58×</span>
+          <span class="num speed-num win">8.81×</span>
         </div>
       </td>
+      <td class="num col-cpu" data-label="CPU ms">170 vs &lt;10</td>
+      <td class="num col-one" data-label="1-core ms">—</td>
       <td class="cell-mem">
-        <div class="num win">5.84× less</div>
-        <div class="mem-detail mono">3.0 vs 17.5 MB</div>
+        <div class="num win">7.64×</div>
+        <div class="mem-detail mono">3.0 vs 22.9 MB</div>
       </td>
     </tr>
 <tr class="bench-row">
@@ -1050,20 +1625,22 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div class="row-title mono">300s WAV -&gt; 48 kHz sinc</div>
         <div class="row-sub mono">sustained · 32-tap polyphase sinc (valid 48 kHz, 54.9MB)</div>
       </td>
-      <td class="num col-ff">251.4</td>
-      <td class="num col-bf">73.3</td>
+      <td class="num col-ff">280.1</td>
+      <td class="num col-bf">70.7</td>
       <td class="cell-speed">
         <div class="speed-wrap">
           <div class="div-track" aria-hidden="true">
             <div class="div-axis"></div>
-            <div class="div-bar win" style="left:50%;width:18.5%"></div>
+            <div class="div-bar win" style="left:50%;width:20.7%"></div>
           </div>
-          <span class="num speed-num win">3.43×</span>
+          <span class="num speed-num win">3.96×</span>
         </div>
       </td>
+      <td class="num col-cpu" data-label="CPU ms">250 vs 140</td>
+      <td class="num col-one" data-label="1-core ms">—</td>
       <td class="cell-mem">
-        <div class="num win">3.70× less</div>
-        <div class="mem-detail mono">4.7 vs 17.5 MB</div>
+        <div class="num win">4.88×</div>
+        <div class="mem-detail mono">4.8 vs 23.2 MB</div>
       </td>
     </tr>
 <tr class="bench-row">
@@ -1071,62 +1648,68 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div class="row-title mono">300s WAV -&gt; FLAC encode</div>
         <div class="row-sub mono">sustained · bit-exact (out: ff 21.3MB / bf 21.3MB)</div>
       </td>
-      <td class="num col-ff">458.0</td>
-      <td class="num col-bf">347.0</td>
+      <td class="num col-ff">504.3</td>
+      <td class="num col-bf">314.2</td>
       <td class="cell-speed">
         <div class="speed-wrap">
           <div class="div-track" aria-hidden="true">
             <div class="div-axis"></div>
-            <div class="div-bar win" style="left:50%;width:4.2%"></div>
+            <div class="div-bar win" style="left:50%;width:7.1%"></div>
           </div>
-          <span class="num speed-num win">1.32×</span>
+          <span class="num speed-num win">1.61×</span>
         </div>
       </td>
+      <td class="num col-cpu" data-label="CPU ms">470 vs 300</td>
+      <td class="num col-one" data-label="1-core ms">—</td>
       <td class="cell-mem">
-        <div class="num win">6.96× less</div>
-        <div class="mem-detail mono">3.5 vs 24.0 MB</div>
+        <div class="num win">8.83×</div>
+        <div class="mem-detail mono">3.4 vs 30.4 MB</div>
       </td>
     </tr>
 <tr class="bench-row">
       <td class="cell-name">
         <div class="row-title mono">300s FLAC -&gt; CRC decode</div>
-        <div class="row-sub mono">sustained · bit-exact (CRC=0x37418808)</div>
+        <div class="row-sub mono">sustained · bit-exact (CRC=0x814bb47c)</div>
       </td>
-      <td class="num col-ff">129.0</td>
-      <td class="num col-bf">46.4</td>
+      <td class="num col-ff">127.8</td>
+      <td class="num col-bf">45.8</td>
       <td class="cell-speed">
         <div class="speed-wrap">
           <div class="div-track" aria-hidden="true">
             <div class="div-axis"></div>
             <div class="div-bar win" style="left:50%;width:15.4%"></div>
           </div>
-          <span class="num speed-num win">2.78×</span>
+          <span class="num speed-num win">2.79×</span>
         </div>
       </td>
+      <td class="num col-cpu" data-label="CPU ms">390 vs 150</td>
+      <td class="num col-one" data-label="1-core ms">—</td>
       <td class="cell-mem">
-        <div class="num win">2.69× less</div>
-        <div class="mem-detail mono">7.0 vs 18.7 MB</div>
+        <div class="num win">2.65×</div>
+        <div class="mem-detail mono">6.9 vs 18.3 MB</div>
       </td>
     </tr>
 <tr class="bench-row">
       <td class="cell-name">
         <div class="row-title mono">300s FLAC -&gt; WAV decode</div>
-        <div class="row-sub mono">sustained · bit-exact (CRC=0x37418808)</div>
+        <div class="row-sub mono">sustained · bit-exact (CRC=0x814bb47c)</div>
       </td>
-      <td class="num col-ff">140.7</td>
-      <td class="num col-bf">62.1</td>
+      <td class="num col-ff">133.9</td>
+      <td class="num col-bf">54.3</td>
       <td class="cell-speed">
         <div class="speed-wrap">
           <div class="div-track" aria-hidden="true">
             <div class="div-axis"></div>
-            <div class="div-bar win" style="left:50%;width:12.3%"></div>
+            <div class="div-bar win" style="left:50%;width:13.6%"></div>
           </div>
-          <span class="num speed-num win">2.27×</span>
+          <span class="num speed-num win">2.47×</span>
         </div>
       </td>
+      <td class="num col-cpu" data-label="CPU ms">380 vs 160</td>
+      <td class="num col-one" data-label="1-core ms">—</td>
       <td class="cell-mem">
-        <div class="num win">1.85× less</div>
-        <div class="mem-detail mono">10.6 vs 19.5 MB</div>
+        <div class="num win">1.84×</div>
+        <div class="mem-detail mono">10.4 vs 19.1 MB</div>
       </td>
     </tr>
 <tr class="bench-row">
@@ -1134,20 +1717,22 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div class="row-title mono">720p Y4M (150f, 207MB) CRC</div>
         <div class="row-sub mono">sustained · bit-exact (CRC=0xbae2c8ec)</div>
       </td>
-      <td class="num col-ff">226.0</td>
-      <td class="num col-bf">36.6</td>
+      <td class="num col-ff">118.3</td>
+      <td class="num col-bf">26.1</td>
       <td class="cell-speed">
         <div class="speed-wrap">
           <div class="div-track" aria-hidden="true">
             <div class="div-axis"></div>
-            <div class="div-bar win" style="left:50%;width:27.4%"></div>
+            <div class="div-bar win" style="left:50%;width:22.7%"></div>
           </div>
-          <span class="num speed-num win">6.17×</span>
+          <span class="num speed-num win">4.53×</span>
         </div>
       </td>
+      <td class="num col-cpu" data-label="CPU ms">90 vs 20</td>
+      <td class="num col-one" data-label="1-core ms">—</td>
       <td class="cell-mem">
-        <div class="num win">7.54× less</div>
-        <div class="mem-detail mono">8.2 vs 61.8 MB</div>
+        <div class="num win">4.54×</div>
+        <div class="mem-detail mono">8.3 vs 37.8 MB</div>
       </td>
     </tr>
 <tr class="bench-row">
@@ -1155,62 +1740,68 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div class="row-title mono">720p Y4M (150f) hflip-&gt;CRC</div>
         <div class="row-sub mono">sustained · bit-exact (CRC=0xc670c8ec)</div>
       </td>
-      <td class="num col-ff">151.4</td>
-      <td class="num col-bf">33.1</td>
+      <td class="num col-ff">137.0</td>
+      <td class="num col-bf">26.1</td>
       <td class="cell-speed">
         <div class="speed-wrap">
           <div class="div-track" aria-hidden="true">
             <div class="div-axis"></div>
-            <div class="div-bar win" style="left:50%;width:22.8%"></div>
+            <div class="div-bar win" style="left:50%;width:24.9%"></div>
           </div>
-          <span class="num speed-num win">4.57×</span>
+          <span class="num speed-num win">5.25×</span>
         </div>
       </td>
+      <td class="num col-cpu" data-label="CPU ms">140 vs 20</td>
+      <td class="num col-one" data-label="1-core ms">—</td>
       <td class="cell-mem">
-        <div class="num win">6.22× less</div>
-        <div class="mem-detail mono">8.2 vs 51.1 MB</div>
+        <div class="num win">5.04×</div>
+        <div class="mem-detail mono">8.3 vs 42.0 MB</div>
       </td>
     </tr>
 <tr class="bench-row">
       <td class="cell-name">
-        <div class="row-title mono">720p (150f) scale=640:360</div>
-        <div class="row-sub mono">sustained · area-box kernel (CRC=0x0fe3dbc2; differs from swscale bicubic)</div>
+        <div class="row-title mono">720p -&gt; 360p area scale -&gt; CRC</div>
+        <div class="row-sub mono">sustained · same algorithm, bit-exact (CRC=0x0fe3dbc2)</div>
       </td>
-      <td class="num col-ff">180.9</td>
-      <td class="num col-bf">39.2</td>
+      <td class="num col-ff">130.9</td>
+      <td class="num col-bf">30.3</td>
       <td class="cell-speed">
         <div class="speed-wrap">
           <div class="div-track" aria-hidden="true">
             <div class="div-axis"></div>
-            <div class="div-bar win" style="left:50%;width:23.0%"></div>
+            <div class="div-bar win" style="left:50%;width:22.0%"></div>
           </div>
-          <span class="num speed-num win">4.61×</span>
+          <span class="num speed-num win">4.32×</span>
         </div>
       </td>
+      <td class="num col-cpu" data-label="CPU ms">170 vs 30</td>
+      <td class="num col-one" data-label="1-core ms">—</td>
       <td class="cell-mem">
-        <div class="num win">1.70× less</div>
-        <div class="mem-detail mono">24.4 vs 41.5 MB</div>
+        <div class="num win">1.51×</div>
+        <div class="mem-detail mono">24.6 vs 37.1 MB</div>
       </td>
     </tr>
 <tr class="bench-row">
       <td class="cell-name">
-        <div class="row-title mono">720p (150f) scale=1920:1080</div>
-        <div class="row-sub mono">sustained · bilinear kernel (CRC=0x43a7e0c4; differs from swscale bicubic)</div>
+        <div class="row-title mono">720p -&gt; 1080p bicubic scale -&gt; CRC</div>
+        <div class="row-sub mono">sustained · same algorithm; similarity to swscale is measured in the Linux table</div>
       </td>
-      <td class="num col-ff">216.2</td>
-      <td class="num col-bf">80.3</td>
+      <td class="num col-ff">201.6</td>
+      <td class="num col-bf">57.6</td>
       <td class="cell-speed">
         <div class="speed-wrap">
           <div class="div-track" aria-hidden="true">
             <div class="div-axis"></div>
-            <div class="div-bar win" style="left:50%;width:14.9%"></div>
+            <div class="div-bar win" style="left:50%;width:18.8%"></div>
           </div>
-          <span class="num speed-num win">2.69×</span>
+          <span class="num speed-num win">3.50×</span>
         </div>
       </td>
+      <td class="num col-cpu" data-label="CPU ms">480 vs 310</td>
+      <td class="num col-one" data-label="1-core ms">—</td>
       <td class="cell-mem">
-        <div class="num win">1.92× less</div>
-        <div class="mem-detail mono">48.3 vs 93.0 MB</div>
+        <div class="num win">1.48×</div>
+        <div class="mem-detail mono">48.3 vs 71.3 MB</div>
       </td>
     </tr>
 <tr class="bench-row">
@@ -1218,20 +1809,22 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div class="row-title mono">720p (150f) -&gt; FFV1 AVI</div>
         <div class="row-sub mono">sustained · bit-exact (out: ff 7.6MB / bf 7.6MB)</div>
       </td>
-      <td class="num col-ff">991.8</td>
-      <td class="num col-bf">295.8</td>
+      <td class="num col-ff">414.9</td>
+      <td class="num col-bf">126.6</td>
       <td class="cell-speed">
         <div class="speed-wrap">
           <div class="div-track" aria-hidden="true">
             <div class="div-axis"></div>
-            <div class="div-bar win" style="left:50%;width:18.2%"></div>
+            <div class="div-bar win" style="left:50%;width:17.8%"></div>
           </div>
-          <span class="num speed-num win">3.35×</span>
+          <span class="num speed-num win">3.28×</span>
         </div>
       </td>
+      <td class="num col-cpu" data-label="CPU ms">800 vs 890</td>
+      <td class="num col-one" data-label="1-core ms">—</td>
       <td class="cell-mem">
-        <div class="num win">7.84× less</div>
-        <div class="mem-detail mono">23.0 vs 180.4 MB</div>
+        <div class="num win">7.39×</div>
+        <div class="mem-detail mono">23.1 vs 170.9 MB</div>
       </td>
     </tr>
 <tr class="bench-row">
@@ -1239,8 +1832,8 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div class="row-title mono">720p FFV1 (150f) -&gt; MD5</div>
         <div class="row-sub mono">sustained · bit-exact (MD5=21824e9a)</div>
       </td>
-      <td class="num col-ff">433.3</td>
-      <td class="num col-bf">327.5</td>
+      <td class="num col-ff">434.4</td>
+      <td class="num col-bf">328.6</td>
       <td class="cell-speed">
         <div class="speed-wrap">
           <div class="div-track" aria-hidden="true">
@@ -1250,9 +1843,11 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
           <span class="num speed-num win">1.32×</span>
         </div>
       </td>
+      <td class="num col-cpu" data-label="CPU ms">830 vs 920</td>
+      <td class="num col-one" data-label="1-core ms">—</td>
       <td class="cell-mem">
-        <div class="num win">1.46× less</div>
-        <div class="mem-detail mono">54.2 vs 79.4 MB</div>
+        <div class="num win">1.49×</div>
+        <div class="mem-detail mono">52.9 vs 78.7 MB</div>
       </td>
     </tr></tbody>
         </table>
@@ -1260,14 +1855,83 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
     </div>
   </details>
 
-  <h2>Conformance suite (127/127 passed · 3 of 4,947 upstream FATE refs)</h2>
+  <h2>FFmpeg FATE sample conformance (37/521 passed · 7%)</h2>
   <p class="section-note">
-    All 127 Milestone 1 checks pass (102 compared against upstream FFmpeg hashes and local ffmpeg/ffprobe, plus 25 CLI error &amp; safety checks).
+    Real FFmpeg n6.1.1 FATE sample suite (<code>node scripts/fate-samples.mjs</code>, control: <code>ffmpeg version 6.1.1-3ubuntu5</code> passes every counted case). See <code>FATE.md</code> for per-profile breakdowns and every failing sample. <strong>*</strong> AV1 has no FATE decode tests; its samples are compared with libdav1d. <strong>**</strong> FLAC counts each reference file once per direction. FFV1 is not covered because FATE generates its sources.
+  </p>
+  
+  <div class="table-frame">
+    <table>
+      <thead>
+        <tr><th>Codec</th><th class="num">FATE pass rate</th><th class="num">Lenient</th><th>Most common failure</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+      <td class="mono"><strong>AAC</strong></td>
+      <td class="num mono"><strong class="fail-ink">0/28 (0%)</strong></td>
+      <td class="num mono">0/28</td>
+      <td class="mono evidence">unsupported: MP4 output format 's16le' not supported in Milestone 1 (use .mp4/.mov or -c copy -f crc/md5/null) (26)</td>
+    </tr>
+<tr>
+      <td class="mono"><strong>AV1 *</strong></td>
+      <td class="num mono"><strong class="fail-ink">0/19 (0%)</strong></td>
+      <td class="num mono">0/19</td>
+      <td class="mono evidence">invalid header: AV1 stream missing Sequence Header OBU (14)</td>
+    </tr>
+<tr>
+      <td class="mono"><strong>FLAC **</strong></td>
+      <td class="num mono"><strong class="win">8/8 (100%)</strong></td>
+      <td class="num mono">8/8</td>
+      <td class="mono evidence">none</td>
+    </tr>
+<tr>
+      <td class="mono"><strong>H.264</strong></td>
+      <td class="num mono"><strong class="loss">23/200 (12%)</strong></td>
+      <td class="num mono">24/200</td>
+      <td class="mono evidence">unsupported: H.264 CABAC stream detected; pure-Blood H.264 decoder supports Baseline/CAVLC (re-encode with -profile:v baseline) (103)</td>
+    </tr>
+<tr>
+      <td class="mono"><strong>MP3</strong></td>
+      <td class="num mono"><strong class="loss">5/8 (63%)</strong></td>
+      <td class="num mono">5/8</td>
+      <td class="mono evidence">wrong audio (2)</td>
+    </tr>
+<tr>
+      <td class="mono"><strong>Opus</strong></td>
+      <td class="num mono"><strong class="fail-ink">0/14 (0%)</strong></td>
+      <td class="num mono">0/14</td>
+      <td class="mono evidence">unsupported: no decodable track found in Matroska/WebM file '…' (14)</td>
+    </tr>
+<tr>
+      <td class="mono"><strong>Vorbis</strong></td>
+      <td class="num mono"><strong class="loss">1/20 (5%)</strong></td>
+      <td class="num mono">1/20</td>
+      <td class="mono evidence">unsupported: Vorbis floor type 0 not supported (floor1 only) (10)</td>
+    </tr>
+<tr>
+      <td class="mono"><strong>VP9</strong></td>
+      <td class="num mono"><strong class="fail-ink">0/224 (0%)</strong></td>
+      <td class="num mono">0/224</td>
+      <td class="mono evidence">unsupported: no decodable track found in Matroska/WebM file '…' (224)</td>
+    </tr>
+        <tr>
+          <td class="mono"><strong>All</strong></td>
+          <td class="num mono"><strong class="fail-ink">37/521 (7%)</strong></td>
+          <td class="num mono">38/521</td>
+          <td class="mono muted">Full breakdown in FATE.md</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2>Project tests (127/127 passing — scripts/fate.mjs)</h2>
+  <p class="section-note">
+    Project's own regression and CLI suite (127 checks: 3 upstream FATE refs, 89 local ffmpeg oracle checks, 10 interop checks, and 25 CLI error/safety checks). Reported separately from the real FATE sample suite above.
   </p>
   <div class="suites" aria-label="Pass counts by suite"><span class="suite-stat"><span class="mono">fate-lavf-audio</span> <strong class="mono win">3/3</strong></span><span class="suite-stat"><span class="mono">pcm</span> <strong class="mono win">16/16</strong></span><span class="suite-stat"><span class="mono">flac</span> <strong class="mono win">10/10</strong></span><span class="suite-stat"><span class="mono">lavf-video</span> <strong class="mono win">11/11</strong></span><span class="suite-stat"><span class="mono">lavf-image</span> <strong class="mono win">6/6</strong></span><span class="suite-stat"><span class="mono">ffv1-avi</span> <strong class="mono win">6/6</strong></span><span class="suite-stat"><span class="mono">mov-mp4</span> <strong class="mono win">8/8</strong></span><span class="suite-stat"><span class="mono">lavf-audio</span> <strong class="mono win">2/2</strong></span><span class="suite-stat"><span class="mono">filter-audio</span> <strong class="mono win">8/8</strong></span><span class="suite-stat"><span class="mono">cli-io</span> <strong class="mono win">4/4</strong></span><span class="suite-stat"><span class="mono">filter-video</span> <strong class="mono win">6/6</strong></span><span class="suite-stat"><span class="mono">cli-policy</span> <strong class="mono win">23/23</strong></span><span class="suite-stat"><span class="mono">image-gif</span> <strong class="mono win">1/1</strong></span><span class="suite-stat"><span class="mono">mp4-remux</span> <strong class="mono win">13/13</strong></span><span class="suite-stat"><span class="mono">image-codec</span> <strong class="mono win">1/1</strong></span><span class="suite-stat"><span class="mono">audio-filters</span> <strong class="mono win">1/1</strong></span><span class="suite-stat"><span class="mono">audio-wav</span> <strong class="mono win">1/1</strong></span><span class="suite-stat"><span class="mono">probe</span> <strong class="mono win">1/1</strong></span><span class="suite-stat"><span class="mono">robustness</span> <strong class="mono win">1/1</strong></span><span class="suite-stat"><span class="mono">milestone2</span> <strong class="mono win">2/2</strong></span><span class="suite-stat"><span class="mono">milestone3</span> <strong class="mono win">1/1</strong></span><span class="suite-stat"><span class="mono">milestone4</span> <strong class="mono win">1/1</strong></span><span class="suite-stat"><span class="mono">milestone5</span> <strong class="mono win">1/1</strong></span></div>
 
   <details class="disclosure">
-    <summary>Browse all 127 conformance checks (3 upstream · 89 bit-exact · 10 interop · 25 policy)</summary>
+    <summary>Browse all 127 project tests (3 upstream · 89 bit-exact · 10 interop · 25 policy)</summary>
     <div class="disc-body">
       <div class="filters" role="group" aria-label="Filter conformance cases">
         <button type="button" class="fbtn" data-filter="all" aria-pressed="true">All (127)</button>
@@ -1288,7 +1952,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>fate-lavf-wav</div>
         <div class="row-sub">ffmpeg's own tests · fate-lavf-audio</div>
       </td>
-      <td class="num nowrap">592.2 ms</td>
+      <td class="num nowrap">107.1 ms</td>
       <td class="mono evidence">CRC=0x3a1da17e (upstream checkout ref)</td>
     </tr>
 <tr data-kind="upstream-ref" data-pass="1">
@@ -1297,7 +1961,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>fate-lavf-aiff</div>
         <div class="row-sub">ffmpeg's own tests · fate-lavf-audio</div>
       </td>
-      <td class="num nowrap">191.2 ms</td>
+      <td class="num nowrap">99.5 ms</td>
       <td class="mono evidence">CRC=0x3a1da17e (upstream checkout ref)</td>
     </tr>
 <tr data-kind="upstream-ref" data-pass="1">
@@ -1306,7 +1970,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>fate-lavf-au</div>
         <div class="row-sub">ffmpeg's own tests · fate-lavf-audio</div>
       </td>
-      <td class="num nowrap">236.6 ms</td>
+      <td class="num nowrap">99.7 ms</td>
       <td class="mono evidence">CRC=0x3a1da17e (upstream checkout ref)</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1315,7 +1979,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>pcm-s16le-crc</div>
         <div class="row-sub">Same output as ffmpeg · pcm</div>
       </td>
-      <td class="num nowrap">250.3 ms</td>
+      <td class="num nowrap">105.3 ms</td>
       <td class="mono evidence">CRC=0xf9ec6142</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1324,7 +1988,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>pcm-u8-crc</div>
         <div class="row-sub">Same output as ffmpeg · pcm</div>
       </td>
-      <td class="num nowrap">193.0 ms</td>
+      <td class="num nowrap">95.3 ms</td>
       <td class="mono evidence">CRC=0xb05fa11a</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1333,7 +1997,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>pcm-s24le-crc</div>
         <div class="row-sub">Same output as ffmpeg · pcm</div>
       </td>
-      <td class="num nowrap">203.8 ms</td>
+      <td class="num nowrap">94.8 ms</td>
       <td class="mono evidence">CRC=0xecf23bd0</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1342,7 +2006,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>pcm-s32le-crc</div>
         <div class="row-sub">Same output as ffmpeg · pcm</div>
       </td>
-      <td class="num nowrap">194.6 ms</td>
+      <td class="num nowrap">95.4 ms</td>
       <td class="mono evidence">CRC=0xf3c63bd0</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1351,7 +2015,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>pcm-f32le-crc</div>
         <div class="row-sub">Same output as ffmpeg · pcm</div>
       </td>
-      <td class="num nowrap">195.8 ms</td>
+      <td class="num nowrap">101.2 ms</td>
       <td class="mono evidence">CRC=0xd6256d52</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1360,7 +2024,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>pcm-s16le-md5</div>
         <div class="row-sub">Same output as ffmpeg · pcm</div>
       </td>
-      <td class="num nowrap">190.8 ms</td>
+      <td class="num nowrap">104.8 ms</td>
       <td class="mono evidence">MD5=8dd29b9abc9222c17905e0a12f27477e</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1369,7 +2033,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>pcm-s16be-roundtrip</div>
         <div class="row-sub">Same output as ffmpeg · pcm</div>
       </td>
-      <td class="num nowrap">384.8 ms</td>
+      <td class="num nowrap">198.0 ms</td>
       <td class="mono evidence">MD5=8dd29b9abc9222c17905e0a12f27477e</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1378,7 +2042,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>pcm-trim-ss-t</div>
         <div class="row-sub">Same output as ffmpeg · pcm</div>
       </td>
-      <td class="num nowrap">154.6 ms</td>
+      <td class="num nowrap">107.9 ms</td>
       <td class="mono evidence">MD5=48e6a6b871427b5147fb613e236369ab</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1387,7 +2051,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>flac-16-stream-decode-crc</div>
         <div class="row-sub">Same output as ffmpeg · flac</div>
       </td>
-      <td class="num nowrap">337.2 ms</td>
+      <td class="num nowrap">100.2 ms</td>
       <td class="mono evidence">CRC=0xf9ec6142</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1396,7 +2060,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>flac-16-encode-roundtrip</div>
         <div class="row-sub">Same output as ffmpeg · flac</div>
       </td>
-      <td class="num nowrap">685.2 ms</td>
+      <td class="num nowrap">200.9 ms</td>
       <td class="mono evidence">MD5=8dd29b9abc9222c17905e0a12f27477e (33692 B)</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1405,7 +2069,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>flac-24-stream-decode-md5</div>
         <div class="row-sub">Same output as ffmpeg · flac</div>
       </td>
-      <td class="num nowrap">337.5 ms</td>
+      <td class="num nowrap">96.6 ms</td>
       <td class="mono evidence">MD5=f4c648457c5eeea2ee28f00c24b24b98</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1414,7 +2078,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>flac-24-encode-roundtrip</div>
         <div class="row-sub">Same output as ffmpeg · flac</div>
       </td>
-      <td class="num nowrap">559.3 ms</td>
+      <td class="num nowrap">194.9 ms</td>
       <td class="mono evidence">MD5=f4c648457c5eeea2ee28f00c24b24b98</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1423,7 +2087,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>flac-wrong-streaminfo-total</div>
         <div class="row-sub">Same output as ffmpeg · flac</div>
       </td>
-      <td class="num nowrap">303.5 ms</td>
+      <td class="num nowrap">97.5 ms</td>
       <td class="mono evidence">CRC=0xf9ec6142 (tolerates wrong header count)</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1432,7 +2096,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>y4m-yuv420p</div>
         <div class="row-sub">Same output as ffmpeg · lavf-video</div>
       </td>
-      <td class="num nowrap">211.0 ms</td>
+      <td class="num nowrap">95.0 ms</td>
       <td class="mono evidence">CRC=0xfcbcd386</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1441,7 +2105,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>y4m-yuv422p</div>
         <div class="row-sub">Same output as ffmpeg · lavf-video</div>
       </td>
-      <td class="num nowrap">197.6 ms</td>
+      <td class="num nowrap">98.8 ms</td>
       <td class="mono evidence">CRC=0xb93ccc66</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1450,7 +2114,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>y4m-yuv444p</div>
         <div class="row-sub">Same output as ffmpeg · lavf-video</div>
       </td>
-      <td class="num nowrap">209.0 ms</td>
+      <td class="num nowrap">96.7 ms</td>
       <td class="mono evidence">CRC=0x9977318d</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1459,7 +2123,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>y4m-gray</div>
         <div class="row-sub">Same output as ffmpeg · lavf-video</div>
       </td>
-      <td class="num nowrap">184.6 ms</td>
+      <td class="num nowrap">96.3 ms</td>
       <td class="mono evidence">CRC=0x29c23fcb</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1468,7 +2132,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>y4m-framecrc-bitexact</div>
         <div class="row-sub">Same output as ffmpeg · lavf-video</div>
       </td>
-      <td class="num nowrap">280.9 ms</td>
+      <td class="num nowrap">95.1 ms</td>
       <td class="mono evidence">11 lines byte-identical</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1477,7 +2141,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>y4m-framemd5-bitexact</div>
         <div class="row-sub">Same output as ffmpeg · lavf-video</div>
       </td>
-      <td class="num nowrap">366.4 ms</td>
+      <td class="num nowrap">94.4 ms</td>
       <td class="mono evidence">15 lines byte-identical</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1486,7 +2150,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>y4m-trim-ss-t</div>
         <div class="row-sub">Same output as ffmpeg · lavf-video</div>
       </td>
-      <td class="num nowrap">313.1 ms</td>
+      <td class="num nowrap">96.8 ms</td>
       <td class="mono evidence">MD5=f7e58617d38f91d935587acd5d1a849f (10 frames exact)</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1495,7 +2159,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>image-png-decode</div>
         <div class="row-sub">Same output as ffmpeg · lavf-image</div>
       </td>
-      <td class="num nowrap">280.7 ms</td>
+      <td class="num nowrap">96.5 ms</td>
       <td class="mono evidence">CRC=0xa8588a7e</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1504,7 +2168,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>image-ppm-decode</div>
         <div class="row-sub">Same output as ffmpeg · lavf-image</div>
       </td>
-      <td class="num nowrap">179.1 ms</td>
+      <td class="num nowrap">93.8 ms</td>
       <td class="mono evidence">CRC=0xa8588a7e</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1513,7 +2177,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>image-pgm-decode</div>
         <div class="row-sub">Same output as ffmpeg · lavf-image</div>
       </td>
-      <td class="num nowrap">238.1 ms</td>
+      <td class="num nowrap">97.8 ms</td>
       <td class="mono evidence">CRC=0xe14a4480</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1522,7 +2186,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>image-bmp-decode</div>
         <div class="row-sub">Same output as ffmpeg · lavf-image</div>
       </td>
-      <td class="num nowrap">195.0 ms</td>
+      <td class="num nowrap">101.3 ms</td>
       <td class="mono evidence">CRC=0x89798a7e</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1531,7 +2195,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>image-png-encode-roundtrip</div>
         <div class="row-sub">Same output as ffmpeg · lavf-image</div>
       </td>
-      <td class="num nowrap">281.6 ms</td>
+      <td class="num nowrap">193.3 ms</td>
       <td class="mono evidence">MD5=47ca8eccfad99c5d5eb9e685cec29924</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1540,7 +2204,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>image-ppm-encode-roundtrip</div>
         <div class="row-sub">Same output as ffmpeg · lavf-image</div>
       </td>
-      <td class="num nowrap">378.8 ms</td>
+      <td class="num nowrap">194.0 ms</td>
       <td class="mono evidence">MD5=47ca8eccfad99c5d5eb9e685cec29924</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1549,7 +2213,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>ffv1-avi-yuv420p-ffmpeg-interop</div>
         <div class="row-sub">Same output as ffmpeg · ffv1-avi</div>
       </td>
-      <td class="num nowrap">303.4 ms</td>
+      <td class="num nowrap">204.0 ms</td>
       <td class="mono evidence">MD5=40178f224ba77bc35be7b1a07406749f (ffmpeg &amp; bffmpeg decode identical)</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1558,7 +2222,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>ffv1-avi-gray-ffmpeg-interop</div>
         <div class="row-sub">Same output as ffmpeg · ffv1-avi</div>
       </td>
-      <td class="num nowrap">247.0 ms</td>
+      <td class="num nowrap">195.6 ms</td>
       <td class="mono evidence">MD5=ecbca2e131e3b2318193f5ccf9ce139a</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1567,7 +2231,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>mp4-remux-stream-copy</div>
         <div class="row-sub">Same output as ffmpeg · mov-mp4</div>
       </td>
-      <td class="num nowrap">544.9 ms</td>
+      <td class="num nowrap">380.3 ms</td>
       <td class="mono evidence">V=14590d2b A=c56595cf</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1576,7 +2240,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>mp4-map-video-and-audio</div>
         <div class="row-sub">Same output as ffmpeg · mov-mp4</div>
       </td>
-      <td class="num nowrap">417.1 ms</td>
+      <td class="num nowrap">195.4 ms</td>
       <td class="mono evidence">0:v=14590d2b 0:a=c56595cf (1-track remux ok)</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1585,7 +2249,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>mp4-bframes-sync-remux</div>
         <div class="row-sub">Same output as ffmpeg · mov-mp4</div>
       </td>
-      <td class="num nowrap">697.3 ms</td>
+      <td class="num nowrap">283.6 ms</td>
       <td class="mono evidence">V=7032536c start_time=0.000s (edts/elst sync)</td>
     </tr>
 <tr data-kind="interop-check" data-pass="1">
@@ -1594,7 +2258,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>mp4-frames-v-and-an</div>
         <div class="row-sub">ffmpeg can open it · mov-mp4</div>
       </td>
-      <td class="num nowrap">128.1 ms</td>
+      <td class="num nowrap">95.8 ms</td>
       <td class="mono evidence">1 video track, 5 packets (-an + -frames:v 5)</td>
     </tr>
 <tr data-kind="interop-check" data-pass="1">
@@ -1603,7 +2267,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>mp4-trim-ss-t</div>
         <div class="row-sub">ffmpeg can open it · mov-mp4</div>
       </td>
-      <td class="num nowrap">134.9 ms</td>
+      <td class="num nowrap">107.5 ms</td>
       <td class="mono evidence">2 streams decoded clean (25v/44a pkts)</td>
     </tr>
 <tr data-kind="interop-check" data-pass="1">
@@ -1612,7 +2276,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>mp4-probe-json</div>
         <div class="row-sub">ffmpeg can open it · mov-mp4</div>
       </td>
-      <td class="num nowrap">104.0 ms</td>
+      <td class="num nowrap">99.7 ms</td>
       <td class="mono evidence">320x240 + 44100Hz/1ch (core fields match ffprobe)</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1621,7 +2285,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>pcm-s16le-to-u8-bitexact</div>
         <div class="row-sub">Same output as ffmpeg · pcm</div>
       </td>
-      <td class="num nowrap">105.8 ms</td>
+      <td class="num nowrap">103.8 ms</td>
       <td class="mono evidence">MD5=cbb8c842d0c0f27bb02a5e8530287afb</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1630,7 +2294,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>aiff-sowt-s8-s24be-decode</div>
         <div class="row-sub">Same output as ffmpeg · lavf-audio</div>
       </td>
-      <td class="num nowrap">1287.4 ms</td>
+      <td class="num nowrap">586.2 ms</td>
       <td class="mono evidence">AIFC sowt, signed 8-bit, and 24-bit AIFF all bit-exact</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1639,7 +2303,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>wav-100kb-metadata-chunk</div>
         <div class="row-sub">Same output as ffmpeg · lavf-audio</div>
       </td>
-      <td class="num nowrap">222.7 ms</td>
+      <td class="num nowrap">103.4 ms</td>
       <td class="mono evidence">MD5=8dd29b9abc9222c17905e0a12f27477e (parsed past 100 KB metadata)</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1648,7 +2312,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>trim-ss-to-flag-order</div>
         <div class="row-sub">Same output as ffmpeg · pcm</div>
       </td>
-      <td class="num nowrap">382.4 ms</td>
+      <td class="num nowrap">216.5 ms</td>
       <td class="mono evidence">input -ss + output -to &amp; input -to/-ss both bit-exact</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1657,7 +2321,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>y4m-trim-ntsc-2997</div>
         <div class="row-sub">Same output as ffmpeg · lavf-video</div>
       </td>
-      <td class="num nowrap">1021.8 ms</td>
+      <td class="num nowrap">300.1 ms</td>
       <td class="mono evidence">29.97fps -t 1 (30f) &amp; -ss 1 exact</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1666,7 +2330,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>af-pan-channel-map</div>
         <div class="row-sub">Same output as ffmpeg · filter-audio</div>
       </td>
-      <td class="num nowrap">2028.3 ms</td>
+      <td class="num nowrap">294.3 ms</td>
       <td class="mono evidence">L/R swap &amp; mono right-channel bit-exact; weighted pan refused</td>
     </tr>
 <tr data-kind="interop-check" data-pass="1">
@@ -1675,7 +2339,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>af-aresample-antialias-10khz</div>
         <div class="row-sub">ffmpeg can open it · filter-audio</div>
       </td>
-      <td class="num nowrap">976.5 ms</td>
+      <td class="num nowrap">98.2 ms</td>
       <td class="mono evidence">10 kHz -&gt; 16 kHz attenuated to -70.8 dB RMS</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1684,7 +2348,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>avi-ffv1-trim-filter-framemd5</div>
         <div class="row-sub">Same output as ffmpeg · ffv1-avi</div>
       </td>
-      <td class="num nowrap">1511.5 ms</td>
+      <td class="num nowrap">319.6 ms</td>
       <td class="mono evidence">AVI trim+hflip &amp; framemd5 bit-exact; bad -vf/-c:v refused</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1693,7 +2357,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>avi-ffv1-truncated-recovery</div>
         <div class="row-sub">Same output as ffmpeg · ffv1-avi</div>
       </td>
-      <td class="num nowrap">759.4 ms</td>
+      <td class="num nowrap">206.1 ms</td>
       <td class="mono evidence">MD5=e174c945f79e675c32fbcaee223e62bc (60% cut recovered; v0/v1 honestly refused)</td>
     </tr>
 <tr data-kind="interop-check" data-pass="1">
@@ -1702,7 +2366,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>mp4-trim-single-keyframe-sync</div>
         <div class="row-sub">ffmpeg can open it · mov-mp4</div>
       </td>
-      <td class="num nowrap">982.8 ms</td>
+      <td class="num nowrap">329.0 ms</td>
       <td class="mono evidence">single-keyframe -ss 3 -t 2 -&gt; video=2.000s audio=2.000s (edts pre-roll)</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1711,7 +2375,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>mp4-remux-rotation-tags-priming</div>
         <div class="row-sub">Same output as ffmpeg · mov-mp4</div>
       </td>
-      <td class="num nowrap">2286.9 ms</td>
+      <td class="num nowrap">555.5 ms</td>
       <td class="mono evidence">rotation=90 title=BenchClip AAC=7a7019b6</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1720,7 +2384,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>stdout-dash-and-pipe1</div>
         <div class="row-sub">Same output as ffmpeg · cli-io</div>
       </td>
-      <td class="num nowrap">450.5 ms</td>
+      <td class="num nowrap">113.5 ms</td>
       <td class="mono evidence">stdout y4m (172879B) &amp; pipe:1 exact; stdin refused</td>
     </tr>
 <tr data-kind="interop-check" data-pass="1">
@@ -1729,7 +2393,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>probe-json-quote-escape</div>
         <div class="row-sub">ffmpeg can open it · cli-io</div>
       </td>
-      <td class="num nowrap">6.7 ms</td>
+      <td class="num nowrap">2.4 ms</td>
       <td class="mono evidence">valid JSON with escaped quote &amp; codec_name=pcm_s16le</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1738,7 +2402,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>af-anull</div>
         <div class="row-sub">Same output as ffmpeg · filter-audio</div>
       </td>
-      <td class="num nowrap">383.0 ms</td>
+      <td class="num nowrap">103.3 ms</td>
       <td class="mono evidence">CRC=0xf9ec6142</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1747,7 +2411,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>af-atrim-named-and-short</div>
         <div class="row-sub">Same output as ffmpeg · filter-audio</div>
       </td>
-      <td class="num nowrap">1025.5 ms</td>
+      <td class="num nowrap">309.5 ms</td>
       <td class="mono evidence">named + atrim=0.25:1.25 + atrim=0.5 bit-exact</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1756,7 +2420,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>af-volume-multi-gain</div>
         <div class="row-sub">Same output as ffmpeg · filter-audio</div>
       </td>
-      <td class="num nowrap">1818.7 ms</td>
+      <td class="num nowrap">534.3 ms</td>
       <td class="mono evidence">0.3, 0.5, 0.7, +6dB, -6dB all 0-LSB diff</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1765,7 +2429,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>vf-hflip-vflip-crop</div>
         <div class="row-sub">Same output as ffmpeg · filter-video</div>
       </td>
-      <td class="num nowrap">1208.0 ms</td>
+      <td class="num nowrap">482.0 ms</td>
       <td class="mono evidence">hflip, vflip, explicit &amp; odd-centered crop bit-exact</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1774,7 +2438,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>vf-format-gray-bitexact</div>
         <div class="row-sub">Same output as ffmpeg · filter-video</div>
       </td>
-      <td class="num nowrap">338.5 ms</td>
+      <td class="num nowrap">98.9 ms</td>
       <td class="mono evidence">MD5=7cb46d6177a8b25bb49f3307f723c70a (0 diff vs swscale)</td>
     </tr>
 <tr data-kind="interop-check" data-pass="1">
@@ -1783,7 +2447,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>vf-scale-y4m-valid</div>
         <div class="row-sub">ffmpeg can open it · filter-video</div>
       </td>
-      <td class="num nowrap">378.1 ms</td>
+      <td class="num nowrap">101.5 ms</td>
       <td class="mono evidence">80x60 yuv420p CRC=0x42bffc13 (box downscale kernel)</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1792,7 +2456,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>y4m-trim-off-frame-6cases</div>
         <div class="row-sub">Same output as ffmpeg · lavf-video</div>
       </td>
-      <td class="num nowrap">3992.3 ms</td>
+      <td class="num nowrap">782.1 ms</td>
       <td class="mono evidence">6/6 off-frame cuts (10fps &amp; 29.97fps) bit-exact</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1801,7 +2465,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>flac-framemd5-bitexact</div>
         <div class="row-sub">Same output as ffmpeg · flac</div>
       </td>
-      <td class="num nowrap">365.9 ms</td>
+      <td class="num nowrap">99.2 ms</td>
       <td class="mono evidence">29 lines (4608-sample FLAC frames exact)</td>
     </tr>
 <tr data-kind="interop-check" data-pass="1">
@@ -1810,7 +2474,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>probe-duration-fps-bitrate</div>
         <div class="row-sub">ffmpeg can open it · cli-io</div>
       </td>
-      <td class="num nowrap">24.1 ms</td>
+      <td class="num nowrap">7.6 ms</td>
       <td class="mono evidence">MP4/AVI/WAV duration, fps, bitrate &amp; normalized codec names present</td>
     </tr>
 <tr data-kind="policy-error" data-pass="1">
@@ -1819,7 +2483,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>cli-loglevel-and-summary</div>
         <div class="row-sub">Refuses bad input · cli-policy</div>
       </td>
-      <td class="num nowrap">18.1 ms</td>
+      <td class="num nowrap">6.5 ms</td>
       <td class="mono evidence">summary ok, -loglevel quiet emitted 0 bytes on error</td>
     </tr>
 <tr data-kind="policy-error" data-pass="1">
@@ -1828,7 +2492,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>refuse-trim-past-end-all-formats</div>
         <div class="row-sub">Refuses bad input · cli-policy</div>
       </td>
-      <td class="num nowrap">35.7 ms</td>
+      <td class="num nowrap">7.7 ms</td>
       <td class="mono evidence">WAV, FLAC, Y4M &amp; AVI refuse -ss past EOF before opening output</td>
     </tr>
 <tr data-kind="policy-error" data-pass="1">
@@ -1837,7 +2501,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>reject-silent-ignore-regressions</div>
         <div class="row-sub">Refuses bad input · cli-policy</div>
       </td>
-      <td class="num nowrap">29.9 ms</td>
+      <td class="num nowrap">6.6 ms</td>
       <td class="mono evidence">multi-frame PNG, unknown scale flags, bad -of &amp; 2-file probe all refused</td>
     </tr>
 <tr data-kind="policy-error" data-pass="1">
@@ -1846,7 +2510,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>reject-malformed-mp3-mkv-ogg</div>
         <div class="row-sub">Refuses bad input · cli-policy</div>
       </td>
-      <td class="num nowrap">20.8 ms</td>
+      <td class="num nowrap">5.9 ms</td>
       <td class="mono evidence">malformed MP3, Matroska &amp; Ogg headers rejected cleanly</td>
     </tr>
 <tr data-kind="policy-error" data-pass="1">
@@ -1855,7 +2519,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>cli-error-quality-and-compat-flags</div>
         <div class="row-sub">Refuses bad input · cli-policy</div>
       </td>
-      <td class="num nowrap">44.7 ms</td>
+      <td class="num nowrap">11.9 ms</td>
       <td class="mono evidence">helpful filter/GIF/dir errors; -threads/-stats/-pix_fmts/--json probe work</td>
     </tr>
 <tr data-kind="policy-error" data-pass="1">
@@ -1864,7 +2528,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>reject-surround-51-downmix</div>
         <div class="row-sub">Refuses bad input · cli-policy</div>
       </td>
-      <td class="num nowrap">301.9 ms</td>
+      <td class="num nowrap">100.1 ms</td>
       <td class="mono evidence">5.1 surround downmix (-ac 2 &amp; pan=stereo) refused before open</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1873,7 +2537,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>avi-with-audio-probe-and-guard</div>
         <div class="row-sub">Same output as ffmpeg · ffv1-avi</div>
       </td>
-      <td class="num nowrap">986.4 ms</td>
+      <td class="num nowrap">304.2 ms</td>
       <td class="mono evidence">AVI probe lists V+A; refuses silent audio drop; -an bit-exact</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1882,7 +2546,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>pcm-real-24bit-to-16bit-bitexact</div>
         <div class="row-sub">Same output as ffmpeg · pcm</div>
       </td>
-      <td class="num nowrap">1947.2 ms</td>
+      <td class="num nowrap">397.7 ms</td>
       <td class="mono evidence">real 24-bit WAV &amp; 24-bit FLAC -&gt; s16le 0-LSB bit-exact</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1891,7 +2555,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>audio-framemd5-mono-24bit-51-flac24</div>
         <div class="row-sub">Same output as ffmpeg · pcm</div>
       </td>
-      <td class="num nowrap">2438.7 ms</td>
+      <td class="num nowrap">501.8 ms</td>
       <td class="mono evidence">mono16, s24 stereo, 5.1 WAV &amp; 24-bit 96kHz FLAC framemd5 bit-exact</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1900,7 +2564,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>flac-tags-copy-and-wav-warning</div>
         <div class="row-sub">Same output as ffmpeg · flac</div>
       </td>
-      <td class="num nowrap">910.2 ms</td>
+      <td class="num nowrap">219.2 ms</td>
       <td class="mono evidence">FLAC-&gt;FLAC preserves title=Song &amp; artist=Me; FLAC-&gt;WAV warns</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1909,7 +2573,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>audio-trim-fractional-rounding</div>
         <div class="row-sub">Same output as ffmpeg · pcm</div>
       </td>
-      <td class="num nowrap">1865.1 ms</td>
+      <td class="num nowrap">321.3 ms</td>
       <td class="mono evidence">-t 0.777 (34,266 smp) &amp; -ss 2.7182 -to 5.1 bit-exact</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -1918,7 +2582,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>cli-copy-decode-and-odd-crop</div>
         <div class="row-sub">Same output as ffmpeg · cli-policy</div>
       </td>
-      <td class="num nowrap">1025.7 ms</td>
+      <td class="num nowrap">202.9 ms</td>
       <td class="mono evidence">crop=101:81-&gt;100x80 exact; f32-&gt;FLAC 24-bit; fake -c copy refused</td>
     </tr>
 <tr data-kind="policy-error" data-pass="1">
@@ -1927,7 +2591,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>refuse-overwrite-without-y</div>
         <div class="row-sub">Refuses bad input · cli-policy</div>
       </td>
-      <td class="num nowrap">7.8 ms</td>
+      <td class="num nowrap">3.4 ms</td>
       <td class="mono evidence">exit 1, existing 5B file untouched</td>
     </tr>
 <tr data-kind="policy-error" data-pass="1">
@@ -1936,7 +2600,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>refuse-same-file-even-with-y</div>
         <div class="row-sub">Refuses bad input · cli-policy</div>
       </td>
-      <td class="num nowrap">12.9 ms</td>
+      <td class="num nowrap">3.7 ms</td>
       <td class="mono evidence">exit 1/1, source 352878B intact</td>
     </tr>
 <tr data-kind="policy-error" data-pass="1">
@@ -1945,7 +2609,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>reject-mp4-filters-and-raw-hash</div>
         <div class="row-sub">Refuses bad input · cli-policy</div>
       </td>
-      <td class="num nowrap">17.2 ms</td>
+      <td class="num nowrap">5.1 ms</td>
       <td class="mono evidence">MP4 -vf/-af/non-copy -f md5 all exit 1</td>
     </tr>
 <tr data-kind="policy-error" data-pass="1">
@@ -1954,7 +2618,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>reject-truncated-wav</div>
         <div class="row-sub">Refuses bad input · cli-policy</div>
       </td>
-      <td class="num nowrap">6.6 ms</td>
+      <td class="num nowrap">1.9 ms</td>
       <td class="mono evidence">exit 1: bffmpeg: invalid header: missing WAV fmt or data chunk</td>
     </tr>
 <tr data-kind="policy-error" data-pass="1">
@@ -1963,7 +2627,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>reject-unsupported-codec</div>
         <div class="row-sub">Refuses bad input · cli-policy</div>
       </td>
-      <td class="num nowrap">7.4 ms</td>
+      <td class="num nowrap">1.7 ms</td>
       <td class="mono evidence">exit 1: Milestone 1 limit stated</td>
     </tr>
 <tr data-kind="policy-error" data-pass="1">
@@ -1972,7 +2636,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>reject-invalid-framerate-r</div>
         <div class="row-sub">Refuses bad input · cli-policy</div>
       </td>
-      <td class="num nowrap">5.9 ms</td>
+      <td class="num nowrap">1.8 ms</td>
       <td class="mono evidence">exit 1: invalid -r 0 refused cleanly</td>
     </tr>
 <tr data-kind="policy-error" data-pass="1">
@@ -1981,7 +2645,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>reject-unknown-flag</div>
         <div class="row-sub">Refuses bad input · cli-policy</div>
       </td>
-      <td class="num nowrap">9.4 ms</td>
+      <td class="num nowrap">1.7 ms</td>
       <td class="mono evidence">exit 1: unknown flag rejected</td>
     </tr>
 <tr data-kind="policy-error" data-pass="1">
@@ -1990,7 +2654,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>reject-codec-container-mismatch</div>
         <div class="row-sub">Refuses bad input · cli-policy</div>
       </td>
-      <td class="num nowrap">29.0 ms</td>
+      <td class="num nowrap">7.3 ms</td>
       <td class="mono evidence">WAV-&gt;AIFF/AU copy &amp; endian mismatches refused before open</td>
     </tr>
 <tr data-kind="policy-error" data-pass="1">
@@ -1999,7 +2663,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>reject-fragmented-mp4</div>
         <div class="row-sub">Refuses bad input · cli-policy</div>
       </td>
-      <td class="num nowrap">349.0 ms</td>
+      <td class="num nowrap">95.0 ms</td>
       <td class="mono evidence">exit 1: moof/mvex fragmented MP4 refused</td>
     </tr>
 <tr data-kind="policy-error" data-pass="1">
@@ -2008,7 +2672,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>reject-multi-input-or-output</div>
         <div class="row-sub">Refuses bad input · cli-policy</div>
       </td>
-      <td class="num nowrap">11.1 ms</td>
+      <td class="num nowrap">4.0 ms</td>
       <td class="mono evidence">multiple -i and multiple outputs refused</td>
     </tr>
 <tr data-kind="policy-error" data-pass="1">
@@ -2017,7 +2681,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>reject-mp4-stsz-oom-bomb</div>
         <div class="row-sub">Refuses bad input · cli-policy</div>
       </td>
-      <td class="num nowrap">5.6 ms</td>
+      <td class="num nowrap">2.5 ms</td>
       <td class="mono evidence">exit 1: 100M stsz sample_count rejected without OOM</td>
     </tr>
 <tr data-kind="policy-error" data-pass="1">
@@ -2026,7 +2690,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>reject-overflow-nan-bad-loglevel</div>
         <div class="row-sub">Refuses bad input · cli-policy</div>
       </td>
-      <td class="num nowrap">33.1 ms</td>
+      <td class="num nowrap">12.1 ms</td>
       <td class="mono evidence">overflow/NaN/bad -loglevel exit 1 (0 traps); I/O errors name path</td>
     </tr>
 <tr data-kind="policy-error" data-pass="1">
@@ -2035,7 +2699,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>reject-image-sequence-pattern</div>
         <div class="row-sub">Refuses bad input · cli-policy</div>
       </td>
-      <td class="num nowrap">7.8 ms</td>
+      <td class="num nowrap">2.0 ms</td>
       <td class="mono evidence">exit 1: %03d image sequence refused cleanly</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -2044,7 +2708,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>aresample-upsample-15khz-quality</div>
         <div class="row-sub">Same output as ffmpeg · filter-audio</div>
       </td>
-      <td class="num nowrap">920.0 ms</td>
+      <td class="num nowrap">196.0 ms</td>
       <td class="mono evidence">44.1-&gt;48k 15kHz tone=-27.06dB (ff -27.06dB), spur=-108.6dB</td>
     </tr>
 <tr data-kind="policy-error" data-pass="1">
@@ -2053,7 +2717,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>animated-gif-probe-and-guard</div>
         <div class="row-sub">Refuses bad input · image-gif</div>
       </td>
-      <td class="num nowrap">496.9 ms</td>
+      <td class="num nowrap">106.5 ms</td>
       <td class="mono evidence">probe reports 10 frames; refuses without -frames:v 1; -frames:v 1 succeeds</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -2062,7 +2726,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>flac-cover-art-copy-and-wav-tag-warn</div>
         <div class="row-sub">Same output as ffmpeg · flac</div>
       </td>
-      <td class="num nowrap">1405.2 ms</td>
+      <td class="num nowrap">375.3 ms</td>
       <td class="mono evidence">WAV tag warns; FLAC probe lists pic; FLAC-&gt;FLAC preserves tag+pic; -c copy exact</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -2071,7 +2735,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>y4m-trim-after-input-half-frame</div>
         <div class="row-sub">Same output as ffmpeg · lavf-video</div>
       </td>
-      <td class="num nowrap">2515.1 ms</td>
+      <td class="num nowrap">660.2 ms</td>
       <td class="mono evidence">6/6 after/before -i half-frame 25fps trims bit-exact (including pts=[1..24])</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -2080,7 +2744,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>mp4-multistream-interleaved-md5-crc</div>
         <div class="row-sub">Same output as ffmpeg · mp4-remux</div>
       </td>
-      <td class="num nowrap">695.2 ms</td>
+      <td class="num nowrap">192.7 ms</td>
       <td class="mono evidence">V+A interleaved MD5=8a5d225fdec025ba3d4c8f30393406a6 &amp; CRC=0x16742011 bit-exact</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -2089,7 +2753,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>pcm-f32-and-s32-bitexact-conversions</div>
         <div class="row-sub">Same output as ffmpeg · pcm</div>
       </td>
-      <td class="num nowrap">2293.0 ms</td>
+      <td class="num nowrap">689.4 ms</td>
       <td class="mono evidence">f32-&gt;s16/s24 (ties-to-even) &amp; s32-&gt;s24/s16/u8 (top-bit trunc) 5/5 bit-exact</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -2098,7 +2762,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>mono-to-stereo-power-preserving-level</div>
         <div class="row-sub">Same output as ffmpeg · filter-audio</div>
       </td>
-      <td class="num nowrap">1303.6 ms</td>
+      <td class="num nowrap">398.1 ms</td>
       <td class="mono evidence">mono-&gt;stereo matches M_SQRT1_2 (-3.01 dB) within 1 LSB</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -2107,7 +2771,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>avi-vprp-sar-preserved</div>
         <div class="row-sub">Same output as ffmpeg · ffv1-avi</div>
       </td>
-      <td class="num nowrap">795.2 ms</td>
+      <td class="num nowrap">193.0 ms</td>
       <td class="mono evidence">Y4M 4:3 SAR -&gt; FFV1 AVI vprp -&gt; ffprobe sample_aspect_ratio=4:3</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -2116,7 +2780,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>flac-trimmed-framemd5-block-sizes</div>
         <div class="row-sub">Same output as ffmpeg · flac</div>
       </td>
-      <td class="num nowrap">813.4 ms</td>
+      <td class="num nowrap">200.5 ms</td>
       <td class="mono evidence">20 trimmed FLAC frame packets match bit-exact</td>
     </tr>
 <tr data-kind="policy-error" data-pass="1">
@@ -2125,7 +2789,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>cli-devnull-stdout-compat-flags-odd-ffv1</div>
         <div class="row-sub">Refuses bad input · cli-policy</div>
       </td>
-      <td class="num nowrap">47.5 ms</td>
+      <td class="num nowrap">9.8 ms</td>
       <td class="mono evidence">/dev/null, /dev/stdout, -codec:a/-codec:v/-sn/-movflags +faststart &amp; odd FFV1 error verified</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -2134,7 +2798,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>mp4-trim-delayed-track-elst-sync</div>
         <div class="row-sub">Same output as ffmpeg · mp4-remux</div>
       </td>
-      <td class="num nowrap">5264.1 ms</td>
+      <td class="num nowrap">1897.4 ms</td>
       <td class="mono evidence">delayed audio &amp; delayed video MP4 trims (-ss 0/-ss 3.3) match ffmpeg elst &amp; packet PTS</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -2143,7 +2807,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>vf-crop-preserves-sar-framemd5</div>
         <div class="row-sub">Same output as ffmpeg · filter-video</div>
       </td>
-      <td class="num nowrap">1373.4 ms</td>
+      <td class="num nowrap">421.1 ms</td>
       <td class="mono evidence">1280x720 -&gt; crop=720:720 SAR=N/A/1:1 &amp; framemd5 bit-exact</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -2152,7 +2816,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>png-opaque-palette-preserves-color</div>
         <div class="row-sub">Same output as ffmpeg · image-codec</div>
       </td>
-      <td class="num nowrap">1025.2 ms</td>
+      <td class="num nowrap">290.9 ms</td>
       <td class="mono evidence">pal8 PNG probed as rgb24 &amp; roundtrip MD5=8ba80ced1bea376f755e1f9985b7970e bit-exact</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -2161,7 +2825,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>aresample-downsample-ratio-scaled-stopband</div>
         <div class="row-sub">Same output as ffmpeg · filter-audio</div>
       </td>
-      <td class="num nowrap">2812.3 ms</td>
+      <td class="num nowrap">977.9 ms</td>
       <td class="mono evidence">alias5k=-98.9dB(ff -106.3), alias9k=-98.9dB(ff -88.2), alias25k=-100.7dB(ff -94.7), pass3k=-27.1dB(ff -27.1), pass7k=-28.5dB(ff -27.5)</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -2170,7 +2834,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>flac-cover-art-map-0a-and-hash-note</div>
         <div class="row-sub">Same output as ffmpeg · flac</div>
       </td>
-      <td class="num nowrap">216.5 ms</td>
+      <td class="num nowrap">98.5 ms</td>
       <td class="mono evidence">-map 0:a MD5=64b80e4dc9c9bd5ca308a6942a1c06ec bit-exact; default hash emits cover-art note</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -2179,7 +2843,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>mp4-language-preserved-and-map-0a1</div>
         <div class="row-sub">Same output as ffmpeg · mp4-remux</div>
       </td>
-      <td class="num nowrap">693.7 ms</td>
+      <td class="num nowrap">320.2 ms</td>
       <td class="mono evidence">audio languages eng,fra preserved; -map 0:a:1 picks fra track</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -2188,7 +2852,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>probe-raw-pcm-s24le-s32le-duration</div>
         <div class="row-sub">Same output as ffmpeg · cli-io</div>
       </td>
-      <td class="num nowrap">404.7 ms</td>
+      <td class="num nowrap">191.4 ms</td>
       <td class="mono evidence">raw s24le &amp; s32le probe report exact 2.00 s duration</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -2197,7 +2861,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>vf-scale-neg2-named-and-crop-iw-ih</div>
         <div class="row-sub">Same output as ffmpeg · filter-video</div>
       </td>
-      <td class="num nowrap">433.4 ms</td>
+      <td class="num nowrap">194.1 ms</td>
       <td class="mono evidence">scale=-2:120, scale=w=160:h=120 &amp; crop=iw/2:ih/2 exact</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -2206,7 +2870,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>mov-pcm-60s-chunked-copy-and-prores24-md5</div>
         <div class="row-sub">Same output as ffmpeg · mp4-remux</div>
       </td>
-      <td class="num nowrap">1368.2 ms</td>
+      <td class="num nowrap">585.7 ms</td>
       <td class="mono evidence">60s PCM MOV (2.88M smp, 11.1MB) &amp; ProRes+s24le MOV bit-exact</td>
     </tr>
 <tr data-kind="interop-check" data-pass="1">
@@ -2215,7 +2879,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>mp4-interleaved-faststart-chunks</div>
         <div class="row-sub">ffmpeg can open it · mp4-remux</div>
       </td>
-      <td class="num nowrap">1579.1 ms</td>
+      <td class="num nowrap">395.2 ms</td>
       <td class="mono evidence">12s MP4 (1379 KB) first audio packet at byte 5503 (&lt;25% of file)</td>
     </tr>
 <tr data-kind="policy-error" data-pass="1">
@@ -2224,7 +2888,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>reject-codec-mismatch-and-copy-with-filter</div>
         <div class="row-sub">Refuses bad input · cli-policy</div>
       </td>
-      <td class="num nowrap">35.1 ms</td>
+      <td class="num nowrap">12.1 ms</td>
       <td class="mono evidence">6/6 mismatched codec &amp; -c copy + filter combinations refused before open</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -2233,7 +2897,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>vf-scale-neg-n-exact-dimensions</div>
         <div class="row-sub">Same output as ffmpeg · filter-video</div>
       </td>
-      <td class="num nowrap">2750.6 ms</td>
+      <td class="num nowrap">969.8 ms</td>
       <td class="mono evidence">5/5 scale=-2/-4 aspect dimensions (640x360, 1280x720, 426x240, 640x426, 428x240) exact</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -2242,7 +2906,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>y4m-interlaced-preserved-and-avi-guard</div>
         <div class="row-sub">Same output as ffmpeg · lavf-video</div>
       </td>
-      <td class="num nowrap">364.9 ms</td>
+      <td class="num nowrap">113.9 ms</td>
       <td class="mono evidence">Y4M preserves It (YUV4MPEG2 W64 H48 F25:1 It A1:1 C420jpeg); interlaced FFV1 AVI refused cleanly</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -2251,7 +2915,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>mp4-frames-v-syncs-audio-and-keeps-tail-bframes</div>
         <div class="row-sub">Same output as ffmpeg · mp4-remux</div>
       </td>
-      <td class="num nowrap">1768.4 ms</td>
+      <td class="num nowrap">479.8 ms</td>
       <td class="mono evidence">-frames:v 60 -&gt; V=2.00s A=2.00s; -ss 4.45 keeps all 226 frames</td>
     </tr>
 <tr data-kind="policy-error" data-pass="1">
@@ -2260,7 +2924,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>mp4-refuse-ss-past-end-and-multi-elst-trim</div>
         <div class="row-sub">Refuses bad input · mp4-remux</div>
       </td>
-      <td class="num nowrap">13.7 ms</td>
+      <td class="num nowrap">5.1 ms</td>
       <td class="mono evidence">MP4 -ss 100 past end &amp; multi-segment elst trim refused before opening output</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -2269,7 +2933,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>mp4-tkhd-flags-altgroup-and-sgpd-sbgp-priming</div>
         <div class="row-sub">Same output as ffmpeg · mp4-remux</div>
       </td>
-      <td class="num nowrap">675.5 ms</td>
+      <td class="num nowrap">149.4 ms</td>
       <td class="mono evidence">tkhd flags:alt=3:0,3:1,2:1 &amp; sgpd/sbgp preserved on copy and trim</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -2278,7 +2942,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>mp4-chapters-timecode-tref-gmhd-and-mov-ftyp</div>
         <div class="row-sub">Same output as ffmpeg · mp4-remux</div>
       </td>
-      <td class="num nowrap">1651.2 ms</td>
+      <td class="num nowrap">390.7 ms</td>
       <td class="mono evidence">chapters (2/2), ProRes tmcd tref+gmhd &amp; .mov qt ftyp preserved; chapter trim refused</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -2287,7 +2951,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>mp4-mdhd-64bit-long-timescale-duration</div>
         <div class="row-sub">Same output as ffmpeg · mp4-remux</div>
       </td>
-      <td class="num nowrap">444.6 ms</td>
+      <td class="num nowrap">197.2 ms</td>
       <td class="mono evidence">500s @ 10M timescale (5B ticks) preserved as 500.0s via mdhd v1</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -2296,7 +2960,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>mov-pcm-s8-and-96khz-v2-probe-and-rf64-error</div>
         <div class="row-sub">Same output as ffmpeg · mp4-remux</div>
       </td>
-      <td class="num nowrap">540.6 ms</td>
+      <td class="num nowrap">199.0 ms</td>
       <td class="mono evidence">pcm_s8 MOV copies; 96kHz v2 probe=pcm_s24le 2ch; prores normalized; RF64 named</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -2305,7 +2969,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>wav-surround-51-extensible-channel-layout</div>
         <div class="row-sub">Same output as ffmpeg · pcm</div>
       </td>
-      <td class="num nowrap">1189.8 ms</td>
+      <td class="num nowrap">420.9 ms</td>
       <td class="mono evidence">5.1 WAV writes WAVE_FORMAT_EXTENSIBLE (channel_layout=5.1, MD5=bfed22dfb952802b1918034c4c3a54e8)</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -2314,7 +2978,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>wav-flac-surround-channel-masks-preserved</div>
         <div class="row-sub">Same output as ffmpeg · pcm</div>
       </td>
-      <td class="num nowrap">5967.2 ms</td>
+      <td class="num nowrap">2380.3 ms</td>
       <td class="mono evidence">WAV-&gt;WAV &amp; WAV-&gt;FLAC-&gt;WAV preserve exact layouts: 2.1, 4.0, 5.1(side), 6.1, 7.0, 7.1(wide)</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -2323,7 +2987,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>mp4-handler-name-dn-and-optional-map-q</div>
         <div class="row-sub">Same output as ffmpeg · mp4-remux</div>
       </td>
-      <td class="num nowrap">671.2 ms</td>
+      <td class="num nowrap">301.9 ms</td>
       <td class="mono evidence">handler_name=Commentary preserved; -map 0:v?/0:a?/0:s? &amp; -dn timecode trim work</td>
     </tr>
 <tr data-kind="policy-error" data-pass="1">
@@ -2332,7 +2996,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>wav-absurd-sample-rate-and-16bit-tiff-warn</div>
         <div class="row-sub">Refuses bad input · cli-policy</div>
       </td>
-      <td class="num nowrap">226.1 ms</td>
+      <td class="num nowrap">98.1 ms</td>
       <td class="mono evidence">absurd WAV sample rate exits 1 (no trap, 0 tmp); 16-bit TIFF warns cleanly</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -2341,7 +3005,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>mov-to-mp4-handler-name-and-m4v</div>
         <div class="row-sub">Same output as ffmpeg · mp4-remux</div>
       </td>
-      <td class="num nowrap">860.5 ms</td>
+      <td class="num nowrap">394.9 ms</td>
       <td class="mono evidence">MOV-&gt;MP4, MOV-&gt;M4V, MP4-&gt;MOV preserve exact handler_name with 0 control bytes</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -2350,7 +3014,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>atrim-with-output-and-input-ss</div>
         <div class="row-sub">Same output as ffmpeg · audio-filters</div>
       </td>
-      <td class="num nowrap">1601.5 ms</td>
+      <td class="num nowrap">701.7 ms</td>
       <td class="mono evidence">atrim=0.5:1.2 with both output -ss and input -ss matches ffmpeg MD5 bit-exact</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -2359,7 +3023,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>zero-data-size-wav-recovery</div>
         <div class="row-sub">Same output as ffmpeg · audio-wav</div>
       </td>
-      <td class="num nowrap">716.7 ms</td>
+      <td class="num nowrap">398.0 ms</td>
       <td class="mono evidence">0-size WAV data chunk recovered to EOF matching ffmpeg MD5 with warning</td>
     </tr>
 <tr data-kind="interop-check" data-pass="1">
@@ -2368,7 +3032,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>probe-exact-surround-channel-layout</div>
         <div class="row-sub">ffmpeg can open it · probe</div>
       </td>
-      <td class="num nowrap">1309.7 ms</td>
+      <td class="num nowrap">296.5 ms</td>
       <td class="mono evidence">probe reports exact 3.0, quad, and 7.1(wide) layouts from WAV channel_mask</td>
     </tr>
 <tr data-kind="policy-error" data-pass="1">
@@ -2377,7 +3041,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>absurd-raw-ar-and-aiff-surround-warn</div>
         <div class="row-sub">Refuses bad input · robustness</div>
       </td>
-      <td class="num nowrap">356.7 ms</td>
+      <td class="num nowrap">102.8 ms</td>
       <td class="mono evidence">absurd raw -ar exits 1 without trap; &gt;2ch AIFF prints CHAN layout warning</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -2386,7 +3050,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>m2-mkv-multi-input-mux-and-ffv1-v1-bitexact</div>
         <div class="row-sub">Same output as ffmpeg · milestone2</div>
       </td>
-      <td class="num nowrap">1559.7 ms</td>
+      <td class="num nowrap">529.9 ms</td>
       <td class="mono evidence">MKV multi-input (2 streams), FFV1 v1 &amp; OggFLAC bit-exact vs ffmpeg</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -2395,7 +3059,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>m2-fps-conversion-and-simd-bicubic</div>
         <div class="row-sub">Same output as ffmpeg · milestone2</div>
       </td>
-      <td class="num nowrap">838.2 ms</td>
+      <td class="num nowrap">315.0 ms</td>
       <td class="mono evidence">-r 20 (12f), -r 5 (3f) &amp; SIMD bicubic 240x180 exact</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
@@ -2404,8 +3068,8 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>m3-mp3-aac-vorbis-opus-roundtrip</div>
         <div class="row-sub">Same output as ffmpeg · milestone3</div>
       </td>
-      <td class="num nowrap">2004.6 ms</td>
-      <td class="mono evidence">MP3, AAC-LC, Vorbis &amp; Opus encode/decode interop verified vs ffmpeg</td>
+      <td class="num nowrap">686.5 ms</td>
+      <td class="mono evidence">MP3, AAC-LC, Vorbis interop + OggOpus probe/-c copy &amp; honest Opus rejection verified</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
       <td><span class="status-tag pass">PASS</span></td>
@@ -2413,8 +3077,8 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>m4-h264-vp9-av1-simd-codecs</div>
         <div class="row-sub">Same output as ffmpeg · milestone4</div>
       </td>
-      <td class="num nowrap">2108.6 ms</td>
-      <td class="mono evidence">H.264 lossless &amp; lossy (exact parity), VP9 (exact parity) &amp; AV1 (libdav1d 6/6f) verified</td>
+      <td class="num nowrap">2252.3 ms</td>
+      <td class="mono evidence">H.264 Baseline (bit-exact libx264 Annex-B+MP4), FFV1 10-bit+MKV, VP9 &amp; AV1 verified</td>
     </tr>
 <tr data-kind="ffmpeg-oracle" data-pass="1">
       <td><span class="status-tag pass">PASS</span></td>
@@ -2422,7 +3086,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
         <div>m5-subtitles-mpegts-hls-dash-hwaccel-play</div>
         <div class="row-sub">Same output as ffmpeg · milestone5</div>
       </td>
-      <td class="num nowrap">1205.4 ms</td>
+      <td class="num nowrap">536.4 ms</td>
       <td class="mono evidence">Subtitles (SRT/VTT/ASS+burn-in), MPEG-TS, HLS, DASH fMP4, -hwaccels &amp; ffplay verified</td>
     </tr></tbody>
         </table>
@@ -2433,7 +3097,7 @@ Memory:  2.69 MB vs 16.60 MB peak RSS (6.17× less RAM)</pre></div>
   <h2>Captured CLI &amp; library dependencies</h2>
   <p class="section-note">Static output captured from <code>./bffmpeg</code> when this report was built.</p>
   <div class="terminal"><pre><span class="cmd-line">$ ./bffmpeg -version</span>
-bffmpeg version 1.0.0 (Milestones 1–5 complete — pure Blood 0.0.28, zero C/libav* dependencies)
+bffmpeg version 0.2.0 (pure Blood 0.0.28, zero C/libav* dependencies)
 built with Blood native backend (--opt 3 --lto thin)
 architecture: avutil | avcodec | avformat | avfilter | swscale | swresample | hwaccel | cli
 libavutil      59. 0.100 (pure Blood)
@@ -2447,9 +3111,9 @@ libswresample   5. 0.100 (pure Blood)
 ./bffmpeg:
 	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)
 <span class="cmd-line">$ docker run --rm --platform linux/arm64 bffmpeg-bench-arm64 ldd /work/bffmpeg</span>
-linux-vdso.so.1 (0x0000ffff9601b000)
-libc.so.6 =&gt; /lib/aarch64-linux-gnu/libc.so.6 (0x0000ffff95a90000)
-/lib/ld-linux-aarch64.so.1 (0x0000ffff95fd0000)
+linux-vdso.so.1 (0x0000ffff995dc000)
+libc.so.6 =&gt; /lib/aarch64-linux-gnu/libc.so.6 (0x0000ffff99040000)
+/lib/ld-linux-aarch64.so.1 (0x0000ffff99590000)
 
 <span class="cmd-line">$ ./bffmpeg probe .tmp/fate/ref.mp4</span>
 Input #0, mov,mp4,m4a (brand=isom), from '.tmp/fate/ref.mp4':
@@ -2464,11 +3128,11 @@ Input #0, mov,mp4,m4a (brand=isom), from '.tmp/fate/ref.mp4':
         <tr><th>Milestone</th><th>Scope</th><th>Status</th></tr>
       </thead>
       <tbody>
-        <tr><td class="mono nowrap">Milestone 1</td><td>7-lib core, streaming WAV/AIFF/AIFC/AU/PCM/FLAC, MP4 stream-copy/edts sync/-map, Y4M, AVI+FFV1 v3, 10 image formats, windowed-sinc resampler, filters, probe.</td><td><span class="status-tag pass">SHIPPED (127/127)</span></td></tr>
-        <tr><td class="mono nowrap">Milestone 2</td><td>Matroska/WebM/Ogg containers, FFV1 v0/v1, frame-rate conversion (-r), bicubic SIMD scaling, multi-input muxing.</td><td class="muted mono nowrap">Planned</td></tr>
-        <tr><td class="mono nowrap">Milestone 3</td><td>Pure-Blood lossy audio codecs (AAC-LC, Opus, MP3, Vorbis) and upstream FATE audio suites.</td><td class="muted mono nowrap">Planned</td></tr>
-        <tr><td class="mono nowrap">Milestone 4</td><td>Pure-Blood lossy video codecs (H.264, VP9, AV1) with std.simd and upstream FATE video suites.</td><td class="muted mono nowrap">Planned</td></tr>
-        <tr><td class="mono nowrap">Milestone 5</td><td>Full CLI, filtergraph, subtitle, streaming &amp; hardware acceleration parity.</td><td class="muted mono nowrap">Planned</td></tr>
+        <tr><td class="mono nowrap">Milestone 1</td><td>7-lib core, streaming WAV/AIFF/AIFC/AU/PCM/FLAC, MP4 stream-copy/edts sync/-map, Y4M, AVI+FFV1 v3, 10 image formats, windowed-sinc resampler, filters, probe.</td><td><span class="status-tag pass">SHIPPED</span></td></tr>
+        <tr><td class="mono nowrap">Milestone 2</td><td>Matroska/WebM/Ogg containers, FFV1 v0/v1/v3 (incl. 10-bit &amp; MKV parallel), frame-rate conversion (-r), bicubic SIMD scaling, multi-input muxing.</td><td><span class="status-tag pass">SHIPPED</span></td></tr>
+        <tr><td class="mono nowrap">Milestone 3</td><td>Pure-Blood lossy audio codecs (MP3, AAC-LC, Vorbis, Opus) against upstream FATE audio samples.</td><td><span class="status-tag fail">FAILING FATE</span></td></tr>
+        <tr><td class="mono nowrap">Milestone 4</td><td>Pure-Blood lossy video codecs (H.264, VP9, AV1) against upstream FATE video samples.</td><td><span class="status-tag fail">FAILING FATE</span></td></tr>
+        <tr><td class="mono nowrap">Milestone 5</td><td>Subtitles (SRT/VTT/ASS + burn-in), HTTP/HLS/DASH, SIMD hwaccel &amp; ffplay.</td><td><span class="status-tag pass">SHIPPED</span></td></tr>
       </tbody>
     </table>
   </div>
@@ -2476,7 +3140,9 @@ Input #0, mov,mp4,m4a (brand=isom), from '.tmp/fate/ref.mp4':
   <h2>Reproduce every number</h2>
   <div class="terminal"><pre><span class="cmd-line">$ BLOOD_CPU=native blood build --opt 3 --lto thin -o bffmpeg &amp;&amp; strip bffmpeg</span>
 <span class="cmd-line">$ node scripts/race.mjs [your-file.wav]</span>
-<span class="cmd-line">$ blood check &amp;&amp; blood lint &amp;&amp; blood test &amp;&amp; node scripts/fate.mjs</span>
+<span class="cmd-line">$ blood check &amp;&amp; blood lint &amp;&amp; blood test</span>
+<span class="cmd-line">$ node scripts/fate-samples.mjs</span>
+<span class="cmd-line">$ node scripts/fate.mjs</span>
 <span class="cmd-line">$ node scripts/bench-docker.mjs</span>
 <span class="cmd-line">$ node scripts/bench.mjs &amp;&amp; node scripts/report.mjs</span></pre></div>
 </div>
