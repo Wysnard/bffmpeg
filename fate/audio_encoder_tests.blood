@@ -290,3 +290,42 @@ test "mp3 decoder applies intensity stereo like ffmpeg" {
         assert snr_db(want.view_of(), before.view_of(), 2u64, 0u64) < 40.0f64 // the flag matters here
     }
 }
+
+test "mp3 short blocks keep noise from spreading ahead of an attack" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Decaying noise bursts out of silence at every position in a granule, some of them around frame 160,
+        // where the encoder starts a new independently coded chunk. Right is a scaled copy (mid/side) or silent.
+        for right in [0.5f64, 0.0f64] {
+            let n: u64 = 220000u64
+            let src = std.bytes.Bytes.with_capacity(n * 4u64)
+            let onsets: Vec<u64> = []
+            for i in 0u64..30u64 { onsets.push(5000u64 + i * 7000u64 + i * 19u64) }
+            let seed: u64 = 99u64
+            let next: u64 = 0u64
+            let level = 0.0f64
+            for i in 0u64..n {
+                if next < onsets.len() && i == onsets[next] {
+                    level = 12000.0f64
+                    next += 1u64
+                }
+                seed = (seed * 1103515245u64 + 12345u64) & 0x7fffffffu64
+                let v = level * ((seed >> 15u64).to_f64() - 32768.0f64) / 32768.0f64
+                level *= 0.997f64
+                for x in [v, v * right] {
+                    let s = std.f64.round(x).to_i32()
+                    src.push_u16_le((if s < 0i32 { s + 65536i32 } else { s }).to_u16())
+                }
+            }
+            let mp3 = bffmpeg.avcodec.mp3.encode_mp3_file(src.view_of(), 48000u32, 2u16, 128000u32)?
+            let (pcm, _, _) = bffmpeg.avcodec.mp3.decode_mp3_file(mp3.view_of())?
+            for on in onsets {
+                let noise = 0.0f64
+                for i in (on - 960u64)..(on - 240u64) {
+                    let d = s16_at(pcm.view_of(), 2u64 * i) - s16_at(src.view_of(), 2u64 * i)
+                    noise += d * d / 720.0f64
+                }
+                assert noise < 2000.0f64 // about 20000 with long blocks only
+            }
+        }
+    }
+}

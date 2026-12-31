@@ -1479,6 +1479,8 @@ priv struct Mp3Split {
     region1: u32        // region1_count
     select: [u32; 3]
     count1table: u32
+    edge1: u64          // first line of regions 1 and 2
+    edge2: u64
 }
 
 // Smallest table_select whose linbits can carry `mx`; `base` is 16 (tree 14) or 24 (tree 15).
@@ -1518,10 +1520,40 @@ priv fn mp3_pick_table(sums: [u32; 16], escapes: u32, mx: i32) -> (u32, u32) {
     (best, sel)
 }
 
+// First line of region 1 when window switching fixes the regions (there is no region 2 then); 0 for long blocks.
+priv fn mp3_fixed_region(kind: u8, rate: Mp3Rate) -> u64 {
+    if kind == 0u8 { 0u64 } else if kind == 2u8 { if rate.sample_rate == 8000u32 { 72u64 } else { 36u64 } } else { sfb_long_at(rate.ver, rate.sr_idx, 8u64) }
+}
+
+// Table, table_select and sign bits for the pairs in q[from..to].
+@overflow(wrap)
+priv fn mp3_region_cost(q: [i32], from: u64, to: u64, huff: Mp3HuffEnc) -> (u32, u32) {
+    let hb = huff.bits.view_of()
+    let acc: [u32; 16] = [0u32; 16]
+    let es: u32 = 0u32
+    let mx: i32 = 0i32
+    let signs: u32 = 0u32
+    let i = from
+    while i < to {
+        let ax = q[i]
+        let ay = q[i + 1u64]
+        mx = std.num.max(mx, std.num.max(ax, ay))
+        if ax >= 15i32 { es += 1u32 }
+        if ay >= 15i32 { es += 1u32 }
+        if ax > 0i32 { signs += 1u32 }
+        if ay > 0i32 { signs += 1u32 }
+        let sym = (std.num.min(ax, 15i32).to_u64() << 4u64) | std.num.min(ay, 15i32).to_u64()
+        for t in 1u64..16u64 { acc[t] += hb[(t << 8u64) | sym].to_u32() }
+        i += 2u64
+    }
+    let (bits, sel) = mp3_pick_table(acc, es, mx)
+    (bits + signs, sel)
+}
+
 // Exact bits for quantised magnitudes q[0..last] with the best region split and tables.
 @inline(never)
 @overflow(wrap)
-priv fn mp3_split(q: [i32], last: u64, rate: Mp3Rate, huff: Mp3HuffEnc) -> Mp3Split {
+priv fn mp3_split(q: [i32], last: u64, kind: u8, rate: Mp3Rate, huff: Mp3HuffEnc) -> Mp3Split {
     // Trailing -1/0/1 lines go to the count1 region in fours
     let big_end = last
     while big_end > 0u64 && q[big_end - 1u64] <= 1i32 { big_end -= 1u64 }
@@ -1548,8 +1580,19 @@ priv fn mp3_split(q: [i32], last: u64, rate: Mp3Rate, huff: Mp3HuffEnc) -> Mp3Sp
         region1: 0u32
         select: [0u32, 0u32, 0u32]
         count1table: c1
+        edge1: 576u64
+        edge2: 576u64
     }
     if big_end == 0u64 { return out }
+    if kind != 0u8 {
+        let edge = std.num.min(mp3_fixed_region(kind, rate), big_end)
+        let (b0, s0) = mp3_region_cost(q, 0u64, edge, huff)
+        let (b1, s1) = mp3_region_cost(q, edge, big_end, huff)
+        out.bits += (b0 + b1).to_u64()
+        out.select = [s0, s1, 0u32]
+        out.edge1 = edge
+        return out
+    }
 
     // Per scalefactor band: base bits in every tree, largest value, values needing linbits
     let hb = huff.bits.view_of()
@@ -1641,12 +1684,14 @@ priv fn mp3_split(q: [i32], last: u64, rate: Mp3Rate, huff: Mp3HuffEnc) -> Mp3Sp
         }
     }
     out.bits += best.to_u64() + big_signs
+    out.edge1 = sfb_long_at(rate.ver, rate.sr_idx, out.region0.to_u64() + 1u64)
+    out.edge2 = sfb_long_at(rate.ver, rate.sr_idx, out.region0.to_u64() + out.region1.to_u64() + 2u64)
     out
 }
 
-priv fn mp3_bits_at(p75: [f64], gain: u32, rate: Mp3Rate, huff: Mp3HuffEnc, mut q: [i32]) -> u64 {
+priv fn mp3_bits_at(p75: [f64], gain: u32, kind: u8, rate: Mp3Rate, huff: Mp3HuffEnc, mut q: [i32]) -> u64 {
     let last = mp3_quantize(p75, gain, mut q)
-    mp3_split(q, last, rate, huff).bits
+    mp3_split(q, last, kind, rate, huff).bits
 }
 
 // Smallest gain whose largest quantised value still fits 15 + 13 linbits.
@@ -1657,13 +1702,13 @@ priv fn mp3_min_gain(max_abs: f64) -> u32 {
 }
 
 // Finest gain that codes one granule within `budget` bits; `guess` only speeds up the search.
-priv fn mp3_fit_gain(p75: [f64], max_abs: f64, budget: u64, guess: u32, rate: Mp3Rate, huff: Mp3HuffEnc, mut q: [i32]) -> u32 {
+priv fn mp3_fit_gain(p75: [f64], max_abs: f64, budget: u64, guess: u32, kind: u8, rate: Mp3Rate, huff: Mp3HuffEnc, mut q: [i32]) -> u32 {
     let lo = mp3_min_gain(max_abs)
     let hi: u32 = 255u32
     let at = std.num.max(guess, lo)
     let step: u32 = 1u32
     while lo < hi {
-        if mp3_bits_at(p75, at, rate, huff, mut q) <= budget {
+        if mp3_bits_at(p75, at, kind, rate, huff, mut q) <= budget {
             hi = at
             if at < lo + step { break }
             at -= step
@@ -1677,13 +1722,13 @@ priv fn mp3_fit_gain(p75: [f64], max_abs: f64, budget: u64, guess: u32, rate: Mp
     }
     while lo < hi {
         let mid = (lo + hi) >> 1u32
-        if mp3_bits_at(p75, mid, rate, huff, mut q) <= budget { hi = mid } else { lo = mid + 1u32 }
+        if mp3_bits_at(p75, mid, kind, rate, huff, mut q) <= budget { hi = mid } else { lo = mid + 1u32 }
     }
     hi
 }
 
 // Finest single gain at which all granules together fit `pool` bits, and the bits each one needs there.
-priv fn mp3_common_gain(p75: [Vec<f64>], max_abs: [f64], pool: u64, rate: Mp3Rate, huff: Mp3HuffEnc, mut q: [i32]) -> (u32, [u64; 4]) {
+priv fn mp3_common_gain(p75: [Vec<f64>], max_abs: [f64], pool: u64, kinds: [u8; 4], rate: Mp3Rate, huff: Mp3HuffEnc, mut q: [i32]) -> (u32, [u64; 4]) {
     let n = p75.len()
     let need: [u64; 4] = [0u64; 4]
     let lo: u32 = 1u32
@@ -1692,10 +1737,10 @@ priv fn mp3_common_gain(p75: [Vec<f64>], max_abs: [f64], pool: u64, rate: Mp3Rat
     while lo < hi {
         let mid = (lo + hi) >> 1u32
         let sum: u64 = 0u64
-        for g in 0u64..n { sum += mp3_bits_at(p75[g].view_of(), mid, rate, huff, mut q) }
+        for g in 0u64..n { sum += mp3_bits_at(p75[g].view_of(), mid, kinds[g], rate, huff, mut q) }
         if sum <= pool { hi = mid } else { lo = mid + 1u32 }
     }
-    for g in 0u64..n { need[g] = mp3_bits_at(p75[g].view_of(), hi, rate, huff, mut q) }
+    for g in 0u64..n { need[g] = mp3_bits_at(p75[g].view_of(), hi, kinds[g], rate, huff, mut q) }
     (hi, need)
 }
 
@@ -1763,12 +1808,10 @@ priv fn build_info_frame(audio: [u8], num_frames: u64, total_samples: u64, rate:
 
 @inline(never)
 @overflow(wrap)
-priv fn mp3_write_spectrum(mut bw: bffmpeg.avcodec.audio_dsp.BitWriterMsb, q: [i32], sp: Mp3Split, rate: Mp3Rate, huff: Mp3HuffEnc) {
-    let r1 = sfb_long_at(rate.ver, rate.sr_idx, sp.region0.to_u64() + 1u64)
-    let r2 = sfb_long_at(rate.ver, rate.sr_idx, sp.region0.to_u64() + sp.region1.to_u64() + 2u64)
+priv fn mp3_write_spectrum(mut bw: bffmpeg.avcodec.audio_dsp.BitWriterMsb, q: [i32], sp: Mp3Split, huff: Mp3HuffEnc) {
     for pi in 0u64..sp.big {
         let i = pi * 2u64
-        let sel = (if i < r1 { sp.select[0] } else if i < r2 { sp.select[1] } else { sp.select[2] }).to_u64()
+        let sel = (if i < sp.edge1 { sp.select[0] } else if i < sp.edge2 { sp.select[1] } else { sp.select[2] }).to_u64()
         if sel == 0u64 { continue }
         let tree = HUFF_TABLE_ID[sel].to_u64()
         let lin = HUFF_LINBITS[sel].to_u32()
@@ -1798,6 +1841,142 @@ priv fn mp3_write_spectrum(mut bw: bffmpeg.avcodec.audio_dsp.BitWriterMsb, q: [i
     }
 }
 
+// Forward MDCT rows, window included: 18 x 36 for each block type (type 2 unused), then 6 x 12 for short windows.
+// The windows are the decoder's.
+priv struct Mp3Mdct {
+    long: Vec<f64>
+    short: Vec<f64>
+}
+
+priv fn build_mp3_mdct(tabs: Mp3DecTables) -> Mp3Mdct {
+    let long = Vec.with_capacity<f64>(4u64 * 648u64)
+    for kind in 0u64..4u64 {
+        for k in 0u64..18u64 {
+            for i in 0u64..36u64 {
+                let c = std.f64.cos((std.f64.PI / 36.0f64) * (2.0f64 * i.to_f64() + 19.0f64) * (k.to_f64() + 0.5f64))
+                long.push(tabs.win36[kind * 36u64 + i] * c / 9.0f64)
+            }
+        }
+    }
+    let short = Vec.with_capacity<f64>(72u64)
+    for k in 0u64..6u64 {
+        for i in 0u64..12u64 { short.push(tabs.cos12[i * 6u64 + k] / 3.0f64) }
+    }
+    Mp3Mdct { long, short }
+}
+
+// Polyphase analysis of the 18 slots (576 samples) from `start` on.
+@inline(never)
+@overflow(wrap)
+priv fn mp3_analyse(pcm: [f64], start: u64, win: [f64], tabs: Mp3DecTables, mut sb: [f64]) {
+    let y64: [f64; 64] = [0.0f64; 64]
+    let fifo: [f64; 512] = [0.0f64; 512]
+    for t in 0u64..18u64 {
+        // The slot's newest sample; older ones follow, 512 in all
+        let newest = start + t * 32u64 + 31u64
+        for j in 0u64..512u64 {
+            fifo[j] = if newest >= j && newest - j < pcm.len() { pcm[newest - j] } else { 0.0f64 }
+        }
+        for r in 0u64..64u64 {
+            let s = 0.0f64
+            for j in 0u64..8u64 { s += fifo[r + (j << 6u64)] * win[r + (j << 6u64)] }
+            y64[r] = s
+        }
+        mp3_analysis_dct32(y64, tabs, mut sb, t)
+    }
+}
+
+// MDCT of one granule in coding order: line by line, or band by band and window by window for short blocks.
+@inline(never)
+@overflow(wrap)
+priv fn mp3_forward(prev: [f64], cur: [f64], kind: u8, mdct: Mp3Mdct, rate: Mp3Rate, mut out: [f64]) {
+    let x: [f64; 36] = [0.0f64; 36]
+    let lines: [f64; 576] = [0.0f64; 576]
+    for sb in 0u64..32u64 {
+        let o = sb * 18u64
+        for i in 0u64..18u64 {
+            x[i] = prev[o + i]
+            x[18u64 + i] = cur[o + i]
+        }
+        if kind == 2u8 {
+            for w in 0u64..3u64 {
+                for k in 0u64..6u64 {
+                    let sum = 0.0f64
+                    for i in 0u64..12u64 { sum += x[6u64 + 6u64 * w + i] * mdct.short[k * 12u64 + i] }
+                    lines[o + 3u64 * k + w] = sum
+                }
+            }
+        } else {
+            let at = kind.to_u64() * 648u64
+            for k in 0u64..18u64 {
+                let sum = 0.0f64
+                for i in 0u64..36u64 { sum += x[i] * mdct.long[at + k * 36u64 + i] }
+                out[o + k] = sum
+            }
+        }
+    }
+    if kind == 2u8 {
+        let at: u64 = 0u64
+        for b in 0u64..13u64 {
+            for w in 0u64..3u64 {
+                for f in sfb_short_at(rate.ver, rate.sr_idx, b)..sfb_short_at(rate.ver, rate.sr_idx, b + 1u64) {
+                    out[at] = lines[3u64 * f + w]
+                    at += 1u64
+                }
+            }
+        }
+        return
+    }
+    for sb in 0u64..31u64 {
+        for i in 0u64..8u64 {
+            let i1 = sb * 18u64 + 17u64 - i
+            let i2 = (sb + 1u64) * 18u64 + i
+            let o1 = out[i1]
+            let o2 = out[i2]
+            out[i1] = o1 * ALIAS_CS[i] + o2 * ALIAS_CA[i]
+            out[i2] = o2 * ALIAS_CS[i] - o1 * ALIAS_CA[i]
+        }
+    }
+}
+
+// Block type of every granule: 0 long, 1 start, 2 short, 3 stop. Decided for the whole file up front, so that
+// neighbouring granules, both channels (mid/side needs equal types) and parallel chunks always agree.
+// An attack is a 2 ms step whose high-passed energy is far above everything in the 16 ms before it.
+priv const MP3_ATTACK_RATIO: f64 = 10.0f64
+priv fn mp3_block_types(planar: [Vec<f64>], granules: u64) -> Vec<u8> {
+    let short = Vec.filled<bool>(granules + 2u64, false)
+    for pcm in planar {
+        let past: [f64; 8] = [0.0f64; 8]
+        let last = 0.0f64
+        for step in 0u64..(pcm.len() / 96u64) {
+            let e = 0.0f64
+            for i in (step * 96u64)..(step * 96u64 + 96u64) {
+                let d = pcm[i] - last
+                last = pcm[i]
+                e += d * d
+            }
+            let before = 96.0f64 * 1e-8f64 // steps below about -80 dBFS never count
+            for v in past { before = std.f64.max(before, v) }
+            past[step % 8u64] = e
+            if e < MP3_ATTACK_RATIO * before { continue }
+            // Subband slot where the attack begins: the analysis window is centred 225 samples back
+            let slot = (step * 96u64 + 225u64) / 32u64 - 2u64
+            let g = slot / 18u64
+            let at = slot % 18u64
+            // Granule g transforms slots 18 (g - 1) to 18 (g + 1), its short windows only slots 6 to 30 of those
+            if g < granules && at < 12u64 { short[g] = true }
+            if g + 1u64 < granules && at >= 6u64 { short[g + 1u64] = true }
+        }
+    }
+    let kinds = Vec.filled<u8>(granules, 0u8)
+    for g in 0u64..granules {
+        let before = g > 0u64 && short[g - 1u64]
+        if before && short[g + 1u64] { short[g] = true } // no window is short on both sides only
+        kinds[g] = if short[g] { 2u8 } else if short[g + 1u64] { 1u8 } else if before { 3u8 } else { 0u8 }
+    }
+    kinds
+}
+
 @overflow(wrap)
 pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rate: u32) -> Vec<u8> needs { std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError } {
     let nch: u64 = if channels == 1u16 { 1u64 } else { 2u64 }
@@ -1823,25 +2002,14 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
     let c_win = build_synth_window()
     let tabs = build_mp3_dec_tables()
 
-    // Precompute 18x36 forward MDCT matrix (including sin36 window and 1/9 scale -> ZERO trig in loop!)
-    let fwd_mdct = Vec.with_capacity<f64>(18u64 * 36u64)
-    for k in 0u64..18u64 {
-        let kf = k.to_f64() + 0.5f64
-        for i in 0u64..36u64 {
-            let w = std.f64.sin((std.f64.PI / 36.0f64) * (i.to_f64() + 0.5f64))
-            let c = std.f64.cos((std.f64.PI / 36.0f64) * (2.0f64 * i.to_f64() + 19.0f64) * kf)
-            fwd_mdct.push(w * c * (1.0f64 / 9.0f64))
-        }
-    }
-    let fmdct_v = fwd_mdct.view_of()
+    let mdct = build_mp3_mdct(tabs)
     let cwin_v = c_win.view_of()
 
     // Enough frames to flush the encoder and decoder delay
     let num_frames = (total_samples + MP3_ENCODER_DELAY + MP3_DECODER_DELAY + spf - 1u64) / spf
     let gr_count = ngr * nch
     let out = Vec.filled<u8>(num_frames * slot_bytes, 0u8)
-    let p0_v = planar[0].view_of()
-    let p1_v = if nch >= 2u64 { planar[1].view_of() } else { planar[0].view_of() }
+    let kinds = mp3_block_types(planar.view_of(), num_frames * ngr)
     let hdr_b2 = (rate.br_idx << 4u8) | (rate.sr_idx << 2u8)
     let mode_bits: u8 = if nch == 1u64 { 0xc0u8 } else { 0x40u8 } // mono or joint stereo
 
@@ -1853,13 +2021,10 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
         { chunk_idx, mut slice =>
             let f_start = chunk_idx * chunk_frames
             let f_cnt = slice.len() / slot_bytes
-            let x_fifo0 = Vec.filled<f64>(512u64, 0.0f64)
-            let x_fifo1 = Vec.filled<f64>(512u64, 0.0f64)
-            let fifo_pos0: u64 = 0u64
-            let fifo_pos1: u64 = 0u64
-            let mdct_prev0 = Vec.filled<f64>(32u64 * 18u64, 0.0f64)
-            let mdct_prev1 = Vec.filled<f64>(32u64 * 18u64, 0.0f64)
-            let sb_samples = Vec.filled<f64>(32u64 * 18u64, 0.0f64)
+            // Subband samples of the previous and the current granule, per channel
+            let sb_prev: Vec<Vec<f64>> = []
+            for _ in 0u64..nch { sb_prev.push(Vec.filled<f64>(576u64, 0.0f64)) }
+            let sb_samples = Vec.filled<f64>(576u64, 0.0f64)
             let all_mdct: Vec<Vec<f64>> = []
             for _ in 0u64..gr_count { all_mdct.push(Vec.filled<f64>(576u64, 0.0f64)) }
             let ms_spec: Vec<Vec<f64>> = []
@@ -1875,50 +2040,13 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
             let q_buf = Vec.filled<i32>(576u64, 0i32)
             let gr_bit_lens: [u32; 4] = [0u32; 4]
             let gr_gains: [u32; 4] = [210u32; 4]
-            let no_split = Mp3Split { bits: 0u64, big: 0u64, quads: 0u64, region0: 0u32, region1: 0u32, select: [0u32, 0u32, 0u32], count1table: 0u32 }
+            let no_split = Mp3Split { bits: 0u64, big: 0u64, quads: 0u64, region0: 0u32, region1: 0u32, select: [0u32, 0u32, 0u32], count1table: 0u32, edge1: 576u64, edge2: 576u64 }
             let gr_split: [Mp3Split; 4] = [no_split; 4]
             let gr_q: Vec<Vec<i32>> = []
             for _ in 0u64..gr_count { gr_q.push(Vec.filled<i32>(576u64, 0i32)) }
-            let y64: [f64; 64] = [0.0f64; 64]
-            let x36: [f64; 36] = [0.0f64; 36]
-
-            // Prime FIFO and MDCT overlap from the preceding frame so chunk boundaries are bit-exact
+            // The first MDCT also needs the granule before this chunk
             if f_start > 0u64 {
-                let warm_start = f_start * spf - 1152u64
-                for ch in 0u64..nch {
-                    for t in 0u64..36u64 {
-                        let base_s = warm_start + t * 32u64
-                        if ch == 0u64 {
-                            fifo_pos0 = (fifo_pos0 + 480u64) & 511u64
-                            for j in 0u64..32u64 {
-                                let si = base_s + j
-                                x_fifo0[(fifo_pos0 + 31u64 - j) & 511u64] = if si < total_samples { p0_v[si] } else { 0.0f64 }
-                            }
-                            if t >= 18u64 {
-                                for r in 0u64..64u64 {
-                                    let s = 0.0f64
-                                    for j in 0u64..8u64 { s += x_fifo0[(fifo_pos0 + r + (j << 6u64)) & 511u64] * cwin_v[r + (j << 6u64)] }
-                                    y64[r] = s
-                                }
-                                mp3_analysis_dct32(y64, tabs, mut mdct_prev0.items.slice_mut(0u64, 576u64), t - 18u64)
-                            }
-                        } else {
-                            fifo_pos1 = (fifo_pos1 + 480u64) & 511u64
-                            for j in 0u64..32u64 {
-                                let si = base_s + j
-                                x_fifo1[(fifo_pos1 + 31u64 - j) & 511u64] = if si < total_samples { p1_v[si] } else { 0.0f64 }
-                            }
-                            if t >= 18u64 {
-                                for r in 0u64..64u64 {
-                                    let s = 0.0f64
-                                    for j in 0u64..8u64 { s += x_fifo1[(fifo_pos1 + r + (j << 6u64)) & 511u64] * cwin_v[r + (j << 6u64)] }
-                                    y64[r] = s
-                                }
-                                mp3_analysis_dct32(y64, tabs, mut mdct_prev1.items.slice_mut(0u64, 576u64), t - 18u64)
-                            }
-                        }
-                    }
-                }
+                for ch in 0u64..nch { mp3_analyse(planar[ch].view_of(), f_start * spf - 576u64, cwin_v, tabs, mut sb_prev[ch].items.slice_mut(0u64, 576u64)) }
             }
 
             // Bit reservoir, private to this chunk so chunks stay independent: `stream` is the chunk's main
@@ -1937,76 +2065,13 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
                 // Decoders need to buffer at most 960 bytes, reservoir included
                 let max_back = std.num.min(if rate.ver == 1u8 { 511u64 } else { 255u64 }, 960u64 - std.num.min(main_bytes, 960u64))
                 let begin = if own > written + max_back { own - max_back } else { written }
-                for gr in 0u64..ngr {
-                    for ch in 0u64..nch {
-                        let g_idx = gr * nch + ch
-                        for t in 0u64..18u64 {
-                            let base_s = pos + gr * 576u64 + t * 32u64
-                            if ch == 0u64 {
-                                fifo_pos0 = (fifo_pos0 + 480u64) & 511u64
-                                for j in 0u64..32u64 {
-                                    let si = base_s + j
-                                    x_fifo0[(fifo_pos0 + 31u64 - j) & 511u64] = if si < total_samples { p0_v[si] } else { 0.0f64 }
-                                }
-                                for r in 0u64..64u64 {
-                                    let s = 0.0f64
-                                    for j in 0u64..8u64 {
-                                        s += x_fifo0[(fifo_pos0 + r + (j << 6u64)) & 511u64] * cwin_v[r + (j << 6u64)]
-                                    }
-                                    y64[r] = s
-                                }
-                            } else {
-                                fifo_pos1 = (fifo_pos1 + 480u64) & 511u64
-                                for j in 0u64..32u64 {
-                                    let si = base_s + j
-                                    x_fifo1[(fifo_pos1 + 31u64 - j) & 511u64] = if si < total_samples { p1_v[si] } else { 0.0f64 }
-                                }
-                                for r in 0u64..64u64 {
-                                    let s = 0.0f64
-                                    for j in 0u64..8u64 {
-                                        s += x_fifo1[(fifo_pos1 + r + (j << 6u64)) & 511u64] * cwin_v[r + (j << 6u64)]
-                                    }
-                                    y64[r] = s
-                                }
-                            }
-                            mp3_analysis_dct32(y64, tabs, mut sb_samples.items.slice_mut(0u64, 576u64), t)
-                        }
-
-                        for sb in 0u64..32u64 {
-                            let sbo = sb * 18u64
-                            if ch == 0u64 {
-                                for i in 0u64..18u64 {
-                                    x36[i] = mdct_prev0[sbo + i]
-                                    let cv = sb_samples[sbo + i]
-                                    x36[18u64 + i] = cv
-                                    mdct_prev0[sbo + i] = cv
-                                }
-                            } else {
-                                for i in 0u64..18u64 {
-                                    x36[i] = mdct_prev1[sbo + i]
-                                    let cv = sb_samples[sbo + i]
-                                    x36[18u64 + i] = cv
-                                    mdct_prev1[sbo + i] = cv
-                                }
-                            }
-                            for k in 0u64..18u64 {
-                                let row = k * 36u64
-                                let sum = 0.0f64
-                                for i in 0u64..36u64 { sum += x36[i] * fmdct_v[row + i] }
-                                all_mdct[g_idx][sbo + k] = sum
-                            }
-                        }
-                        for sb in 0u64..31u64 {
-                            for i in 0u64..8u64 {
-                                let i1 = sb * 18u64 + 17u64 - i
-                                let i2 = (sb + 1u64) * 18u64 + i
-                                let o1 = all_mdct[g_idx][i1]
-                                let o2 = all_mdct[g_idx][i2]
-                                all_mdct[g_idx][i1] = o1 * ALIAS_CS[i] + o2 * ALIAS_CA[i]
-                                all_mdct[g_idx][i2] = o2 * ALIAS_CS[i] - o1 * ALIAS_CA[i]
-                            }
-                        }
-                    }
+                let kind: [u8; 4] = [0u8; 4]
+                for g in 0u64..gr_count { kind[g] = kinds[(f_start + lf) * ngr + g / nch] }
+                for g in 0u64..gr_count {
+                    let ch = g % nch
+                    mp3_analyse(planar[ch].view_of(), pos + (g / nch) * 576u64, cwin_v, tabs, mut sb_samples.items.slice_mut(0u64, 576u64))
+                    mp3_forward(sb_prev[ch].view_of(), sb_samples.view_of(), kind[g], mdct, rate, mut all_mdct[g].items.slice_mut(0u64, 576u64))
+                    for i in 0u64..576u64 { sb_prev[ch][i] = sb_samples[i] }
                 }
 
                 // Joint stereo: at the quantiser step that makes L/R fill the frame, use M/S if it costs fewer bits.
@@ -2016,7 +2081,7 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
                 }
                 let pool = bits_per_gr * gr_count
                 let use_ms = false
-                let (common, need) = mp3_common_gain(p75.view_of(), max_abs.view_of(), pool, rate, huff, mut q_buf.items.slice_mut(0u64, 576u64))
+                let (common, need) = mp3_common_gain(p75.view_of(), max_abs.view_of(), pool, kind, rate, huff, mut q_buf.items.slice_mut(0u64, 576u64))
                 if nch == 2u64 {
                     let lr_bits: u64 = 0u64
                     let ms_bits: u64 = 0u64
@@ -2031,7 +2096,7 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
                     }
                     for g in 0u64..gr_count {
                         ms_max[g] = mp3_abs_p75(ms_spec[g].view_of(), mut ms_p75[g].items.slice_mut(0u64, 576u64))
-                        ms_bits += mp3_bits_at(ms_p75[g].view_of(), common, rate, huff, mut q_buf.items.slice_mut(0u64, 576u64))
+                        ms_bits += mp3_bits_at(ms_p75[g].view_of(), common, kind[g], rate, huff, mut q_buf.items.slice_mut(0u64, 576u64))
                     }
                     if ms_bits < lr_bits && lr_bits > 0u64 {
                         use_ms = true
@@ -2042,7 +2107,7 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
                                 all_mdct[g][k] = ms_spec[g][k]
                             }
                         }
-                        let (ms_common, ms_need) = mp3_common_gain(p75.view_of(), max_abs.view_of(), pool, rate, huff, mut q_buf.items.slice_mut(0u64, 576u64))
+                        let (ms_common, ms_need) = mp3_common_gain(p75.view_of(), max_abs.view_of(), pool, kind, rate, huff, mut q_buf.items.slice_mut(0u64, 576u64))
                         need = ms_need
                         common = ms_common
                     }
@@ -2064,14 +2129,14 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
                     for g in 0u64..gr_count { gain = std.num.max(gain, mp3_min_gain(max_abs[g])) }
                     let wish: u64 = 0u64
                     for g in 0u64..gr_count {
-                        wish += mp3_bits_at(p75[g].view_of(), gain, rate, huff, mut q_buf.items.slice_mut(0u64, 576u64))
+                        wish += mp3_bits_at(p75[g].view_of(), gain, kind[g], rate, huff, mut q_buf.items.slice_mut(0u64, 576u64))
                     }
                     let held = own - begin
                     let most = main_bytes + (if lf + 1u64 == f_cnt { held } else { held * 3u64 / 4u64 })
                     let least = if lf + 1u64 == f_cnt { most } else if held + main_bytes > max_back { held + main_bytes - max_back } else { 0u64 }
                     least = std.num.max(least, main_bytes / 2u64)
                     pool = std.num.min(std.num.clamp(wish, least * 8u64, most * 8u64), 4095u64 * gr_count)
-                    let (new_common, new_need) = mp3_common_gain(p75.view_of(), max_abs.view_of(), pool, rate, huff, mut q_buf.items.slice_mut(0u64, 576u64))
+                    let (new_common, new_need) = mp3_common_gain(p75.view_of(), max_abs.view_of(), pool, kind, rate, huff, mut q_buf.items.slice_mut(0u64, 576u64))
                     common = new_common
                     need = new_need
                     bits_per_gr = pool / gr_count
@@ -2094,9 +2159,9 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
                         gr_split[g] = no_split
                         for k in 0u64..576u64 { gr_q[g][k] = 0i32 }
                     } else {
-                        let gain = mp3_fit_gain(p75[g].view_of(), max_abs[g], budget, common, rate, huff, mut gr_q[g].items.slice_mut(0u64, 576u64))
+                        let gain = mp3_fit_gain(p75[g].view_of(), max_abs[g], budget, common, kind[g], rate, huff, mut gr_q[g].items.slice_mut(0u64, 576u64))
                         let last = mp3_quantize(p75[g].view_of(), gain, mut gr_q[g].items.slice_mut(0u64, 576u64))
-                        gr_split[g] = mp3_split(gr_q[g].view_of(), last, rate, huff)
+                        gr_split[g] = mp3_split(gr_q[g].view_of(), last, kind[g], rate, huff)
                         gr_bit_lens[g] = gr_split[g].bits.to_u32()
                         gr_gains[g] = gain
                         for k in 0u64..576u64 {
@@ -2123,10 +2188,17 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
                     bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, gr_split[g].big.to_u32(), 9u32)
                     bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, gr_gains[g], 8u32)
                     bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 0u32, if rate.ver == 1u8 { 4u32 } else { 9u32 })
-                    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 0u32, 1u32)
-                    for r in 0u64..3u64 { bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, gr_split[g].select[r], 5u32) }
-                    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, gr_split[g].region0, 4u32)
-                    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, gr_split[g].region1, 3u32)
+                    if kind[g] == 0u8 {
+                        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 0u32, 1u32)
+                        for r in 0u64..3u64 { bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, gr_split[g].select[r], 5u32) }
+                        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, gr_split[g].region0, 4u32)
+                        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, gr_split[g].region1, 3u32)
+                    } else {
+                        // Window switching flag, block type, no mixed block
+                        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 8u32 | (kind[g].to_u32() << 1u32), 4u32)
+                        for r in 0u64..2u64 { bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, gr_split[g].select[r], 5u32) }
+                        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 0u32, 9u32) // subblock gains
+                    }
                     if rate.ver == 1u8 { bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 0u32, 1u32) } // preflag
                     bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 0u32, 1u32) // scalefac_scale
                     bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, gr_split[g].count1table, 1u32)
@@ -2138,7 +2210,7 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
 
                 let mbw = bffmpeg.avcodec.audio_dsp.bw_msb_new(main_bytes)
                 for g in 0u64..gr_count {
-                    mp3_write_spectrum(mut mbw, gr_q[g].view_of(), gr_split[g], rate, huff)
+                    mp3_write_spectrum(mut mbw, gr_q[g].view_of(), gr_split[g], huff)
                 }
                 let mbytes = bffmpeg.avcodec.audio_dsp.bw_msb_finish(mut mbw)
                 for bi in 0u64..mbytes.len() { stream[begin + bi] = mbytes[bi] }
