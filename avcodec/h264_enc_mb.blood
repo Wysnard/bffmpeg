@@ -90,18 +90,23 @@ priv fn commit_pixels(mut e: Enc, mx: u64, my: u64) {
     copy_block(e.cur.v.view_of(), CO, CS, mut e.rec_v.items.slice_mut(0u64, e.cw * e.ch), c, e.cw, 8u64, 8u64)
 }
 
+// Set 2 or 4 entries
+@inline(always)
+priv fn set_run<T: std.Copy>(mut v: Vec<T>, at: u64, n: u64, x: T) {
+    let _ = if n == 4u64 { std.slice.copy_from<T>(mut v.items.slice_mut(at, at + 4u64), [x; 4]) } else { std.slice.copy_from<T>(mut v.items.slice_mut(at, at + 2u64), [x; 2]) }
+}
+
 // Set one per-4x4 field over a w x h (in 4x4 blocks) rectangle
 priv fn set_motion(mut f: FrameRec, bx: u64, by: u64, w: u64, h: u64, mv: (i32, i32), mvd: (i32, i32), ref_idx: i8) {
     let s = f.mb_w * 4u64
     for y in by..(by + h) {
-        for i in (y * s + bx)..(y * s + bx + w) {
-            f.mvx[i] = mv.0.to_i16()
-            f.mvy[i] = mv.1.to_i16()
-            f.mvdx[i] = mvd.0.to_i16()
-            f.mvdy[i] = mvd.1.to_i16()
-            f.ref_idx[i] = ref_idx
-            f.i4_mode[i] = 2u8
-        }
+        let i = y * s + bx
+        set_run<i16>(mut f.mvx, i, w, mv.0.to_i16())
+        set_run<i16>(mut f.mvy, i, w, mv.1.to_i16())
+        set_run<i16>(mut f.mvdx, i, w, mvd.0.to_i16())
+        set_run<i16>(mut f.mvdy, i, w, mvd.1.to_i16())
+        set_run<i8>(mut f.ref_idx, i, w, ref_idx)
+        set_run<u8>(mut f.i4_mode, i, w, 2u8)
     }
 }
 
@@ -774,7 +779,7 @@ priv fn inter_mb(mut e: Enc, feed: Feed, mx: u64, my: u64, qp: i32) {
     e.memo.now += 1u32
     e.best.mv = NO_MOTION
     e.cur.mv = NO_MOTION
-    if mv_ok(e, x0, y0, 16u64, 16u64, smv) {
+    if mv_ok(mv_range(e, x0, y0, 16u64, 16u64), smv) {
         await_ref(mut e, feed, y0, 16u64, smv)
         predict_inter(mut e, mx, my, 0u64, 0u64, 16u64, 16u64, smv)
         e.best_j = mb_ssd(e.fenc.view_of(), e.cur) + rate_cost(skip_bits(rate_of(e), e.f, mx, my), qp)
