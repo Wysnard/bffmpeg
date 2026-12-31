@@ -3,12 +3,12 @@ namespace bffmpeg.avcodec.h264_enc
 // H.264 encoder, second pass: CAVLC slice data from a FrameRec (layout in h264_enc.blood).
 
 // Inverse of ITU-T H.264 Table 9-4 (coded_block_pattern -> codeNum), inter and Intra4x4
-priv const INTER_CBP_TO_GOLOMB: [u8; 48] = [
+pub const INTER_CBP_TO_GOLOMB: [u8; 48] = [
     0u8, 2u8, 3u8, 7u8, 4u8, 8u8, 17u8, 13u8, 5u8, 18u8, 9u8, 14u8, 10u8, 15u8, 16u8, 11u8,
     1u8, 32u8, 33u8, 36u8, 34u8, 37u8, 44u8, 40u8, 35u8, 45u8, 38u8, 41u8, 39u8, 42u8, 43u8, 19u8,
     6u8, 24u8, 25u8, 20u8, 26u8, 21u8, 46u8, 28u8, 27u8, 47u8, 22u8, 29u8, 23u8, 30u8, 31u8, 12u8,
 ]
-priv const INTRA_CBP_TO_GOLOMB: [u8; 48] = [
+pub const INTRA_CBP_TO_GOLOMB: [u8; 48] = [
     3u8, 29u8, 30u8, 17u8, 31u8, 18u8, 37u8, 8u8, 32u8, 38u8, 19u8, 9u8, 20u8, 10u8, 11u8, 2u8,
     16u8, 33u8, 34u8, 21u8, 35u8, 22u8, 39u8, 4u8, 36u8, 40u8, 23u8, 5u8, 24u8, 6u8, 7u8, 1u8,
     41u8, 42u8, 43u8, 25u8, 44u8, 26u8, 46u8, 12u8, 45u8, 47u8, 27u8, 13u8, 28u8, 14u8, 15u8, 0u8,
@@ -140,7 +140,7 @@ pub fn write_slice_data(mut bw: bffmpeg.avcodec.audio_dsp.BitWriterMsb, f: Frame
 
 // Encode one CAVLC block (exact ITU-T H.264 encoder, zero heap allocations!)
 @overflow(wrap)
-priv fn encode_cavlc_block(
+pub fn encode_cavlc_block(
     mut bw: bffmpeg.avcodec.audio_dsp.BitWriterMsb
     nc: i32
     max_coeff: u64
@@ -253,3 +253,62 @@ priv fn encode_cavlc_block(
     tc
 }
 
+
+// Length in bits of what encode_cavlc_block would write
+@overflow(wrap)
+pub fn cavlc_block_bits(nc: i32, max_coeff: u64, coeffs: [i16], start_idx: u64) -> i32 {
+    let bits: i32 = 0i32
+    let tc: u64 = 0u64
+    let t1: u64 = 0u64
+    let total_zeros: u64 = 0u64
+    let run: u64 = 0u64
+    let suffix_len: u32 = 0u32
+    let ones = true // still counting trailing ones
+    let lv: [i32; 16] = [0i32; 16]
+    let runs: [u64; 16] = [0u64; 16]
+    let i = max_coeff
+    while i > 0u64 {
+        i -= 1u64
+        let v = coeffs[start_idx + i].to_i32()
+        if v == 0i32 {
+            if tc > 0u64 { run += 1u64; total_zeros += 1u64 }
+            continue
+        }
+        if tc > 0u64 { runs[tc - 1u64] = run }
+        run = 0u64
+        if ones && t1 < 3u64 && (v == 1i32 || v == -1i32) { t1 += 1u64 } else { ones = false }
+        lv[tc] = v
+        tc += 1u64
+    }
+    let ti = tc * 4u64 + t1
+    if nc == -1i32 { bits = bffmpeg.avcodec.h264_tables.CHROMA_DC_CT_LEN[ti].to_i32() }
+    else if nc >= 8i32 { bits = 6i32 }
+    else { bits = bffmpeg.avcodec.h264_tables.COEFF_TOKEN_LEN[(if nc < 2i32 { 0u64 } else if nc < 4i32 { 68u64 } else { 136u64 }) + ti].to_i32() }
+    if tc == 0u64 { return bits }
+
+    bits += t1.to_i32()
+    if tc > 10u64 && t1 < 3u64 { suffix_len = 1u32 }
+    for k in t1..tc {
+        let v = lv[k]
+        let a = if v < 0i32 { -v } else { v }
+        let code = (if v > 0i32 { 2i32 * a - 2i32 } else { 2i32 * a - 1i32 }).to_u32()
+        if k == t1 && t1 < 3u64 { code -= 2u32 }
+        let pfx = code >> suffix_len
+        if pfx < 14u32 || (pfx == 14u32 && suffix_len > 0u32) { bits += (pfx + 1u32 + suffix_len).to_i32() }
+        else if suffix_len == 0u32 && code < 30u32 { bits += 19i32 }
+        else { bits += 28i32 }
+        if suffix_len == 0u32 { suffix_len = 1u32 }
+        if a > (3i32 << (suffix_len - 1u32).to_i32()) && suffix_len < 6u32 { suffix_len += 1u32 }
+    }
+    if tc < max_coeff {
+        bits += if max_coeff == 4u64 { bffmpeg.avcodec.h264_tables.CHROMA_DC_TZ_LEN[(tc - 1u64) * 4u64 + total_zeros].to_i32() }
+            else { bffmpeg.avcodec.h264_tables.TOTAL_ZEROS_LEN[(tc - 1u64) * 16u64 + total_zeros].to_i32() }
+    }
+    let zleft = total_zeros
+    for k in 0u64..(tc - 1u64) {
+        if zleft == 0u64 { break }
+        bits += bffmpeg.avcodec.h264_tables.RUN_LEN[std.num.min(zleft - 1u64, 6u64) * 16u64 + runs[k]].to_i32()
+        zleft -= runs[k]
+    }
+    bits
+}

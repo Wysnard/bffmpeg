@@ -101,3 +101,24 @@ test "h264 encoder survives a scene cut inside a GOP" {
     let mse = check_roundtrip("cut", scene(176u32, 144u32, 8u64, 4i64, 4i64, 3u64), 14i32)?
     std.test.assert_eq("quality held (mse x 100 = $mse)", mse < 2000u64, true)
 }
+
+test "h264 encoder counts CAVLC block bits exactly as it writes them" {
+    let seed: u32 = 12345u32
+    for n in 0u64..4000u64 {
+        let c: [i16; 16] = [0i16; 16]
+        let max: u64 = if n % 3u64 == 0u64 { 16u64 } else if n % 3u64 == 1u64 { 15u64 } else { 4u64 }
+        let density = (n / 7u64 % 9u64).to_u32()
+        let amp: u32 = [2u32, 4u32, 40u32, 4000u32][n / 63u64 % 4u64]
+        for i in 0u64..max {
+            seed = seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+            if (seed >> 24u32) % 9u32 < density {
+                seed = seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+                c[i] = ((seed >> 8u32) % (amp + 1u32)).to_i16() - (amp / 2u32).to_i16()
+            }
+        }
+        let nc: i32 = if max == 4u64 { -1i32 } else { (n % 11u64).to_i32() }
+        let bw = bffmpeg.avcodec.audio_dsp.bw_msb_new(64u64)
+        let _ = bffmpeg.avcodec.h264_enc.encode_cavlc_block(mut bw, nc, max, c, 0u64)
+        std.test.assert_eq("block $n", bffmpeg.avcodec.h264_enc.cavlc_block_bits(nc, max, c, 0u64).to_u64(), bffmpeg.avcodec.audio_dsp.bw_msb_bit_len(bw))
+    }
+}
