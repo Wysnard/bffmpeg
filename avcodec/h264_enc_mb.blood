@@ -768,6 +768,7 @@ priv fn inter_mb(mut e: Enc, feed: Feed, mx: u64, my: u64, qp: i32) {
     // P_Skip at once when nothing of its residual survives quantisation; otherwise remember what skipping costs
     e.best_j = std.i32.MAX
     e.best_type = MB_P_SKIP
+    e.memo.now += 1u32
     e.best.mv = NO_MOTION
     e.cur.mv = NO_MOTION
     if mv_ok(e, x0, y0, 16u64, 16u64, smv) {

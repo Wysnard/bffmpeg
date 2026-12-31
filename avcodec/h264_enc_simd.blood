@@ -114,18 +114,22 @@ priv fn sad8(a: [u8], ao: u64, ast: u64, b: [u8], bo: u64, bst: u64, h: u64) -> 
     sum16(sum)
 }
 
-@overflow(wrap)
-priv fn sad16(a: [u8], ao: u64, ast: u64, b: [u8], bo: u64, bst: u64, h: u64) -> i32 {
-    let sum = std.simd.i16x16.splat(0i16)
-    for y in 0u64..h {
-        sum = sum + abs_diff(std.simd.u8x16.load_slice(a, ao + y * ast), std.simd.u8x16.load_slice(b, bo + y * bst))
-    }
-    sum16(sum)
+// Sums of the first eight lanes and of the others
+@inline(always)
+priv fn halves(v: simd<i16, 16>) -> (i32, i32) {
+    let x = std.simd.i32x8.to_array(std.simd.i16x16.madd(v, std.simd.i16x16.splat(1i16)))
+    (std.simd.i32x4.reduce_add(std.simd.i32x4.from_array([x[0], x[1], x[2], x[3]])), std.simd.i32x4.reduce_add(std.simd.i32x4.from_array([x[4], x[5], x[6], x[7]])))
 }
 
+// Of the left and the right 8x8 block
 @inline(always)
-priv fn sad_wh(a: [u8], ao: u64, ast: u64, b: [u8], bo: u64, bst: u64, w: u64, h: u64) -> i32 {
-    if w == 16u64 { sad16(a, ao, ast, b, bo, bst, h) } else { sad8(a, ao, ast, b, bo, bst, h) }
+@overflow(wrap)
+priv fn sad16x8(a: [u8], ao: u64, ast: u64, b: [u8], bo: u64, bst: u64) -> (i32, i32) {
+    let sum = std.simd.i16x16.splat(0i16)
+    for y in 0u64..8u64 {
+        sum = sum + abs_diff(std.simd.u8x16.load_slice(a, ao + y * ast), std.simd.u8x16.load_slice(b, bo + y * bst))
+    }
+    halves(sum)
 }
 
 // Sum of absolute 4x4 Hadamard coefficients, halved, of `a` minus the rounded mean of `b` at bo and bo2.

@@ -160,6 +160,7 @@ pub struct Enc {
     pub best_j: i32
     pub intra: Vec<u8> // per macroblock, for the deblocking filter
     pub prev_mv: Vec<(i16, i16)> // per macroblock, motion of the previous frame
+    pub memo: Memo // distances of the macroblock at hand found so far
     pub ref_rows: u64 // macroblock rows of the reference in `r` so far
     pub ref_end: i32 // luma lines of the picture from here on are not in `r` yet
     pub top_y: Vec<u8> // last lines of the macroblock row above, as they were before deblocking
@@ -207,7 +208,7 @@ priv fn enc_new(cfg: Cfg) -> Enc {
     let est = bffmpeg.avcodec.h264_enc_cabac.CabacEnc.new()
     est.counting = true
     Enc {
-        intra: Vec.filled<u8>(n, 0u8), prev_mv: Vec.filled<(i16, i16)>(n, (0i16, 0i16)), ref_rows: 0u64, ref_end: 0i32
+        intra: Vec.filled<u8>(n, 0u8), prev_mv: Vec.filled<(i16, i16)>(n, (0i16, 0i16)), ref_rows: 0u64, ref_end: 0i32, memo: memo_new()
         top_y: Vec.filled<u8>(pw, 0u8), top_u: Vec.filled<u8>(cw, 0u8), top_v: Vec.filled<u8>(cw, 0u8)
         cabac: bffmpeg.avcodec.h264_enc_cabac.CabacEnc.new(), est: est
         sc: SliceCtx { dc: Vec.filled<u8>(n, 0u8), prev_qp: 0i32, prev_dqp: false }
