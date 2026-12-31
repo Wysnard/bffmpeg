@@ -253,6 +253,13 @@ priv fn split_dir_and_stem(path: str) -> (str, str) {
     (dir, bytes_to_str(b[ns..ne]))
 }
 
+priv fn hex2(b: u8) -> str {
+    let digits = "0123456789abcdef"
+    let hi = (b >> 4u8).to_u64()
+    let lo = (b & 15u8).to_u64()
+    "${digits[hi..(hi + 1u64)]}${digits[lo..(lo + 1u64)]}"
+}
+
 priv fn pad3(n: u64) -> str {
     if n < 10u64 { "00${n}" } else if n < 100u64 { "0${n}" } else { "${n}" }
 }
@@ -314,7 +321,7 @@ pub fn write_dash_package(
     mpd_buf.push_str("<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" type=\"static\" mediaPresentationDuration=\"PT${total_ms / 1000u64}.${pad3(total_ms % 1000u64)}S\" minBufferTime=\"PT1.000S\" profiles=\"urn:mpeg:dash:profile:isoff-live:2011\">\n")
     mpd_buf.push_str("  <Period id=\"0\" start=\"PT0.0S\">\n")
     mpd_buf.push_str("    <AdaptationSet id=\"0\" contentType=\"video\" mimeType=\"video/mp4\" segmentAlignment=\"true\">\n")
-    mpd_buf.push_str("      <Representation id=\"0\" codecs=\"avc1.42c01f\" width=\"${width}\" height=\"${height}\" frameRate=\"${fps_num}/${fps_den}\" bandwidth=\"500000\">\n")
+    mpd_buf.push_str("      <Representation id=\"0\" codecs=\"avc1.${hex2(sps[1])}${hex2(sps[2])}${hex2(sps[3])}\" width=\"${width}\" height=\"${height}\" frameRate=\"${fps_num}/${fps_den}\" bandwidth=\"500000\">\n")
     mpd_buf.push_str("        <SegmentTemplate timescale=\"${timescale}\" duration=\"${seg_dur_ticks}\" initialization=\"${init_name}\" media=\"${stem}_chunk_")
     mpd_buf.push_bytes(b"$Number%03d$")
     mpd_buf.push_str(".m4s\" startNumber=\"0\"/>\n")

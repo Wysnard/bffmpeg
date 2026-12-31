@@ -4797,13 +4797,9 @@ priv fn mp4_stream_is_identity(vs: Mp4VideoStream) -> bool {
     if vs.filters.len() > 0u64 || vs.max_frames >= 0i64 || vs.fixed_rate || vs.vd.next > 0u64 { return false }
     if vs.out_dur_us >= 0i64 || vs.in_trim.ended || vs.in_trim.dur > 0i64 || vs.out_trim.has_start { return false }
     let times: Vec<(i64, i64)> = []
-    let keys: u64 = 0u64
     for i in 0u64..vs.vd.entries.len() {
         let e = vs.vd.entries[i]
         if e.discard { return false }
-        // h264_try_decode_rowpipe_y4m never returns for some streams with several closed GOPs.
-        if e.key { keys += 1u64 }
-        if keys > 1u64 { return false }
         times.push((e.pts + vs.offset, e.dur))
     }
     times.sort_by { a, b => if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal } }

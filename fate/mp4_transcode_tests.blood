@@ -341,7 +341,7 @@ test "fate-mp4-transcode encoding in batches gives the packets of the whole stre
         std.test.assert_eq("AAC frames", track.packets.len(), whole.frames.len())
         for i in 0u64..whole.frames.len() { assert track.packets[i].data == whole.frames[i] }
 
-        // 2.5 s of noise that gets heavier, so the batches reach different levels.
+        // 2.5 s of noise that gets heavier, so the level has to rise after the first batch.
         let enc = bffmpeg.cli.encode_tracks.h264_track_new(4i32, 25u32, 25i64, 1i64)
         let seed: u32 = 1u32
         for fi in 0u64..70u64 {
@@ -351,15 +351,15 @@ test "fate-mp4-transcode encoding in batches gives the packets of the whole stre
             }
             let f = bffmpeg.avutil.frame.VideoFrame { width: 176u32, height: 144u32, fmt: bffmpeg.avutil.frame.PixFmt.Yuv420p, pts: 0i64, data }
             bffmpeg.cli.encode_tracks.h264_track_push(mut enc, move f, fi.to_i64())?
-            // Close a batch early, whatever the number of cores.
-            if fi == 29u64 && enc.batch.len() > 0u64 { bffmpeg.cli.encode_tracks.h264_track_finish(mut enc)? }
+            // Close a batch by hand: frames this small would all fit in one.
+            if fi == 29u64 { bffmpeg.cli.encode_tracks.h264_track_finish(mut enc)? }
         }
         let quiet = enc.sps[3]
         bffmpeg.cli.encode_tracks.h264_track_finish(mut enc)?
-        assert enc.batches > 1u64
         std.test.assert_eq("H.264 units", enc.units.len(), 70u64)
         assert enc.sps[3] > quiet
-        for i in 0u64..70u64 { assert enc.keys[i] == (i % 15u64 == 0u64) }
+        // Each batch opens with a key frame and the flat part needs no other. Noise may count as scene cuts.
+        for i in 0u64..31u64 { assert enc.keys[i] == (i == 0u64 || i == 30u64) }
         let stream = bffmpeg.cli.encode_tracks.h264_track_config(enc)
         for u in enc.units { for b in u { stream.push(b) } }
         std.test.assert_eq("decoded frames", bffmpeg.avcodec.h264.decode_annexb(stream.view_of())?.len(), 70u64)

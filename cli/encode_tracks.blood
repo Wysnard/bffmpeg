@@ -3,11 +3,10 @@ namespace bffmpeg.cli.encode_tracks
 // Incremental encoders for MP4 and .h264 output: frames and PCM go in as they are decoded, and only
 // compressed packets are kept. All timestamps are in ticks of the track's timescale.
 
-// The H.264 encoder makes independent closed GOPs of this length, so a batch of whole GOPs encodes to
-// the same pictures as the whole stream would.
-priv const GOP_FRAMES: u64 = 15u64
-// Raw frames held per batch, unless two GOPs need more.
+// Raw frames held per batch. Every batch costs a key frame, so small pictures get up to a whole GOP and
+// large ones at least MIN_BATCH frames, even where those need more memory.
 priv const BATCH_BYTES: u64 = 190000000u64
+priv const MIN_BATCH: u64 = 30u64
 
 pub struct H264Track {
     pub crf: i32
@@ -21,7 +20,6 @@ pub struct H264Track {
     pub units: Vec<Vec<u8>> // one Annex-B access unit per frame
     pub keys: Vec<bool>
     pub pts: Vec<i64>
-    pub batches: u64
     pub batch: Vec<bffmpeg.avutil.frame.VideoFrame>
 }
 
@@ -30,7 +28,7 @@ pub fn h264_track_new(crf: i32, timescale: u32, fps_num: i64, fps_den: i64) -> H
     let known = fps_num > 0i64 && fps_den > 0i64 && fps_num < 0x7fffffffi64 && fps_den < 0x7fffffffi64
     H264Track {
         crf, timescale, fps_num: if known { fps_num.to_u32() } else { 0u32 }, fps_den: if known { fps_den.to_u32() } else { 1u32 }
-        width: 0u32, height: 0u32, sps: [], pps: [], units: [], keys: [], pts: [], batches: 0u64, batch: []
+        width: 0u32, height: 0u32, sps: [], pps: [], units: [], keys: [], pts: [], batch: []
     }
 }
 
@@ -48,9 +46,8 @@ pub fn h264_track_push(mut t: H264Track, move frame: bffmpeg.avutil.frame.VideoF
     } else {
         t.batch.push(frame)
     }
-    let gop_bytes = std.num.max(t.batch[0].data.len(), 1u64) * GOP_FRAMES
-    let gops = std.num.max(std.num.min(std.tasks.Tasks.width(), BATCH_BYTES / gop_bytes), 2u64)
-    if t.batch.len() >= gops * GOP_FRAMES { encode_batch(mut t)? }
+    let limit = std.num.clamp(BATCH_BYTES / std.num.max(t.batch[0].data.len(), 1u64), MIN_BATCH, bffmpeg.avcodec.h264_enc.MAX_GOP)
+    if t.batch.len() >= limit { encode_batch(mut t)? }
 }
 
 priv fn encode_batch(mut t: H264Track) needs { std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError } {
@@ -58,7 +55,6 @@ priv fn encode_batch(mut t: H264Track) needs { std.tasks.Tasks } fails { bffmpeg
     let stream = bffmpeg.avcodec.h264_enc.encode_annexb_par_fps(t.batch, t.crf, t.fps_num, t.fps_den)?
     let expected = t.units.len() + t.batch.len()
     t.batch.clear()
-    t.batches += 1u64
     for nal in bffmpeg.avcodec.h264.split_annexb_nalus(stream.view_of()) {
         let kind = nal[0] & 0x1fu8
         if kind == 7u8 { keep_sps(mut t, nal)?; continue }
@@ -87,22 +83,15 @@ priv fn changed(what: str) -> bffmpeg.avutil.error.AvError {
     bffmpeg.avutil.error.AvError.Unsupported { msg: "H.264 $what differs between encoded batches" }
 }
 
-// Batches may differ only in level_idc (byte 3), which the encoder takes from the bit rate it reached.
-// A decoder for the highest level can decode them all.
 priv fn keep_sps(mut t: H264Track, nal: Vec<u8>) fails { bffmpeg.avutil.error.AvError } {
-    if nal.len() < 4u64 { fail changed("SPS") }
-    if t.sps.len() == 0u64 { t.sps = nal.clone(); return }
-    let level = std.num.max(t.sps[3], nal[3])
-    t.sps[3] = nal[3]
-    if t.sps != nal { fail changed("SPS") }
-    t.sps[3] = level
+    if nal.len() < 4u64 || (t.sps.len() > 0u64 && t.sps != nal) { fail changed("SPS") }
+    t.sps = nal.clone()
 }
 
-// Encodes the remaining frames and settles the level.
+// Encodes the remaining frames and settles the level, which the encoder takes from size and frame rate alone.
 pub fn h264_track_finish(mut t: H264Track) needs { std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError } {
     encode_batch(mut t)?
-    // The encoder knew the rate and saw the whole stream, so its own level holds.
-    if t.units.len() == 0u64 || (t.batches == 1u64 && t.fps_num > 0u32) { return }
+    if t.units.len() == 0u64 { return }
     // Busiest second, which may span two batches.
     let tail: u64 = 0u64
     let bytes: u64 = 0u64
@@ -115,7 +104,7 @@ pub fn h264_track_finish(mut t: H264Track) needs { std.tasks.Tasks } fails { bff
         peak_frames = std.num.max(peak_frames, i + 1u64 - tail)
     }
     let (num, den) = if t.fps_num > 0u32 { (t.fps_num, t.fps_den) } else { (peak_frames.to_u32(), 1u32) }
-    let whole = bffmpeg.avcodec.h264_enc.build_sps(t.width, t.height, num, den, peak_bytes * 8u64 / 1000u64)
+    let whole = bffmpeg.avcodec.h264_enc.build_sps(t.width, t.height, num, den, peak_bytes * 8u64 / 1000u64, true)
     t.sps[3] = std.num.max(t.sps[3], whole[3])
 }
 
