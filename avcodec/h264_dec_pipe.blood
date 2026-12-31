@@ -1087,6 +1087,13 @@ priv fn pipe_run(
     let free_pool = std.sync.Mutex.new<Vec<H264Pic>>(std.mem.replace<Vec<H264Pic>>(mut p.free, []))
     let bands = std.sync.Mutex.new<bffmpeg.avutil.pool.State>(std.mem.replace<bffmpeg.avutil.pool.State>(mut p.bands, bffmpeg.avutil.pool.new()))
     let workers = std.sync.Mutex.new<Vec<H264PipeWorker>>(std.mem.replace<Vec<H264PipeWorker>>(mut p.workers, []))
+    // Buffers that leave the workers are allocated here: an allocator with a heap per thread would otherwise
+    // keep their memory for the threads that asked for it, long after they are freed.
+    if file.is_none() && bffmpeg.avfilter.video.is_empty_step(step) {
+        let wanted: u64 = 0u64
+        for k in sel { if p.jobs[k].disp >= 0i64 { wanted += 1u64 } }
+        while p.spare.len() < wanted { p.spare.push(Vec.zeroed_u8(g.bytes)) }
+    }
     let spare = std.sync.Mutex.new<Vec<Vec<u8>>>(std.mem.replace<Vec<Vec<u8>>>(mut p.spare, []))
     let packed = std.sync.Mutex.new<Vec<H264PackedPic>>([])
     let pub_done = Vec.new_linear<std.sync.Mutex<Option<std.sync.Shared<H264Pic>>>>()
