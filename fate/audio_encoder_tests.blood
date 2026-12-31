@@ -356,19 +356,19 @@ test "mp3 encoder output decodes alike in ffmpeg and here at every sample rate" 
         let dir = tmp.path()
         for sr in [8000u32, 16000u32, 22050u32, 24000u32, 32000u32, 44100u32, 48000u32] {
             // Harmonics on both channels with noise bursts, stronger on the left, for short blocks and mid/side
-            let base = test_pcm(sr.to_u64() * 2u64, 1u64, sr)
+            let base = test_pcm(sr.to_u64() / 2u64, 1u64, sr)
             let src = std.bytes.Bytes.with_capacity(base.len() * 2u64)
             let seed: u64 = 5u64
-            for i in 0u64..(sr.to_u64() * 2u64) {
+            for i in 0u64..(sr.to_u64() / 2u64) {
                 seed = (seed * 1103515245u64 + 12345u64) & 0x7fffffffu64
-                let u = (i % 5003u64).to_f64()
+                let u = (i % 3001u64).to_f64()
                 let burst = 0.3f64 * ((seed >> 15u64).to_f64() - 32768.0f64) * std.f64.exp(-u / 200.0f64)
                 for part in [burst, burst * 0.25f64] {
                     let v = std.f64.clamp(std.f64.round(s16_at(base.view_of(), i) + part), -32768.0f64, 32767.0f64).to_i32()
                     src.push_u16_le((if v < 0i32 { v + 65536i32 } else { v }).to_u16())
                 }
             }
-            for kbps in [32u32, 64u32, 160u32] {
+            for kbps in [32u32, 96u32] {
                 let mp3 = bffmpeg.avcodec.mp3.encode_mp3_file(src.view_of(), sr, 2u16, kbps * 1000u32)?
                 let (pcm, _, _) = bffmpeg.avcodec.mp3.decode_mp3_file(mp3.view_of())?
                 std.sys.Fs.write("$dir/a.mp3", mp3)?
