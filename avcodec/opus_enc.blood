@@ -205,6 +205,15 @@ priv fn rc_enc_uint_tri(mut rc: OpusRcEnc, k: u32, qn: u32) {
     rc_enc_update(mut rc, low, low + sym, total, false)
 }
 
+// Theta of a mid/side split: values up to k0 are three times as likely as those above it.
+@inline(always)
+@overflow(wrap)
+priv fn rc_enc_uint_step(mut rc: OpusRcEnc, k: u32, k0: u32) {
+    let total = (k0 + 1u32) * 3u32 + k0
+    let low = if k <= k0 { 3u32 * k } else { (k - 1u32 - k0) + 3u32 * (k0 + 1u32) }
+    rc_enc_update(mut rc, low, low + (if k <= k0 { 3u32 } else { 1u32 }), total, false)
+}
+
 @overflow(wrap)
 priv fn rc_enc_laplace(mut rc: OpusRcEnc, val_in: i32, symbol_in: u32, decay: u32) -> i32 {
     if val_in == 0i32 {
@@ -608,6 +617,108 @@ priv fn pvq_encode_band(
     }
 }
 
+// Code one band of both channels as mid/side (mirror of pvq_decode_band with stereo = true).
+// 20 ms bands hold at least 8 lines, so the decoder's 1- and 2-line stereo cases never occur.
+@overflow(wrap)
+priv fn pvq_encode_stereo_band(mut st: CeltEncState, band: u64, x_off: u64, y_off: u64, n: u64, b_in: i32, duration: i32) {
+    let b = b_in
+    let pulse_cap = bffmpeg.avcodec.opus_tables.CELT_LOG_FREQ_RANGE[band].to_i32() + duration * 8i32
+    let offset = (pulse_cap >> 1i32) - CELT_QTHETA_OFFSET
+    let qn = if band >= st.intensity_stereo { 1i32 } else { celt_compute_qn(n.to_i32(), b, offset, pulse_cap) }
+
+    // Both channels are unit vectors, so |M|^2 + |S|^2 = 1 and theta is the angle between them.
+    let em: f64 = 0.0f64
+    let es: f64 = 0.0f64
+    for i in 0u64..n {
+        let l = st.coeffs[x_off + i]
+        let r = st.coeffs[y_off + i]
+        let m = (l + r) * 0.70710678f32
+        let d = (r - l) * 0.70710678f32
+        em += m.to_f64() * m.to_f64()
+        es += d.to_f64() * d.to_f64()
+        st.coeffs[x_off + i] = m
+        st.coeffs[y_off + i] = d
+    }
+
+    let tell = rc_enc_tell_frac(st.rc).to_i32()
+    let itheta: i32 = 0i32
+    if qn != 1i32 {
+        let raw = std.f64.round(std.f64.atan2(std.f64.sqrt(es), std.f64.sqrt(em)) * (16384.0f64 / std.f64.HALF_PI)).to_i32()
+        let q = clip_i32((raw * qn + 8192i32) >> 14i32, 0i32, qn)
+        rc_enc_uint_step(mut st.rc, q.to_u32(), (qn / 2i32).to_u32())
+        itheta = (q * 16384i32) / qn
+    } else if b > 16i32 && st.remaining2 > 16i32 {
+        // One shared shape; the inverse flag flips the right channel when the difference dominates
+        let inverse = es > em
+        rc_enc_log(mut st.rc, if inverse { 1u32 } else { 0u32 }, 2u32)
+        if inverse {
+            for i in 0u64..n { st.coeffs[x_off + i] = -st.coeffs[y_off + i] }
+        }
+    }
+    let qalloc = rc_enc_tell_frac(st.rc).to_i32() - tell
+    b -= qalloc
+
+    let delta: i32 = if itheta == 0i32 {
+        -16384i32
+    } else if itheta == 16384i32 {
+        16384i32
+    } else {
+        round_mul16((n.to_i32() - 1i32) << 7i32, celt_log2tan(celt_cos(16384i32 - itheta), celt_cos(itheta)))
+    }
+    let mbits = clip_i32((b - delta) / 2i32, 0i32, b)
+    let sbits = b - mbits
+    st.remaining2 -= qalloc
+    let rebalance = st.remaining2
+    if mbits >= sbits {
+        pvq_encode_band(mut st, band, x_off, n, mbits, duration)
+        let rb = mbits - (rebalance - st.remaining2)
+        if rb > 24i32 && itheta != 0i32 { sbits += rb - 24i32 }
+        pvq_encode_band(mut st, band, y_off, n, sbits, duration)
+    } else {
+        pvq_encode_band(mut st, band, y_off, n, sbits, duration)
+        let rb = sbits - (rebalance - st.remaining2)
+        if rb > 24i32 && itheta != 16384i32 { mbits += rb - 24i32 }
+        pvq_encode_band(mut st, band, x_off, n, mbits, duration)
+    }
+}
+
+// True when coding L and R apart is cheaper than mid/side. The bits each shape
+// needs are estimated line by line; mid/side also pays for one angle per band. Bands count by how far they rise above
+// 60 dB below the loudest one, so noise-floor bands do not vote. Mid/side must win by 3% because a
+// wrong choice costs more on wide material than a missed one costs on narrow material.
+priv fn prefer_dual_stereo(coeffs: [f32], energy: [f32]) -> bool {
+    let fb = bffmpeg.avcodec.opus_tables.CELT_FREQ_BANDS
+    let mean_e = bffmpeg.avcodec.opus_tables.CELT_MEAN_ENERGY
+    let level: [f64; 21] = [0.0f64; 21]
+    let top = -100.0f64
+    for b in 0u64..CELT_MAX_BANDS {
+        level[b] = (std.num.max(energy[b], energy[CELT_MAX_BANDS + b]) + mean_e[b]).to_f64()
+        top = std.f64.max(top, level[b])
+    }
+    let gain: f64 = 0.0f64
+    for b in 0u64..CELT_MAX_BANDS {
+        let weight = level[b] - top + 10.0f64
+        if weight <= 0.0f64 { continue }
+        let lr: f64 = 0.0f64
+        let ms: f64 = 0.0f64
+        let lo = fb[b].to_u64() << 3u64
+        let hi = fb[b + 1u64].to_u64() << 3u64
+        // Dual stereo gives both channels the same bits, so the louder one decides how good they sound
+        let share = 2.0f64 / (1.0f64 + std.f64.exp2(2.0f64 * (energy[CELT_MAX_BANDS + b] - energy[b]).to_f64()))
+        // Distortion floor 12 dB below the mean line of a unit-energy band
+        let scale = 16.0f64 * (hi - lo).to_f64()
+        let half = scale * 0.5f64
+        for i in lo..hi {
+            let l = coeffs[i].to_f64()
+            let r = coeffs[CELT_FRAME_SIZE + i].to_f64()
+            lr += share * std.f64.log2(1.0f64 + scale * l * l) + (2.0f64 - share) * std.f64.log2(1.0f64 + scale * r * r)
+            ms += std.f64.log2((1.0f64 + half * (l + r) * (l + r)) * (1.0f64 + half * (l - r) * (l - r)))
+        }
+        gain += weight * (0.97f64 * lr - ms - 8.0f64) / (hi - lo).to_f64()
+    }
+    gain <= 0.0f64
+}
+
 @overflow(wrap)
 priv fn celt_encode_one_frame(
     mut st: CeltEncState
@@ -690,6 +801,8 @@ priv fn celt_encode_one_frame(
         }
     }
 
+    let want_dual = ch_cnt == 2u64 && prefer_dual_stereo(st.coeffs.view_of(), st.energy.view_of())
+
     // 2. Range coder header flags
     rc_enc_reset(mut st.rc)
     // Silence = 0
@@ -756,7 +869,7 @@ priv fn celt_encode_one_frame(
         tf_bits = 5u32
     }
 
-    // 5. Bit allocation (exact mirror of celt_bitalloc with spread=0, boost=0, alloc_trim=5, dual_stereo=true)
+    // 5. Bit allocation (exact mirror of celt_bitalloc with spread=0, boost=0, alloc_trim=5)
     if rc_enc_tell(st.rc).to_i32() + 4i32 <= st.framebits {
         rc_enc_cdf(mut st.rc, 0u32, bffmpeg.avcodec.opus_tables.CELT_MODEL_SPREAD)
     }
@@ -944,8 +1057,8 @@ priv fn celt_encode_one_frame(
     if st.intensity_stereo == 0u64 {
         tbits_8ths += dualstereo_bit
     } else if dualstereo_bit != 0i32 {
-        st.dual_stereo = true
-        rc_enc_log(mut st.rc, 1u32, 1u32)
+        st.dual_stereo = want_dual
+        rc_enc_log(mut st.rc, if want_dual { 1u32 } else { 0u32 }, 1u32)
     }
 
     let rem = tbits_8ths - total
@@ -1047,12 +1160,7 @@ priv fn celt_encode_one_frame(
         } else if ch_cnt == 1u64 {
             pvq_encode_band(mut st, i, boff, bsz, b, size.to_i32())
         } else {
-            // Stereo band beyond intensity_stereo (only happens if coded_bands < 21, b == 0)
-            // When b == 0 and band >= intensity_stereo, decoder emits qn=1, inv=false, q=0 -> 0 bits!
-            if b > 16i32 && st.remaining2 > 16i32 {
-                rc_enc_log(mut st.rc, 0u32, 2u32)
-            }
-            pvq_encode_band(mut st, i, boff, bsz, b, size.to_i32())
+            pvq_encode_stereo_band(mut st, i, boff, CELT_FRAME_SIZE + boff, bsz, b, size.to_i32())
         }
         st.remaining += st.pulses[i] + consumed
     }
