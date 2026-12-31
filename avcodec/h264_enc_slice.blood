@@ -146,6 +146,8 @@ pub fn put_mb(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, mut sc: SliceCtx, 
 
 // Code the macroblock just recorded for good
 priv fn finish_mb(mut e: Enc, mx: u64, my: u64) {
+    let mbi = my * e.f.mb_w + mx
+    e.intra[mbi] = if e.f.mb_type[mbi] >= MB_I16 { 1u8 } else { 0u8 }
     if !e.cfg.cabac { return }
     put_mb(mut e.cabac, mut e.sc, e.f, mx, my)
     e.cabac.end_of_slice(mx + 1u64 == e.f.mb_w && my + 1u64 == e.f.mb_h)

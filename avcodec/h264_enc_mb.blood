@@ -627,18 +627,19 @@ priv fn commit_skip(mut e: Enc, mx: u64, my: u64, mv: (i32, i32), qp: i32) {
     set_motion(mut e.f, mx * 4u64, my * 4u64, 4u64, 4u64, mv, (0i32, 0i32), 0i8)
 }
 
-// Starting points for the motion search: the neighbours' vectors in this frame, and the vectors the
-// record still holds from the previous frame at and after this macroblock.
-priv fn search_candidates(f: FrameRec, mx: u64, my: u64, smv: (i32, i32)) -> [(i32, i32); 7] {
+// Starting points for the motion search: the neighbours' vectors in this frame, and those of the previous
+// frame at and after this macroblock.
+priv fn search_candidates(f: FrameRec, prev: [(i16, i16)], mx: u64, my: u64, smv: (i32, i32)) -> [(i32, i32); 7] {
     let s = f.mb_w * 4u64
     let i = my * 4u64 * s + mx * 4u64
+    let m = my * f.mb_w + mx
     let c: [(i32, i32); 7] = [smv; 7]
     if mx > 0u64 { c[1] = (f.mvx[i - 1u64].to_i32(), f.mvy[i - 1u64].to_i32()) }
     if my > 0u64 { c[2] = (f.mvx[i - s].to_i32(), f.mvy[i - s].to_i32()) }
     if my > 0u64 && mx + 1u64 < f.mb_w { c[3] = (f.mvx[i - s + 4u64].to_i32(), f.mvy[i - s + 4u64].to_i32()) }
-    c[4] = (f.mvx[i].to_i32(), f.mvy[i].to_i32())
-    if mx + 1u64 < f.mb_w { c[5] = (f.mvx[i + 4u64].to_i32(), f.mvy[i + 4u64].to_i32()) }
-    if my + 1u64 < f.mb_h { c[6] = (f.mvx[i + 4u64 * s].to_i32(), f.mvy[i + 4u64 * s].to_i32()) }
+    c[4] = (prev[m].0.to_i32(), prev[m].1.to_i32())
+    if mx + 1u64 < f.mb_w { c[5] = (prev[m + 1u64].0.to_i32(), prev[m + 1u64].1.to_i32()) }
+    if my + 1u64 < f.mb_h { c[6] = (prev[m + f.mb_w].0.to_i32(), prev[m + f.mb_w].1.to_i32()) }
     c
 }
 
@@ -747,7 +748,7 @@ priv fn inter_mb(mut e: Enc, mx: u64, my: u64, qp: i32) {
     }
 
     // Motion for each partitioning; the splits start from what the larger blocks found
-    let near = search_candidates(e.f, mx, my, smv)
+    let near = search_candidates(e.f, e.prev_mv.view_of(), mx, my, smv)
     let m16 = search_parts(mut e, mx, my, MB_P16, near, qp)
     let m8 = search_parts(mut e, mx, my, MB_P8X8, [m16.mv[0], smv, near[1], near[2]], qp)
     let split = [m16.mv[0], m8.mv[0], m8.mv[1], m8.mv[2], m8.mv[3]]
@@ -781,16 +782,13 @@ priv fn inter_mb(mut e: Enc, mx: u64, my: u64, qp: i32) {
     record_inter(mut e, mx, my, e.best_type, qp)
 }
 
-// First pass over a frame. Fills every field of e.f and e.rec_*, and with CABAC also codes the slice data.
-pub fn analyse_frame(mut e: Enc) {
-    start_slice(mut e)
-    for my in 0u64..e.f.mb_h {
-        for mx in 0u64..e.f.mb_w {
-            load_fenc(mut e, mx, my)
-            if e.cfg.lossless { pcm_mb(mut e, mx, my) }
-            else if e.f.is_idr { intra_mb(mut e, mx, my, e.f.qp) }
-            else { inter_mb(mut e, mx, my, e.f.qp) }
-            finish_mb(mut e, mx, my)
-        }
+// First pass over one macroblock row. Fills its part of e.f and e.rec_*, and with CABAC also codes its slice data.
+pub fn analyse_row(mut e: Enc, my: u64) {
+    for mx in 0u64..e.f.mb_w {
+        load_fenc(mut e, mx, my)
+        if e.cfg.lossless { pcm_mb(mut e, mx, my) }
+        else if e.f.is_idr { intra_mb(mut e, mx, my, e.f.qp) }
+        else { inter_mb(mut e, mx, my, e.f.qp) }
+        finish_mb(mut e, mx, my)
     }
 }

@@ -49,7 +49,7 @@ priv fn check_roundtrip(label: str, frames: Vec<bffmpeg.avutil.frame.VideoFrame>
 }
 
 priv fn check_one(label: str, frames: Vec<bffmpeg.avutil.frame.VideoFrame>, crf: i32, cabac: bool) -> u64 needs { std.test.Asserts } fails { bffmpeg.avutil.error.AvError } {
-    let (bytes, recon) = bffmpeg.avcodec.h264_enc.encode_with_recon(frames, crf, cabac)
+    let (bytes, recon) = bffmpeg.avcodec.h264_enc.encode_with_recon(frames, crf, cabac, bffmpeg.avcodec.h264_enc.MAX_GOP)
     if cabac {
         let public = bffmpeg.avcodec.h264.encode_annexb(frames, crf)?
         std.test.assert_eq("$label: public API gives the same bytes", public == bytes, true)
@@ -107,6 +107,57 @@ test "h264 encoder handles small, odd-sized, single-frame and lossless input" {
 test "h264 encoder survives a scene cut inside a GOP" {
     let mse = check_roundtrip("cut", scene(176u32, 144u32, 8u64, 4i64, 4i64, 3u64), 14i32)?
     std.test.assert_eq("quality held (mse x 100 = $mse)", mse < 2000u64, true)
+}
+
+// nal_unit_type of every NAL unit
+priv fn nal_types(bytes: [u8]) -> str {
+    let s = ""
+    for nal in bffmpeg.avcodec.h264.split_annexb_nalus(bytes) { s.push("${nal[0] & 31u8} ") }
+    s
+}
+
+test "h264 encoder output does not depend on threads, and one IDR picture starts each scene" {
+    // Tall enough for frames to overlap; fast downward motion meets the limit on what a block may reference
+    let frames = scene(160u32, 240u32, 14u64, 20i64, -290i64, 99u64)
+    for t in 9u64..14u64 { // another picture altogether: a patchwork of 12x12 squares
+        for y in 0u32..240u32 {
+            for x in 0u32..160u32 {
+                frames[t].data[(y * 160u32 + x).to_u64()] = 40u8 + ((((x + t.to_u32() * 3u32) / 12u32 * 7919u32 + y / 12u32 * 104729u32).wrapping_mul(2654435761u32)) >> 25u32).to_u8()
+            }
+        }
+    }
+    let one = bffmpeg.avcodec.h264.encode_annexb(frames, 16i32)?
+    provide { std.tasks.PoolTasks } {
+        for k in 0u64..4u64 {
+            std.test.assert_eq("threads, run $k", bffmpeg.avcodec.h264_enc.encode_annexb_par(frames, 16i32)? == one, true)
+        }
+    }
+    std.test.assert_eq("NAL units", nal_types(one.view_of()), "7 8 5 1 1 1 1 1 1 1 1 5 1 1 1 1 ")
+    let (short, _) = bffmpeg.avcodec.h264_enc.encode_with_recon(frames, 16i32, true, 4u64)
+    std.test.assert_eq("NAL units, short GOPs", nal_types(short.view_of()), "7 8 5 1 1 1 5 1 1 1 5 5 1 1 1 5 ")
+}
+
+test "h264 encoder calls join into one stream with the same parameter sets" {
+    // Very different content, so that nothing measured on the frames can leak into the parameter sets
+    let a = scene(64u32, 48u32, 15u64, 3i64, 2i64, 99u64)
+    let b = scene(64u32, 48u32, 15u64, 90i64, 77i64, 5u64)
+    let ea = bffmpeg.avcodec.h264.encode_annexb(a, 5i32)?
+    let eb = bffmpeg.avcodec.h264.encode_annexb(b, 5i32)?
+    let na = bffmpeg.avcodec.h264.split_annexb_nalus(ea.view_of())
+    let nb = bffmpeg.avcodec.h264.split_annexb_nalus(eb.view_of())
+    std.test.assert_eq("SPS", na[0] == nb[0], true)
+    std.test.assert_eq("PPS", na[1] == nb[1], true)
+    let joined = std.bytes.Bytes.new()
+    joined.push_bytes(ea.view_of())
+    joined.push_bytes(eb.view_of())
+    let whole = bffmpeg.avcodec.h264.decode_annexb(joined.view_of())?
+    let da = bffmpeg.avcodec.h264.decode_annexb(ea.view_of())?
+    let db = bffmpeg.avcodec.h264.decode_annexb(eb.view_of())?
+    std.test.assert_eq("frames", whole.len(), 30u64)
+    for i in 0u64..15u64 {
+        std.test.assert_eq("frame $i", whole[i].data == da[i].data, true)
+        std.test.assert_eq("frame ${i + 15u64}", whole[i + 15u64].data == db[i].data, true)
+    }
 }
 
 test "h264 encoder counts CAVLC block bits exactly as it writes them" {
