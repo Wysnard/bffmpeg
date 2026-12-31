@@ -6,6 +6,84 @@ priv fn clamp_i32(v: i64, lo: i64, hi: i64) -> i64 {
     if v < lo { lo } else if v > hi { hi } else { v }
 }
 
+// Bit-exact FFmpeg G.711 A-law / mu-law codecs (libavcodec/pcm_tablegen.h).
+@inline(always)
+@overflow(wrap)
+pub fn alaw_to_s16(a_in: u8) -> i64 {
+    let a = (a_in ^ 0x55u8).to_i64()
+    let t0 = a & 0xfi64
+    let seg = (a & 0x70i64) >> 4i64
+    let t = if seg != 0i64 {
+        (t0 + t0 + 1i64 + 32i64) << (seg + 2i64)
+    } else {
+        (t0 + t0 + 1i64) << 3i64
+    }
+    if (a & 0x80i64) != 0i64 { t } else { 0i64 - t }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn mulaw_to_s16(u_in: u8) -> i64 {
+    let u = (u_in ^ 0xffu8).to_i64()
+    let t0 = ((u & 0xfi64) << 3i64) + 0x84i64
+    let seg = (u & 0x70i64) >> 4i64
+    let t = t0 << seg
+    if (u & 0x80i64) != 0i64 { 0x84i64 - t } else { t - 0x84i64 }
+}
+
+@overflow(wrap)
+priv fn build_xlaw_table(is_alaw: bool) -> Vec<u8> {
+    let mask: i64 = if is_alaw { 0xd5i64 } else { 0xffi64 }
+    let tbl = Vec.filled(16384u64, 0u8)
+    tbl[8192] = mask.to_u8()
+    let j: i64 = 1i64
+    for i in 0i64..127i64 {
+        let c1 = (i ^ mask).to_u8()
+        let c2 = ((i + 1i64) ^ mask).to_u8()
+        let v1 = if is_alaw { alaw_to_s16(c1) } else { mulaw_to_s16(c1) }
+        let v2 = if is_alaw { alaw_to_s16(c2) } else { mulaw_to_s16(c2) }
+        let v = (v1 + v2 + 4i64) >> 3i64
+        while j < v {
+            tbl[(8192i64 - j).to_u64()] = (i ^ (mask ^ 0x80i64)).to_u8()
+            tbl[(8192i64 + j).to_u64()] = (i ^ mask).to_u8()
+            j += 1i64
+        }
+    }
+    while j < 8192i64 {
+        tbl[(8192i64 - j).to_u64()] = (127i64 ^ (mask ^ 0x80i64)).to_u8()
+        tbl[(8192i64 + j).to_u64()] = (127i64 ^ mask).to_u8()
+        j += 1i64
+    }
+    tbl[0] = tbl[1]
+    tbl
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn read_u64_le(src: [u8], off: u64) -> u64 {
+    src[off].to_u64()
+        | (src[off + 1u64].to_u64() << 8u64)
+        | (src[off + 2u64].to_u64() << 16u64)
+        | (src[off + 3u64].to_u64() << 24u64)
+        | (src[off + 4u64].to_u64() << 32u64)
+        | (src[off + 5u64].to_u64() << 40u64)
+        | (src[off + 6u64].to_u64() << 48u64)
+        | (src[off + 7u64].to_u64() << 56u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn read_u64_be(src: [u8], off: u64) -> u64 {
+    (src[off].to_u64() << 56u64)
+        | (src[off + 1u64].to_u64() << 48u64)
+        | (src[off + 2u64].to_u64() << 40u64)
+        | (src[off + 3u64].to_u64() << 32u64)
+        | (src[off + 4u64].to_u64() << 24u64)
+        | (src[off + 5u64].to_u64() << 16u64)
+        | (src[off + 6u64].to_u64() << 8u64)
+        | src[off + 7u64].to_u64()
+}
+
 @inline(always)
 @overflow(wrap)
 priv fn u32_to_f32_bits(bits: u32) -> f64 {
@@ -185,6 +263,30 @@ pub fn decode_to_f64(src: [u8], fmt: bffmpeg.avutil.frame.SampleFmt, mut out: Ve
                 i += 1u64
             }
         }
+        bffmpeg.avutil.frame.SampleFmt.F64le => {
+            while i < count {
+                out.push(std.f64.from_bits(read_u64_le(src, i * 8u64)))
+                i += 1u64
+            }
+        }
+        bffmpeg.avutil.frame.SampleFmt.F64be => {
+            while i < count {
+                out.push(std.f64.from_bits(read_u64_be(src, i * 8u64)))
+                i += 1u64
+            }
+        }
+        bffmpeg.avutil.frame.SampleFmt.Alaw => {
+            while i < count {
+                out.push(alaw_to_s16(src[i]).to_f64() / 32768.0)
+                i += 1u64
+            }
+        }
+        bffmpeg.avutil.frame.SampleFmt.Mulaw => {
+            while i < count {
+                out.push(mulaw_to_s16(src[i]).to_f64() / 32768.0)
+                i += 1u64
+            }
+        }
     }
 }
 
@@ -290,6 +392,38 @@ pub fn encode_from_f64(samples: [f64], fmt: bffmpeg.avutil.frame.SampleFmt, mut 
                 i += 1u64
             }
         }
+        bffmpeg.avutil.frame.SampleFmt.F64le => {
+            while i < n {
+                out.push_u64_le(std.f64.to_bits(samples[i]))
+                i += 1u64
+            }
+        }
+        bffmpeg.avutil.frame.SampleFmt.F64be => {
+            while i < n {
+                out.push_u64_be(std.f64.to_bits(samples[i]))
+                i += 1u64
+            }
+        }
+        bffmpeg.avutil.frame.SampleFmt.Alaw => {
+            let tbl = build_xlaw_table(true)
+            while i < n {
+                let scaled = samples[i] * 32768.0
+                let cf = if scaled >= 32767.0 { 32767.0 } else if scaled <= -32768.0 { -32768.0 } else { scaled }
+                let v = clamp_i32(round_ties_even(cf), -32768i64, 32767i64)
+                out.push_byte(tbl[((v + 32768i64) >> 2i64).to_u64()])
+                i += 1u64
+            }
+        }
+        bffmpeg.avutil.frame.SampleFmt.Mulaw => {
+            let tbl = build_xlaw_table(false)
+            while i < n {
+                let scaled = samples[i] * 32768.0
+                let cf = if scaled >= 32767.0 { 32767.0 } else if scaled <= -32768.0 { -32768.0 } else { scaled }
+                let v = clamp_i32(round_ties_even(cf), -32768i64, 32767i64)
+                out.push_byte(tbl[((v + 32768i64) >> 2i64).to_u64()])
+                i += 1u64
+            }
+        }
     }
 }
 
@@ -326,6 +460,30 @@ pub fn convert_direct(
         while i < n {
             let hi = src[i + 1u64]
             out.push_byte(hi ^ 0x80u8)
+            i += 2u64
+        }
+        return true
+    }
+    if src_fmt == bffmpeg.avutil.frame.SampleFmt.S16le && dst_fmt == bffmpeg.avutil.frame.SampleFmt.S8 {
+        // Matches FFmpeg libswresample/audioconvert.c: *(const int16_t*)pi >> 8
+        out.clear()
+        let n = src.len() & 0xfffffffffffffffeu64
+        let i: u64 = 0u64
+        while i < n {
+            out.push_byte(src[i + 1u64])
+            i += 2u64
+        }
+        return true
+    }
+    if src_fmt == bffmpeg.avutil.frame.SampleFmt.S16le && dst_fmt == bffmpeg.avutil.frame.SampleFmt.S32be {
+        out.clear()
+        let n = src.len() & 0xfffffffffffffffeu64
+        let i: u64 = 0u64
+        while i < n {
+            out.push_byte(src[i + 1u64])
+            out.push_byte(src[i])
+            out.push_byte(0u8)
+            out.push_byte(0u8)
             i += 2u64
         }
         return true
@@ -699,6 +857,49 @@ pub fn convert_direct(
             out.push_byte(0u8)
             out.push_byte(src[i] ^ 0x80u8)
             i += 1u64
+        }
+        return true
+    }
+    if src_fmt == bffmpeg.avutil.frame.SampleFmt.S16le && (dst_fmt == bffmpeg.avutil.frame.SampleFmt.Alaw || dst_fmt == bffmpeg.avutil.frame.SampleFmt.Mulaw) {
+        let tbl = build_xlaw_table(dst_fmt == bffmpeg.avutil.frame.SampleFmt.Alaw)
+        out.clear()
+        let n = src.len() & 0xfffffffffffffffeu64
+        let i: u64 = 0u64
+        while i < n {
+            let u = src[i].to_u32() | (src[i + 1u64].to_u32() << 8u32)
+            let s = if u >= 32768u32 { u.to_i64() - 65536i64 } else { u.to_i64() }
+            out.push_byte(tbl[((s + 32768i64) >> 2i64).to_u64()])
+            i += 2u64
+        }
+        return true
+    }
+    if (src_fmt == bffmpeg.avutil.frame.SampleFmt.Alaw || src_fmt == bffmpeg.avutil.frame.SampleFmt.Mulaw) && dst_fmt == bffmpeg.avutil.frame.SampleFmt.S16le {
+        let is_alaw = src_fmt == bffmpeg.avutil.frame.SampleFmt.Alaw
+        out.clear()
+        let i: u64 = 0u64
+        while i < src.len() {
+            let s = if is_alaw { alaw_to_s16(src[i]) } else { mulaw_to_s16(src[i]) }
+            out.push_u16_le((s & 0xffffi64).to_u16())
+            i += 1u64
+        }
+        return true
+    }
+    if (src_fmt == bffmpeg.avutil.frame.SampleFmt.F64le && dst_fmt == bffmpeg.avutil.frame.SampleFmt.F64be)
+        || (src_fmt == bffmpeg.avutil.frame.SampleFmt.F64be && dst_fmt == bffmpeg.avutil.frame.SampleFmt.F64le)
+    {
+        out.clear()
+        let n = src.len() & 0xfffffffffffffff8u64
+        let i: u64 = 0u64
+        while i < n {
+            out.push_byte(src[i + 7u64])
+            out.push_byte(src[i + 6u64])
+            out.push_byte(src[i + 5u64])
+            out.push_byte(src[i + 4u64])
+            out.push_byte(src[i + 3u64])
+            out.push_byte(src[i + 2u64])
+            out.push_byte(src[i + 1u64])
+            out.push_byte(src[i])
+            i += 8u64
         }
         return true
     }

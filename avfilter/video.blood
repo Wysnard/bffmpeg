@@ -63,16 +63,26 @@ priv fn parse_dim_expr(raw: str) -> DimExpr fails { bffmpeg.avutil.error.AvError
         if m <= 0i32 { fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "filter multiplier must be positive in '$s'" } }
         return DimExpr { val: 0i32, base: 2u8, mul: m, div: 1i32 }
     }
+    if low.starts_with("iw-") || low.starts_with("in_w-") || low.starts_with("iw+") || low.starts_with("in_w+") {
+        let off: u64 = if low.starts_with("iw") { 2u64 } else { 4u64 }
+        let delta = parse_i32_str(s[off..s.len()].clone())?
+        return DimExpr { val: delta, base: 1u8, mul: 1i32, div: 1i32 }
+    }
+    if low.starts_with("ih-") || low.starts_with("in_h-") || low.starts_with("ih+") || low.starts_with("in_h+") {
+        let off: u64 = if low.starts_with("ih") { 2u64 } else { 4u64 }
+        let delta = parse_i32_str(s[off..s.len()].clone())?
+        return DimExpr { val: delta, base: 2u8, mul: 1i32, div: 1i32 }
+    }
     let v = parse_i32_str(s)?
     DimExpr { val: v, base: 0u8, mul: 1i32, div: 1i32 }
 }
 
 priv fn eval_dim_expr(e: DimExpr, iw: u32, ih: u32) -> i32 {
     if e.base == 1u8 {
-        return ((iw.to_i64() * e.mul.to_i64()) / e.div.to_i64()).to_i32()
+        return (((iw.to_i64() * e.mul.to_i64()) / e.div.to_i64()) + e.val.to_i64()).to_i32()
     }
     if e.base == 2u8 {
-        return ((ih.to_i64() * e.mul.to_i64()) / e.div.to_i64()).to_i32()
+        return (((ih.to_i64() * e.mul.to_i64()) / e.div.to_i64()) + e.val.to_i64()).to_i32()
     }
     e.val
 }

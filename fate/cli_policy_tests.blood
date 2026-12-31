@@ -1,0 +1,274 @@
+namespace bffmpeg.fate.cli_policy_tests
+
+// Full Blood reproduction of FATE CLI I/O, probe, policy, safety, and malformed-input rejection suites.
+
+test "fate-cli-io stdout/pipe:1, devnull, quote-escape probe, raw PCM probe, compat flags" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fate_cli_io_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+
+        let y420 = "$dir/v420.y4m"
+        let wav_st = "$dir/st.wav"
+        let wav_f32 = "$dir/f32.wav"
+        let mp4_ref = "$dir/ref.mp4"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=0.6:size=160x120:rate=10", "-pix_fmt", "yuv420p", "$y420"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=1", "-ac", "2", "-c:a", "pcm_s16le", "$wav_st"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-i", "$wav_st", "-c:a", "pcm_f32le", "$wav_f32"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=1:size=64x48:rate=10", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "$mp4_ref"])?
+
+        // stdout-dash-and-pipe1
+        let raw_pipe = bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$y420", "-f", "yuv4mpegpipe", "-"])?.stdout_bytes
+        let y4m_orig = bffmpeg.fate.harness.read_file_bytes(y420)?
+        std.test.assert_msg(raw_pipe.len() >= y4m_orig.len() - 64u64, "stdout y4m not truncated")
+        let head10 = std.text.from_utf8_lossy(raw_pipe.view_of()[0u64..10u64])
+        std.test.assert_eq_str("stdout y4m header", head10, "YUV4MPEG2 ")
+        std.test.assert_eq_str(
+            "pipe:1 md5"
+            bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$wav_st", "-f", "md5", "pipe:1"])?.stdout
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$wav_st", "-f", "md5", "pipe:1"])?.stdout
+        )
+        let r_stdin = bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-i", "-", "-f", "null", "-"])?
+        bffmpeg.fate.harness.assert_nonzero_exit("stdin refused", r_stdin)
+
+        // probe-json-quote-escape
+        let weird = "$dir/we\"ird.wav"
+        bffmpeg.fate.harness.write_file_bytes(weird, bffmpeg.fate.harness.read_file_bytes(wav_st)?.view_of())?
+        let pr_weird = bffmpeg.fate.harness.run_bffmpeg(["probe", "--json", "$weird"])?.stdout
+        bffmpeg.fate.harness.assert_contains("escaped quote", pr_weird, "we\\\"ird.wav")
+        bffmpeg.fate.harness.assert_contains("codec_name present", pr_weird, "\"codec_name\":\"pcm_s16le\"")
+
+        // probe-raw-pcm-s24le-s32le-duration
+        for spec in [("s24le", "pcm_s24le"), ("s32le", "pcm_s32le")] {
+            let (fmt, codec) = spec
+            let raw_p = "$dir/raw_2s.$fmt"
+            let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=2", "-ac", "2", "-f", "$fmt", "-c:a", "$codec", "$raw_p"])?
+            let pr = bffmpeg.fate.harness.run_bffmpeg(["-f", "$fmt", "-ar", "44100", "-ac", "2", "probe", "$raw_p"])?.stdout
+            bffmpeg.fate.harness.assert_contains("raw $fmt 2.00 s", pr, "2.00 s")
+        }
+
+        // f32 -> FLAC 24-bit + fake -c copy refused
+        let f_flac = "$dir/from_f32.flac"
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$wav_f32", "$f_flac"])?
+        let bps = bffmpeg.fate.harness.run_ffprobe(["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=bits_per_raw_sample", "-of", "csv=p=0", "$f_flac"])?.stdout
+        std.test.assert_eq_str("f32 -> FLAC 24-bit", bps, "24")
+        let r_fcp = bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-y", "-i", "$f_flac", "-c", "copy", "$dir/no_copy.wav"])?
+        bffmpeg.fate.harness.assert_nonzero_exit("FLAC->WAV -c copy refused", r_fcp)
+
+        // /dev/null, /dev/stdout, -codec:v/-codec:a/-sn/-movflags +faststart, odd FFV1 error
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$wav_st", "-f", "wav", "/dev/null"])?
+        let out_stdout = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$wav_st", "-f", "wav", "/dev/stdout"])?.stdout_bytes
+        std.test.assert_msg(out_stdout.len() >= 44u64, "/dev/stdout WAV >= 44B")
+        let fs_mp4 = "$dir/faststart.mp4"
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$mp4_ref", "-codec:v", "copy", "-codec:a", "copy", "-sn", "-movflags", "+faststart", "$fs_mp4"])?
+        let r_odd = bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-y", "-i", "$y420", "-vf", "scale=65:49", "$dir/odd.avi"])?
+        bffmpeg.fate.harness.assert_nonzero_exit("odd FFV1 refused", r_odd)
+        bffmpeg.fate.harness.assert_contains("odd FFV1 msg", r_odd.stderr, "even width and height")
+
+        // compat flags: -threads, -stats, -pix_fmts, --json probe, -i only
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-threads", "1", "-stats", "-i", "$wav_st", "-f", "null", "-"])?
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-pix_fmts"])?
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["--json", "probe", "$wav_st"])?
+        let r_in_only = bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-i", "$wav_st"])?
+        bffmpeg.fate.harness.assert_nonzero_exit("-i only exits non-zero", r_in_only)
+        bffmpeg.fate.harness.assert_contains("-i only inspects", r_in_only.stdout, "Input #0")
+    }
+}
+
+test "fate-policy overwrite, same-file/symlink, trim-past-end, silent-ignore, surround, GIF, codec-mismatch" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fate_policy_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+
+        let wav_st = "$dir/st.wav"
+        let flac_ref = "$dir/ref.flac"
+        let y420 = "$dir/v420.y4m"
+        let avi_ref = "$dir/v420.avi"
+        let img_png = "$dir/img.png"
+        let mp4_ref = "$dir/ref.mp4"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=1", "-ac", "2", "-c:a", "pcm_s16le", "$wav_st"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-i", "$wav_st", "-c:a", "flac", "$flac_ref"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=0.6:size=160x120:rate=10", "-pix_fmt", "yuv420p", "$y420"])?
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$y420", "-c:v", "ffv1", "$avi_ref"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=0.1:size=32x32:rate=10", "-frames:v", "1", "$img_png"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=1:size=64x48:rate=10", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "$mp4_ref"])?
+
+        // -loglevel quiet emits 0 bytes on error
+        let r_q = bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-loglevel", "quiet", "-i", "$dir/no_such.wav", "$dir/q.flac"])?
+        bffmpeg.fate.harness.assert_nonzero_exit("quiet missing input", r_q)
+        std.test.assert_eq("quiet stderr empty", r_q.stderr.len(), 0u64)
+
+        // refuse-overwrite-without-y
+        let keep = "$dir/keep.wav"
+        bffmpeg.fate.harness.write_file_bytes(keep, b"hello")?
+        let r_ov = bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-i", "$wav_st", "$keep"])?
+        bffmpeg.fate.harness.assert_nonzero_exit("refuse overwrite", r_ov)
+        std.test.assert_eq_str("keep intact", std.text.from_utf8_lossy(bffmpeg.fate.harness.read_file_bytes(keep)?.view_of()), "hello")
+
+        // refuse-same-file-even-with-y (direct & symlink)
+        let sz_before = bffmpeg.fate.harness.file_size(wav_st)?
+        let r_same = bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-y", "-i", "$wav_st", "$wav_st"])?
+        bffmpeg.fate.harness.assert_nonzero_exit("refuse same file", r_same)
+        std.test.assert_eq("source intact", bffmpeg.fate.harness.file_size(wav_st)?, sz_before)
+        let sym = "$dir/same_sym.wav"
+        let _ = bffmpeg.fate.harness.run_cmd("ln", ["-sf", "$wav_st", "$sym"])?
+        let r_sym = bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-y", "-i", "$wav_st", "$sym"])?
+        bffmpeg.fate.harness.assert_nonzero_exit("refuse symlink same file", r_sym)
+        std.test.assert_eq("source intact after symlink", bffmpeg.fate.harness.file_size(wav_st)?, sz_before)
+
+        // refuse-trim-past-end-all-formats
+        for pair in [("$wav_st", "$dir/e.wav"), ("$flac_ref", "$dir/e.flac"), ("$y420", "$dir/e.y4m"), ("$avi_ref", "$dir/e.avi")] {
+            let (inp, out) = pair
+            let r = bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-y", "-ss", "99", "-i", "$inp", "$out"])?
+            bffmpeg.fate.harness.assert_nonzero_exit("trim past end $inp", r)
+            std.test.assert_msg(!bffmpeg.fate.harness.file_exists(out), "no empty output for $out")
+        }
+
+        // reject-silent-ignore-regressions & cli-error-quality
+        bffmpeg.fate.harness.assert_nonzero_exit("multi-frame PNG", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-y", "-i", "$y420", "$dir/drop.png"])?)
+        bffmpeg.fate.harness.assert_nonzero_exit("bad scale flag", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-i", "$y420", "-vf", "scale=80:60:flags=nonexistent", "-f", "null", "-"])?)
+        bffmpeg.fate.harness.assert_nonzero_exit("bad probe -of", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["probe", "-of", "csv", "$wav_st"])?)
+        bffmpeg.fate.harness.assert_nonzero_exit("2-file probe", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["probe", "$wav_st", "$y420"])?)
+        let r_vol = bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-i", "$wav_st", "-af", "volume", "-f", "null", "-"])?
+        bffmpeg.fate.harness.assert_contains("bare volume error", r_vol.stderr, "requires a value")
+        let r_gif = bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-y", "-i", "$img_png", "$dir/no.gif"])?
+        bffmpeg.fate.harness.assert_contains("GIF decode-only", r_gif.stderr, "decode-only")
+        let r_dir = bffmpeg.fate.harness.run_bffmpeg_allow_fail(["probe", "$dir"])?
+        bffmpeg.fate.harness.assert_contains("dir error names path", r_dir.stderr, dir)
+
+        // reject-surround-51-downmix
+        let c51 = "$dir/c51.wav"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=0.2", "-ac", "6", "-c:a", "pcm_s16le", "$c51"])?
+        bffmpeg.fate.harness.assert_nonzero_exit("5.1 -ac 2 refused", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-y", "-i", "$c51", "-ac", "2", "$dir/c51_o1.wav"])?)
+        bffmpeg.fate.harness.assert_nonzero_exit("5.1 pan=stereo refused", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-y", "-i", "$c51", "-af", "pan=stereo", "$dir/c51_o2.wav"])?)
+
+        // reject-mp4-filters-and-raw-hash + fragmented MP4
+        bffmpeg.fate.harness.assert_nonzero_exit("MP4 -vf", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-y", "-i", "$mp4_ref", "-vf", "hflip", "$dir/bm1.mp4"])?)
+        bffmpeg.fate.harness.assert_nonzero_exit("MP4 -af", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-y", "-i", "$mp4_ref", "-af", "volume=0", "$dir/bm2.mp4"])?)
+        bffmpeg.fate.harness.assert_nonzero_exit("MP4 raw md5", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-i", "$mp4_ref", "-f", "md5", "-"])?)
+        let frag = "$dir/frag.mp4"
+        let frag_out = "$dir/frag_out.mp4"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-i", "$mp4_ref", "-c", "copy", "-movflags", "frag_keyframe+empty_moov", "$frag"])?
+        bffmpeg.fate.harness.assert_nonzero_exit("fragmented MP4 refused", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-y", "-i", "$frag", "-c", "copy", "$frag_out"])?)
+        std.test.assert_msg(!bffmpeg.fate.harness.file_exists(frag_out), "frag_out not created")
+
+        // reject-unsupported-codec, -r 0, unknown flag, multi-I/O, image sequence %03d
+        let r_x264 = bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-y", "-i", "$y420", "-c:v", "libx264", "$dir/no.mp4"])?
+        bffmpeg.fate.harness.assert_contains("x264 Milestone 1 hint", r_x264.stderr, "Milestone 1")
+        bffmpeg.fate.harness.assert_nonzero_exit("-r 0 refused", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-y", "-i", "$y420", "-r", "0", "$dir/no.y4m"])?)
+        bffmpeg.fate.harness.assert_nonzero_exit("unknown flag refused", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-i", "$wav_st", "--definitely-not-a-flag", "-f", "null", "-"])?)
+        bffmpeg.fate.harness.assert_nonzero_exit("multi -i null refused", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-i", "$wav_st", "-i", "$y420", "-f", "null", "-"])?)
+        bffmpeg.fate.harness.assert_nonzero_exit("multi output refused", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-y", "-i", "$wav_st", "$dir/m1.wav", "$dir/m2.wav"])?)
+        let seq_pat = "$dir/seq_%03d.png"
+        bffmpeg.fate.harness.assert_nonzero_exit("image seq %03d refused", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-y", "-i", "$y420", "$seq_pat"])?)
+        std.test.assert_msg(!bffmpeg.fate.harness.file_exists(seq_pat), "no literal %03d file")
+
+        // reject-codec-container-mismatch & copy+filter
+        bffmpeg.fate.harness.assert_nonzero_exit("WAV->AIFF copy", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-y", "-i", "$wav_st", "-c", "copy", "$dir/ba1.aiff"])?)
+        bffmpeg.fate.harness.assert_nonzero_exit("WAV->AIFF s16le", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-y", "-i", "$wav_st", "-c:a", "pcm_s16le", "$dir/ba2.aiff"])?)
+        bffmpeg.fate.harness.assert_nonzero_exit("WAV s16be", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-y", "-i", "$wav_st", "-c:a", "pcm_s16be", "$dir/bw1.wav"])?)
+        bffmpeg.fate.harness.assert_nonzero_exit("WAV->AU copy", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-y", "-i", "$wav_st", "-c", "copy", "$dir/bau1.au"])?)
+        bffmpeg.fate.harness.assert_nonzero_exit("rawvideo AVI", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-y", "-i", "$y420", "-c:v", "rawvideo", "$dir/bad1.avi"])?)
+        bffmpeg.fate.harness.assert_nonzero_exit("mjpeg AVI", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-y", "-i", "$y420", "-c:v", "mjpeg", "$dir/bad2.avi"])?)
+        bffmpeg.fate.harness.assert_nonzero_exit("png AVI", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-y", "-i", "$y420", "-c:v", "png", "$dir/bad3.avi"])?)
+        bffmpeg.fate.harness.assert_nonzero_exit("pcm_s24le FLAC", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-y", "-i", "$wav_st", "-c:a", "pcm_s24le", "$dir/bad4.flac"])?)
+        bffmpeg.fate.harness.assert_nonzero_exit("copy + af", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-y", "-i", "$wav_st", "-c", "copy", "-af", "volume=0.1", "$dir/bad5.wav"])?)
+        bffmpeg.fate.harness.assert_nonzero_exit("copy + vf", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-y", "-i", "$y420", "-c", "copy", "-vf", "hflip", "$dir/bad6.y4m"])?)
+
+        // animated-gif-probe-and-guard
+        let gif = "$dir/anim_10f.gif"
+        let gif_bad = "$dir/anim_bad.y4m"
+        let gif_1f = "$dir/anim_1f.y4m"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=s=32x32:r=5:d=2", "$gif"])?
+        bffmpeg.fate.harness.assert_contains("GIF probe 10 frames", bffmpeg.fate.harness.run_bffmpeg(["probe", "$gif"])?.stdout, "10 frames")
+        bffmpeg.fate.harness.assert_nonzero_exit("animated GIF without -frames:v 1", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-y", "-i", "$gif", "$gif_bad"])?)
+        std.test.assert_msg(!bffmpeg.fate.harness.file_exists(gif_bad), "anim_bad.y4m not created")
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$gif", "-frames:v", "1", "$gif_1f"])?
+    }
+}
+
+test "fate-robustness malformed inputs, OOM bomb, overflow/NaN, absurd rates, 16-bit TIFF and >2ch AIFF warnings" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fate_robust_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+
+        let wav_st = "$dir/st.wav"
+        let mp4_ref = "$dir/ref.mp4"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=0.5", "-ac", "2", "-c:a", "pcm_s16le", "$wav_st"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=0.5:size=64x48:rate=10", "-c:v", "libx264", "-pix_fmt", "yuv420p", "$mp4_ref"])?
+
+        // Truncated WAV & malformed MP3/MKV/Ogg
+        let bad_wav = "$dir/bad.wav"
+        bffmpeg.fate.harness.write_file_bytes(bad_wav, b"RIFF\x04\x00\x00\x00WAVEfmt ")?
+        bffmpeg.fate.harness.assert_nonzero_exit("truncated WAV", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-i", "$bad_wav", "-f", "crc", "-"])?)
+
+        let f_mp3 = "$dir/fake.mp3"
+        let f_mkv = "$dir/fake.mkv"
+        let f_ogg = "$dir/fake.ogg"
+        bffmpeg.fate.harness.write_file_bytes(f_mp3, b"ID3\x03\x00\x00\x00\x00\x00\x00")?
+        bffmpeg.fate.harness.write_file_bytes(f_mkv, [0x1au8, 0x45u8, 0xdfu8, 0xa3u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8])?
+        bffmpeg.fate.harness.write_file_bytes(f_ogg, b"OggS\x00\x02\x00\x00\x00\x00\x00\x00")?
+        for p in ["$f_mp3", "$f_mkv", "$f_ogg"] {
+            bffmpeg.fate.harness.assert_nonzero_exit("malformed $p", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-i", "$p", "$dir/nope.wav"])?)
+        }
+
+        // MP4 stsz 100M OOM bomb
+        let bomb = "$dir/stsz_bomb.mp4"
+        let orig = bffmpeg.fate.harness.read_file_bytes(mp4_ref)?
+        if bffmpeg.fate.harness.find_subslice(orig.view_of(), b"stsz", 0u64) is .Some(si) {
+            bffmpeg.fate.harness.write_u32_be(mut orig, si + 8u64, 4u32)
+            bffmpeg.fate.harness.write_u32_be(mut orig, si + 12u64, 100000000u32)
+            bffmpeg.fate.harness.write_file_bytes(bomb, orig.view_of())?
+            bffmpeg.fate.harness.assert_nonzero_exit("stsz OOM bomb", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["probe", "$bomb"])?)
+        }
+
+        // Overflow / NaN / bad -loglevel exit 1 (0 traps) + missing file names path
+        bffmpeg.fate.harness.assert_exit_1("huge -t", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-t", "9223372036854", "-i", "$wav_st", "-f", "null", "-"])?)
+        bffmpeg.fate.harness.assert_exit_1("volume=1e30", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-i", "$wav_st", "-af", "volume=1e30", "-f", "null", "-"])?)
+        bffmpeg.fate.harness.assert_exit_1("volume=9999dB", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-i", "$wav_st", "-af", "volume=9999dB", "-f", "null", "-"])?)
+        bffmpeg.fate.harness.assert_exit_1("volume=nan", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-i", "$wav_st", "-af", "volume=nan", "-f", "null", "-"])?)
+        bffmpeg.fate.harness.assert_exit_1("bad loglevel", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-loglevel", "potato", "-i", "$wav_st", "-f", "null", "-"])?)
+        let missing = "$dir/definitely_missing_input.wav"
+        let r_miss = bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-i", "$missing", "-f", "null", "-"])?
+        bffmpeg.fate.harness.assert_contains("missing names path", r_miss.stderr, "definitely_missing_input.wav")
+
+        // Absurd WAV sample rate (0x7fffffff) exits 1 cleanly without leftover tmp
+        let bad_sr = "$dir/bad_sr.wav"
+        let b = std.bytes.Bytes.with_capacity(60u64)
+        b.push_bytes(b"RIFF")
+        b.push_u32_le(52u32)
+        b.push_bytes(b"WAVEfmt ")
+        b.push_u32_le(16u32)
+        b.push_u16_le(1u16)
+        b.push_u16_le(4u16)
+        b.push_u32_le(0x7fffffffu32)
+        b.push_u32_le(0x7fffffffu32)
+        b.push_u16_le(8u16)
+        b.push_u16_le(16u16)
+        b.push_bytes(b"data")
+        b.push_u32_le(16u32)
+        for _ in 0u64..16u64 { b.push_byte(0u8) }
+        bffmpeg.fate.harness.write_file_bytes(bad_sr, b.view_of())?
+        let bad_sr_out = "$dir/bad_sr_out.wav"
+        bffmpeg.fate.harness.assert_exit_1("absurd WAV rate", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-y", "-i", "$bad_sr", "$bad_sr_out"])?)
+        std.test.assert_msg(!bffmpeg.fate.harness.file_exists("$bad_sr_out.bffmpeg.tmp"), "no leftover tmp")
+
+        // 16-bit TIFF warning
+        let t16 = "$dir/t16.tif"
+        let t16_out = "$dir/t16_out.png"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=16x16:d=0.1", "-frames:v", "1", "-pix_fmt", "rgb48le", "$t16"])?
+        let r_t16 = bffmpeg.fate.harness.run_bffmpeg(["-y", "-i", "$t16", "$t16_out"])?
+        bffmpeg.fate.harness.assert_contains("16-bit TIFF warn", r_t16.stderr, "16-bit/channel TIFF")
+
+        // Absurd raw -ar exits 1 + >2ch AIFF CHAN warning
+        let raw_pcm = "$dir/raw.pcm"
+        bffmpeg.fate.harness.write_file_bytes(raw_pcm, Vec.filled(64u64, 0u8).view_of())?
+        bffmpeg.fate.harness.assert_exit_1("absurd raw -ar", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-f", "s16le", "-ar", "2000000000", "-ac", "4", "-i", "$raw_pcm", "-y", "$dir/bad_ar.wav"])?)
+        let a4 = "$dir/a4.aiff"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "aevalsrc=0.1|0.1|0.1|0.1:s=48000:d=0.05:c=4.0", "$a4"])?
+        let r_a4 = bffmpeg.fate.harness.run_bffmpeg(["-y", "-i", "$a4", "$dir/a4_out.flac"])?
+        bffmpeg.fate.harness.assert_contains("multi-channel AIFF warn", r_a4.stderr, "multi-channel AIFF")
+    }
+}

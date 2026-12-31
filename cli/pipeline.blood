@@ -142,7 +142,7 @@ priv fn detect_input_kind(forced_fmt: str, path: str, head: [u8]) -> InputKind f
     if ext == "y4m" { return InputKind.Y4m }
     if ext == "avi" { return InputKind.Avi }
     if is_image_ext(ext) { return InputKind.Image }
-    if ext == "pcm" || ext == "raw" || ext == "sw" { return InputKind.RawPcm }
+    if ext == "pcm" || ext == "raw" || ext == "sw" || ext == "al" || ext == "ul" { return InputKind.RawPcm }
 
     fail bffmpeg.avutil.error.AvError.Unsupported { msg: "unrecognized format for '$path' (for raw PCM pass -f s16le/s24le/f32le; see `bffmpeg -formats`)" }
 }
@@ -963,6 +963,15 @@ priv fn wav_sample_fmt(info: bffmpeg.avformat.wav.WavInfo) -> bffmpeg.avutil.fra
     if info.audio_format == 3u16 && info.bits_per_sample == 32u16 {
         return bffmpeg.avutil.frame.SampleFmt.F32le
     }
+    if info.audio_format == 3u16 && info.bits_per_sample == 64u16 {
+        return bffmpeg.avutil.frame.SampleFmt.F64le
+    }
+    if info.audio_format == 6u16 {
+        return bffmpeg.avutil.frame.SampleFmt.Alaw
+    }
+    if info.audio_format == 7u16 {
+        return bffmpeg.avutil.frame.SampleFmt.Mulaw
+    }
     if info.audio_format == 1u16 {
         match info.bits_per_sample {
             8u16 => return bffmpeg.avutil.frame.SampleFmt.U8
@@ -978,6 +987,9 @@ priv fn wav_sample_fmt(info: bffmpeg.avformat.wav.WavInfo) -> bffmpeg.avutil.fra
 priv fn aiff_sample_fmt(info: bffmpeg.avformat.aiff.AiffInfo) -> bffmpeg.avutil.frame.SampleFmt fails { bffmpeg.avutil.error.AvError } {
     if info.is_float && info.bits_per_sample == 32u16 {
         return bffmpeg.avutil.frame.SampleFmt.F32be
+    }
+    if info.is_float && info.bits_per_sample == 64u16 {
+        return bffmpeg.avutil.frame.SampleFmt.F64be
     }
     if info.is_little_endian {
         match info.bits_per_sample {
@@ -1066,15 +1078,77 @@ pub fn run_transcode(opts: bffmpeg.cli.args.CliOptions) needs { std.sys.Fs, std.
     match kind {
         InputKind.Wav | InputKind.Aiff | InputKind.Au | InputKind.RawPcm => {
             validate_single_stream_map(opts.map_specs, false)?
-            if (out_fmt == "ogg" || out_fmt == "oga" || out_fmt == "opus" || out_fmt == "mp3" || out_fmt == "aac" || out_fmt == "adts" || out_fmt == "mkv" || out_fmt == "mka") && kind == InputKind.Wav {
+            if out_fmt == "ogg" || out_fmt == "oga" || out_fmt == "opus" || out_fmt == "mp3" || out_fmt == "aac" || out_fmt == "adts" || out_fmt == "mkv" || out_fmt == "mka" {
                 let raw = bffmpeg.cli.pipeline_m2.read_all_file(opts.input_path)?
                 let d = raw.view_of()
-                let wi = bffmpeg.avformat.wav.parse_with_file_size(d, d.len()) catch {
-                    bffmpeg.avformat.wav.WavError.BadHeader { msg } => fail bffmpeg.avutil.error.AvError.BadHeader { msg }
-                    bffmpeg.avformat.wav.WavError.Unsupported { msg } => fail bffmpeg.avutil.error.AvError.Unsupported { msg }
-                    bffmpeg.avformat.wav.WavError.Truncated { msg } => fail bffmpeg.avutil.error.AvError.Truncated { msg }
+                let s_fmt = bffmpeg.avutil.frame.SampleFmt.S16le
+                let s_rate: u32 = 44100u32
+                let s_ch: u16 = 2u16
+                let d_off: u64 = 0u64
+                let d_sz: u64 = d.len()
+                match kind {
+                    InputKind.Wav => {
+                        let wi = bffmpeg.avformat.wav.parse_with_file_size(d, d.len()) catch {
+                            bffmpeg.avformat.wav.WavError.BadHeader { msg } => fail bffmpeg.avutil.error.AvError.BadHeader { msg }
+                            bffmpeg.avformat.wav.WavError.Unsupported { msg } => fail bffmpeg.avutil.error.AvError.Unsupported { msg }
+                            bffmpeg.avformat.wav.WavError.Truncated { msg } => fail bffmpeg.avutil.error.AvError.Truncated { msg }
+                        }
+                        s_fmt = wav_sample_fmt(wi)?
+                        s_rate = wi.sample_rate
+                        s_ch = wi.channels
+                        d_off = wi.data_offset
+                        d_sz = wi.data_size
+                    }
+                    InputKind.Aiff => {
+                        let ai = bffmpeg.avformat.aiff.parse_with_file_size(d, d.len())?
+                        s_fmt = aiff_sample_fmt(ai)?
+                        s_rate = ai.sample_rate
+                        s_ch = ai.channels
+                        d_off = ai.data_offset
+                        d_sz = ai.data_size
+                    }
+                    InputKind.Au => {
+                        let aui = bffmpeg.avformat.au.parse_with_file_size(d, d.len())?
+                        s_fmt = bffmpeg.avformat.au.sample_fmt_of_encoding(aui.encoding)?
+                        s_rate = aui.sample_rate
+                        s_ch = aui.channels.to_u16()
+                        d_off = aui.data_offset
+                        d_sz = aui.data_size
+                    }
+                    _ => {
+                        if bffmpeg.avutil.frame.parse_pcm_codec(opts.input_fmt) is .Some(pf) {
+                            s_fmt = pf
+                        } else if bffmpeg.avutil.frame.parse_pcm_codec(ext_lower(opts.input_path)) is .Some(pf) {
+                            s_fmt = pf
+                        }
+                        if opts.input_rate > 0u32 { s_rate = opts.input_rate }
+                        if opts.input_channels > 0u16 {
+                            s_ch = opts.input_channels
+                        } else if s_fmt == bffmpeg.avutil.frame.SampleFmt.Alaw || s_fmt == bffmpeg.avutil.frame.SampleFmt.Mulaw {
+                            s_ch = 1u16
+                        }
+                    }
                 }
-                bffmpeg.cli.pipeline_m2.emit_hash_or_wav(d[wi.data_offset..(wi.data_offset + wi.data_size)], wi.sample_rate, wi.channels, wi.bits_per_sample, out_fmt, opts.output_path, opts)?
+                let stride = bffmpeg.avutil.frame.checked_audio_frame_stride(s_ch, s_fmt)?
+                let total_s = d_sz / stride
+                let win = bffmpeg.avutil.rational.compute_sample_window(total_s, s_rate, opts.ss_us, opts.duration_us)?
+                let p0 = d_off + win.start * stride
+                let p1 = d_off + win.end * stride
+                let sliced = d[p0..p1]
+                let pcm_le_buf = std.bytes.Bytes.new()
+                let dst_bits: u16 = if s_fmt == bffmpeg.avutil.frame.SampleFmt.S24le || s_fmt == bffmpeg.avutil.frame.SampleFmt.S24be {
+                    24u16
+                } else {
+                    16u16
+                }
+                let dst_sf = if dst_bits == 24u16 { bffmpeg.avutil.frame.SampleFmt.S24le } else { bffmpeg.avutil.frame.SampleFmt.S16le }
+                if s_fmt == dst_sf {
+                    bffmpeg.cli.pipeline_m2.emit_hash_or_wav(sliced, s_rate, s_ch, dst_bits, out_fmt, opts.output_path, opts)?
+                } else {
+                    let sc_f64: Vec<f64> = []
+                    bffmpeg.swresample.resample.convert_pcm_bytes(sliced, s_fmt, dst_sf, mut sc_f64, mut pcm_le_buf)
+                    bffmpeg.cli.pipeline_m2.emit_hash_or_wav(pcm_le_buf.view_of(), s_rate, s_ch, dst_bits, out_fmt, opts.output_path, opts)?
+                }
             } else {
                 run_audio_pcm_source(fd, file_size, head.view_of(), kind, opts, sig_w)?
             }
@@ -1571,8 +1645,11 @@ priv fn validate_audio_container_codec(
             | bffmpeg.avutil.frame.SampleFmt.S16le
             | bffmpeg.avutil.frame.SampleFmt.S24le
             | bffmpeg.avutil.frame.SampleFmt.S32le
-            | bffmpeg.avutil.frame.SampleFmt.F32le => {}
-            _ => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "codec '$cname' is not supported in WAVE container (WAV requires little-endian PCM or u8)" }
+            | bffmpeg.avutil.frame.SampleFmt.F32le
+            | bffmpeg.avutil.frame.SampleFmt.F64le
+            | bffmpeg.avutil.frame.SampleFmt.Alaw
+            | bffmpeg.avutil.frame.SampleFmt.Mulaw => {}
+            _ => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "codec '$cname' is not supported in WAVE container (WAV requires little-endian PCM, u8, alaw, or mulaw)" }
         }
     } else if out_fmt_str == "aiff" {
         match dst_fmt {
@@ -1588,8 +1665,11 @@ priv fn validate_audio_container_codec(
             | bffmpeg.avutil.frame.SampleFmt.S16be
             | bffmpeg.avutil.frame.SampleFmt.S24be
             | bffmpeg.avutil.frame.SampleFmt.S32be
-            | bffmpeg.avutil.frame.SampleFmt.F32be => {}
-            _ => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "codec '$cname' is not supported in Sun AU container (AU requires big-endian PCM: pcm_s8/s16be/s24be/s32be/f32be)" }
+            | bffmpeg.avutil.frame.SampleFmt.F32be
+            | bffmpeg.avutil.frame.SampleFmt.F64be
+            | bffmpeg.avutil.frame.SampleFmt.Alaw
+            | bffmpeg.avutil.frame.SampleFmt.Mulaw => {}
+            _ => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "codec '$cname' is not supported in Sun AU container (AU requires big-endian PCM, alaw, or mulaw)" }
         }
     } else if bffmpeg.avutil.frame.parse_pcm_codec(out_fmt_str) is .Some(raw_fmt) {
         if !req_codec.is_empty() && req_codec != "copy" && raw_fmt != dst_fmt {
@@ -1730,6 +1810,7 @@ priv fn build_audio_plan(
             bffmpeg.avutil.frame.SampleFmt.S24le | bffmpeg.avutil.frame.SampleFmt.S24be => bffmpeg.avutil.frame.SampleFmt.S24le
             bffmpeg.avutil.frame.SampleFmt.S32le | bffmpeg.avutil.frame.SampleFmt.S32be => bffmpeg.avutil.frame.SampleFmt.S24le
             bffmpeg.avutil.frame.SampleFmt.F32le | bffmpeg.avutil.frame.SampleFmt.F32be => bffmpeg.avutil.frame.SampleFmt.S24le
+            bffmpeg.avutil.frame.SampleFmt.F64le | bffmpeg.avutil.frame.SampleFmt.F64be => bffmpeg.avutil.frame.SampleFmt.S24le
             _ => bffmpeg.avutil.frame.SampleFmt.S16le
         }
     } else {
@@ -1797,6 +1878,7 @@ priv fn choose_audio_dst_fmt(
             bffmpeg.avutil.frame.SampleFmt.S24be => bffmpeg.avutil.frame.SampleFmt.S24le
             bffmpeg.avutil.frame.SampleFmt.S32be => bffmpeg.avutil.frame.SampleFmt.S32le
             bffmpeg.avutil.frame.SampleFmt.F32be => bffmpeg.avutil.frame.SampleFmt.F32le
+            bffmpeg.avutil.frame.SampleFmt.F64be => bffmpeg.avutil.frame.SampleFmt.F64le
             _ => in_fmt
         }
     }
@@ -2140,16 +2222,24 @@ priv fn flac_sink_finish(mut fs: FlacStreamSink, out_fd: std.os.Fd, has_vorbis_c
 priv fn write_audio_container_header(plan: AudioPlan, data_bytes: u32, mut hdr: std.bytes.Bytes) {
     hdr.clear()
     if plan.out_fmt_str == "wav" {
-        let afmt: u16 = if plan.dst_fmt == bffmpeg.avutil.frame.SampleFmt.F32le { 3u16 } else { 1u16 }
+        let afmt: u16 = match plan.dst_fmt {
+            bffmpeg.avutil.frame.SampleFmt.F32le | bffmpeg.avutil.frame.SampleFmt.F64le => 3u16
+            bffmpeg.avutil.frame.SampleFmt.Alaw => 6u16
+            bffmpeg.avutil.frame.SampleFmt.Mulaw => 7u16
+            _ => 1u16
+        }
         bffmpeg.avformat.wav.write_header(mut hdr, afmt, plan.out_ch, plan.out_rate, bffmpeg.avutil.frame.sample_bits(plan.dst_fmt), data_bytes, plan.channel_mask)
     } else if plan.out_fmt_str == "aiff" {
         bffmpeg.avformat.aiff.write_header(mut hdr, plan.out_ch, plan.out_rate, bffmpeg.avutil.frame.sample_bits(plan.dst_fmt), data_bytes)
     } else if plan.out_fmt_str == "au" {
         let enc: u32 = match plan.dst_fmt {
+            bffmpeg.avutil.frame.SampleFmt.Mulaw => 1u32
             bffmpeg.avutil.frame.SampleFmt.S8 => 2u32
             bffmpeg.avutil.frame.SampleFmt.S24be => 4u32
             bffmpeg.avutil.frame.SampleFmt.S32be => 5u32
             bffmpeg.avutil.frame.SampleFmt.F32be => 6u32
+            bffmpeg.avutil.frame.SampleFmt.F64be => 7u32
+            bffmpeg.avutil.frame.SampleFmt.Alaw => 27u32
             _ => 3u32
         }
         bffmpeg.avformat.au.write_header(mut hdr, enc, plan.out_rate, plan.out_ch.to_u32(), data_bytes)
@@ -2214,9 +2304,15 @@ priv fn run_audio_pcm_source(
         _ => {
             if bffmpeg.avutil.frame.parse_pcm_codec(opts.input_fmt) is .Some(pf) {
                 in_fmt = pf
+            } else if bffmpeg.avutil.frame.parse_pcm_codec(ext_lower(opts.input_path)) is .Some(pf) {
+                in_fmt = pf
             }
             if opts.input_rate > 0u32 { in_rate = opts.input_rate }
-            if opts.input_channels > 0u16 { in_ch = opts.input_channels }
+            if opts.input_channels > 0u16 {
+                in_ch = opts.input_channels
+            } else if in_fmt == bffmpeg.avutil.frame.SampleFmt.Alaw || in_fmt == bffmpeg.avutil.frame.SampleFmt.Mulaw {
+                in_ch = 1u16
+            }
         }
     }
 

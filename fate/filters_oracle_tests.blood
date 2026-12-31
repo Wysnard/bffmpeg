@@ -1,0 +1,263 @@
+namespace bffmpeg.fate.filters_oracle_tests
+
+// Full Blood reproduction of FATE audio & video filter oracle suites from scripts/fate.mjs.
+
+test "fate-filter-audio anull, atrim, volume, pan, mono->stereo, and atrim+ss" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fate_af_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+
+        let sw = "$dir/asynth1.sw"
+        bffmpeg.fate.harness.write_file_bytes(sw, bffmpeg.fate.gen.generate_audiogen_sw(44100u32, 2u32, 1u32).view_of())?
+        let wav_st = "$dir/stereo.wav"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "s16le", "-ar", "44100", "-ac", "2", "-i", "$sw", "-t", "2", "-c:a", "pcm_s16le", "$wav_st"])?
+
+        // af-anull
+        std.test.assert_eq_str(
+            "af-anull"
+            bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$wav_st", "-af", "anull", "-f", "crc", "-"])?.stdout
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$wav_st", "-af", "anull", "-f", "crc", "-"])?.stdout
+        )
+
+        // af-atrim-named-and-short
+        for spec in ["atrim=start_sample=4410:end_sample=13230", "atrim=0.25:1.25", "atrim=0.5"] {
+            std.test.assert_eq_str(
+                spec
+                bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$wav_st", "-af", "$spec", "-f", "md5", "-"])?.stdout
+                bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$wav_st", "-af", "$spec", "-f", "md5", "-"])?.stdout
+            )
+        }
+
+        // af-volume-multi-gain (within <= 1 LSB across FFmpeg 5/6)
+        for gain in ["0.3", "0.5", "0.7", "6dB", "-6dB"] {
+            let a = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$wav_st", "-af", "volume=$gain", "-f", "s16le", "-"])?.stdout_bytes
+            let b = bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$wav_st", "-af", "volume=$gain", "-f", "s16le", "-"])?.stdout_bytes
+            std.test.assert_eq("volume=$gain len", b.len(), a.len())
+            let max_d: i64 = 0i64
+            let i: u64 = 0u64
+            while i + 1u64 < a.len() {
+                let d = bffmpeg.fate.harness.s16le_at(a.view_of(), i) - bffmpeg.fate.harness.s16le_at(b.view_of(), i)
+                let ad = if d < 0i64 { 0i64 - d } else { d }
+                if ad > max_d { max_d = ad }
+                i += 2u64
+            }
+            std.test.assert_msg(max_d <= 1i64, "volume=$gain maxDiff=$max_d <= 1 LSB")
+        }
+
+        // af-pan-channel-map
+        let asym = "$dir/asym_lr.wav"
+        let _ = bffmpeg.fate.harness.run_ffmpeg([
+            "-v", "error", "-y",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=0.5",
+            "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=44100:duration=0.5",
+            "-filter_complex", "[0:a][1:a]amerge=inputs=2", "-c:a", "pcm_s16le", "$asym",
+        ])?
+        for spec in ["pan=stereo|c0=c1|c1=c0", "pan=mono|c0=c1"] {
+            std.test.assert_eq_str(
+                spec
+                bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$asym", "-af", "$spec", "-f", "md5", "-"])?.stdout
+                bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$asym", "-af", "$spec", "-f", "md5", "-"])?.stdout
+            )
+        }
+        let bad_pan = bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-i", "$asym", "-af", "pan=stereo|c0=0.5*c0", "-f", "null", "-"])?
+        bffmpeg.fate.harness.assert_nonzero_exit("weighted pan refused", bad_pan)
+
+        // mono-to-stereo-power-preserving-level (-3 dB M_SQRT1_2)
+        let mono = "$dir/mono.wav"
+        let st_ff = "$dir/st_ff.wav"
+        let st_bf = "$dir/st_bf.wav"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.5", "-ac", "1", "-c:a", "pcm_s16le", "$mono"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-i", "$mono", "-ac", "2", "$st_ff"])?
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$mono", "-ac", "2", "$st_bf"])?
+        let ra = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$st_ff", "-f", "s16le", "-"])?.stdout_bytes
+        let rb = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$st_bf", "-f", "s16le", "-"])?.stdout_bytes
+        std.test.assert_eq("mono->stereo len", rb.len(), ra.len())
+        let max_ms: i64 = 0i64
+        let k: u64 = 0u64
+        while k + 1u64 < ra.len() {
+            let d = bffmpeg.fate.harness.s16le_at(ra.view_of(), k) - bffmpeg.fate.harness.s16le_at(rb.view_of(), k)
+            let ad = if d < 0i64 { 0i64 - d } else { d }
+            if ad > max_ms { max_ms = ad }
+            k += 2u64
+        }
+        std.test.assert_msg(max_ms <= 1i64, "mono->stereo maxDiff=$max_ms <= 1 LSB")
+
+        // atrim-with-output-and-input-ss
+        let asrc = "$dir/atrim_src.wav"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3", "$asrc"])?
+        let ff_out_ss = "$dir/out_ss_ff.wav"
+        let bf_out_ss = "$dir/out_ss_bf.wav"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-i", "$asrc", "-af", "atrim=0.5:1.2", "-ss", "0.6", "$ff_out_ss"])?
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$asrc", "-af", "atrim=0.5:1.2", "-ss", "0.6", "$bf_out_ss"])?
+        std.test.assert_eq_str(
+            "atrim + out -ss"
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$bf_out_ss", "-f", "md5", "-"])?.stdout
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$ff_out_ss", "-f", "md5", "-"])?.stdout
+        )
+        let ff_in_ss = "$dir/in_ss_ff.wav"
+        let bf_in_ss = "$dir/in_ss_bf.wav"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-ss", "0.6", "-i", "$asrc", "-af", "atrim=0.5:1.2", "$ff_in_ss"])?
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-ss", "0.6", "-i", "$asrc", "-af", "atrim=0.5:1.2", "$bf_in_ss"])?
+        std.test.assert_eq_str(
+            "atrim + in -ss"
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$bf_in_ss", "-f", "md5", "-"])?.stdout
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$ff_in_ss", "-f", "md5", "-"])?.stdout
+        )
+    }
+}
+
+test "fate-filter-audio aresample antialias 10kHz, 15kHz upsample, and ratio-scaled stopband" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fate_aresample_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+
+        // 1. af-aresample-antialias-10khz
+        let t10 = "$dir/tone10k.wav"
+        let d16 = "$dir/down16k.wav"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=10000:sample_rate=44100:duration=1", "-c:a", "pcm_s16le", "$t10"])?
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$t10", "-ar", "16000", "$d16"])?
+        let pcm16 = bffmpeg.fate.harness.wav_extract_data(bffmpeg.fate.harness.read_file_bytes(d16)?.view_of())
+        let db10 = bffmpeg.fate.harness.wav_rms_db(pcm16.view_of(), 0.0, 1.0)
+        std.test.assert_msg(db10 < -40.0, "10kHz->16kHz attenuated ($db10 dB < -40 dB)")
+
+        // 2. aresample-upsample-15khz-quality
+        let t15 = "$dir/t15.wav"
+        let ff48 = "$dir/t15_ff48.wav"
+        let bf48 = "$dir/t15_bf48.wav"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=15000:sample_rate=44100:duration=0.4", "-af", "volume=-9dB", "-c:a", "pcm_s16le", "$t15"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-i", "$t15", "-ar", "48000", "$ff48"])?
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$t15", "-ar", "48000", "$bf48"])?
+        let raw_ff48 = bffmpeg.fate.harness.wav_extract_data(bffmpeg.fate.harness.read_file_bytes(ff48)?.view_of())
+        let raw_bf48 = bffmpeg.fate.harness.wav_extract_data(bffmpeg.fate.harness.read_file_bytes(bf48)?.view_of())
+        let tone_ff = bffmpeg.fate.harness.wav_dft_db(raw_ff48.view_of(), 48000.0, 15000.0)
+        let tone_bf = bffmpeg.fate.harness.wav_dft_db(raw_bf48.view_of(), 48000.0, 15000.0)
+        std.test.assert_msg(std.f64.abs(tone_bf - tone_ff) <= 0.3, "15kHz upsample tone matches ($tone_bf vs $tone_ff dB)")
+        for sf in [3000.0f64, 6000.0f64, 9000.0f64, 12000.0f64, 18000.0f64, 21000.0f64] {
+            let sp = bffmpeg.fate.harness.wav_dft_db(raw_bf48.view_of(), 48000.0, sf)
+            std.test.assert_msg(sp <= -55.0, "15kHz upsample spur at $sf Hz <= -55 dB ($sp)")
+        }
+
+        // 3. aresample-downsample-ratio-scaled-stopband (5 cases)
+        for spec in [
+            ("alias5k", "5000", "44100", "8000", true),
+            ("alias9k", "9000", "44100", "16000", true),
+            ("alias25k", "25000", "96000", "44100", true),
+            ("pass3k", "3000", "44100", "8000", false),
+            ("pass7k", "7000", "44100", "16000", false),
+        ] {
+            let (name, freq, ir, or, is_alias) = spec
+            let src = "$dir/${name}_src.wav"
+            let obf = "$dir/${name}_bf.wav"
+            let off = "$dir/${name}_ff.wav"
+            let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=$freq:sample_rate=$ir:duration=0.4", "-af", "volume=-6dB", "-c:a", "pcm_s16le", "$src"])?
+            let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-i", "$src", "-ar", "$or", "$off"])?
+            let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$src", "-ar", "$or", "$obf"])?
+            let bf_db = bffmpeg.fate.harness.wav_rms_db(bffmpeg.fate.harness.wav_extract_data(bffmpeg.fate.harness.read_file_bytes(obf)?.view_of()).view_of(), 0.15, 0.85)
+            let ff_db = bffmpeg.fate.harness.wav_rms_db(bffmpeg.fate.harness.wav_extract_data(bffmpeg.fate.harness.read_file_bytes(off)?.view_of()).view_of(), 0.15, 0.85)
+            if is_alias {
+                std.test.assert_msg(bf_db <= -70.0, "$name alias <= -70 dB ($bf_db)")
+            } else {
+                std.test.assert_msg(std.f64.abs(bf_db - ff_db) <= 1.2, "$name passband ($bf_db vs $ff_db)")
+            }
+        }
+    }
+}
+
+test "fate-filter-video hflip, vflip, crop, format=gray, scale, SAR, and scale=-n" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fate_vf_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+
+        let y420 = "$dir/v420.y4m"
+        let yodd = "$dir/vodd.y4m"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=0.6:size=160x120:rate=10", "-pix_fmt", "yuv420p", "$y420"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=duration=0.2:size=322x242:rate=10", "-pix_fmt", "yuv420p", "$yodd"])?
+
+        // vf-hflip-vflip-crop & odd crop
+        for vf in ["hflip", "vflip", "crop=80:60:20:10", "hflip,vflip", "crop=101:81:3:5"] {
+            std.test.assert_eq_str(
+                vf
+                bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$y420", "-vf", "$vf", "-f", "md5", "-"])?.stdout
+                bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$y420", "-vf", "$vf", "-f", "md5", "-"])?.stdout
+            )
+        }
+        std.test.assert_eq_str(
+            "odd centered crop"
+            bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$yodd", "-vf", "crop=100:80", "-f", "md5", "-"])?.stdout
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$yodd", "-vf", "crop=100:80", "-f", "md5", "-"])?.stdout
+        )
+
+        // vf-format-gray-bitexact
+        std.test.assert_eq_str(
+            "format=gray"
+            bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$y420", "-vf", "format=gray", "-f", "md5", "-"])?.stdout
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$y420", "-vf", "format=gray", "-f", "md5", "-"])?.stdout
+        )
+
+        // vf-scale-y4m-valid
+        let sc_out = "$dir/scaled.y4m"
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$y420", "-vf", "scale=80:60", "$sc_out"])?
+        let prb_sc = bffmpeg.fate.harness.run_bffmpeg(["probe", "--json", "$sc_out"])?.stdout
+        bffmpeg.fate.harness.assert_contains("scaled width 80", prb_sc, "\"width\":80")
+        bffmpeg.fate.harness.assert_contains("scaled height 60", prb_sc, "\"height\":60")
+        std.test.assert_eq_str(
+            "scaled y4m crc parity"
+            bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$sc_out", "-f", "crc", "-"])?.stdout
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$sc_out", "-f", "crc", "-"])?.stdout
+        )
+
+        // vf-crop-preserves-sar-framemd5
+        let hd = "$dir/hd.y4m"
+        let crop_avi = "$dir/crop720.avi"
+        let crop_y4m = "$dir/crop720.y4m"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=10:d=0.3", "-pix_fmt", "yuv420p", "$hd"])?
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$hd", "-vf", "crop=720:720", "-c:v", "ffv1", "$crop_avi"])?
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$hd", "-vf", "crop=720:720", "$crop_y4m"])?
+        let sar_avi = bffmpeg.fate.harness.run_ffprobe(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=sample_aspect_ratio", "-of", "csv=p=0", "$crop_avi"])?.stdout
+        let sar_y4m = bffmpeg.fate.harness.run_ffprobe(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=sample_aspect_ratio", "-of", "csv=p=0", "$crop_y4m"])?.stdout
+        std.test.assert_msg(sar_avi == "1:1" || sar_avi == "N/A", "cropped AVI SAR=$sar_avi")
+        std.test.assert_msg(sar_y4m == "1:1" || sar_y4m == "N/A", "cropped Y4M SAR=$sar_y4m")
+        std.test.assert_eq_str(
+            "crop=720:720 framemd5"
+            bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$hd", "-vf", "crop=720:720", "-bitexact", "-f", "framemd5", "-"])?.stdout
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$hd", "-vf", "crop=720:720", "-bitexact", "-f", "framemd5", "-"])?.stdout
+        )
+
+        // vf-scale-neg2-named-and-crop-iw-ih
+        let out_neg = "$dir/neg2.y4m"
+        let out_named = "$dir/named.y4m"
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$y420", "-vf", "scale=-2:120", "$out_neg"])?
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$y420", "-vf", "scale=w=160:h=120", "$out_named"])?
+        let dims_neg = bffmpeg.fate.harness.run_ffprobe(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0", "$out_neg"])?.stdout
+        std.test.assert_eq_str("scale=-2:120", dims_neg, "160,120")
+        std.test.assert_msg(
+            bffmpeg.fate.harness.bytes_eq(bffmpeg.fate.harness.read_file_bytes(out_neg)?.view_of(), bffmpeg.fate.harness.read_file_bytes(out_named)?.view_of())
+            "scale=w=160:h=120 matches scale=-2:120"
+        )
+        std.test.assert_eq_str(
+            "crop=iw/2:ih/2 framemd5"
+            bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$y420", "-vf", "crop=iw/2:ih/2", "-bitexact", "-f", "framemd5", "-"])?.stdout
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$y420", "-vf", "crop=iw/2:ih/2", "-bitexact", "-f", "framemd5", "-"])?.stdout
+        )
+
+        // vf-scale-neg-n-exact-dimensions (5 cases)
+        for spec in [
+            ("854x480", "scale=-2:360", "640,360", "c1"),
+            ("1366x768", "scale=-2:720", "1280,720", "c2"),
+            ("1920x1080", "scale=-2:240", "426,240", "c3"),
+            ("720x480", "scale=640:-2", "640,426", "c4"),
+            ("1920x1080", "scale=-4:240", "428,240", "c5"),
+        ] {
+            let (sz, flt, want_d, tag) = spec
+            let src = "$dir/s_$tag.y4m"
+            let out = "$dir/o_$tag.y4m"
+            let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=blue:s=$sz:r=1:d=1", "-frames:v", "1", "-pix_fmt", "yuv420p", "$src"])?
+            let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$src", "-vf", "$flt", "$out"])?
+            let got_d = bffmpeg.fate.harness.run_ffprobe(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0", "$out"])?.stdout
+            std.test.assert_eq_str("scale $sz $flt", got_d, want_d)
+        }
+    }
+}

@@ -1,0 +1,366 @@
+namespace bffmpeg.fate.audio_oracle_tests
+
+// Full Blood reproduction of FATE PCM, WAV, AIFF, AU, and FLAC oracle suites from scripts/fate.mjs.
+
+test "fate-pcm crc md5 s16be-roundtrip trim u8 and flag-order bit-exact" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fate_pcm_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+        let sw = "$dir/asynth1.sw"
+        bffmpeg.fate.harness.write_file_bytes(sw, bffmpeg.fate.gen.generate_audiogen_sw(44100u32, 2u32, 1u32).view_of())?
+
+        let wav_st = "$dir/stereo.wav"
+        let wav_u8 = "$dir/u8.wav"
+        let wav_s24 = "$dir/s24.wav"
+        let wav_s32 = "$dir/s32.wav"
+        let wav_f32 = "$dir/f32.wav"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "s16le", "-ar", "44100", "-ac", "2", "-i", "$sw", "-t", "2", "-c:a", "pcm_s16le", "$wav_st"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-i", "$wav_st", "-t", "1", "-c:a", "pcm_u8", "$wav_u8"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-i", "$wav_st", "-t", "1", "-c:a", "pcm_s24le", "$wav_s24"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-i", "$wav_st", "-t", "1", "-c:a", "pcm_s32le", "$wav_s32"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-i", "$wav_st", "-t", "1", "-c:a", "pcm_f32le", "$wav_f32"])?
+
+        for pair in [
+            ("pcm-s16le-crc", "$wav_st", "pcm_s16le"),
+            ("pcm-u8-crc", "$wav_u8", "pcm_u8"),
+            ("pcm-s24le-crc", "$wav_s24", "pcm_s24le"),
+            ("pcm-s32le-crc", "$wav_s32", "pcm_s32le"),
+            ("pcm-f32le-crc", "$wav_f32", "pcm_f32le"),
+        ] {
+            let (name, f, codec) = pair
+            let want = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$f", "-c:a", "$codec", "-f", "crc", "-"])?.stdout
+            let got = bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$f", "-c:a", "$codec", "-f", "crc", "-"])?.stdout
+            std.test.assert_eq_str(name, got, want)
+        }
+
+        // pcm-s16le-md5
+        let want_md5 = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$wav_st", "-f", "md5", "-"])?.stdout
+        let got_md5 = bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$wav_st", "-f", "md5", "-"])?.stdout
+        std.test.assert_eq_str("pcm-s16le-md5", got_md5, want_md5)
+
+        // pcm-s16be-roundtrip
+        let out_be = "$dir/out.s16be"
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$wav_st", "-c:a", "pcm_s16be", "-f", "s16be", "$out_be"])?
+        let got_be = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-f", "s16be", "-ar", "44100", "-ac", "2", "-i", "$out_be", "-f", "md5", "-"])?.stdout
+        std.test.assert_eq_str("pcm-s16be-roundtrip", got_be, want_md5)
+
+        // pcm-trim-ss-t & trim-ss-to-flag-order
+        for spec in [
+            ("trim-ss-t", ["-ss", "0.25", "-t", "0.5", "-i", "$wav_st", "-f", "md5", "-"]),
+            ("ss-in-to-out", ["-ss", "0.5", "-i", "$wav_st", "-to", "1.0", "-f", "md5", "-"]),
+            ("to-ss-in", ["-to", "1.5", "-ss", "0.5", "-i", "$wav_st", "-f", "md5", "-"]),
+        ] {
+            let (lbl, args) = spec
+            let ff_args: Vec<str> = ["-v", "error"]
+            let bf_args: Vec<str> = ["-loglevel", "error"]
+            for a in args {
+                ff_args.push(a.clone())
+                bf_args.push(a.clone())
+            }
+            let want = bffmpeg.fate.harness.run_ffmpeg(ff_args.view_of())?.stdout
+            let got = bffmpeg.fate.harness.run_bffmpeg(bf_args.view_of())?.stdout
+            std.test.assert_eq_str(lbl, got, want)
+        }
+
+        // pcm-s16le-to-u8-bitexact
+        let want_u8 = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$wav_st", "-c:a", "pcm_u8", "-f", "md5", "-"])?.stdout
+        let got_u8 = bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$wav_st", "-c:a", "pcm_u8", "-f", "md5", "-"])?.stdout
+        std.test.assert_eq_str("pcm-s16le-to-u8", got_u8, want_u8)
+
+        // audio-trim-fractional-rounding (on full 6s WAV)
+        let wav6 = "$dir/s6.wav"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "s16le", "-ar", "44100", "-ac", "2", "-i", "$sw", "-c:a", "pcm_s16le", "$wav6"])?
+        let w_frac1 = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-t", "0.777", "-i", "$wav6", "-f", "md5", "-"])?.stdout
+        let g_frac1 = bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-t", "0.777", "-i", "$wav6", "-f", "md5", "-"])?.stdout
+        std.test.assert_eq_str("trim -t 0.777", g_frac1, w_frac1)
+        let w_frac2 = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-ss", "2.7182", "-to", "5.1", "-i", "$wav6", "-f", "md5", "-"])?.stdout
+        let g_frac2 = bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-ss", "2.7182", "-to", "5.1", "-i", "$wav6", "-f", "md5", "-"])?.stdout
+        std.test.assert_eq_str("trim -ss 2.7182 -to 5.1", g_frac2, w_frac2)
+    }
+}
+
+test "fate-pcm 24bit/32bit/f32 conversions and framemd5 bit-exact" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fate_pcm_hi_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+
+        // pcm-real-24bit-to-16bit-bitexact
+        let hi_wav = "$dir/hi24_96k.wav"
+        let hi_flac = "$dir/hi24_96k.flac"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "anoisesrc=color=pink:r=96000:d=0.5", "-ac", "2", "-c:a", "pcm_s24le", "$hi_wav"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-i", "$hi_wav", "-c:a", "flac", "$hi_flac"])?
+        for f in ["$hi_wav", "$hi_flac"] {
+            let want = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$f", "-f", "md5", "-"])?.stdout
+            let got = bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$f", "-f", "md5", "-"])?.stdout
+            std.test.assert_eq_str("24bit->16bit $f", got, want)
+        }
+
+        // pcm-f32-and-s32-bitexact-conversions
+        let f32 = "$dir/f32.wav"
+        let s32 = "$dir/s32.wav"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=0.5", "-ac", "2", "-c:a", "pcm_f32le", "$f32"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=0.5", "-ac", "2", "-c:a", "pcm_s32le", "$s32"])?
+        for pair in [
+            ("$f32", "default"),
+            ("$f32", "pcm_s24le"),
+            ("$s32", "pcm_s24le"),
+            ("$s32", "pcm_s16le"),
+            ("$s32", "pcm_u8"),
+        ] {
+            let (src, codec) = pair
+            let want = if codec == "default" {
+                bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$src", "-f", "md5", "-"])?.stdout
+            } else {
+                bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$src", "-c:a", "$codec", "-f", "md5", "-"])?.stdout
+            }
+            let got = if codec == "default" {
+                bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$src", "-f", "md5", "-"])?.stdout
+            } else {
+                bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$src", "-c:a", "$codec", "-f", "md5", "-"])?.stdout
+            }
+            std.test.assert_eq_str("pcm conv $codec", got, want)
+        }
+
+        // audio-framemd5-mono-24bit-51-flac24
+        let mono16 = "$dir/mono16.wav"
+        let c51 = "$dir/c51.wav"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=0.5", "-ac", "1", "-c:a", "pcm_s16le", "$mono16"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=0.3", "-ac", "6", "-c:a", "pcm_s16le", "$c51"])?
+        for f in ["$mono16", "$hi_wav", "$c51", "$hi_flac"] {
+            let want = bffmpeg.fate.harness.norm_framemd5(bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$f", "-bitexact", "-f", "framemd5", "-"])?.stdout)
+            let got = bffmpeg.fate.harness.norm_framemd5(bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$f", "-bitexact", "-f", "framemd5", "-"])?.stdout)
+            std.test.assert_eq_str("framemd5 $f", got, want)
+        }
+    }
+}
+
+test "fate-lavf-audio aiff-sowt-s8-s24be, wav-100kb-junk, zero-size-wav, surround masks and probe" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fate_aud_edge_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+        let sw = "$dir/asynth1.sw"
+        bffmpeg.fate.harness.write_file_bytes(sw, bffmpeg.fate.gen.generate_audiogen_sw(44100u32, 2u32, 1u32).view_of())?
+        let wav_st = "$dir/stereo.wav"
+        let wav_s24 = "$dir/s24.wav"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "s16le", "-ar", "44100", "-ac", "2", "-i", "$sw", "-t", "1", "-c:a", "pcm_s16le", "$wav_st"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-i", "$wav_st", "-t", "0.5", "-c:a", "pcm_s24le", "$wav_s24"])?
+
+        // aiff-sowt-s8-s24be-decode
+        let aifc_sowt = "$dir/sowt.aiff"
+        let aiff_s8 = "$dir/s8.aiff"
+        let aiff_s24 = "$dir/s24.aiff"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-i", "$wav_st", "-t", "0.5", "-c:a", "pcm_s16le", "$aifc_sowt"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-i", "$wav_st", "-t", "0.5", "-c:a", "pcm_s8", "$aiff_s8"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-i", "$wav_s24", "-t", "0.5", "-c:a", "pcm_s24be", "$aiff_s24"])?
+        std.test.assert_eq_str(
+            "AIFC sowt"
+            bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$aifc_sowt", "-f", "md5", "-"])?.stdout
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$aifc_sowt", "-f", "md5", "-"])?.stdout
+        )
+        std.test.assert_eq_str(
+            "AIFF s8"
+            bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$aiff_s8", "-f", "md5", "-"])?.stdout
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$aiff_s8", "-f", "md5", "-"])?.stdout
+        )
+        std.test.assert_eq_str(
+            "AIFF s24be"
+            bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$aiff_s24", "-c:a", "pcm_s24le", "-f", "md5", "-"])?.stdout
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$aiff_s24", "-c:a", "pcm_s24le", "-f", "md5", "-"])?.stdout
+        )
+
+        // wav-100kb-metadata-chunk
+        let raw_w = bffmpeg.fate.harness.read_file_bytes(wav_st)?
+        let big = std.bytes.Bytes.with_capacity(raw_w.len() + 100008u64)
+        big.push_bytes(raw_w.view_of()[0u64..12u64])
+        big.push_bytes(b"JUNK")
+        big.push_u32_le(100000u32)
+        for _ in 0u64..100000u64 { big.push_byte(0x20u8) }
+        big.push_bytes(raw_w.view_of()[12u64..raw_w.len()])
+        let big_v = std.bytes.Bytes.into_vec(move big)
+        bffmpeg.fate.harness.write_u32_le(mut big_v, 4u64, (big_v.len() - 8u64).to_u32())
+        let big_path = "$dir/junk_100kb.wav"
+        bffmpeg.fate.harness.write_file_bytes(big_path, big_v.view_of())?
+        std.test.assert_eq_str(
+            "WAV 100KB JUNK"
+            bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$big_path", "-f", "md5", "-"])?.stdout
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$big_path", "-f", "md5", "-"])?.stdout
+        )
+
+        // zero-data-size-wav-recovery
+        let z_wav = "$dir/zero_data.wav"
+        let z_buf = bffmpeg.fate.harness.read_file_bytes(wav_st)?
+        if bffmpeg.fate.harness.find_subslice(z_buf.view_of(), b"data", 12u64) is .Some(dpos) {
+            bffmpeg.fate.harness.write_u32_le(mut z_buf, dpos + 4u64, 0u32)
+        }
+        bffmpeg.fate.harness.write_file_bytes(z_wav, z_buf.view_of())?
+        let z_ff = "$dir/zero_ff.flac"
+        let z_bf = "$dir/zero_bf.flac"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-i", "$z_wav", "$z_ff"])?
+        let r_zbf = bffmpeg.fate.harness.run_bffmpeg(["-y", "-i", "$z_wav", "$z_bf"])?
+        bffmpeg.fate.harness.assert_contains("zero-size wav warning", r_zbf.stderr, "warning:")
+        std.test.assert_eq_str(
+            "zero-data WAV md5"
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$z_bf", "-f", "md5", "-"])?.stdout
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$z_ff", "-f", "md5", "-"])?.stdout
+        )
+
+        // wav-surround-51-extensible-channel-layout
+        let w51 = "$dir/s51.wav"
+        let w51_bf = "$dir/s51_bf.wav"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=0.3", "-ac", "6", "-c:a", "pcm_s16le", "$w51"])?
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$w51", "$w51_bf"])?
+        let lay51 = bffmpeg.fate.harness.strip_trailing_comma(bffmpeg.fate.harness.run_ffprobe(["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=channel_layout", "-of", "csv=p=0", "$w51_bf"])?.stdout)
+        std.test.assert_eq_str("5.1 WAV layout", lay51, "5.1")
+        std.test.assert_eq_str(
+            "5.1 WAV md5"
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$w51_bf", "-f", "md5", "-"])?.stdout
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$w51", "-f", "md5", "-"])?.stdout
+        )
+
+        // wav-flac-surround-channel-masks-preserved
+        for spec in [
+            ("2.1", "2_1"),
+            ("4.0", "4_0"),
+            ("5.1(side)", "5_1_side"),
+            ("6.1", "6_1"),
+            ("7.0", "7_0"),
+            ("7.1(wide)", "7_1_wide"),
+        ] {
+            let (lay, tag) = spec
+            let src_w = "$dir/r8_$tag.wav"
+            let bf_w = "$dir/r8_${tag}_bf.wav"
+            let bf_f = "$dir/r8_${tag}_bf.flac"
+            let bf_f2w = "$dir/r8_${tag}_f2w.wav"
+            let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=$lay:d=0.15", "-c:a", "pcm_s16le", "$src_w"])?
+            let want_l = bffmpeg.fate.harness.strip_trailing_comma(bffmpeg.fate.harness.run_ffprobe(["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=channel_layout", "-of", "csv=p=0", "$src_w"])?.stdout)
+            let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$src_w", "$bf_w"])?
+            let got_w = bffmpeg.fate.harness.strip_trailing_comma(bffmpeg.fate.harness.run_ffprobe(["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=channel_layout", "-of", "csv=p=0", "$bf_w"])?.stdout)
+            std.test.assert_eq_str("WAV->WAV $lay", got_w, want_l)
+            let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$src_w", "$bf_f"])?
+            let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$bf_f", "$bf_f2w"])?
+            let got_f2w = bffmpeg.fate.harness.strip_trailing_comma(bffmpeg.fate.harness.run_ffprobe(["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=channel_layout", "-of", "csv=p=0", "$bf_f2w"])?.stdout)
+            std.test.assert_eq_str("WAV->FLAC->WAV $lay", got_f2w, want_l)
+        }
+
+        // probe-exact-surround-channel-layout
+        for spec in [
+            ("3.0", "0.1*sin(440*2*PI*t)|0.1*sin(440*2*PI*t)|0.1*sin(440*2*PI*t)", "3"),
+            ("quad", "0.1*sin(440*2*PI*t)|0.1*sin(440*2*PI*t)|0.1*sin(440*2*PI*t)|0.1*sin(440*2*PI*t)", "4"),
+            ("7.1(wide)", "0.1|0.1|0.1|0.1|0.1|0.1|0.1|0.1", "8"),
+        ] {
+            let (lay, expr, ch) = spec
+            let wp = "$dir/pr_$ch.wav"
+            let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "aevalsrc=$expr:s=48000:d=0.05:c=$lay", "$wp"])?
+            let pr = bffmpeg.fate.harness.run_bffmpeg(["probe", "--json", "$wp"])?.stdout
+            bffmpeg.fate.harness.assert_contains("probe layout $lay", pr, "\"channel_layout\":\"$lay\"")
+        }
+    }
+}
+
+test "fate-flac 16/24-bit stream, bad streaminfo, framemd5, trimmed blocks, tags and cover art" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fate_flac_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+        let sw = "$dir/asynth1.sw"
+        bffmpeg.fate.harness.write_file_bytes(sw, bffmpeg.fate.gen.generate_audiogen_sw(44100u32, 2u32, 1u32).view_of())?
+        let wav_st = "$dir/stereo.wav"
+        let wav_s24 = "$dir/s24.wav"
+        let flac16 = "$dir/ref16.flac"
+        let flac24 = "$dir/ref24.flac"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "s16le", "-ar", "44100", "-ac", "2", "-i", "$sw", "-t", "2", "-c:a", "pcm_s16le", "$wav_st"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-i", "$wav_st", "-t", "1", "-c:a", "pcm_s24le", "$wav_s24"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-i", "$wav_st", "-c:a", "flac", "$flac16"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-i", "$wav_s24", "-c:a", "flac", "$flac24"])?
+
+        // 16-bit decode & encode roundtrip
+        std.test.assert_eq_str(
+            "flac16 crc"
+            bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$flac16", "-f", "crc", "-"])?.stdout
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$flac16", "-f", "crc", "-"])?.stdout
+        )
+        let bf16 = "$dir/bf16.flac"
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$wav_st", "-c:a", "flac", "$bf16"])?
+        std.test.assert_eq_str(
+            "flac16 roundtrip"
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$bf16", "-f", "md5", "-"])?.stdout
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$wav_st", "-f", "md5", "-"])?.stdout
+        )
+
+        // 24-bit decode & encode roundtrip
+        std.test.assert_eq_str(
+            "flac24 decode"
+            bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$flac24", "-c:a", "pcm_s24le", "-f", "md5", "-"])?.stdout
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$flac24", "-c:a", "pcm_s24le", "-f", "md5", "-"])?.stdout
+        )
+        let bf24 = "$dir/bf24.flac"
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$wav_s24", "-c:a", "flac", "$bf24"])?
+        std.test.assert_eq_str(
+            "flac24 roundtrip"
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$bf24", "-c:a", "pcm_s24le", "-f", "md5", "-"])?.stdout
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$wav_s24", "-c:a", "pcm_s24le", "-f", "md5", "-"])?.stdout
+        )
+
+        // flac-wrong-streaminfo-total
+        let bad_fl = bffmpeg.fate.harness.read_file_bytes(flac16)?
+        bad_fl[22] = 0u8
+        bad_fl[23] = 0u8
+        bad_fl[24] = 0x30u8
+        bad_fl[25] = 0x39u8
+        let bad_fl_path = "$dir/bad_total.flac"
+        bffmpeg.fate.harness.write_file_bytes(bad_fl_path, bad_fl.view_of())?
+        std.test.assert_eq_str(
+            "flac bad streaminfo"
+            bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$bad_fl_path", "-f", "crc", "-"])?.stdout
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$bad_fl_path", "-f", "crc", "-"])?.stdout
+        )
+
+        // flac-framemd5-bitexact
+        let want_fmd5 = bffmpeg.fate.harness.norm_framemd5(bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$flac16", "-bitexact", "-f", "framemd5", "-"])?.stdout)
+        let got_fmd5 = bffmpeg.fate.harness.norm_framemd5(bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$flac16", "-bitexact", "-f", "framemd5", "-"])?.stdout)
+        std.test.assert_eq_str("flac framemd5", got_fmd5, want_fmd5)
+
+        // flac-trimmed-framemd5-block-sizes
+        let fl3 = "$dir/fl3.flac"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=4", "-ac", "2", "$fl3"])?
+        let ff_tr = bffmpeg.fate.harness.pkt_lines_only(bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-ss", "1.3", "-i", "$fl3", "-t", "2", "-bitexact", "-f", "framemd5", "-"])?.stdout)
+        let bf_tr = bffmpeg.fate.harness.pkt_lines_only(bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-ss", "1.3", "-i", "$fl3", "-t", "2", "-bitexact", "-f", "framemd5", "-"])?.stdout)
+        std.test.assert_eq_str("trimmed FLAC framemd5", bf_tr, ff_tr)
+
+        // flac-tags-copy-and-wav-warning + flac-cover-art-copy-and-wav-tag-warn + flac-cover-art-map-0a-and-hash-note
+        let tw = "$dir/tagged.wav"
+        let cov = "$dir/cov.png"
+        let flc = "$dir/cov.flac"
+        let flc_re = "$dir/cov_re.flac"
+        let flc_cp = "$dir/cov_cp.flac"
+        let tw_out = "$dir/tagged_out.flac"
+        let tg_wav = "$dir/cov_out.wav"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.2", "-metadata", "title=MySong", "-metadata", "artist=Me", "$tw"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "color=red:s=16x16:d=0.1", "-frames:v", "1", "$cov"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-i", "$tw", "-i", "$cov", "-map", "0:a", "-map", "1:v", "-c:a", "flac", "-c:v", "png", "-disposition:v:0", "attached_pic", "-metadata", "title=CoverSong", "$flc"])?
+        let r_tw = bffmpeg.fate.harness.run_bffmpeg(["-y", "-i", "$tw", "$tw_out"])?
+        bffmpeg.fate.harness.assert_contains("WAV tag warning", r_tw.stderr, "warning:")
+        let pr_flc = bffmpeg.fate.harness.run_bffmpeg(["probe", "$flc"])?.stdout
+        bffmpeg.fate.harness.assert_contains("FLAC probe attached pic", pr_flc, "attached pic")
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$flc", "$flc_re"])?
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$flc", "-c", "copy", "$flc_cp"])?
+        let fp_re = bffmpeg.fate.harness.run_ffprobe(["-v", "error", "-show_streams", "-show_format", "$flc_re"])?.stdout
+        bffmpeg.fate.harness.assert_contains("FLAC->FLAC attached_pic", fp_re, "attached_pic=1")
+        bffmpeg.fate.harness.assert_contains("FLAC->FLAC tag", fp_re, "CoverSong")
+        std.test.assert_msg(
+            bffmpeg.fate.harness.bytes_eq(bffmpeg.fate.harness.read_file_bytes(flc)?.view_of(), bffmpeg.fate.harness.read_file_bytes(flc_cp)?.view_of())
+            "FLAC -c copy byte-identical"
+        )
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-i", "$flc", "$tg_wav"])?
+
+        // flac-cover-art-map-0a-and-hash-note
+        let ff_map = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$flc", "-map", "0:a", "-f", "md5", "-"])?.stdout
+        let bf_map = bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$flc", "-map", "0:a", "-f", "md5", "-"])?.stdout
+        std.test.assert_eq_str("FLAC cover art -map 0:a", bf_map, ff_map)
+        let r_note = bffmpeg.fate.harness.run_bffmpeg(["-i", "$flc", "-f", "md5", "-"])?
+        bffmpeg.fate.harness.assert_contains("FLAC cover art hash note", r_note.stderr, "embedded picture")
+    }
+}

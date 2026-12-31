@@ -1,0 +1,258 @@
+namespace bffmpeg.fate.video_image_oracle_tests
+
+// Full Blood reproduction of FATE Y4M, image codec, and FFV1/AVI oracle suites from scripts/fate.mjs.
+
+test "fate-y4m pixfmts, framecrc/framemd5, trims (ntsc, off-frame, after-input), and interlacing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fate_y4m_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+
+        let y420 = "$dir/v420.y4m"
+        let y422 = "$dir/v422.y4m"
+        let y444 = "$dir/v444.y4m"
+        let ygray = "$dir/vgray.y4m"
+        let y20 = "$dir/v20.y4m"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=0.6:size=160x120:rate=10", "-pix_fmt", "yuv420p", "$y420"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=0.5:size=160x120:rate=10", "-pix_fmt", "yuv422p", "$y422"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=0.5:size=160x120:rate=10", "-pix_fmt", "yuv444p", "$y444"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=0.5:size=160x120:rate=10", "-pix_fmt", "gray", "$ygray"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=duration=2.0:size=160x120:rate=10", "-pix_fmt", "yuv420p", "$y20"])?
+
+        for pair in [("y4m-yuv420p", "$y420"), ("y4m-yuv422p", "$y422"), ("y4m-yuv444p", "$y444"), ("y4m-gray", "$ygray")] {
+            let (name, f) = pair
+            std.test.assert_eq_str(
+                name
+                bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$f", "-f", "crc", "-"])?.stdout
+                bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$f", "-f", "crc", "-"])?.stdout
+            )
+        }
+
+        // framecrc & framemd5 bit-exact
+        std.test.assert_eq_str(
+            "y4m-framecrc"
+            bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$y420", "-bitexact", "-f", "framecrc", "-"])?.stdout
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$y420", "-bitexact", "-f", "framecrc", "-"])?.stdout
+        )
+        std.test.assert_eq_str(
+            "y4m-framemd5"
+            bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$y420", "-bitexact", "-f", "framemd5", "-"])?.stdout
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$y420", "-bitexact", "-f", "framemd5", "-"])?.stdout
+        )
+
+        // y4m-trim-ss-t
+        std.test.assert_eq_str(
+            "y4m-trim-ss-t"
+            bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-ss", "0.5", "-i", "$y20", "-t", "1", "-f", "md5", "-"])?.stdout
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-ss", "0.5", "-i", "$y20", "-t", "1", "-f", "md5", "-"])?.stdout
+        )
+
+        // y4m-trim-ntsc-2997
+        let ntsc = "$dir/ntsc2997.y4m"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=duration=3:size=64x48:rate=30000/1001", "-pix_fmt", "yuv420p", "$ntsc"])?
+        std.test.assert_eq_str(
+            "29.97fps -t 1"
+            bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$ntsc", "-t", "1", "-f", "md5", "-"])?.stdout
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$ntsc", "-t", "1", "-f", "md5", "-"])?.stdout
+        )
+        std.test.assert_eq_str(
+            "29.97fps -ss 1"
+            bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-ss", "1", "-i", "$ntsc", "-f", "md5", "-"])?.stdout
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-ss", "1", "-i", "$ntsc", "-f", "md5", "-"])?.stdout
+        )
+
+        // y4m-trim-off-frame-6cases
+        let v10 = "$dir/v10.y4m"
+        let v2997 = "$dir/v2997.y4m"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=duration=10:size=32x24:rate=10", "-pix_fmt", "yuv420p", "$v10"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=duration=10:size=32x24:rate=30000/1001", "-pix_fmt", "yuv420p", "$v2997"])?
+        for spec in [
+            ("$v10", "-ss", "0.31"),
+            ("$v10", "-ss", "1.23"),
+            ("$v10", "-t", "1.23"),
+            ("$v2997", "-ss", "0.31"),
+            ("$v2997", "-ss", "0.55"),
+            ("$v2997", "-t", "0.55"),
+        ] {
+            let (f, flag, val) = spec
+            std.test.assert_eq_str(
+                "off-frame $flag $val"
+                bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "$flag", "$val", "-i", "$f", "-f", "md5", "-"])?.stdout
+                bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "$flag", "$val", "-i", "$f", "-f", "md5", "-"])?.stdout
+            )
+        }
+
+        // y4m-trim-after-input-half-frame (6 cases)
+        let y25 = "$dir/y25.y4m"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=64x48:r=25:d=4", "-pix_fmt", "yuv420p", "$y25"])?
+        for spec in [
+            ("1.1", "1"), ("0.5", "1"), ("0.7", "1"), ("0.1", "0.3"), ("0.5", "0.5"),
+        ] {
+            let (ss, t) = spec
+            std.test.assert_eq_str(
+                "after-i -ss $ss -t $t"
+                bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$y25", "-ss", "$ss", "-t", "$t", "-bitexact", "-f", "framemd5", "-"])?.stdout
+                bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$y25", "-ss", "$ss", "-t", "$t", "-bitexact", "-f", "framemd5", "-"])?.stdout
+            )
+        }
+        std.test.assert_eq_str(
+            "before-i -ss 1.1 -t 1"
+            bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-ss", "1.1", "-t", "1", "-i", "$y25", "-bitexact", "-f", "framemd5", "-"])?.stdout
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-ss", "1.1", "-t", "1", "-i", "$y25", "-bitexact", "-f", "framemd5", "-"])?.stdout
+        )
+
+        // y4m-interlaced-preserved-and-avi-guard
+        let iy = "$dir/inter.y4m"
+        let iy_out = "$dir/inter_out.y4m"
+        let ia_out = "$dir/inter_out.avi"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=64x48:r=25:d=0.2", "-vf", "setfield=tff", "-pix_fmt", "yuv420p", "$iy"])?
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$iy", "$iy_out"])?
+        let iy_bytes = bffmpeg.fate.harness.read_file_bytes(iy_out)?
+        let hdr_len = if iy_bytes.len() < 80u64 { iy_bytes.len() } else { 80u64 }
+        let hdr_str = std.text.from_utf8_lossy(iy_bytes.view_of()[0u64..hdr_len])
+        bffmpeg.fate.harness.assert_contains("Y4M It interlacing preserved", hdr_str, " It ")
+        let r_avi = bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-y", "-i", "$iy", "-c:v", "ffv1", "$ia_out"])?
+        bffmpeg.fate.harness.assert_nonzero_exit("interlaced FFV1 AVI refused", r_avi)
+        std.test.assert_msg(!bffmpeg.fate.harness.file_exists(ia_out), "interlaced AVI not created")
+    }
+}
+
+test "fate-image png ppm pgm bmp decode/encode roundtrip and opaque palette PNG" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fate_img_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+
+        let img_png = "$dir/img.png"
+        let img_ppm = "$dir/img.ppm"
+        let img_pgm = "$dir/img.pgm"
+        let img_bmp = "$dir/img.bmp"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=0.1:size=160x120:rate=10", "-frames:v", "1", "$img_png"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=0.1:size=160x120:rate=10", "-frames:v", "1", "$img_ppm"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=0.1:size=160x120:rate=10", "-frames:v", "1", "-pix_fmt", "gray", "$img_pgm"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=0.1:size=160x120:rate=10", "-frames:v", "1", "$img_bmp"])?
+
+        for pair in [("png", "$img_png"), ("ppm", "$img_ppm"), ("pgm", "$img_pgm"), ("bmp", "$img_bmp")] {
+            let (name, f) = pair
+            std.test.assert_eq_str(
+                "image-$name-decode"
+                bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$f", "-f", "crc", "-"])?.stdout
+                bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$f", "-f", "crc", "-"])?.stdout
+            )
+        }
+
+        // PNG & PPM encode roundtrip
+        let bf_png = "$dir/bf.png"
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$img_ppm", "$bf_png"])?
+        std.test.assert_eq_str(
+            "png roundtrip"
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$bf_png", "-f", "md5", "-"])?.stdout
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$img_ppm", "-f", "md5", "-"])?.stdout
+        )
+        let bf_ppm = "$dir/bf.ppm"
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$img_png", "$bf_ppm"])?
+        std.test.assert_eq_str(
+            "ppm roundtrip"
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$bf_ppm", "-f", "md5", "-"])?.stdout
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$img_png", "-f", "md5", "-"])?.stdout
+        )
+
+        // png-opaque-palette-preserves-color
+        let pal = "$dir/palette.png"
+        let pal_bf = "$dir/palette_bf.png"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=64x48:d=0.1", "-frames:v", "1", "-pix_fmt", "pal8", "$pal"])?
+        let prb = bffmpeg.fate.harness.run_bffmpeg(["probe", "$pal"])?.stdout
+        bffmpeg.fate.harness.assert_contains("pal8 probed as rgb24", prb, "rgb24")
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$pal", "$pal_bf"])?
+        std.test.assert_eq_str(
+            "pal8 rgb24 roundtrip"
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$pal_bf", "-pix_fmt", "rgb24", "-f", "md5", "-"])?.stdout
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$pal", "-pix_fmt", "rgb24", "-f", "md5", "-"])?.stdout
+        )
+    }
+}
+
+test "fate-ffv1-avi interop, trim+filter, truncated recovery, audio guard, and vprp SAR" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fate_avi_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+
+        let y420 = "$dir/v420.y4m"
+        let ygray = "$dir/vgray.y4m"
+        let y20 = "$dir/v20.y4m"
+        let wav_st = "$dir/st.wav"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=0.6:size=160x120:rate=10", "-pix_fmt", "yuv420p", "$y420"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=0.5:size=160x120:rate=10", "-pix_fmt", "gray", "$ygray"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=duration=2.0:size=160x120:rate=10", "-pix_fmt", "yuv420p", "$y20"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.6", "-ac", "2", "$wav_st"])?
+
+        // ffv1-avi yuv420p & gray interop
+        for pair in [("yuv420p", "$y420", "$dir/v420.avi"), ("gray", "$ygray", "$dir/vgray.avi")] {
+            let (tag, src, avi) = pair
+            let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$src", "-c:v", "ffv1", "$avi"])?
+            let want = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$src", "-f", "md5", "-"])?.stdout
+            std.test.assert_eq_str("ffv1 $tag ff dec", bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$avi", "-f", "md5", "-"])?.stdout, want)
+            std.test.assert_eq_str("ffv1 $tag bf dec", bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$avi", "-f", "md5", "-"])?.stdout, want)
+        }
+
+        // avi-ffv1-trim-filter-framemd5 & truncated recovery
+        let avi20 = "$dir/v20_ffv1.avi"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-i", "$y20", "-c:v", "ffv1", "-level", "3", "$avi20"])?
+        std.test.assert_eq_str(
+            "AVI trim+hflip"
+            bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-ss", "0.5", "-t", "1", "-i", "$avi20", "-vf", "hflip", "-f", "md5", "-"])?.stdout
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-ss", "0.5", "-t", "1", "-i", "$avi20", "-vf", "hflip", "-f", "md5", "-"])?.stdout
+        )
+        std.test.assert_eq_str(
+            "AVI framemd5"
+            bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$avi20", "-frames:v", "2", "-bitexact", "-f", "framemd5", "-"])?.stdout
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$avi20", "-frames:v", "2", "-bitexact", "-f", "framemd5", "-"])?.stdout
+        )
+        let r_bad_vf = bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-i", "$avi20", "-vf", "nonsense", "-f", "md5", "-"])?
+        bffmpeg.fate.harness.assert_nonzero_exit("AVI bad -vf refused", r_bad_vf)
+        let r_bad_cv = bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-y", "-i", "$avi20", "-c:v", "libx264", "$dir/bad.avi"])?
+        bffmpeg.fate.harness.assert_nonzero_exit("AVI bad -c:v refused", r_bad_cv)
+
+        // Truncated AVI recovery (60%)
+        let full = bffmpeg.fate.harness.read_file_bytes(avi20)?
+        let cut_len = (full.len() * 6u64) / 10u64
+        let cut = "$dir/v20_cut.avi"
+        bffmpeg.fate.harness.write_file_bytes(cut, full.view_of()[0u64..cut_len])?
+        std.test.assert_eq_str(
+            "truncated AVI recovery"
+            bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$cut", "-f", "md5", "-"])?.stdout
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$cut", "-f", "md5", "-"])?.stdout
+        )
+        // Golomb-Rice FFV1 v0/v1 cleanly refused
+        let gr_avi = "$dir/v1_gr.avi"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-i", "$y420", "-c:v", "ffv1", "$gr_avi"])?
+        let r_gr = bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-i", "$gr_avi", "-f", "md5", "-"])?
+        bffmpeg.fate.harness.assert_nonzero_exit("FFV1 Golomb-Rice refused cleanly", r_gr)
+
+        // avi-with-audio-probe-and-guard
+        let va_avi = "$dir/va.avi"
+        let va_noan = "$dir/va_noan.avi"
+        let va_an = "$dir/va_an.avi"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-i", "$y420", "-i", "$wav_st", "-t", "0.5", "-c:v", "ffv1", "-level", "3", "-c:a", "pcm_s16le", "$va_avi"])?
+        let prb = bffmpeg.fate.harness.run_bffmpeg(["probe", "--json", "$va_avi"])?.stdout
+        bffmpeg.fate.harness.assert_contains("AVI probe lists audio", prb, "\"codec_type\":\"audio\"")
+        let r_ref = bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-y", "-i", "$va_avi", "$va_noan"])?
+        bffmpeg.fate.harness.assert_nonzero_exit("AVI audio drop refused without -an", r_ref)
+        std.test.assert_msg(!bffmpeg.fate.harness.file_exists(va_noan), "refused AVI not created")
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$va_avi", "-an", "$va_an"])?
+        std.test.assert_eq_str(
+            "AVI -an decode"
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$va_an", "-f", "md5", "-"])?.stdout
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$va_avi", "-an", "-f", "md5", "-"])?.stdout
+        )
+
+        // avi-vprp-sar-preserved
+        let y43 = "$dir/y43.y4m"
+        let a43 = "$dir/a43.avi"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=64x48:r=25:d=0.4", "-vf", "setsar=4/3", "-pix_fmt", "yuv420p", "$y43"])?
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$y43", "-c:v", "ffv1", "$a43"])?
+        let sar = bffmpeg.fate.harness.run_ffprobe(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=sample_aspect_ratio", "-of", "csv=p=0", "$a43"])?.stdout
+        std.test.assert_eq_str("AVI vprp SAR", sar, "4:3")
+    }
+}

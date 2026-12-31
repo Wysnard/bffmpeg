@@ -107,7 +107,8 @@ priv fn parse_pan_filter(rest_in: str) -> AudioFilter fails { bffmpeg.avutil.err
         if kv.len() != 2u64 {
             fail bffmpeg.avutil.error.AvError.Unsupported { msg: "unsupported pan expression '$expr' (expected c0=cM or c1=cM)" }
         }
-        let lhs = parse_chan_ref(kv[0])?
+        let lhs_tok = kv[0].trim()
+        let lhs = if channels == 1u16 && lhs_tok == "FC" { 0u16 } else { parse_chan_ref(lhs_tok)? }
         let rhs = parse_chan_ref(kv[1])?
         if lhs == 0u16 {
             map_c0 = rhs

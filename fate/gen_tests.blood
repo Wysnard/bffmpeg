@@ -1,0 +1,387 @@
+namespace bffmpeg.fate.gen
+
+// Bit-exact pure-Blood ports of FFmpeg's tests/audiogen.c and tests/videogen.c (+ tests/utils.c).
+// No floating-point math is used so output is bit-for-bit identical to upstream FFmpeg FATE inputs.
+
+priv const AUDIOGEN_COS_TABLE: [i64; 130] = [
+    0x8000i64, 0x7ffei64, 0x7ff6i64, 0x7feai64, 0x7fd9i64, 0x7fc2i64, 0x7fa7i64, 0x7f87i64,
+    0x7f62i64, 0x7f38i64, 0x7f0ai64, 0x7ed6i64, 0x7e9di64, 0x7e60i64, 0x7e1ei64, 0x7dd6i64,
+    0x7d8ai64, 0x7d3ai64, 0x7ce4i64, 0x7c89i64, 0x7c2ai64, 0x7bc6i64, 0x7b5di64, 0x7aefi64,
+    0x7a7di64, 0x7a06i64, 0x798ai64, 0x790ai64, 0x7885i64, 0x77fbi64, 0x776ci64, 0x76d9i64,
+    0x7642i64, 0x75a6i64, 0x7505i64, 0x7460i64, 0x73b6i64, 0x7308i64, 0x7255i64, 0x719ei64,
+    0x70e3i64, 0x7023i64, 0x6f5fi64, 0x6e97i64, 0x6dcai64, 0x6cf9i64, 0x6c24i64, 0x6b4bi64,
+    0x6a6ei64, 0x698ci64, 0x68a7i64, 0x67bdi64, 0x66d0i64, 0x65dei64, 0x64e9i64, 0x63efi64,
+    0x62f2i64, 0x61f1i64, 0x60eci64, 0x5fe4i64, 0x5ed7i64, 0x5dc8i64, 0x5cb4i64, 0x5b9di64,
+    0x5a82i64, 0x5964i64, 0x5843i64, 0x571ei64, 0x55f6i64, 0x54cai64, 0x539bi64, 0x5269i64,
+    0x5134i64, 0x4ffbi64, 0x4ec0i64, 0x4d81i64, 0x4c40i64, 0x4afbi64, 0x49b4i64, 0x486ai64,
+    0x471di64, 0x45cdi64, 0x447bi64, 0x4326i64, 0x41cei64, 0x4074i64, 0x3f17i64, 0x3db8i64,
+    0x3c57i64, 0x3af3i64, 0x398di64, 0x3825i64, 0x36bai64, 0x354ei64, 0x33dfi64, 0x326ei64,
+    0x30fci64, 0x2f87i64, 0x2e11i64, 0x2c99i64, 0x2b1fi64, 0x29a4i64, 0x2827i64, 0x26a8i64,
+    0x2528i64, 0x23a7i64, 0x2224i64, 0x209fi64, 0x1f1ai64, 0x1d93i64, 0x1c0ci64, 0x1a83i64,
+    0x18f9i64, 0x176ei64, 0x15e2i64, 0x1455i64, 0x12c8i64, 0x113ai64, 0x0fabi64, 0x0e1ci64,
+    0x0c8ci64, 0x0afbi64, 0x096bi64, 0x07d9i64, 0x0648i64, 0x04b6i64, 0x0324i64, 0x0192i64,
+    0x0000i64, 0x0000i64,
+]
+
+@derive(Copy)
+priv struct Lcg {
+    seed: u32
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn myrnd(mut rng: Lcg, n: u32) -> i64 {
+    let s = rng.seed * 314159u32 + 1u32
+    rng.seed = s
+    if n == 256u32 {
+        (s >> 24u32).to_i64()
+    } else {
+        (s % n).to_i64()
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn audiogen_int_cos(a_in: i64) -> i64 {
+    let frac_one: i64 = 65536i64
+    let cshift: i64 = 7i64
+    let a = a_in & (frac_one - 1i64)
+    if a >= (frac_one / 2i64) {
+        a = frac_one - a
+    }
+    let neg: i64 = 0i64
+    if a > (frac_one / 4i64) {
+        neg = -1i64
+        a = (frac_one / 2i64) - a
+    }
+    let idx = (a >> cshift).to_u64()
+    let f = a & ((1i64 << cshift) - 1i64)
+    let p0 = AUDIOGEN_COS_TABLE[idx]
+    let p1 = AUDIOGEN_COS_TABLE[idx + 1u64]
+    let v0 = p0 + (((p1 - p0) * f + (1i64 << (cshift - 1i64))) >> cshift)
+    let v1 = (v0 ^ neg) - neg
+    v1 << 1i64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn push_s16_le(mut out: std.bytes.Bytes, v: i64) {
+    out.push_byte((v & 0xffi64).to_u8())
+    out.push_byte(((v >> 8i64) & 0xffi64).to_u8())
+}
+
+// Generate raw s16le audio matching FFmpeg's tests/audiogen.c (6 seconds).
+@overflow(wrap)
+pub fn generate_audiogen_sw(sample_rate: u32, nb_channels: u32, init_seed: u32) -> Vec<u8> {
+    let sr = sample_rate.to_i64()
+    let ch = nb_channels.to_u64()
+    let frac_bits: i64 = 16i64
+    let frac_one: i64 = 65536i64
+    let total_bytes = 6u64 * sample_rate.to_u64() * ch * 2u64
+    let out = std.bytes.Bytes.with_capacity(total_bytes)
+    let rng = Lcg { seed: init_seed }
+
+    // 1s of 1000 Hz sine
+    let a: i64 = 0i64
+    let step1000 = (1000i64 * frac_one) / sr
+    for _ in 0i64..sr {
+        let v = (audiogen_int_cos(a) * 10000i64) >> frac_bits
+        for _ in 0u64..ch { push_s16_le(mut out, v) }
+        a += step1000
+    }
+
+    // 1s of frequency sweep 100..10000 Hz
+    a = 0i64
+    for i in 0i64..sr {
+        let v = (audiogen_int_cos(a) * 10000i64) >> frac_bits
+        for _ in 0u64..ch { push_s16_le(mut out, v) }
+        let f = 100i64 + (((10000i64 - 100i64) * i) / sr)
+        a += (f * frac_one) / sr
+    }
+
+    // 0.5s of low-amplitude white noise
+    let half_sr = sr / 2i64
+    for _ in 0i64..half_sr {
+        let v = myrnd(mut rng, 20000u32) - 10000i64
+        for _ in 0u64..ch { push_s16_le(mut out, v) }
+    }
+
+    // 0.5s of high-amplitude white noise
+    for _ in 0i64..half_sr {
+        let v = myrnd(mut rng, 65535u32) - 32768i64
+        for _ in 0u64..ch { push_s16_le(mut out, v) }
+    }
+
+    // 1s of unrelated ramps per channel
+    let taba = Vec.filled(ch, 0i64)
+    let tabf1 = Vec.filled(ch, 0i64)
+    let tabf2 = Vec.filled(ch, 0i64)
+    for j in 0u64..ch {
+        taba[j] = 0i64
+        tabf1[j] = 100i64 + myrnd(mut rng, 5000u32)
+        tabf2[j] = 100i64 + myrnd(mut rng, 5000u32)
+    }
+    for i in 0i64..sr {
+        for j in 0u64..ch {
+            let v = (audiogen_int_cos(taba[j]) * 10000i64) >> frac_bits
+            push_s16_le(mut out, v)
+            let f = tabf1[j] + (((tabf2[j] - tabf1[j]) * i) / sr)
+            taba[j] = taba[j] + ((f * frac_one) / sr)
+        }
+    }
+
+    // 2s of 500 Hz with varying volume
+    a = 0i64
+    let ampa: i64 = 0i64
+    let step500 = (500i64 * frac_one) / sr
+    let step2 = (2i64 * frac_one) / sr
+    let two_sr = 2i64 * sr
+    for _ in 0i64..two_sr {
+        for j in 0u64..ch {
+            let amp0 = ((frac_one + audiogen_int_cos(ampa)) * 5000i64) >> frac_bits
+            let amp = if (j & 1u64) != 0u64 { 10000i64 - amp0 } else { amp0 }
+            let v = (audiogen_int_cos(a) * amp) >> frac_bits
+            push_s16_le(mut out, v)
+            a += step500
+            ampa += step2
+        }
+    }
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// Generate WAV matching FFmpeg's tests/data/asynth-44100-2.wav (audiogen.c 18-byte fmt chunk).
+pub fn generate_audiogen_wav(sample_rate: u32, nb_channels: u32, init_seed: u32) -> Vec<u8> {
+    let pcm = generate_audiogen_sw(sample_rate, nb_channels, init_seed)
+    let block_align: u16 = (2u32 * nb_channels).to_u16()
+    let data_size: u32 = pcm.len().to_u32()
+    let out = std.bytes.Bytes.with_capacity(46u64 + pcm.len())
+    out.push_bytes(b"RIFF")
+    out.push_u32_le(38u32 + data_size)
+    out.push_bytes(b"WAVEfmt ")
+    out.push_u32_le(18u32)
+    out.push_u16_le(1u16)
+    out.push_u16_le(nb_channels.to_u16())
+    out.push_u32_le(sample_rate)
+    out.push_u32_le(block_align.to_u32() * sample_rate)
+    out.push_u16_le(block_align)
+    out.push_u16_le(16u16)
+    out.push_u16_le(0u16)
+    out.push_bytes(b"data")
+    out.push_u32_le(data_size)
+    out.push_bytes(pcm.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// --- FFmpeg tests/videogen.c + tests/utils.c (vsynth1) ---
+
+@derive(Copy)
+priv struct VObj {
+    x: i64
+    y: i64
+    w: i64
+    h: i64
+    r: i64
+    g: i64
+    b: i64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn videogen_int_cos(a_in: i64) -> i64 {
+    let frac_one: i64 = 256i64
+    let a = a_in & (frac_one - 1i64)
+    if a >= (frac_one / 2i64) {
+        a = frac_one - a
+    }
+    let neg: i64 = 0i64
+    if a > (frac_one / 4i64) {
+        neg = -1i64
+        a = (frac_one / 2i64) - a
+    }
+    let v = frac_one - ((a * a) >> 4i64)
+    (v ^ neg) - neg
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn put_pixel(mut rgb: Vec<u8>, w: i64, h: i64, x: i64, y: i64, r: i64, g: i64, b: i64) {
+    if x < 0i64 || x >= w || y < 0i64 || y >= h {
+        return
+    }
+    let idx = (y * w + x).to_u64() * 3u64
+    rgb[idx] = (r & 0xffi64).to_u8()
+    rgb[idx + 1u64] = (g & 0xffi64).to_u8()
+    rgb[idx + 2u64] = (b & 0xffi64).to_u8()
+}
+
+// Exact port of tests/utils.c rgb24_to_yuv420p (FIX(x) = (int)(x * 256 + 0.5)).
+// FIX(0.29900)=77, FIX(0.58700)=150, FIX(0.11400)=29,
+// FIX(0.16874)=43, FIX(0.33126)=85, FIX(0.50000)=128,
+// FIX(0.41869)=107, FIX(0.08131)=21, ONE_HALF=128.
+@overflow(wrap)
+priv fn utils_rgb24_to_yuv420p(rgb: [u8], w: u64, h: u64, mut out: std.bytes.Bytes) {
+    let lum_sz = w * h
+    let cw = w / 2u64
+    let ch = h / 2u64
+    let cb = Vec.filled(cw * ch, 0u8)
+    let cr = Vec.filled(cw * ch, 0u8)
+    let lum = Vec.filled(lum_sz, 0u8)
+    let wrap3 = w * 3u64
+    let y: u64 = 0u64
+    let cidx: u64 = 0u64
+    while y < h {
+        let x: u64 = 0u64
+        while x < w {
+            let p0 = y * wrap3 + x * 3u64
+            let p1 = p0 + 3u64
+            let p2 = p0 + wrap3
+            let p3 = p2 + 3u64
+
+            let r0 = rgb[p0].to_i64()
+            let g0 = rgb[p0 + 1u64].to_i64()
+            let b0 = rgb[p0 + 2u64].to_i64()
+            let r1 = rgb[p1].to_i64()
+            let g1 = rgb[p1 + 1u64].to_i64()
+            let b1 = rgb[p1 + 2u64].to_i64()
+            let r2 = rgb[p2].to_i64()
+            let g2 = rgb[p2 + 1u64].to_i64()
+            let b2 = rgb[p2 + 2u64].to_i64()
+            let r3 = rgb[p3].to_i64()
+            let g3 = rgb[p3 + 1u64].to_i64()
+            let b3 = rgb[p3 + 2u64].to_i64()
+
+            let l0 = y * w + x
+            let l2 = l0 + w
+            lum[l0] = (((77i64 * r0 + 150i64 * g0 + 29i64 * b0 + 128i64) >> 8i64) & 0xffi64).to_u8()
+            lum[l0 + 1u64] = (((77i64 * r1 + 150i64 * g1 + 29i64 * b1 + 128i64) >> 8i64) & 0xffi64).to_u8()
+            lum[l2] = (((77i64 * r2 + 150i64 * g2 + 29i64 * b2 + 128i64) >> 8i64) & 0xffi64).to_u8()
+            lum[l2 + 1u64] = (((77i64 * r3 + 150i64 * g3 + 29i64 * b3 + 128i64) >> 8i64) & 0xffi64).to_u8()
+
+            let rs = r0 + r1 + r2 + r3
+            let gs = g0 + g1 + g2 + g3
+            let bs = b0 + b1 + b2 + b3
+            let cb_v = (((-43i64 * rs - 85i64 * gs + 128i64 * bs + 511i64) >> 10i64) + 128i64) & 0xffi64
+            let cr_v = (((128i64 * rs - 107i64 * gs - 21i64 * bs + 511i64) >> 10i64) + 128i64) & 0xffi64
+            cb[cidx] = cb_v.to_u8()
+            cr[cidx] = cr_v.to_u8()
+            cidx += 1u64
+            x += 2u64
+        }
+        y += 2u64
+    }
+    out.push_bytes(lum.view_of())
+    out.push_bytes(cb.view_of())
+    out.push_bytes(cr.view_of())
+}
+
+@overflow(wrap)
+priv fn gen_vsynth1_frame_rgb(num: i64, w: i64, h: i64, mut rng: Lcg, mut objs: Vec<VObj>, mut rgb: Vec<u8>) {
+    let frac_bits: i64 = 8i64
+    let frac_one: i64 = 256i64
+    if num == 0i64 {
+        objs.clear()
+        for _ in 0u64..10u64 {
+            let ox = myrnd(mut rng, w.to_u32())
+            let oy = myrnd(mut rng, h.to_u32())
+            let ow = myrnd(mut rng, (w / 4i64).to_u32()) + 10i64
+            let oh = myrnd(mut rng, (h / 4i64).to_u32()) + 10i64
+            let or = myrnd(mut rng, 256u32)
+            let og = myrnd(mut rng, 256u32)
+            let ob = myrnd(mut rng, 256u32)
+            objs.push(VObj { x: ox, y: oy, w: ow, h: oh, r: or, g: og, b: ob })
+        }
+    }
+
+    let dx = videogen_int_cos((num * frac_one) / 50i64) * 35i64
+    let dy = videogen_int_cos((num * frac_one) / 50i64 + frac_one / 10i64) * 30i64
+    for y in 0i64..h {
+        let y1 = (y << frac_bits) + dy
+        let r = ((y1 * 7i64) >> frac_bits) & 0xffi64
+        for x in 0i64..w {
+            let x1 = (x << frac_bits) + dx
+            let g = (((x1 + y1) * 9i64) >> frac_bits) & 0xffi64
+            let b = ((x1 * 5i64) >> frac_bits) & 0xffi64
+            let idx = (y * w + x).to_u64() * 3u64
+            rgb[idx] = r.to_u8()
+            rgb[idx + 1u64] = g.to_u8()
+            rgb[idx + 2u64] = b.to_u8()
+        }
+    }
+
+    // Noise patch
+    let rng1 = Lcg { seed: num.to_u32() }
+    for y in 0i64..26i64 {
+        for x in 0i64..26i64 {
+            let r = myrnd(mut rng1, 256u32)
+            let g = myrnd(mut rng1, 256u32)
+            let b = myrnd(mut rng1, 256u32)
+            put_pixel(mut rgb, w, h, x + 10i64, y + 30i64, r, g, b)
+        }
+    }
+
+    // Moving objects
+    for i in 0u64..10u64 {
+        let obj = objs[i]
+        let rng2 = Lcg { seed: i.to_u32() }
+        for y in 0i64..obj.h {
+            for x in 0i64..obj.w {
+                let r = obj.r + myrnd(mut rng2, 50u32)
+                let g = obj.g + myrnd(mut rng2, 50u32)
+                let b = obj.b + myrnd(mut rng2, 50u32)
+                put_pixel(mut rgb, w, h, x + obj.x, y + obj.y, r, g, b)
+            }
+        }
+        let nx = obj.x + myrnd(mut rng, 21u32) - 10i64
+        let ny = obj.y + myrnd(mut rng, 21u32) - 10i64
+        objs[i] = VObj { x: nx, y: ny, w: obj.w, h: obj.h, r: obj.r, g: obj.g, b: obj.b }
+    }
+}
+
+// Generate raw YUV420p stream matching FFmpeg's tests/data/vsynth1.yuv (352x288, 50 frames).
+// Exact upstream MD5: c5ccac874dbf808e9088bc3107860042 (7,603,200 bytes).
+pub fn generate_vsynth1_yuv(width: u32, height: u32, nb_frames: u32) -> Vec<u8> {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let frame_bytes = (w * h * 3u64) / 2u64
+    let out = std.bytes.Bytes.with_capacity(frame_bytes * nb_frames.to_u64())
+    let rgb = Vec.filled(w * h * 3u64, 0u8)
+    let rng = Lcg { seed: 1u32 }
+    let objs: Vec<VObj> = []
+    for num in 0i64..nb_frames.to_i64() {
+        gen_vsynth1_frame_rgb(num, width.to_i64(), height.to_i64(), mut rng, mut objs, mut rgb)
+        utils_rgb24_to_yuv420p(rgb.view_of(), w, h, mut out)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// Generate YUV4MPEG2 (.y4m) stream wrapping vsynth1 frames at 25/1 fps (matching FFmpeg lavf-y4m & vsynth1).
+pub fn generate_vsynth1_y4m(width: u32, height: u32, nb_frames: u32) -> Vec<u8> {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let frame_bytes = (w * h * 3u64) / 2u64
+    let out = std.bytes.Bytes.with_capacity(64u64 + (frame_bytes + 6u64) * nb_frames.to_u64())
+    out.push_str("YUV4MPEG2 W${width} H${height} F25:1 Ip A0:0 C420jpeg\n")
+    let rgb = Vec.filled(w * h * 3u64, 0u8)
+    let rng = Lcg { seed: 1u32 }
+    let objs: Vec<VObj> = []
+    for num in 0i64..nb_frames.to_i64() {
+        gen_vsynth1_frame_rgb(num, width.to_i64(), height.to_i64(), mut rng, mut objs, mut rgb)
+        out.push_bytes(b"FRAME\n")
+        utils_rgb24_to_yuv420p(rgb.view_of(), w, h, mut out)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// Generate a single vsynth1 frame as raw RGB24 bytes (width * height * 3) for image FATE tests.
+pub fn generate_vsynth1_rgb24_frame(frame_idx: u32, width: u32, height: u32) -> Vec<u8> {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let rgb = Vec.filled(w * h * 3u64, 0u8)
+    let rng = Lcg { seed: 1u32 }
+    let objs: Vec<VObj> = []
+    for num in 0i64..=frame_idx.to_i64() {
+        gen_vsynth1_frame_rgb(num, width.to_i64(), height.to_i64(), mut rng, mut objs, mut rgb)
+    }
+    rgb
+}

@@ -59,7 +59,7 @@ priv fn rac_enc_new() -> RacEnc {
 
 @overflow(wrap)
 priv fn rac_renorm_enc(mut c: RacEnc) {
-    if c.low < 0xff00u32 {
+    if c.low <= 0xff00u32 {
         if c.out_byte >= 0i32 {
             c.bytes.push(c.out_byte.to_u8())
         }

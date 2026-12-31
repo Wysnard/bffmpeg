@@ -19,6 +19,10 @@ pub enum SampleFmt {
     S32be
     F32le
     F32be
+    F64le
+    F64be
+    Alaw
+    Mulaw
 }
 
 pub fn sample_bytes(fmt: SampleFmt) -> u64 {
@@ -33,6 +37,10 @@ pub fn sample_bytes(fmt: SampleFmt) -> u64 {
         SampleFmt.S32be => 4u64
         SampleFmt.F32le => 4u64
         SampleFmt.F32be => 4u64
+        SampleFmt.F64le => 8u64
+        SampleFmt.F64be => 8u64
+        SampleFmt.Alaw => 1u64
+        SampleFmt.Mulaw => 1u64
     }
 }
 
@@ -52,6 +60,10 @@ pub fn sample_fmt_codec_name(fmt: SampleFmt) -> str {
         SampleFmt.S32be => "pcm_s32be"
         SampleFmt.F32le => "pcm_f32le"
         SampleFmt.F32be => "pcm_f32be"
+        SampleFmt.F64le => "pcm_f64le"
+        SampleFmt.F64be => "pcm_f64be"
+        SampleFmt.Alaw => "pcm_alaw"
+        SampleFmt.Mulaw => "pcm_mulaw"
     }
 }
 
@@ -67,6 +79,10 @@ pub fn parse_pcm_codec(name: str) -> Option<SampleFmt> {
         "pcm_s32be" | "s32be" => .Some(SampleFmt.S32be)
         "pcm_f32le" | "f32le" => .Some(SampleFmt.F32le)
         "pcm_f32be" | "f32be" => .Some(SampleFmt.F32be)
+        "pcm_f64le" | "f64le" => .Some(SampleFmt.F64le)
+        "pcm_f64be" | "f64be" => .Some(SampleFmt.F64be)
+        "pcm_alaw" | "alaw" | "al" => .Some(SampleFmt.Alaw)
+        "pcm_mulaw" | "mulaw" | "ul" => .Some(SampleFmt.Mulaw)
         _ => .None
     }
 }

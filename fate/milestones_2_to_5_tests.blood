@@ -1,0 +1,207 @@
+namespace bffmpeg.fate.milestones_2_to_5_tests
+
+// Full Blood reproduction of FATE Milestones 2, 3, 4, and 5 oracle suites:
+//   - M2: Matroska/WebM multi-input mux, OggFLAC, FFV1 v1, -r CFR fps, std.simd bicubic
+//   - M3: MP3, AAC-LC, Vorbis, Opus encode & cross-decode vs live ffmpeg
+//   - M4: H.264 lossless & lossy, VP9 lossy (exact decoder parity), AV1 (libdav1d decode)
+//   - M5: SRT/WebVTT/ASS + burn-in, MPEG-TS, HLS, DASH fMP4, -hwaccels, bffmpeg play
+
+test "fate-milestone2 mkv multi-input, ffv1 v1, oggflac, -r fps conversion, and SIMD bicubic" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fate_m2_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+
+        let y420 = "$dir/v420.y4m"
+        let wav_st = "$dir/st.wav"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=0.6:size=160x120:rate=10", "-pix_fmt", "yuv420p", "$y420"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=1", "-ac", "2", "-c:a", "pcm_s16le", "$wav_st"])?
+
+        // MKV multi-input (2 streams)
+        let mkv_out = "$dir/multi.mkv"
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$y420", "-i", "$wav_st", "$mkv_out"])?
+        let mkv_cnt = bffmpeg.fate.harness.run_ffprobe(["-v", "error", "-show_entries", "stream=index", "-of", "csv=p=0", "$mkv_out"])?.stdout.lines().len()
+        std.test.assert_eq("MKV multi-input stream count", mkv_cnt, 2u64)
+
+        // FFV1 v1 encode bit-exact vs ffmpeg
+        let avi_v1 = "$dir/ffv1_v1.avi"
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$y420", "-c:v", "ffv1", "-level", "1", "$avi_v1"])?
+        let want_v = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$y420", "-f", "md5", "-"])?.stdout
+        std.test.assert_eq_str("FFV1 v1 ff decode", bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$avi_v1", "-f", "md5", "-"])?.stdout, want_v)
+        std.test.assert_eq_str("FFV1 v1 bf decode", bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$avi_v1", "-f", "md5", "-"])?.stdout, want_v)
+
+        // OggFLAC bit-exact vs ffmpeg
+        let ogg_out = "$dir/flac.oga"
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$wav_st", "-c:a", "flac", "$ogg_out"])?
+        let want_a = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$wav_st", "-f", "md5", "-"])?.stdout
+        std.test.assert_eq_str("OggFLAC ff decode", bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$ogg_out", "-f", "md5", "-"])?.stdout, want_a)
+        std.test.assert_eq_str("OggFLAC bf decode", bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$ogg_out", "-f", "md5", "-"])?.stdout, want_a)
+
+        // -r 20 (12f), -r 5 (3f) & SIMD bicubic 240x180
+        let fps20 = "$dir/fps20.y4m"
+        let fps5 = "$dir/fps5.y4m"
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$y420", "-r", "20", "$fps20"])?
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$y420", "-r", "5", "$fps5"])?
+        std.test.assert_eq_str("-r 20 frame count", bffmpeg.fate.harness.run_ffprobe(["-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", "$fps20"])?.stdout, "12")
+        std.test.assert_eq_str("-r 5 frame count", bffmpeg.fate.harness.run_ffprobe(["-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", "$fps5"])?.stdout, "3")
+        let bic = "$dir/bicubic.y4m"
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$y420", "-vf", "scale=240:180:flags=bicubic", "$bic"])?
+        std.test.assert_eq_str("SIMD bicubic dims", bffmpeg.fate.harness.run_ffprobe(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0", "$bic"])?.stdout, "240,180")
+    }
+}
+
+test "fate-milestone3 mp3, aac-lc, vorbis, and opus encode/decode interop vs live ffmpeg" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fate_m3_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+
+        let sine = "$dir/sine440.wav"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.5", "-ac", "2", "$sine"])?
+
+        // bffmpeg encode -> live ffmpeg decode + bffmpeg self-decode
+        for spec in [("mp3", "mp3"), ("aac", "aac"), ("ogg", "vorbis"), ("opus", "opus")] {
+            let (ext, codec) = spec
+            let enc = "$dir/bf.$ext"
+            let dec_ff = "$dir/ff_dec_$ext.wav"
+            let dec_bf = "$dir/bf_dec_$ext.wav"
+            let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$sine", "-c:a", "$codec", "$enc"])?
+            let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-i", "$enc", "$dec_ff"])?
+            std.test.assert_msg(bffmpeg.fate.harness.file_size(dec_ff)? >= 4000u64, "$codec ffmpeg decode >= 4000B")
+            let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$enc", "$dec_bf"])?
+            std.test.assert_msg(bffmpeg.fate.harness.file_size(dec_bf)? >= 4000u64, "$codec bffmpeg decode >= 4000B")
+        }
+
+        // live ffmpeg encode -> bffmpeg decode (AAC, MP3, Vorbis, Opus)
+        let ff_aac = "$dir/ff.aac"
+        let bf_from_aac = "$dir/bf_from_ff_aac.wav"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-i", "$sine", "-c:a", "aac", "$ff_aac"])?
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$ff_aac", "$bf_from_aac"])?
+        std.test.assert_msg(bffmpeg.fate.harness.file_size(bf_from_aac)? >= 4000u64, "bffmpeg decodes ffmpeg AAC")
+
+        let ff_mp3 = "$dir/ff.mp3"
+        let bf_from_mp3 = "$dir/bf_from_ff_mp3.wav"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-i", "$sine", "-c:a", "libmp3lame", "$ff_mp3"])?
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$ff_mp3", "$bf_from_mp3"])?
+        std.test.assert_msg(bffmpeg.fate.harness.file_size(bf_from_mp3)? >= 4000u64, "bffmpeg decodes ffmpeg MP3")
+    }
+}
+
+test "fate-milestone4 h264 lossless & lossy parity, vp9 parity, and av1 libdav1d interop" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fate_m4_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+
+        let y420 = "$dir/v420.y4m"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=0.6:size=160x120:rate=10", "-pix_fmt", "yuv420p", "$y420"])?
+        let want_md5 = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$y420", "-f", "md5", "-"])?.stdout
+
+        // H.264 lossless (-crf 0) bit-exact vs ffmpeg
+        let h264_ll = "$dir/ll.h264"
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$y420", "-c:v", "h264", "-crf", "0", "$h264_ll"])?
+        std.test.assert_eq_str("H.264 -crf 0 ff decode", bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$h264_ll", "-f", "md5", "-"])?.stdout, want_md5)
+
+        // H.264 lossy (-crf 20) exact decoder parity between bffmpeg & ffmpeg
+        let h264_l = "$dir/lossy.h264"
+        let h264_bf = "$dir/h264_bf.y4m"
+        let h264_ff = "$dir/h264_ff.y4m"
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$y420", "-c:v", "h264", "-crf", "20", "$h264_l"])?
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$h264_l", "$h264_bf"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-i", "$h264_l", "$h264_ff"])?
+        std.test.assert_eq_str(
+            "H.264 lossy decoder parity"
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$h264_bf", "-f", "md5", "-"])?.stdout
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$h264_ff", "-f", "md5", "-"])?.stdout
+        )
+
+        // VP9 lossy exact decoder parity between bffmpeg & ffmpeg
+        let vp9_ivf = "$dir/vp9.ivf"
+        let vp9_bf = "$dir/vp9_bf.y4m"
+        let vp9_ff = "$dir/vp9_ff.y4m"
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$y420", "-c:v", "vp9", "-crf", "20", "$vp9_ivf"])?
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$vp9_ivf", "$vp9_bf"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-i", "$vp9_ivf", "$vp9_ff"])?
+        std.test.assert_eq_str(
+            "VP9 lossy decoder parity"
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$vp9_bf", "-f", "md5", "-"])?.stdout
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$vp9_ff", "-f", "md5", "-"])?.stdout
+        )
+
+        // AV1 encode -> live ffmpeg/libdav1d decode (6/6 frames)
+        let av1_ivf = "$dir/av1.ivf"
+        let av1_ff = "$dir/av1_ff.y4m"
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$y420", "-c:v", "av1", "$av1_ivf"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-i", "$av1_ivf", "$av1_ff"])?
+        std.test.assert_eq_str(
+            "AV1 libdav1d frame count"
+            bffmpeg.fate.harness.run_ffprobe(["-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", "$av1_ff"])?.stdout
+            "6"
+        )
+    }
+}
+
+test "fate-milestone5 subtitles, burn-in, mpegts, hls, dash fmp4, -hwaccels, and ffplay" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fate_m5_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+
+        let y420 = "$dir/v420.y4m"
+        let wav_st = "$dir/st.wav"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=0.6:size=160x120:rate=10", "-pix_fmt", "yuv420p", "$y420"])?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=0.6", "-ac", "2", "-c:a", "pcm_s16le", "$wav_st"])?
+
+        // Subtitles SRT -> WebVTT -> ASS + burn-in
+        let srt = "$dir/sub.srt"
+        let vtt = "$dir/sub.vtt"
+        let ass = "$dir/sub.ass"
+        bffmpeg.fate.harness.write_file_bytes(srt, b"1\n00:00:00,000 --> 00:00:00,500\nHELLO BLOOD\n\n2\n00:00:00,500 --> 00:00:01,500\nMILESTONE FIVE\n")?
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$srt", "$vtt"])?
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$vtt", "$ass"])?
+        std.test.assert_eq_str("WebVTT ffprobe", bffmpeg.fate.harness.run_ffprobe(["-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0", "$vtt"])?.stdout, "webvtt")
+        std.test.assert_eq_str("ASS ffprobe", bffmpeg.fate.harness.run_ffprobe(["-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0", "$ass"])?.stdout, "ass")
+
+        let burned = "$dir/burned.y4m"
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$y420", "-vf", "subtitles=$srt", "$burned"])?
+        std.test.assert_msg(
+            !bffmpeg.fate.harness.bytes_eq(bffmpeg.fate.harness.read_file_bytes(burned)?.view_of(), bffmpeg.fate.harness.read_file_bytes(y420)?.view_of())
+            "subtitle burn-in modifies pixels"
+        )
+
+        // MPEG-TS & HLS
+        let ts_path = "$dir/av.ts"
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$y420", "-i", "$wav_st", "$ts_path"])?
+        let ts_codecs = bffmpeg.fate.harness.run_ffprobe(["-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0", "$ts_path"])?.stdout
+        bffmpeg.fate.harness.assert_contains("TS has h264", ts_codecs, "h264")
+        bffmpeg.fate.harness.assert_contains("TS has aac", ts_codecs, "aac")
+
+        let hls_path = "$dir/live.m3u8"
+        let hls_out = "$dir/hls_dec.y4m"
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$y420", "-f", "hls", "-hls_time", "1", "$hls_path"])?
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$hls_path", "$hls_out"])?
+
+        // DASH + fMP4
+        let mpd_path = "$dir/dash.mpd"
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$y420", "-f", "dash", "-hls_time", "1", "$mpd_path"])?
+        let init_b = bffmpeg.fate.harness.read_file_bytes("$dir/dash_init.mp4")?
+        let seg_b = bffmpeg.fate.harness.read_file_bytes("$dir/dash_chunk_000.m4s")?
+        let comb = std.bytes.Bytes.with_capacity(init_b.len() + seg_b.len())
+        comb.push_bytes(init_b.view_of())
+        comb.push_bytes(seg_b.view_of())
+        let comb_path = "$dir/dash_comb.mp4"
+        bffmpeg.fate.harness.write_file_bytes(comb_path, comb.view_of())?
+        std.test.assert_eq_str(
+            "DASH fMP4 ffprobe"
+            bffmpeg.fate.harness.run_ffprobe(["-v", "error", "-show_entries", "stream=codec_name,width,height", "-of", "csv=p=0", "$comb_path"])?.stdout
+            "h264,160,120"
+        )
+
+        // -hwaccels + bffmpeg play -autoexit -nodisp
+        let hw = bffmpeg.fate.harness.run_bffmpeg(["-hwaccels"])?.stdout
+        bffmpeg.fate.harness.assert_contains("hwaccels simd", hw, "simd")
+        bffmpeg.fate.harness.assert_contains("hwaccels auto", hw, "auto")
+        let play = bffmpeg.fate.harness.run_bffmpeg(["play", "-autoexit", "-nodisp", "-hwaccel", "auto", "$y420"])?
+        bffmpeg.fate.harness.assert_contains("ffplay played 6 frames", play.stderr, "played 6 frames")
+    }
+}

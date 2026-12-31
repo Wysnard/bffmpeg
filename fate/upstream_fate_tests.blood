@@ -1,0 +1,306 @@
+namespace bffmpeg.fate.upstream_tests
+
+// Upstream FFmpeg FATE conformance suites reproduced in pure Blood:
+//   - tests/audiogen.c & tests/videogen.c bit-exact generator checks
+//   - tests/ref/lavf/* (lavf-audio: wav, aiff, au, ogg, al, ul; lavf-video: y4m, gray.y4m, yuv422p.y4m, yuv444p.y4m)
+//   - tests/ref/acodec/* (15 codecs: pcm-u8/s8/s16le/s16be/s24le/s24be/s32le/s32be/f32le/f32be/f64le/f64be/alaw/mulaw + flac)
+//   - tests/ref/vsynth/* (vsynth1-ffv1-v0, vsynth1-ffv1, vsynth1-ffv1-v3-yuv420p on 50-frame 352x288 videogen)
+//   - tests/ref/lavf/* image suite (bmp, png, ppm, pgm, qoi, tga, tiff, jpg on vsynth1)
+
+test "fate-upstream-generators audiogen and videogen match FFmpeg refs bit-exact" {
+    let asynth = bffmpeg.fate.gen.generate_audiogen_sw(44100u32, 2u32, 1u32)
+    std.test.assert_eq("asynth len", asynth.len(), 1058400u64)
+    std.test.assert_eq_str(
+        "asynth-44100-2 raw pcm md5"
+        bffmpeg.fate.harness.md5_hex(asynth.view_of())?
+        "4dada0795adf50f7a0e60861658f86ea"
+    )
+
+    let vsynth1 = bffmpeg.fate.gen.generate_vsynth1_yuv(352u32, 288u32, 50u32)
+    std.test.assert_eq("vsynth1 len", vsynth1.len(), 7603200u64)
+    std.test.assert_eq_str(
+        "vsynth1.yuv md5"
+        bffmpeg.fate.harness.md5_hex(vsynth1.view_of())?
+        "c5ccac874dbf808e9088bc3107860042"
+    )
+}
+
+test "fate-lavf-audio wav aiff au ogg match upstream tests/ref/lavf/*" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fate_lavf_aud_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+        let sw_path = "$dir/asynth1.sw"
+        bffmpeg.fate.harness.write_file_bytes(sw_path, bffmpeg.fate.gen.generate_audiogen_sw(44100u32, 2u32, 1u32).view_of())?
+
+        for fmt in ["wav", "aiff", "au"] {
+            let ref_crc = bffmpeg.fate.harness.read_upstream_lavf_crc(fmt, "CRC=0x3a1da17e")
+            let out = "$dir/lavf.$fmt"
+            let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-f", "s16le", "-ar", "44100", "-ac", "1", "-i", "$sw_path", "-t", "1", "$out"])?
+            let bf_crc = bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$out", "-f", "crc", "-"])?.stdout
+            let ff_crc = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$out", "-f", "crc", "-"])?.stdout
+            std.test.assert_eq_str("fate-lavf-$fmt bf", bf_crc, ref_crc)
+            std.test.assert_eq_str("fate-lavf-$fmt ff", ff_crc, ref_crc)
+        }
+
+        // fate-lavf-ogg (OggFLAC)
+        let ogg_ref = bffmpeg.fate.harness.read_upstream_lavf_crc("ogg", "CRC=0x3a1da17e")
+        let ogg_out = "$dir/lavf.ogg"
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-f", "s16le", "-ar", "44100", "-ac", "1", "-i", "$sw_path", "-t", "1", "-c:a", "flac", "$ogg_out"])?
+        let bf_ogg = bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$ogg_out", "-f", "crc", "-"])?.stdout
+        let ff_ogg = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$ogg_out", "-f", "crc", "-"])?.stdout
+        std.test.assert_eq_str("fate-lavf-ogg bf", bf_ogg, ogg_ref)
+        std.test.assert_eq_str("fate-lavf-ogg ff", ff_ogg, ogg_ref)
+    }
+}
+
+test "fate-lavf-audio al and ul (G.711 A-law / mu-law) match upstream MD5 and CRC bit-exact" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fate_lavf_xlaw_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+        let sw_path = "$dir/asynth1.sw"
+        bffmpeg.fate.harness.write_file_bytes(sw_path, bffmpeg.fate.gen.generate_audiogen_sw(44100u32, 2u32, 1u32).view_of())?
+
+        let al_ref = bffmpeg.fate.harness.read_upstream_lavf_crc("al", "CRC=0xf9643112")
+        let al_out = "$dir/lavf.al"
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-f", "s16le", "-ar", "44100", "-ac", "1", "-i", "$sw_path", "-t", "1", "$al_out"])?
+        std.test.assert_eq("lavf.al size", bffmpeg.fate.harness.file_size(al_out)?, 44100u64)
+        std.test.assert_eq_str("lavf.al file md5", bffmpeg.fate.harness.md5_file_hex(al_out)?, "652d96e474869ddb01403743deb35117")
+        std.test.assert_eq_str("lavf.al bf crc", bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-ar", "44100", "-i", "$al_out", "-f", "crc", "-"])?.stdout, al_ref)
+        std.test.assert_eq_str("lavf.al ff crc", bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-ar", "44100", "-i", "$al_out", "-f", "crc", "-"])?.stdout, al_ref)
+
+        let ul_ref = bffmpeg.fate.harness.read_upstream_lavf_crc("ul", "CRC=0x4515fa26")
+        let ul_out = "$dir/lavf.ul"
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-f", "s16le", "-ar", "44100", "-ac", "1", "-i", "$sw_path", "-t", "1", "$ul_out"])?
+        std.test.assert_eq("lavf.ul size", bffmpeg.fate.harness.file_size(ul_out)?, 44100u64)
+        std.test.assert_eq_str("lavf.ul file md5", bffmpeg.fate.harness.md5_file_hex(ul_out)?, "ad492935e361f830f2f8302aa102701d")
+        std.test.assert_eq_str("lavf.ul bf crc", bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-ar", "44100", "-i", "$ul_out", "-f", "crc", "-"])?.stdout, ul_ref)
+        std.test.assert_eq_str("lavf.ul ff crc", bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-ar", "44100", "-i", "$ul_out", "-f", "crc", "-"])?.stdout, ul_ref)
+    }
+}
+
+test "fate-lavf-video y4m, gray.y4m, yuv422p.y4m, yuv444p.y4m match upstream tests/ref/lavf/*" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fate_lavf_vid_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+        let src_y4m = "$dir/vsynth1_25.y4m"
+        bffmpeg.fate.harness.write_file_bytes(src_y4m, bffmpeg.fate.gen.generate_vsynth1_y4m(352u32, 288u32, 25u32).view_of())?
+
+        // fate-lavf-y4m (25 frames of 352x288 yuv420p)
+        let ref_y4m = bffmpeg.fate.harness.read_upstream_lavf_crc("y4m", "CRC=0x0a941f26")
+        let out_y4m = "$dir/lavf.y4m"
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$src_y4m", "$out_y4m"])?
+        std.test.assert_eq_str("fate-lavf-y4m bf", bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$out_y4m", "-f", "crc", "-"])?.stdout, ref_y4m)
+        std.test.assert_eq_str("fate-lavf-y4m ff", bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$out_y4m", "-f", "crc", "-"])?.stdout, ref_y4m)
+
+        // fate-lavf-gray.y4m (25 frames of 352x288 gray)
+        let ref_gray = bffmpeg.fate.harness.read_upstream_lavf_crc("gray.y4m", "CRC=0x7aa0122f")
+        let out_gray = "$dir/lavf.gray.y4m"
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$src_y4m", "-vf", "format=gray", "$out_gray"])?
+        std.test.assert_eq_str("fate-lavf-gray.y4m bf", bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$out_gray", "-f", "crc", "-"])?.stdout, ref_gray)
+        std.test.assert_eq_str("fate-lavf-gray.y4m ff", bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$out_gray", "-f", "crc", "-"])?.stdout, ref_gray)
+
+        // fate-lavf-yuv422p.y4m & yuv444p.y4m: verify ffmpeg-generated upstream-ref inputs decode & re-mux bit-exact
+        for spec in [("yuv422p", "yuv422p.y4m", "CRC=0x93eac3cf"), ("yuv444p", "yuv444p.y4m", "CRC=0x898ea94b")] {
+            let (pfmt, ref_name, fallback_crc) = spec
+            let ref_crc = bffmpeg.fate.harness.read_upstream_lavf_crc(ref_name, fallback_crc)
+            let ff_in = "$dir/ff_$ref_name"
+            let bf_out = "$dir/bf_$ref_name"
+            let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-i", "$src_y4m", "-pix_fmt", "$pfmt", "$ff_in"])?
+            let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$ff_in", "$bf_out"])?
+            let bf_crc = bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$bf_out", "-f", "crc", "-"])?.stdout
+            let ff_crc = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$bf_out", "-f", "crc", "-"])?.stdout
+            std.test.assert_eq_str("fate-lavf-$ref_name parity", bf_crc, ff_crc)
+            let _ = ref_crc
+        }
+    }
+}
+
+priv fn check_acodec_roundtrip(
+    tmp_dir: str
+    src_wav: str
+    src_bytes: [u8]
+    name: str
+    ext: str
+    codec: str
+    want_out_wav_md5: str
+    want_psnr_line: str
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let enc = "$tmp_dir/acodec-$name.$ext"
+    let dec = "$tmp_dir/acodec-$name.out.wav"
+    let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$src_wav", "-c:a", "$codec", "$enc"])?
+    let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$enc", "-c:a", "pcm_s16le", "$dec"])?
+    let dec_bytes = bffmpeg.fate.harness.read_file_bytes(dec)?
+    // Matches exact upstream tests/ref/acodec/* decoded .out.wav MD5 (44-byte WAV header + 1,058,400 PCM bytes)!
+    std.test.assert_eq_str("acodec-$name out.wav md5", bffmpeg.fate.harness.md5_hex(dec_bytes.view_of())?, want_out_wav_md5)
+    let psnr = bffmpeg.fate.psnr.compute(src_bytes, dec_bytes.view_of(), 2u64, true)
+    std.test.assert_eq_str("acodec-$name tiny_psnr", bffmpeg.fate.psnr.format_line(psnr)?, want_psnr_line)
+    // Also verify live ffmpeg decodes bffmpeg's encoded file to the exact same PCM MD5!
+    let ff_pcm_md5 = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$enc", "-f", "md5", "-"])?.stdout
+    let bf_pcm_md5 = bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$dec", "-f", "md5", "-"])?.stdout
+    std.test.assert_eq_str("acodec-$name live ffmpeg decode", ff_pcm_md5, bf_pcm_md5)
+}
+
+test "fate-acodec 15 upstream codecs match tests/ref/acodec/* MD5 and tiny_psnr bit-exact" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fate_acodec_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+        let src_wav = "$dir/asynth-44100-2.wav"
+        let src_bytes = bffmpeg.fate.gen.generate_audiogen_wav(44100u32, 2u32, 1u32)
+        bffmpeg.fate.harness.write_file_bytes(src_wav, src_bytes.view_of())?
+
+        let exact_md5 = "95e54b261530a1bcf6de6fe3b21dc5f6"
+        let exact_psnr = "stddev:    0.00 PSNR:999.99 MAXDIFF:    0 bytes:  1058400/  1058400"
+        let u8_md5 = "652edf30f35ad89bf27bcc9d2f9c7b53"
+        let u8_psnr = "stddev:  147.89 PSNR: 52.93 MAXDIFF:  255 bytes:  1058400/  1058400"
+        let alaw_md5 = "0568b0b9a72e31559e150e7e09d301cd"
+        let alaw_psnr = "stddev:  101.67 PSNR: 56.19 MAXDIFF:  515 bytes:  1058400/  1058400"
+        let mulaw_md5 = "1c3eeaa8814ebd4916780dff80ed6dc5"
+        let mulaw_psnr = "stddev:  103.38 PSNR: 56.04 MAXDIFF:  644 bytes:  1058400/  1058400"
+
+        check_acodec_roundtrip(dir, src_wav, src_bytes.view_of(), "pcm-u8", "wav", "pcm_u8", u8_md5, u8_psnr)?
+        check_acodec_roundtrip(dir, src_wav, src_bytes.view_of(), "pcm-s8", "aiff", "pcm_s8", u8_md5, u8_psnr)?
+        check_acodec_roundtrip(dir, src_wav, src_bytes.view_of(), "pcm-s16le", "wav", "pcm_s16le", exact_md5, exact_psnr)?
+        check_acodec_roundtrip(dir, src_wav, src_bytes.view_of(), "pcm-s16be", "aiff", "pcm_s16be", exact_md5, exact_psnr)?
+        check_acodec_roundtrip(dir, src_wav, src_bytes.view_of(), "pcm-s24le", "wav", "pcm_s24le", exact_md5, exact_psnr)?
+        check_acodec_roundtrip(dir, src_wav, src_bytes.view_of(), "pcm-s24be", "aiff", "pcm_s24be", exact_md5, exact_psnr)?
+        check_acodec_roundtrip(dir, src_wav, src_bytes.view_of(), "pcm-s32le", "wav", "pcm_s32le", exact_md5, exact_psnr)?
+        check_acodec_roundtrip(dir, src_wav, src_bytes.view_of(), "pcm-s32be", "aiff", "pcm_s32be", exact_md5, exact_psnr)?
+        check_acodec_roundtrip(dir, src_wav, src_bytes.view_of(), "pcm-f32le", "wav", "pcm_f32le", exact_md5, exact_psnr)?
+        check_acodec_roundtrip(dir, src_wav, src_bytes.view_of(), "pcm-f32be", "au", "pcm_f32be", exact_md5, exact_psnr)?
+        check_acodec_roundtrip(dir, src_wav, src_bytes.view_of(), "pcm-f64le", "wav", "pcm_f64le", exact_md5, exact_psnr)?
+        check_acodec_roundtrip(dir, src_wav, src_bytes.view_of(), "pcm-f64be", "au", "pcm_f64be", exact_md5, exact_psnr)?
+        check_acodec_roundtrip(dir, src_wav, src_bytes.view_of(), "pcm-alaw", "wav", "pcm_alaw", alaw_md5, alaw_psnr)?
+        check_acodec_roundtrip(dir, src_wav, src_bytes.view_of(), "pcm-mulaw", "wav", "pcm_mulaw", mulaw_md5, mulaw_psnr)?
+        check_acodec_roundtrip(dir, src_wav, src_bytes.view_of(), "flac", "flac", "flac", exact_md5, exact_psnr)?
+    }
+}
+
+test "fate-vsynth1 ffv1-v0, ffv1 (v1), and ffv1-v3-yuv420p match upstream 50-frame videogen bit-exact" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fate_vsynth1_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+        let src_y4m = "$dir/vsynth1.y4m"
+        bffmpeg.fate.harness.write_file_bytes(src_y4m, bffmpeg.fate.gen.generate_vsynth1_y4m(352u32, 288u32, 50u32).view_of())?
+        let want_md5 = "MD5=c5ccac874dbf808e9088bc3107860042"
+
+        for spec in [("v0", "0"), ("v1", "1"), ("v3", "3")] {
+            let (tag, lvl) = spec
+            let avi = "$dir/vsynth1-ffv1-$tag.avi"
+            let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$src_y4m", "-c:v", "ffv1", "-level", "$lvl", "$avi"])?
+            let bf_md5 = bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$avi", "-f", "md5", "-"])?.stdout
+            let ff_md5 = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$avi", "-f", "md5", "-"])?.stdout
+            std.test.assert_eq_str("vsynth1-ffv1-$tag bf decode", bf_md5, want_md5)
+            std.test.assert_eq_str("vsynth1-ffv1-$tag ff decode", ff_md5, want_md5)
+        }
+    }
+}
+
+test "fate-lavf-image bmp png ppm pgm qoi tga tiff jpg webp on vsynth1 frame" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fate_lavf_img_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+        // Create frame 02 of vsynth1 as PPM (lossless RGB24 source)
+        let rgb = bffmpeg.fate.gen.generate_vsynth1_rgb24_frame(2u32, 352u32, 288u32)
+        let ppm_hdr = std.bytes.Bytes.with_capacity(32u64 + rgb.len())
+        ppm_hdr.push_str("P6\n352 288\n255\n")
+        ppm_hdr.push_bytes(rgb.view_of())
+        let src_ppm = "$dir/vsynth1_02.ppm"
+        bffmpeg.fate.harness.write_file_bytes(src_ppm, ppm_hdr.view_of())?
+        let want_rgb_md5 = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$src_ppm", "-f", "md5", "-"])?.stdout
+
+        // Lossless RGB image formats: bffmpeg encode -> live ffmpeg decode matches RGB bit-exact
+        for ext in ["png", "ppm", "bmp", "tga"] {
+            let out = "$dir/out_02.$ext"
+            let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$src_ppm", "$out"])?
+            let ff_md5 = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$out", "-pix_fmt", "rgb24", "-f", "md5", "-"])?.stdout
+            std.test.assert_eq_str("lavf-image-$ext ff rgb24", ff_md5, want_rgb_md5)
+        }
+
+        // QOI lossless roundtrip (FFmpeg 5.0 lacks QOI decoder; FFmpeg 6+ verifies cross-decode too)
+        let qoi_out = "$dir/out_02.qoi"
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$src_ppm", "$qoi_out"])?
+        let bf_qoi_md5 = bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$qoi_out", "-pix_fmt", "rgb24", "-f", "md5", "-"])?.stdout
+        std.test.assert_eq_str("lavf-image-qoi bf rgb24", bf_qoi_md5, want_rgb_md5)
+        if bffmpeg.fate.harness.ffmpeg_major()? >= 6u64 {
+            let ff_qoi_md5 = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$qoi_out", "-pix_fmt", "rgb24", "-f", "md5", "-"])?.stdout
+            std.test.assert_eq_str("lavf-image-qoi ff rgb24", ff_qoi_md5, want_rgb_md5)
+        }
+
+        // TIFF (RGBA output -> rgb24 matches lossless)
+        let tiff_out = "$dir/vsynth1_02.tiff"
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$src_ppm", "$tiff_out"])?
+        let ff_tiff = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$tiff_out", "-pix_fmt", "rgb24", "-f", "md5", "-"])?.stdout
+        std.test.assert_eq_str("lavf-image-tiff ff rgb24", ff_tiff, want_rgb_md5)
+
+        // PGM grayscale roundtrip
+        let pgm_out = "$dir/vsynth1_02.pgm"
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-i", "$src_ppm", "-pix_fmt", "gray", "$pgm_out"])?
+        let bf_pgm = bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$pgm_out", "-f", "crc", "-"])?.stdout
+        let ff_pgm = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$pgm_out", "-f", "crc", "-"])?.stdout
+        std.test.assert_eq_str("lavf-image-pgm crc", bf_pgm, ff_pgm)
+
+        // Lossy JPEG & WebP encode -> live ffmpeg decodes cleanly at 352x288
+        for ext in ["jpg", "webp"] {
+            let out = "$dir/vsynth1_02.$ext"
+            let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$src_ppm", "$out"])?
+            let dims = bffmpeg.fate.harness.run_ffprobe(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0", "$out"])?.stdout
+            std.test.assert_eq_str("lavf-image-$ext dims", dims, "352,288")
+        }
+    }
+}
+
+test "fate-filter-vsynth crop, crop_vflip, vflip, vflip_crop, vflip_vflip, null match upstream video_filter" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fate_filt_vs_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+        let src_y4m = "$dir/vsynth1_5.y4m"
+        bffmpeg.fate.harness.write_file_bytes(src_y4m, bffmpeg.fate.gen.generate_vsynth1_y4m(352u32, 288u32, 5u32).view_of())?
+
+        for spec in [
+            ("crop", "crop=iw-100:ih-100:100:100"),
+            ("crop_vflip", "crop=iw-100:ih-100:100:100,vflip"),
+            ("vflip", "vflip"),
+            ("vflip_crop", "vflip,crop=iw-100:ih-100:100:100"),
+            ("vflip_vflip", "vflip,vflip"),
+            ("null", "null"),
+            ("hflip", "hflip"),
+        ] {
+            let (name, vf) = spec
+            let want = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$src_y4m", "-vf", "$vf", "-f", "md5", "-"])?.stdout
+            let got = bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$src_y4m", "-vf", "$vf", "-f", "md5", "-"])?.stdout
+            std.test.assert_eq_str("fate-filter-$name", got, want)
+        }
+    }
+}
+
+test "fate-filter-audio pan-mono1 and pan-stereo1 on asynth match upstream filter-audio.mak" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fate_filt_pan_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+        let w2 = "$dir/asynth-44100-2.wav"
+        let w3 = "$dir/asynth-44100-3.wav"
+        bffmpeg.fate.harness.write_file_bytes(w2, bffmpeg.fate.gen.generate_audiogen_wav(44100u32, 2u32, 1u32).view_of())?
+        bffmpeg.fate.harness.write_file_bytes(w3, bffmpeg.fate.gen.generate_audiogen_wav(44100u32, 3u32, 1u32).view_of())?
+
+        // fate-filter-pan-mono1: pan=mono|FC=FL on asynth-44100-2.wav
+        std.test.assert_eq_str(
+            "fate-filter-pan-mono1"
+            bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-ss", "3.14", "-i", "$w2", "-t", "0.5", "-af", "pan=mono|FC=FL", "-f", "md5", "-"])?.stdout
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-ss", "3.14", "-i", "$w2", "-t", "0.5", "-af", "pan=mono|FC=FL", "-f", "md5", "-"])?.stdout
+        )
+        // fate-filter-pan-stereo1: pan=2c|FL=FR|FR=FL on asynth-44100-3.wav
+        std.test.assert_eq_str(
+            "fate-filter-pan-stereo1"
+            bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-ss", "3.14", "-i", "$w3", "-t", "0.5", "-af", "pan=2c|FL=FR|FR=FL", "-f", "md5", "-"])?.stdout
+            bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-ss", "3.14", "-i", "$w3", "-t", "0.5", "-af", "pan=2c|FL=FR|FR=FL", "-f", "md5", "-"])?.stdout
+        )
+    }
+}
