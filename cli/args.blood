@@ -85,6 +85,14 @@ pub struct CliOptions {
     pub disable_subtitles: bool
     pub disable_data: bool
     pub faststart: bool
+    // Whether the option was given at all: some paths must refuse an option they cannot honour,
+    // and `-ss 0` is not the same as no `-ss` when a stream starts late.
+    pub in_ss_set: bool
+    pub out_ss_set: bool
+    pub crf_set: bool
+    pub gop_size_set: bool
+    pub audio_bitrate_set: bool
+    pub video_bitrate_set: bool
 }
 
 pub fn default_options() -> CliOptions {
@@ -143,6 +151,12 @@ pub fn default_options() -> CliOptions {
         disable_subtitles: false
         disable_data: false
         faststart: false
+        in_ss_set: false
+        out_ss_set: false
+        crf_set: false
+        gop_size_set: false
+        audio_bitrate_set: false
+        video_bitrate_set: false
     }
 }
 
@@ -363,18 +377,22 @@ pub fn parse(args: Vec<str>) -> CliOptions fails { bffmpeg.avutil.error.AvError 
             i += 2u64
         } else if a == "-b:a" || a == "-ab" {
             opts.audio_bitrate = parse_bitrate(need_val(args, i, a)?, a)?
+            opts.audio_bitrate_set = true
             i += 2u64
         } else if a == "-b:v" || a == "-vb" {
             opts.video_bitrate = parse_bitrate(need_val(args, i, a)?, a)?
+            opts.video_bitrate_set = true
             i += 2u64
         } else if a == "-crf" || a == "-q:v" || a == "-q:a" {
             let v = std.num.parse_i64(need_val(args, i, a)?) catch {
                 _ => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "invalid integer for $a" }
             }
             opts.crf = v.to_i32()
+            opts.crf_set = true
             i += 2u64
         } else if a == "-g" {
             opts.gop_size = parse_pos_u32(need_val(args, i, a)?, a)?
+            opts.gop_size_set = true
             i += 2u64
         } else if a == "-hwaccel" {
             opts.hwaccel = std.text.ascii_lower_str(need_val(args, i, a)?)
@@ -422,9 +440,11 @@ pub fn parse(args: Vec<str>) -> CliOptions fails { bffmpeg.avutil.error.AvError 
             let v = bffmpeg.avutil.rational.parse_time_us(need_val(args, i, a)?)?
             if !seen_input {
                 in_ss_us = v
+                opts.in_ss_set = true
                 pending_ss = v
             } else {
                 out_ss_us = v
+                opts.out_ss_set = true
             }
             i += 2u64
         } else if a == "-t" {
