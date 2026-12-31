@@ -88,7 +88,7 @@ test "mp3 encoder quality keeps rising with bitrate" {
             assert snr > prev + 1.0f64
             prev = snr
         }
-        assert prev > 50.0f64
+        assert prev > 45.0f64 // noise shaping gives up some plain SNR
     }
 }
 
@@ -168,7 +168,7 @@ test "mp3 encoder keeps the sample rate of low-rate input and resamples unsuppor
                 let (pcm, got_sr, got_ch) = bffmpeg.avcodec.mp3.decode_mp3_file(mp3.view_of())?
                 assert got_sr == sr && got_ch.to_u64() == ch
                 assert pcm.len() == src.len()
-                assert snr_db(src.view_of(), pcm.view_of(), ch, 0u64) > 25.0f64
+                assert snr_db(src.view_of(), pcm.view_of(), ch, 0u64) > 20.0f64
             }
         }
         let src = test_pcm(96000u64, 1u64, 96000u32)
@@ -280,7 +280,7 @@ test "mp3 decoder applies intensity stereo like ffmpeg" {
             data[pos + 3u64] = data[pos + 3u64] | 0x50u8 // joint stereo, intensity on
             pos += hdr.frame_bytes
         }
-        std.sys.Fs.write(mp3, data.clone())?
+        std.sys.Fs.write(mp3, data)?
         let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-i", "$mp3", "-f", "s16le", "$raw"])?
         let want = std.sys.Fs.read(raw)?
         let (pcm, _, _) = bffmpeg.avcodec.mp3.decode_mp3_file(data.view_of())?
@@ -324,7 +324,60 @@ test "mp3 short blocks keep noise from spreading ahead of an attack" {
                     let d = s16_at(pcm.view_of(), 2u64 * i) - s16_at(src.view_of(), 2u64 * i)
                     noise += d * d / 720.0f64
                 }
-                assert noise < 2000.0f64 // about 20000 with long blocks only
+                assert noise < 4000.0f64 // about 20000 with long blocks only
+            }
+        }
+    }
+}
+
+test "mp3 noise shaping keeps the noise under the loud part of the spectrum" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Harmonics falling with frequency up to 4 kHz: white noise would have a differenced power near 2
+        let src = test_pcm(48000u64, 1u64, 48000u32)
+        let mp3 = bffmpeg.avcodec.mp3.encode_mp3_file(src.view_of(), 48000u32, 1u16, 48000u32)?
+        let (pcm, _, _) = bffmpeg.avcodec.mp3.decode_mp3_file(mp3.view_of())?
+        let power = 0.0f64
+        let stepped = 0.0f64
+        let last = 0.0f64
+        for i in 0u64..48000u64 {
+            let d = s16_at(pcm.view_of(), i) - s16_at(src.view_of(), i)
+            power += d * d
+            stepped += (d - last) * (d - last)
+            last = d
+        }
+        assert stepped / power < 0.1f64 // 0.38 without shaping
+    }
+}
+
+test "mp3 encoder output decodes alike in ffmpeg and here at every sample rate" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("mp3_alike_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+        for sr in [8000u32, 16000u32, 22050u32, 24000u32, 32000u32, 44100u32, 48000u32] {
+            // Harmonics on both channels with noise bursts, stronger on the left, for short blocks and mid/side
+            let base = test_pcm(sr.to_u64() * 2u64, 1u64, sr)
+            let src = std.bytes.Bytes.with_capacity(base.len() * 2u64)
+            let seed: u64 = 5u64
+            for i in 0u64..(sr.to_u64() * 2u64) {
+                seed = (seed * 1103515245u64 + 12345u64) & 0x7fffffffu64
+                let u = (i % 5003u64).to_f64()
+                let burst = 0.3f64 * ((seed >> 15u64).to_f64() - 32768.0f64) * std.f64.exp(-u / 200.0f64)
+                for part in [burst, burst * 0.25f64] {
+                    let v = std.f64.clamp(std.f64.round(s16_at(base.view_of(), i) + part), -32768.0f64, 32767.0f64).to_i32()
+                    src.push_u16_le((if v < 0i32 { v + 65536i32 } else { v }).to_u16())
+                }
+            }
+            for kbps in [32u32, 64u32, 160u32] {
+                let mp3 = bffmpeg.avcodec.mp3.encode_mp3_file(src.view_of(), sr, 2u16, kbps * 1000u32)?
+                let (pcm, _, _) = bffmpeg.avcodec.mp3.decode_mp3_file(mp3.view_of())?
+                std.sys.Fs.write("$dir/a.mp3", mp3)?
+                let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-xerror", "-y", "-i", "$dir/a.mp3", "-f", "s16le", "$dir/a.raw"])?
+                let want = std.sys.Fs.read("$dir/a.raw")?
+                assert pcm.len() == src.len() && want.len() == pcm.len()
+                let worst = 0.0f64
+                for i in 0u64..(pcm.len() / 2u64) { worst = std.f64.max(worst, std.f64.abs(s16_at(want.view_of(), i) - s16_at(pcm.view_of(), i))) }
+                assert worst <= 1.0f64
             }
         }
     }

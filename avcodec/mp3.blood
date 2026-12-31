@@ -1521,8 +1521,8 @@ priv fn mp3_pick_table(sums: [u32; 16], escapes: u32, mx: i32) -> (u32, u32) {
 }
 
 // FFmpeg 5.0 places the edge between the 24 kHz scalefactor bands 17 and 18 differently from ISO 13818-3, LAME,
-// Apple's decoder and FFmpeg 6.1. The encoder never ends a region there, so that
-// every decoder reads the same. 99 when there is no such band.
+// Apple's decoder and FFmpeg 6.1. The encoder never ends a region there and gives both bands one scalefactor, so
+// that every decoder reads the same. 99 when there is no such band.
 priv fn mp3_disputed_band(rate: Mp3Rate) -> u64 {
     if rate.ver == 2u8 && rate.sr_idx == 1u8 { 18u64 } else { 99u64 }
 }
@@ -1555,6 +1555,303 @@ priv fn mp3_region_cost(q: [i32], from: u64, to: u64, huff: Mp3HuffEnc) -> (u32,
     }
     let (bits, sel) = mp3_pick_table(acc, es, mx)
     (bits + signs, sel)
+}
+
+// ---- Noise shaping ----
+//
+// Masking threshold per scalefactor band, after J. D. Johnston, "Transform coding of audio signals using
+// perceptual noise criteria" (1988):
+//   1. band energies from the MDCT, spread over the Bark scale with Schroeder's spreading function;
+//   2. minus an offset between 14.5 + 0.3 z dB (tone masking noise) and 5.5 dB (noise masking tone), chosen by
+//      the spectral flatness around the band. Johnston has 14.5 + z; the smaller slope gave less noise above the
+//      threshold of an independent (BS.1387 style) ear model at 64 kb/s;
+//   3. never below the threshold in quiet (Terhardt 1979), taking a full scale sine as 96 dB SPL.
+// The scalefactors then make every band's noise the same number of dB above or below its threshold.
+
+priv const MP3_TONE_OFFSET: f64 = 14.5f64      // dB
+priv const MP3_TONE_SLOPE: f64 = 0.3f64        // dB per Bark
+priv const MP3_NOISE_OFFSET: f64 = 5.5f64      // dB
+priv const MP3_TONAL_RANGE: f64 = 20.0f64      // dB of flatness from pure noise to pure tone
+priv const MP3_WIDTH_BIAS: f64 = 0.7f64        // 0 = equal noise-to-mask ratio, 1 = least total noise-to-mask ratio
+priv const MP3_LONG_SHAPING: f64 = 0.85f64     // part of the wanted gain differences to follow at first
+priv const MP3_SHORT_SHAPING: f64 = 0.0f64     // short blocks: one level per window, their scalefactors cost too much
+
+// Scalefactor bands in coding order: 22 long ones, or 13 x 3 short ones (band by band, window by window).
+priv struct Mp3Bands {
+    windows: u64
+    count: u64
+    edge: Vec<u64>
+    quiet: Vec<f64>    // threshold in quiet, as energy
+    bark: Vec<f64>     // centre
+    width: Vec<f64>    // Bark width
+    spread: Vec<f64>   // [to][from], one window
+    bias: Vec<f64>     // log2 of the noise a band gets relative to its threshold, up to a constant
+}
+
+priv fn mp3_bark(f: f64) -> f64 {
+    13.0f64 * std.f64.atan(0.00076f64 * f) + 3.5f64 * std.f64.atan((f / 7500.0f64) * (f / 7500.0f64))
+}
+
+priv fn build_mp3_bands(short: bool, rate: Mp3Rate) -> Mp3Bands {
+    let windows: u64 = if short { 3u64 } else { 1u64 }
+    let n: u64 = if short { 13u64 } else { 22u64 }
+    let hz = rate.sample_rate.to_f64() / (if short { 384.0f64 } else { 1152.0f64 })
+    let out = Mp3Bands { windows, count: n * windows, edge: [0u64], quiet: [], bark: [], width: [], spread: [], bias: [] }
+    for b in 0u64..n {
+        let lo = if short { sfb_short_at(rate.ver, rate.sr_idx, b) } else { sfb_long_at(rate.ver, rate.sr_idx, b) }
+        let hi = if short { sfb_short_at(rate.ver, rate.sr_idx, b + 1u64) } else { sfb_long_at(rate.ver, rate.sr_idx, b + 1u64) }
+        let least = 1000.0f64
+        for k in lo..hi {
+            let f = (k.to_f64() + 0.5f64) * hz / 1000.0f64
+            let d = f - 3.3f64
+            least = std.f64.min(least, 3.64f64 * std.f64.pow(f, -0.8f64) - 6.5f64 * std.f64.exp(-0.6f64 * d * d) + 0.001f64 * f * f * f * f)
+        }
+        for _ in 0u64..windows {
+            out.edge.push(out.edge[out.edge.len() - 1u64] + hi - lo)
+            out.quiet.push(std.f64.pow(10.0f64, (std.f64.min(least, 80.0f64) - 96.0f64) / 10.0f64))
+        }
+        let z0 = mp3_bark(lo.to_f64() * hz)
+        let z1 = mp3_bark(hi.to_f64() * hz)
+        out.bark.push((z0 + z1) / 2.0f64)
+        out.width.push(z1 - z0)
+        // Total noise over threshold is least when bands that cost many bits per Bark get more of it
+        out.bias.push(MP3_WIDTH_BIAS * std.f64.log2((hi - lo).to_f64() / (z1 - z0)))
+    }
+    for to in 0u64..n {
+        let sum = 0.0f64
+        for from in 0u64..n {
+            let d = out.bark[to] - out.bark[from] + 0.474f64
+            let v = std.f64.pow(10.0f64, (15.81f64 + 7.5f64 * d - 17.5f64 * std.f64.sqrt(1.0f64 + d * d)) / 10.0f64)
+            out.spread.push(v)
+            sum += v
+        }
+        for from in 0u64..n { out.spread[to * n + from] /= sum }
+    }
+    out
+}
+
+// Allowed noise energy in every band of one granule.
+@inline(never)
+@overflow(wrap)
+priv fn mp3_threshold(spec: [f64], bands: Mp3Bands, mut thr: [f64]) {
+    let n = bands.bark.len()
+    let energy: [f64; 39] = [0.0f64; 39]
+    let logs: [f64; 39] = [0.0f64; 39]
+    for b in 0u64..bands.count {
+        for k in bands.edge[b]..bands.edge[b + 1u64] {
+            let e = spec[k] * spec[k]
+            energy[b] += e
+            if bands.windows == 1u64 { logs[b] += std.f64.log2(e + 1e-14f64) }
+        }
+    }
+    for w in 0u64..bands.windows {
+        for b in 0u64..n {
+            let at = b * bands.windows + w
+            let e = 0.0f64
+            for from in 0u64..n { e += bands.spread[b * n + from] * energy[from * bands.windows + w] }
+            let tonal = 0.0f64
+            if bands.windows == 1u64 {
+                // Flatness over the band and its neighbours; noise gives -5.5 dB in an MDCT, a tone far less
+                let lo = if b > 0u64 { b - 1u64 } else { b }
+                let hi = std.num.min(b + 2u64, n)
+                let sum = 0.0f64
+                let log = 0.0f64
+                for i in lo..hi {
+                    sum += energy[i]
+                    log += logs[i]
+                }
+                let lines = (bands.edge[hi] - bands.edge[lo]).to_f64()
+                let flat = 3.0103f64 * (log / lines - std.f64.log2(sum / lines + 1e-14f64))
+                tonal = std.f64.clamp((-5.5f64 - flat) / MP3_TONAL_RANGE, 0.0f64, 1.0f64)
+            }
+            let drop = tonal * (MP3_TONE_OFFSET + MP3_TONE_SLOPE * bands.bark[b]) + (1.0f64 - tonal) * MP3_NOISE_OFFSET
+            thr[at] = std.f64.max(e * std.f64.pow(10.0f64, -drop / 10.0f64), bands.quiet[at])
+        }
+    }
+}
+// Short windows resolve no tones, so noise next to a steady tone would pass as masked: no window may have more
+// noise than the long transform of the same granule allows in the same frequency range.
+priv fn mp3_limit_short(long_thr: [f64; 22], long_bands: Mp3Bands, short_bands: Mp3Bands, mut thr: [f64]) {
+    for b in 0u64..13u64 {
+        let lo = short_bands.edge[3u64 * b]
+        let hi = short_bands.edge[3u64 * b + 3u64]  // three windows of a third of the lines each: long line numbers
+        let sum = 0.0f64
+        for i in 0u64..22u64 {
+            let from = std.num.max(long_bands.edge[i], lo)
+            let to = std.num.min(long_bands.edge[i + 1u64], hi)
+            if to > from { sum += long_thr[i] * (to - from).to_f64() / (long_bands.edge[i + 1u64] - long_bands.edge[i]).to_f64() }
+        }
+        for w in 0u64..3u64 { thr[3u64 * b + w] = std.f64.min(thr[3u64 * b + w], sum) }
+    }
+}
+
+// Global gain at which each band's quantisation noise meets its threshold. The noise of the power-law
+// quantiser with step G is close to 4/27 G^1.5 times the sum of sqrt|x|.
+@inline(never)
+@overflow(wrap)
+priv fn mp3_wanted_gains(spec: [f64], thr: [f64], bands: Mp3Bands, mut want: [f64]) {
+    for b in 0u64..bands.count {
+        let roots = 0.0f64
+        let energy = 0.0f64
+        for k in bands.edge[b]..bands.edge[b + 1u64] {
+            let a = std.f64.abs(spec[k])
+            roots += std.f64.sqrt(a)
+            energy += a * a
+        }
+        // Bands below their threshold need no bits: they follow the others
+        want[b] = if energy <= thr[b] { 1000.0f64 }
+            else { 210.0f64 + 8.0f64 / 3.0f64 * std.f64.log2(6.75f64 * thr[b] / roots) + 8.0f64 / 3.0f64 * bands.bias[b / bands.windows] }
+    }
+    mp3_soften(mut want, bands, if bands.windows == 3u64 { MP3_SHORT_SHAPING } else { MP3_LONG_SHAPING })
+}
+
+// Pull the wanted gains of each window towards their mean; 1 keeps them, 0 makes them equal.
+@overflow(wrap)
+priv fn mp3_soften(mut want: [f64], bands: Mp3Bands, keep: f64) {
+    for w in 0u64..bands.windows {
+        let sum = 0.0f64
+        let total = 0.0f64
+        for b in 0u64..bands.bark.len() {
+            if want[b * bands.windows + w] < 999.0f64 {
+                sum += want[b * bands.windows + w] * bands.width[b]
+                total += bands.width[b]
+            }
+        }
+        for b in 0u64..bands.bark.len() {
+            let v = want[b * bands.windows + w]
+            if v < 999.0f64 { want[b * bands.windows + w] = sum / total + keep * (v - sum / total) }
+        }
+    }
+}
+
+// Scalefactors of one granule: band b is quantised 2 (1 + scale) (sf + pretab) + 8 window_gain steps finer
+// than global_gain.
+@derive(Copy)
+priv struct Mp3Shape {
+    base: f64               // global gain at which the noise meets the thresholds
+    sf: [u8; 39]
+    window_gain: [u32; 3]
+    scale: u32
+    preflag: u32
+    compress: u32
+    slen: [u32; 4]
+    bits: u64
+    shared: bool            // second granule of a frame that reuses the first one's scalefactors
+}
+
+priv const MP3_FLAT: Mp3Shape = Mp3Shape {
+    base: 210.0f64, sf: [0u8; 39], window_gain: [0u32; 3], scale: 0u32, preflag: 0u32, compress: 0u32, slen: [0u32; 4], bits: 0u64, shared: false
+}
+
+// The sf limits are 15 for the lower and 7 for the upper bands, in MPEG-1 as in MPEG-2.
+@inline(never)
+@overflow(wrap)
+priv fn mp3_shape(want: [f64], bands: Mp3Bands, rate: Mp3Rate) -> Mp3Shape {
+    let out = MP3_FLAT
+    let short = bands.windows == 3u64
+    let coded = bands.count - bands.windows    // the top band has no scalefactor
+    let low: u64 = if short { 18u64 } else { 11u64 }
+    let tops: [f64; 3] = [-1000.0f64; 3]
+    for b in 0u64..bands.count {
+        if want[b] < 999.0f64 { tops[b % bands.windows] = std.f64.max(tops[b % bands.windows], want[b]) }
+    }
+    let base = std.f64.max(tops[0], std.f64.max(tops[1], tops[2]))
+    if base < -999.0f64 { return out }
+    out.base = base
+    if short {
+        for w in 0u64..3u64 {
+            if tops[w] > -999.0f64 { out.window_gain[w] = std.f64.clamp(std.f64.floor((base - tops[w]) / 8.0f64), 0.0f64, 7.0f64).to_u32() }
+        }
+    }
+    let need: [f64; 39] = [0.0f64; 39]
+    let over = false
+    for b in 0u64..coded {
+        if want[b] < 999.0f64 {
+            need[b] = std.f64.max(base - 8.0f64 * out.window_gain[b % bands.windows].to_f64() - want[b], 0.0f64)
+            if need[b] > (if b < low { 31.0f64 } else { 15.0f64 }) { over = true }
+        }
+    }
+    if over { out.scale = 1u32 }
+    let unit = if over { 4.0f64 } else { 2.0f64 }
+    if !short && rate.ver == 1u8 {
+        out.preflag = 1u32
+        for b in low..coded { if need[b] < unit * (PRETAB[b].to_f64() - 0.5f64) { out.preflag = 0u32 } }
+    }
+    let most: [u32; 4] = [0u32; 4]
+    for b in 0u64..coded {
+        let pre = if out.preflag == 1u32 { PRETAB[b] } else { 0u32 }
+        let v = std.f64.clamp(std.f64.round(need[b] / unit) - pre.to_f64(), 0.0f64, if b < low { 15.0f64 } else { 7.0f64 }).to_u32()
+        out.sf[b] = v.to_u8()
+        if !short && b == mp3_disputed_band(rate) {
+            v = std.num.max(v, out.sf[b - 1u64].to_u32())
+            out.sf[b - 1u64] = v.to_u8()
+            out.sf[b] = v.to_u8()
+        }
+        let group = if short { b / 9u64 } else if b < 6u64 { 0u64 } else { (b - 1u64) / 5u64 }
+        most[group] = std.num.max(most[group], v)
+    }
+    mp3_code_shape(mut out, most, short, rate)
+    out
+}
+
+// Fill in scalefac_compress, field lengths and size.
+@overflow(wrap)
+priv fn mp3_code_shape(mut shape: Mp3Shape, most: [u32; 4], short: bool, rate: Mp3Rate) {
+    let len: [u32; 4] = [0u32; 4]
+    for g in 0u64..4u64 { while most[g] >= (1u32 << len[g]) { len[g] += 1u32 } }
+    if rate.ver != 1u8 {
+        shape.compress = ((len[0] * 5u32 + len[1]) << 4u32) | (len[2] << 2u32) | len[3]
+        shape.slen = len
+        shape.bits = if short { 9u64 * (len[0] + len[1] + len[2] + len[3]).to_u64() } else { (6u32 * len[0] + 5u32 * (len[1] + len[2] + len[3])).to_u64() }
+        return
+    }
+    let a = std.num.max(len[0], len[1])
+    let b = std.num.max(len[2], len[3])
+    let best: u64 = 1000u64
+    for c in 0u64..16u64 {
+        if SLEN1_TAB[c] < a || SLEN2_TAB[c] < b { continue }
+        let bits = if short { 18u32 * (SLEN1_TAB[c] + SLEN2_TAB[c]) } else { 11u32 * SLEN1_TAB[c] + 10u32 * SLEN2_TAB[c] }
+        if bits.to_u64() < best {
+            best = bits.to_u64()
+            shape.compress = c.to_u32()
+            shape.slen = [SLEN1_TAB[c], SLEN1_TAB[c], SLEN2_TAB[c], SLEN2_TAB[c]]
+        }
+    }
+    shape.bits = best
+}
+
+@inline(always)
+priv fn mp3_shape_steps(shape: Mp3Shape, b: u64, windows: u64, coded: u64) -> u32 {
+    let g = if windows == 3u64 { 8u32 * shape.window_gain[b % 3u64] } else { 0u32 }
+    if b >= coded { return g }
+    let pre = if shape.preflag == 1u32 { PRETAB[b] } else { 0u32 }
+    g + (2u32 << shape.scale) * (shape.sf[b].to_u32() + pre)
+}
+
+// Amplify |x|^0.75 by the scalefactors; returns the largest amplified |x|.
+@inline(never)
+@overflow(wrap)
+priv fn mp3_amplify(spec: [f64], shape: Mp3Shape, bands: Mp3Bands, p75: [f64], mut out: [f64]) -> f64 {
+    let most = 0.0f64
+    for b in 0u64..bands.count {
+        let steps = mp3_shape_steps(shape, b, bands.windows, bands.count - bands.windows).to_f64()
+        let f = std.f64.exp2(steps * 0.1875f64)
+        let mx = 0.0f64
+        for k in bands.edge[b]..bands.edge[b + 1u64] {
+            out[k] = p75[k] * f
+            mx = std.f64.max(mx, std.f64.abs(spec[k]))
+        }
+        most = std.f64.max(most, mx * std.f64.exp2(steps * 0.25f64))
+    }
+    most
+}
+
+priv fn mp3_write_scalefactors(mut bw: bffmpeg.avcodec.audio_dsp.BitWriterMsb, shape: Mp3Shape, short: bool) {
+    if shape.bits == 0u64 || shape.shared { return }
+    for b in 0u64..(if short { 36u64 } else { 21u64 }) {
+        let group = if short { b / 9u64 } else if b < 6u64 { 0u64 } else { (b - 1u64) / 5u64 }
+        if shape.slen[group] > 0u32 { bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, shape.sf[b].to_u32(), shape.slen[group]) }
+    }
 }
 
 // Exact bits for quantised magnitudes q[0..last] with the best region split and tables.
@@ -1736,21 +2033,31 @@ priv fn mp3_fit_gain(p75: [f64], max_abs: f64, budget: u64, guess: u32, kind: u8
     hi
 }
 
-// Finest single gain at which all granules together fit `pool` bits, and the bits each one needs there.
-priv fn mp3_common_gain(p75: [Vec<f64>], max_abs: [f64], pool: u64, kinds: [u8; 4], rate: Mp3Rate, huff: Mp3HuffEnc, mut q: [i32]) -> (u32, [u64; 4]) {
+// Global gain of a granule whose noise lies `level` steps above (or below) its thresholds.
+@inline(always)
+priv fn mp3_gain_at(shape: Mp3Shape, level: f64, max_abs: f64) -> u32 {
+    std.num.max(std.f64.clamp(std.f64.round(shape.base + level), 1.0f64, 255.0f64).to_u32(), mp3_min_gain(max_abs))
+}
+
+// Lowest common noise level at which all granules together fit `pool` bits, and the bits each one needs there.
+priv fn mp3_common_level(p75: [Vec<f64>], max_abs: [f64], shapes: [Mp3Shape; 4], pool: u64, kinds: [u8; 4], rate: Mp3Rate, huff: Mp3HuffEnc, mut q: [i32]) -> (f64, [u64; 4]) {
     let n = p75.len()
     let need: [u64; 4] = [0u64; 4]
-    let lo: u32 = 1u32
-    for g in 0u64..n { lo = std.num.max(lo, mp3_min_gain(max_abs[g])) }
-    let hi: u32 = 255u32
+    let lo: i64 = -240i64
+    let hi: i64 = 255i64
     while lo < hi {
-        let mid = (lo + hi) >> 1u32
+        let mid = (lo + hi) >> 1i64
         let sum: u64 = 0u64
-        for g in 0u64..n { sum += mp3_bits_at(p75[g].view_of(), mid, kinds[g], rate, huff, mut q) }
-        if sum <= pool { hi = mid } else { lo = mid + 1u32 }
+        for g in 0u64..n { sum += mp3_shaped_bits(p75[g].view_of(), max_abs[g], shapes[g], mid.to_f64(), kinds[g], rate, huff, mut q) }
+        if sum <= pool { hi = mid } else { lo = mid + 1i64 }
     }
-    for g in 0u64..n { need[g] = mp3_bits_at(p75[g].view_of(), hi, kinds[g], rate, huff, mut q) }
-    (hi, need)
+    for g in 0u64..n { need[g] = mp3_shaped_bits(p75[g].view_of(), max_abs[g], shapes[g], hi.to_f64(), kinds[g], rate, huff, mut q) }
+    (hi.to_f64(), need)
+}
+
+priv fn mp3_shaped_bits(p75: [f64], max_abs: f64, shape: Mp3Shape, level: f64, kind: u8, rate: Mp3Rate, huff: Mp3HuffEnc, mut q: [i32]) -> u64 {
+    if max_abs < 1e-9f64 { return 0u64 }
+    (if shape.shared { 0u64 } else { shape.bits }) + mp3_bits_at(p75, mp3_gain_at(shape, level, max_abs), kind, rate, huff, mut q)
 }
 
 // CRC-16/ARC, as used by the LAME tag.
@@ -1986,6 +2293,124 @@ priv fn mp3_block_types(planar: [Vec<f64>], granules: u64) -> Vec<u8> {
     kinds
 }
 
+priv fn mp3_frame_wants(spec: [Vec<f64>], thr: [Vec<f64>], kind: [u8; 4], long_bands: Mp3Bands, short_bands: Mp3Bands) -> [[f64; 39]; 4] {
+    let want: [[f64; 39]; 4] = [[1000.0f64; 39]; 4]
+    for g in 0u64..spec.len() {
+        let w: [f64; 39] = [1000.0f64; 39]
+        mp3_wanted_gains(spec[g].view_of(), thr[g].view_of(), if kind[g] == 2u8 { short_bands } else { long_bands }, mut w)
+        want[g] = w
+    }
+    want
+}
+
+// Quantise a granule at `gain` and measure its noise. Returns how far the bands lie above their thresholds in
+// total (dB x Bark), and moves the wanted gains towards an equal distance for all.
+@inline(never)
+@overflow(wrap)
+priv fn mp3_refine(spec: [f64], thr: [f64], shaped: [f64], shape: Mp3Shape, gain: u32, bands: Mp3Bands, tabs: Mp3DecTables, mut q: [i32], mut want: [f64; 39]) -> f64 {
+    let _ = mp3_quantize(shaped, gain, mut q)
+    let audible = 0.0f64
+    let excess: [f64; 39] = [0.0f64; 39]
+    let mean = 0.0f64
+    let total = 0.0f64
+    for b in 0u64..bands.count {
+        let steps = gain.to_f64() - 210.0f64 - mp3_shape_steps(shape, b, bands.windows, bands.count - bands.windows).to_f64()
+        let step = std.f64.exp2(steps * 0.25f64)
+        let noise = 0.0f64
+        for k in bands.edge[b]..bands.edge[b + 1u64] {
+            let d = std.f64.abs(spec[k]) - tabs.pow43[q[k].to_u64()] * step
+            noise += d * d
+        }
+        let over = std.f64.log2((noise + 1e-20f64) / thr[b])
+        let width = bands.width[b / bands.windows] / bands.windows.to_f64()
+        if over > 0.0f64 { audible += 3.0103f64 * over * width }
+        if want[b] < 999.0f64 {
+            excess[b] = over - bands.bias[b / bands.windows]
+            mean += excess[b] * width
+            total += width
+        }
+    }
+    if total > 0.0f64 { mean = mean / total }
+    if bands.windows == 3u64 { return audible } // one level per window, see MP3_SHORT_SHAPING
+    for b in 0u64..bands.count {
+        if want[b] < 999.0f64 { want[b] -= std.f64.clamp(MP3_REFINE_PULL * 8.0f64 / 3.0f64 * (excess[b] - mean), -8.0f64, 8.0f64) }
+    }
+    audible
+}
+priv const MP3_REFINE_PULL: f64 = 0.6f64
+priv const MP3_REFINE_ROUNDS: u64 = 4u64
+
+priv const MP3_RESERVOIR_PULL: f64 = 0.5f64
+
+// Choose the scalefactors of a frame's granules and apply them to `p75`. With `share`, both granules of a
+// channel use one set, which is then sent only once.
+priv fn mp3_shape_frame(
+    want: [[f64; 39]; 4]
+    spec: [Vec<f64>]
+    p75: [Vec<f64>]
+    kind: [u8; 4]
+    share: bool
+    nch: u64
+    long_bands: Mp3Bands
+    short_bands: Mp3Bands
+    rate: Mp3Rate
+    mut shaped: Vec<Vec<f64>>
+    mut max_abs: Vec<f64>
+) -> [Mp3Shape; 4] {
+    let shapes: [Mp3Shape; 4] = [MP3_FLAT; 4]
+    // A granule that asks for nothing may be sent empty, and must not carry the other one's scalefactors
+    let joined: [bool; 2] = [false, false]
+    if share {
+        for ch in 0u64..nch {
+            joined[ch] = true
+            for g in [ch, ch + nch] {
+                let quiet = true
+                for v in want[g] { if v < 999.0f64 { quiet = false } }
+                if quiet { joined[ch] = false }
+            }
+        }
+    }
+    for g in 0u64..spec.len() {
+        let bands = if kind[g] == 2u8 { short_bands } else { long_bands }
+        if joined[g % nch] && g >= nch {
+            shapes[g] = shapes[g - nch]
+            shapes[g].shared = true
+            // Same amplification, own loudness: match the thresholds on average
+            let coded = bands.count - bands.windows
+            let sum = 0.0f64
+            let n = 0.0f64
+            for b in 0u64..coded {
+                if want[g][b] < 999.0f64 {
+                    sum += want[g][b] + mp3_shape_steps(shapes[g], b, bands.windows, coded).to_f64()
+                    n += 1.0f64
+                }
+            }
+            if n > 0.0f64 { shapes[g].base = sum / n }
+        } else {
+            let w = want[g]
+            if joined[g % nch] {
+                // Middle of what the two granules want, their loudness difference taken out
+                let diff = 0.0f64
+                let n = 0.0f64
+                for b in 0u64..bands.count {
+                    if w[b] < 999.0f64 && want[g + nch][b] < 999.0f64 {
+                        diff += want[g + nch][b] - w[b]
+                        n += 1.0f64
+                    }
+                }
+                if n > 0.0f64 { diff = diff / n }
+                for b in 0u64..bands.count {
+                    let other = want[g + nch][b]
+                    if other < 999.0f64 { w[b] = if w[b] < 999.0f64 { 0.5f64 * (w[b] + other - diff) } else { other - diff } }
+                }
+            }
+            shapes[g] = mp3_shape(w, bands, rate)
+        }
+        max_abs[g] = mp3_amplify(spec[g].view_of(), shapes[g], bands, p75[g].view_of(), mut shaped[g].items.slice_mut(0u64, 576u64))
+    }
+    shapes
+}
+
 @overflow(wrap)
 pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rate: u32) -> Vec<u8> needs { std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError } {
     let nch: u64 = if channels == 1u16 { 1u64 } else { 2u64 }
@@ -2013,6 +2438,9 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
 
     let mdct = build_mp3_mdct(tabs)
     let cwin_v = c_win.view_of()
+
+    let long_bands = build_mp3_bands(false, rate)
+    let short_bands = build_mp3_bands(true, rate)
 
     // Enough frames to flush the encoder and decoder delay
     let num_frames = (total_samples + MP3_ENCODER_DELAY + MP3_DECODER_DELAY + spf - 1u64) / spf
@@ -2044,9 +2472,20 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
                 p75.push(Vec.filled<f64>(576u64, 0.0f64))
                 ms_p75.push(Vec.filled<f64>(576u64, 0.0f64))
             }
+            let shaped: Vec<Vec<f64>> = []      // p75 amplified by the scalefactors
+            let ms_shaped: Vec<Vec<f64>> = []
+            let thr: Vec<Vec<f64>> = []
+            let ms_thr: Vec<Vec<f64>> = []
+            for _ in 0u64..gr_count {
+                shaped.push(Vec.filled<f64>(576u64, 0.0f64))
+                ms_shaped.push(Vec.filled<f64>(576u64, 0.0f64))
+                thr.push(Vec.filled<f64>(39u64, 0.0f64))
+                ms_thr.push(Vec.filled<f64>(39u64, 0.0f64))
+            }
             let max_abs = Vec.filled<f64>(gr_count, 0.0f64)
             let ms_max = Vec.filled<f64>(gr_count, 0.0f64)
             let q_buf = Vec.filled<i32>(576u64, 0i32)
+            let long_thr: [f64; 22] = [0.0f64; 22]
             let gr_bit_lens: [u32; 4] = [0u32; 4]
             let gr_gains: [u32; 4] = [210u32; 4]
             let no_split = Mp3Split { bits: 0u64, big: 0u64, quads: 0u64, region0: 0u32, region1: 0u32, select: [0u32, 0u32, 0u32], count1table: 0u32, edge1: 576u64, edge2: 576u64 }
@@ -2079,18 +2518,27 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
                 for g in 0u64..gr_count {
                     let ch = g % nch
                     mp3_analyse(planar[ch].view_of(), pos + (g / nch) * 576u64, cwin_v, tabs, mut sb_samples.items.slice_mut(0u64, 576u64))
-                    mp3_forward(sb_prev[ch].view_of(), sb_samples.view_of(), kind[g], mdct, rate, mut all_mdct[g].items.slice_mut(0u64, 576u64))
+                    // The long transform sets the thresholds of steady sounds, for short blocks as well
+                    mp3_forward(sb_prev[ch].view_of(), sb_samples.view_of(), if kind[g] == 2u8 { 0u8 } else { kind[g] }, mdct, rate, mut all_mdct[g].items.slice_mut(0u64, 576u64))
+                    mp3_threshold(all_mdct[g].view_of(), long_bands, mut thr[g].items.slice_mut(0u64, 39u64))
+                    if kind[g] == 2u8 {
+                        for b in 0u64..22u64 { long_thr[b] = thr[g][b] }
+                        mp3_forward(sb_prev[ch].view_of(), sb_samples.view_of(), 2u8, mdct, rate, mut all_mdct[g].items.slice_mut(0u64, 576u64))
+                        mp3_threshold(all_mdct[g].view_of(), short_bands, mut thr[g].items.slice_mut(0u64, 39u64))
+                        mp3_limit_short(long_thr, long_bands, short_bands, mut thr[g].items.slice_mut(0u64, 39u64))
+                    }
+                    let _ = mp3_abs_p75(all_mdct[g].view_of(), mut p75[g].items.slice_mut(0u64, 576u64))
                     for i in 0u64..576u64 { sb_prev[ch][i] = sb_samples[i] }
                 }
+                let share_sf = rate.ver == 1u8 && kind[0] != 2u8 && kind[gr_count - 1u64] != 2u8
+                let want = mp3_frame_wants(all_mdct.view_of(), thr.view_of(), kind, long_bands, short_bands)
+                let shapes = mp3_shape_frame(want, all_mdct.view_of(), p75.view_of(), kind, share_sf, nch, long_bands, short_bands, rate, mut shaped, mut max_abs)
 
-                // Joint stereo: at the quantiser step that makes L/R fill the frame, use M/S if it costs fewer bits.
-                // The transform is orthonormal, so the same step means the same total noise either way.
-                for g in 0u64..gr_count {
-                    max_abs[g] = mp3_abs_p75(all_mdct[g].view_of(), mut p75[g].items.slice_mut(0u64, 576u64))
-                }
+                // Joint stereo: at the noise level that makes L/R fill the frame, use M/S if it costs fewer bits.
+                // M/S noise lands in both outputs, so both M and S have to respect the lower threshold.
                 let pool = bits_per_gr * gr_count
                 let use_ms = false
-                let (common, need) = mp3_common_gain(p75.view_of(), max_abs.view_of(), pool, kind, rate, huff, mut q_buf.items.slice_mut(0u64, 576u64))
+                let (common, need) = mp3_common_level(shaped.view_of(), max_abs.view_of(), shapes, pool, kind, rate, huff, mut q_buf.items.slice_mut(0u64, 576u64))
                 if nch == 2u64 {
                     let lr_bits: u64 = 0u64
                     let ms_bits: u64 = 0u64
@@ -2102,82 +2550,139 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
                             ms_spec[gr * 2u64][k] = (l + rr) * 0.7071067811865475244f64
                             ms_spec[gr * 2u64 + 1u64][k] = (l - rr) * 0.7071067811865475244f64
                         }
+                        for b in 0u64..39u64 {
+                            let t = std.f64.min(thr[gr * 2u64][b], thr[gr * 2u64 + 1u64][b])
+                            ms_thr[gr * 2u64][b] = t
+                            ms_thr[gr * 2u64 + 1u64][b] = t
+                        }
                     }
+                    for g in 0u64..gr_count { let _ = mp3_abs_p75(ms_spec[g].view_of(), mut ms_p75[g].items.slice_mut(0u64, 576u64)) }
+                    let ms_want = mp3_frame_wants(ms_spec.view_of(), ms_thr.view_of(), kind, long_bands, short_bands)
+                    let ms_shapes = mp3_shape_frame(ms_want, ms_spec.view_of(), ms_p75.view_of(), kind, share_sf, nch, long_bands, short_bands, rate, mut ms_shaped, mut ms_max)
                     for g in 0u64..gr_count {
-                        ms_max[g] = mp3_abs_p75(ms_spec[g].view_of(), mut ms_p75[g].items.slice_mut(0u64, 576u64))
-                        ms_bits += mp3_bits_at(ms_p75[g].view_of(), common, kind[g], rate, huff, mut q_buf.items.slice_mut(0u64, 576u64))
+                        ms_bits += mp3_shaped_bits(ms_shaped[g].view_of(), ms_max[g], ms_shapes[g], common, kind[g], rate, huff, mut q_buf.items.slice_mut(0u64, 576u64))
                     }
                     if ms_bits < lr_bits && lr_bits > 0u64 {
                         use_ms = true
+                        shapes = ms_shapes
+                        want = ms_want
                         for g in 0u64..gr_count {
                             max_abs[g] = ms_max[g]
                             for k in 0u64..576u64 {
-                                p75[g][k] = ms_p75[g][k]
+                                shaped[g][k] = ms_shaped[g][k]
                                 all_mdct[g][k] = ms_spec[g][k]
+                                p75[g][k] = ms_p75[g][k]
                             }
+                            for b in 0u64..39u64 { thr[g][b] = ms_thr[g][b] }
                         }
-                        let (ms_common, ms_need) = mp3_common_gain(p75.view_of(), max_abs.view_of(), pool, kind, rate, huff, mut q_buf.items.slice_mut(0u64, 576u64))
+                        let (ms_common, ms_need) = mp3_common_level(shaped.view_of(), max_abs.view_of(), shapes, pool, kind, rate, huff, mut q_buf.items.slice_mut(0u64, 576u64))
                         need = ms_need
                         common = ms_common
                     }
                 }
 
-                // Spend more on frames that would come out noisier than usual, less on cleaner ones. Part of a
-                // frame's level is taken off its noise, since loud sound hides more of it. Limits: what the reservoir holds, and what it could not hold afterwards.
-                let level = 0.0f64
-                for g in 0u64..gr_count {
-                    for k in 0u64..576u64 { level += all_mdct[g][k] * all_mdct[g][k] }
-                }
-                if level > 1e-12f64 {
-                    let noise = common.to_f64() - 0.6f64 * std.f64.log2(level)
-                    if !have_noise { usual_noise = noise }
+                // Spend more on frames that would come out noisier than usual against their thresholds, less on
+                // cleaner ones. Limits: what the reservoir holds, and what it could not hold afterwards.
+                let loudest = 0.0f64
+                for g in 0u64..gr_count { loudest = std.f64.max(loudest, max_abs[g]) }
+                if loudest > 1e-6f64 {
+                    if !have_noise { usual_noise = common }
                     have_noise = true
-                    let goal = std.f64.clamp(common.to_f64() - 0.5f64 * (noise - usual_noise), 1.0f64, 255.0f64)
-                    usual_noise += 0.05f64 * (noise - usual_noise)
-                    let gain = std.f64.round(goal).to_u32()
-                    for g in 0u64..gr_count { gain = std.num.max(gain, mp3_min_gain(max_abs[g])) }
+                    let goal = common - MP3_RESERVOIR_PULL * (common - usual_noise)
+                    usual_noise += 0.05f64 * (common - usual_noise)
                     let wish: u64 = 0u64
                     for g in 0u64..gr_count {
-                        wish += mp3_bits_at(p75[g].view_of(), gain, kind[g], rate, huff, mut q_buf.items.slice_mut(0u64, 576u64))
+                        wish += mp3_shaped_bits(shaped[g].view_of(), max_abs[g], shapes[g], goal, kind[g], rate, huff, mut q_buf.items.slice_mut(0u64, 576u64))
                     }
                     let held = own - begin
                     let most = main_bytes + (if lf + 1u64 == f_cnt { held } else { held * 3u64 / 4u64 })
                     let least = if lf + 1u64 == f_cnt { most } else if held + main_bytes > max_back { held + main_bytes - max_back } else { 0u64 }
                     least = std.num.max(least, main_bytes / 2u64)
                     pool = std.num.min(std.num.clamp(wish, least * 8u64, most * 8u64), 4095u64 * gr_count)
-                    let (new_common, new_need) = mp3_common_gain(p75.view_of(), max_abs.view_of(), pool, kind, rate, huff, mut q_buf.items.slice_mut(0u64, 576u64))
+                    let (new_common, new_need) = mp3_common_level(shaped.view_of(), max_abs.view_of(), shapes, pool, kind, rate, huff, mut q_buf.items.slice_mut(0u64, 576u64))
                     common = new_common
                     need = new_need
-                    bits_per_gr = pool / gr_count
                 }
 
-                // Share the frame's bits by need, then fit every granule/channel to its own budget.
+                // The noise estimate is rough where few lines are coded: measure, correct the scalefactors and
+                // keep the attempt with the least noise above the thresholds.
+                let best_audible = 1e30f64
+                let best_shapes = shapes
+                let best_common = common
+                let best_need = need
+                for round in 0u64..MP3_REFINE_ROUNDS {
+                    let audible = 0.0f64
+                    for g in 0u64..gr_count {
+                        if max_abs[g] < 1e-9f64 { continue }
+                        let w = want[g]
+                        audible += mp3_refine(
+                            all_mdct[g].view_of(), thr[g].view_of(), shaped[g].view_of(), shapes[g], mp3_gain_at(shapes[g], common, max_abs[g]),
+                            if kind[g] == 2u8 { short_bands } else { long_bands }, tabs, mut q_buf.items.slice_mut(0u64, 576u64), mut w
+                        )
+                        want[g] = w
+                    }
+                    if audible < best_audible {
+                        best_audible = audible
+                        best_shapes = shapes
+                        best_common = common
+                        best_need = need
+                    }
+                    if audible <= 0.0f64 || round + 1u64 == MP3_REFINE_ROUNDS { break }
+                    // Last attempt: no scalefactors at all, which can win when bits are very short
+                    if round + 2u64 == MP3_REFINE_ROUNDS {
+                        for g in 0u64..gr_count {
+                            let w = want[g]
+                            mp3_soften(mut w, if kind[g] == 2u8 { short_bands } else { long_bands }, 0.0f64)
+                            want[g] = w
+                        }
+                    }
+                    shapes = mp3_shape_frame(want, all_mdct.view_of(), p75.view_of(), kind, share_sf, nch, long_bands, short_bands, rate, mut shaped, mut max_abs)
+                    let (c, n) = mp3_common_level(shaped.view_of(), max_abs.view_of(), shapes, pool, kind, rate, huff, mut q_buf.items.slice_mut(0u64, 576u64))
+                    common = c
+                    need = n
+                }
+                shapes = best_shapes
+                common = best_common
+                need = best_need
+
+                // Every granule/channel gets what it needs at the common level, plus an even part of the rest.
                 let need_sum: u64 = 0u64
                 for g in 0u64..gr_count { need_sum += need[g] }
                 let spare = if pool > need_sum { (pool - need_sum) / gr_count } else { 0u64 }
+                let left = pool
                 let carry: u64 = 0u64
                 for g in 0u64..gr_count {
-                    // Independent channels keep half of an equal split so a quiet one is not starved.
-                    let share = need[g] + spare
-                    if !use_ms { share = (share + bits_per_gr) >> 1u64 }
-                    let budget = share + carry
-                    if budget > 4095u64 { budget = 4095u64 }
-                    if max_abs[g] < 1e-9f64 {
-                        gr_bit_lens[g] = 0u32
-                        gr_gains[g] = 210u32
-                        gr_split[g] = no_split
-                        for k in 0u64..576u64 { gr_q[g][k] = 0i32 }
-                    } else {
-                        let gain = mp3_fit_gain(p75[g].view_of(), max_abs[g], budget, common, kind[g], rate, huff, mut gr_q[g].items.slice_mut(0u64, 576u64))
-                        let last = mp3_quantize(p75[g].view_of(), gain, mut gr_q[g].items.slice_mut(0u64, 576u64))
-                        gr_split[g] = mp3_split(gr_q[g].view_of(), last, kind[g], rate, huff)
-                        gr_bit_lens[g] = gr_split[g].bits.to_u32()
+                    let budget = std.num.min(std.num.min(need[g] + spare + carry, left), 4095u64)
+                    gr_split[g] = no_split
+                    gr_gains[g] = 210u32
+                    let coded = false
+                    // Without its scalefactors if they do not fit or push the gain out of range
+                    for flat in [false, true] {
+                        if flat {
+                            shapes[g] = MP3_FLAT
+                            if g + nch < gr_count && shapes[g + nch].shared { shapes[g + nch] = MP3_FLAT }
+                        }
+                        if max_abs[g] < 1e-9f64 { continue }
+                        let sf_bits = if shapes[g].shared { 0u64 } else { shapes[g].bits }
+                        if budget < sf_bits { continue }
+                        max_abs[g] = mp3_amplify(all_mdct[g].view_of(), shapes[g], if kind[g] == 2u8 { short_bands } else { long_bands }, p75[g].view_of(), mut shaped[g].items.slice_mut(0u64, 576u64))
+                        let guess = mp3_gain_at(shapes[g], common, max_abs[g])
+                        let gain = mp3_fit_gain(shaped[g].view_of(), max_abs[g], budget - sf_bits, guess, kind[g], rate, huff, mut gr_q[g].items.slice_mut(0u64, 576u64))
+                        let last = mp3_quantize(shaped[g].view_of(), gain, mut gr_q[g].items.slice_mut(0u64, 576u64))
+                        let split = mp3_split(gr_q[g].view_of(), last, kind[g], rate, huff)
+                        if split.bits + sf_bits > budget { continue }
+                        gr_split[g] = split
                         gr_gains[g] = gain
                         for k in 0u64..576u64 {
                             if all_mdct[g][k] < 0.0f64 { gr_q[g][k] = -gr_q[g][k] }
                         }
+                        coded = true
+                        break
                     }
-                    carry = share + carry - gr_bit_lens[g].to_u64()
+                    let used = if !coded { 0u64 } else { gr_split[g].bits + (if shapes[g].shared { 0u64 } else { shapes[g].bits }) }
+                    gr_bit_lens[g] = used.to_u32()
+                    left -= used
+                    carry = std.num.max(need[g] + spare + carry, used) - used
                 }
 
                 // Write frame directly into slice[dst_off .. dst_off + cur_bytes]
@@ -2189,14 +2694,17 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
 
                 let sbw = bffmpeg.avcodec.audio_dsp.bw_msb_new(32u64)
                 bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, (own - begin).to_u32(), if rate.ver == 1u8 { 9u32 } else { 8u32 })
-                // Private bits and (MPEG-1 only) scfsi are zero
-                let zeros: u32 = if rate.ver == 1u8 { if nch == 1u64 { 9u32 } else { 11u32 } } else { if nch == 1u64 { 1u32 } else { 2u32 } }
-                bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 0u32, zeros)
+                let private_bits: u32 = if rate.ver == 1u8 { if nch == 1u64 { 5u32 } else { 3u32 } } else { if nch == 1u64 { 1u32 } else { 2u32 } }
+                bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 0u32, private_bits)
+                if rate.ver == 1u8 {
+                    // scfsi: all four band groups or none
+                    for ch in 0u64..nch { bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, if shapes[nch + ch].shared { 15u32 } else { 0u32 }, 4u32) }
+                }
                 for g in 0u64..gr_count {
                     bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, gr_bit_lens[g], 12u32)
                     bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, gr_split[g].big.to_u32(), 9u32)
                     bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, gr_gains[g], 8u32)
-                    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 0u32, if rate.ver == 1u8 { 4u32 } else { 9u32 })
+                    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, shapes[g].compress, if rate.ver == 1u8 { 4u32 } else { 9u32 })
                     if kind[g] == 0u8 {
                         bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 0u32, 1u32)
                         for r in 0u64..3u64 { bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, gr_split[g].select[r], 5u32) }
@@ -2206,10 +2714,10 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
                         // Window switching flag, block type, no mixed block
                         bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 8u32 | (kind[g].to_u32() << 1u32), 4u32)
                         for r in 0u64..2u64 { bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, gr_split[g].select[r], 5u32) }
-                        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 0u32, 9u32) // subblock gains
+                        for w in 0u64..3u64 { bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, shapes[g].window_gain[w], 3u32) }
                     }
-                    if rate.ver == 1u8 { bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 0u32, 1u32) } // preflag
-                    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 0u32, 1u32) // scalefac_scale
+                    if rate.ver == 1u8 { bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, shapes[g].preflag, 1u32) }
+                    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, shapes[g].scale, 1u32)
                     bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, gr_split[g].count1table, 1u32)
                 }
                 let sbytes = bffmpeg.avcodec.audio_dsp.bw_msb_finish(mut sbw)
@@ -2219,6 +2727,7 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
 
                 let mbw = bffmpeg.avcodec.audio_dsp.bw_msb_new(main_bytes)
                 for g in 0u64..gr_count {
+                    mp3_write_scalefactors(mut mbw, shapes[g], kind[g] == 2u8)
                     mp3_write_spectrum(mut mbw, gr_q[g].view_of(), gr_split[g], huff)
                 }
                 let mbytes = bffmpeg.avcodec.audio_dsp.bw_msb_finish(mut mbw)
