@@ -144,7 +144,10 @@ test "fate-policy overwrite, same-file/symlink, trim-past-end, silent-ignore, su
         bffmpeg.fate.harness.assert_nonzero_exit("5.1 pan=stereo refused", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-y", "-i", "$c51", "-af", "pan=stereo", "$dir/c51_o2.wav"])?)
 
         // reject-mp4-filters-and-raw-hash + fragmented MP4
-        bffmpeg.fate.harness.assert_nonzero_exit("MP4 -vf", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-y", "-i", "$mp4_ref", "-vf", "hflip", "$dir/bm1.mp4"])?)
+        bffmpeg.fate.harness.assert_nonzero_exit("MP4 copy + vf", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-y", "-i", "$mp4_ref", "-c", "copy", "-vf", "hflip", "$dir/bm1.mp4"])?)
+        // A filter without a codec encodes, as in FFmpeg.
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-v", "error", "-y", "-i", "$mp4_ref", "-vf", "scale=32:24", "$dir/bm1.mp4"])?
+        std.test.assert_eq_str("MP4 -vf", bffmpeg.fate.harness.run_ffprobe(["-v", "error", "-show_entries", "stream=codec_name,width", "-of", "csv=p=0", "$dir/bm1.mp4"])?.stdout, "h264,32\naac")
         bffmpeg.fate.harness.assert_nonzero_exit("MP4 -af", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-y", "-i", "$mp4_ref", "-af", "volume=0", "$dir/bm2.mp4"])?)
         bffmpeg.fate.harness.assert_nonzero_exit("MP4 raw md5", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-i", "$mp4_ref", "-f", "md5", "-"])?)
         let frag = "$dir/frag.mp4"
@@ -154,8 +157,20 @@ test "fate-policy overwrite, same-file/symlink, trim-past-end, silent-ignore, su
         std.test.assert_msg(!bffmpeg.fate.harness.file_exists(frag_out), "frag_out not created")
 
         // reject-unsupported-codec, -r 0, unknown flag, multi-I/O, image sequence %03d
-        let r_x264 = bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-y", "-i", "$y420", "-c:v", "libx264", "$dir/no.mp4"])?
-        bffmpeg.fate.harness.assert_contains("x264 Milestone 1 hint", r_x264.stderr, "Milestone 1")
+        let r_x265 = bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-y", "-i", "$y420", "-c:v", "libx265", "$dir/no.mp4"])?
+        bffmpeg.fate.harness.assert_nonzero_exit("x265 refused", r_x265)
+        bffmpeg.fate.harness.assert_contains("x265 names what works", r_x265.stderr, "supported here: h264")
+        std.test.assert_msg(!bffmpeg.fate.harness.file_exists("$dir/no.mp4"), "no.mp4 not created")
+        let r_avi = bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-y", "-i", "$y420", "-c:v", "libx264", "$dir/no.avi"])?
+        bffmpeg.fate.harness.assert_contains("x264 AVI Milestone 1 hint", r_avi.stderr, "Milestone 1")
+
+        // Options that change nothing are named in a warning, and -loglevel error hides it.
+        let r_preset = bffmpeg.fate.harness.run_bffmpeg(["-y", "-i", "$y420", "-c:v", "libx264", "-preset", "fast", "-tune", "film", "-profile:v", "high", "$dir/preset.mp4"])?
+        for name in ["-preset fast ignored", "-tune film ignored", "-profile:v high ignored"] { bffmpeg.fate.harness.assert_contains("warning", r_preset.stderr, name) }
+        let r_rate = bffmpeg.fate.harness.run_bffmpeg(["-y", "-i", "$mp4_ref", "-c", "copy", "-r", "5", "-crf", "20", "$dir/rate.mp4"])?
+        bffmpeg.fate.harness.assert_contains("-r with copy", r_rate.stderr, "-crf, -r ignored")
+        let r_hush = bffmpeg.fate.harness.run_bffmpeg(["-v", "error", "-y", "-i", "$y420", "-c:v", "h264", "-preset", "fast", "$dir/preset.mp4"])?
+        std.test.assert_eq_str("quiet", r_hush.stderr, "")
         bffmpeg.fate.harness.assert_nonzero_exit("-r 0 refused", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-y", "-i", "$y420", "-r", "0", "$dir/no.y4m"])?)
         bffmpeg.fate.harness.assert_nonzero_exit("unknown flag refused", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-i", "$wav_st", "--definitely-not-a-flag", "-f", "null", "-"])?)
         bffmpeg.fate.harness.assert_nonzero_exit("multi -i null refused", bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-i", "$wav_st", "-i", "$y420", "-f", "null", "-"])?)

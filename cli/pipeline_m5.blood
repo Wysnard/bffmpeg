@@ -252,6 +252,7 @@ pub fn try_run_m5(opts: bffmpeg.cli.args.CliOptions) -> bool
     if !in_is_http && !in_is_sub && !out_is_sub && !in_is_ts && !out_is_ts && !in_is_hls && !out_is_hls && !in_is_dash && !out_is_dash && !has_overlay {
         return false
     }
+    bffmpeg.cli.args.warn_ignored(opts)
 
     // 1. Subtitle-to-Subtitle conversion (SRT <-> WebVTT <-> ASS) with optional -ss/-t trim
     if in_is_sub && out_is_sub {

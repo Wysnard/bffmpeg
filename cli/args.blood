@@ -93,6 +93,7 @@ pub struct CliOptions {
     pub gop_size_set: bool
     pub audio_bitrate_set: bool
     pub video_bitrate_set: bool
+    pub ignored: Vec<str> // options accepted for FFmpeg scripts that change nothing here
 }
 
 pub fn default_options() -> CliOptions {
@@ -157,6 +158,14 @@ pub fn default_options() -> CliOptions {
         gop_size_set: false
         audio_bitrate_set: false
         video_bitrate_set: false
+        ignored: []
+    }
+}
+
+pub fn warn_ignored(opts: CliOptions) needs { std.sys.Stdio } {
+    if opts.log_level < 24i32 { return }
+    for o in opts.ignored {
+        std.sys.Stdio.eprintln("bffmpeg: warning: $o ignored: the encoders here have no such setting")
     }
 }
 
@@ -510,6 +519,7 @@ pub fn parse(args: Vec<str>) -> CliOptions fails { bffmpeg.avutil.error.AvError 
             i += 2u64
         } else if a == "-threads" || a == "-preset" || a == "-profile:v" || a == "-tune" || a == "-strict" {
             let v = need_val(args, i, a)?
+            if a == "-preset" || a == "-tune" || a == "-profile:v" { opts.ignored.push("$a $v") }
             if a == "-threads" { opts.threads_requested = v }
             i += 2u64
         } else if a == "-map" {
