@@ -1,0 +1,164 @@
+namespace bffmpeg.avcodec.h264_enc
+
+// H.264 encoder: CABAC slice data from a FrameRec (layout in h264_enc.blood), one macroblock at a time.
+//
+// The first pass calls put_mb right after it has settled a macroblock, so that the contexts of `Enc.cabac` are
+// always those the next macroblock will be coded with. Rate estimates start from them: block_bits for one block,
+// and count_mb, which runs put_mb on a counting copy, for a whole macroblock staged in the record.
+
+// What put_mb must remember of the macroblocks before, beside the record
+pub struct SliceCtx {
+    pub dc: Vec<u8> // per macroblock: coded_block_flag of the DC blocks, bit 0 Intra16x16, bit 1 Cb, bit 2 Cr
+    pub prev_qp: i32
+    pub prev_dqp: bool // the previous macroblock had a non-zero mb_qp_delta
+}
+
+priv fn start_slice(mut e: Enc) {
+    e.sc.prev_qp = e.f.qp
+    e.sc.prev_dqp = false
+    if !e.cfg.cabac { return }
+    e.cabac = bffmpeg.avcodec.h264_enc_cabac.CabacEnc.new()
+    e.cabac.init_contexts(e.f.is_idr, 0u32, e.f.qp)
+}
+
+priv fn put_mvd(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, f: FrameRec, bx: u64, by: u64) {
+    let s = f.mb_w * 4u64
+    let i = by * s + bx
+    let ax: i32 = 0i32
+    let ay: i32 = 0i32
+    if bx > 0u64 { ax += iabs(f.mvdx[i - 1u64]); ay += iabs(f.mvdy[i - 1u64]) }
+    if by > 0u64 { ax += iabs(f.mvdx[i - s]); ay += iabs(f.mvdy[i - s]) }
+    c.mvd(bffmpeg.avcodec.h264_enc_cabac.MVD_X, f.mvdx[i].to_i32(), ax.to_u32())
+    c.mvd(bffmpeg.avcodec.h264_enc_cabac.MVD_Y, f.mvdy[i].to_i32(), ay.to_u32())
+}
+
+// Is the block left of (or above) index i of a per-block count grid coded? `edge` when there is none.
+@inline(always)
+priv fn coded_near(nz: [u8], inside: bool, i: u64, step: u64, edge: bool) -> bool { if inside { nz[i - step] != 0u8 } else { edge } }
+
+priv fn put_block(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, cat: u64, coef: [i16], at: u64, n: u64, a: bool, b: bool) -> bool {
+    let v: [i32; 16] = [0i32; 16]
+    for i in 0u64..n { v[i] = coef[at + i].to_i32() }
+    c.residual_block(cat, v[0u64..n], a, b)
+}
+
+priv fn put_chroma_ac(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, nz: [u8], coef: [i16], at: u64, mx: u64, my: u64, stride: u64, intra: bool) {
+    for k in 0u64..4u64 {
+        let x = mx * 2u64 + (k & 1u64)
+        let y = my * 2u64 + (k >> 1u64)
+        let i = y * stride + x
+        let _ = put_block(mut c, bffmpeg.avcodec.h264_enc_cabac.CAT_CHROMA_AC, coef, at + k * 16u64 + 1u64, 15u64
+            coded_near(nz, x > 0u64, i, 1u64, intra), coded_near(nz, y > 0u64, i, stride, intra))
+    }
+}
+
+priv fn put_residual(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, mut sc: SliceCtx, f: FrameRec, mx: u64, my: u64, t: u8, cbp: u32) {
+    let mbi = my * f.mb_w + mx
+    let coef = f.coef.view_of()[(mbi * MB_COEFS)..(mbi * MB_COEFS + MB_COEFS)]
+    let intra = t >= MB_I16
+    let dl: u8 = if mx > 0u64 { sc.dc[mbi - 1u64] } else if intra { 7u8 } else { 0u8 }
+    let du: u8 = if my > 0u64 { sc.dc[mbi - f.mb_w] } else if intra { 7u8 } else { 0u8 }
+    let dc: u8 = 0u8
+    if t == MB_I16 && put_block(mut c, bffmpeg.avcodec.h264_enc_cabac.CAT_I16_DC, coef, COEF_LDC, 16u64, (dl & 1u8) != 0u8, (du & 1u8) != 0u8) { dc = 1u8 }
+    let first = if t == MB_I16 { 1u64 } else { 0u64 }
+    let cat = if t == MB_I16 { bffmpeg.avcodec.h264_enc_cabac.CAT_I16_AC } else { bffmpeg.avcodec.h264_enc_cabac.CAT_LUMA }
+    let s = f.mb_w * 4u64
+    for k in 0u64..16u64 {
+        if (cbp >> (k >> 2u64).to_u32()) & 1u32 == 0u32 { continue }
+        let x = mx * 4u64 + BLK4_X[k]
+        let y = my * 4u64 + BLK4_Y[k]
+        let i = y * s + x
+        let _ = put_block(mut c, cat, coef, k * 16u64 + first, 16u64 - first
+            coded_near(f.nz_y.view_of(), x > 0u64, i, 1u64, intra), coded_near(f.nz_y.view_of(), y > 0u64, i, s, intra))
+    }
+    if cbp >= 16u32 {
+        for p in 0u64..2u64 {
+            let bit = 2u8 << p.to_u8()
+            if put_block(mut c, bffmpeg.avcodec.h264_enc_cabac.CAT_CHROMA_DC, coef, COEF_CDC + p * 4u64, 4u64, (dl & bit) != 0u8, (du & bit) != 0u8) { dc = dc | bit }
+        }
+    }
+    if cbp >= 32u32 {
+        put_chroma_ac(mut c, f.nz_u.view_of(), coef, COEF_CAC, mx, my, f.mb_w * 2u64, intra)
+        put_chroma_ac(mut c, f.nz_v.view_of(), coef, COEF_CAC + 64u64, mx, my, f.mb_w * 2u64, intra)
+    }
+    sc.dc[mbi] = dc
+}
+
+// macroblock_layer() of macroblock (mx, my), mb_skip_flag included and end_of_slice_flag not
+pub fn put_mb(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, mut sc: SliceCtx, f: FrameRec, mx: u64, my: u64) {
+    let mbi = my * f.mb_w + mx
+    let t = f.mb_type[mbi]
+    // Neighbouring macroblocks, skip where there is none (each use says what else that must mean)
+    let left = mx > 0u64
+    let up = my > 0u64
+    let tl = if left { f.mb_type[mbi - 1u64] } else { MB_P_SKIP }
+    let tu = if up { f.mb_type[mbi - f.mb_w] } else { MB_P_SKIP }
+    let had_dqp = sc.prev_dqp
+    sc.prev_dqp = false
+    sc.dc[mbi] = 0u8
+    if !f.is_idr {
+        c.mb_skip_flag(t == MB_P_SKIP, tl != MB_P_SKIP, tu != MB_P_SKIP)
+        if t == MB_P_SKIP { return }
+    }
+    let cbp = f.cbp[mbi].to_u32()
+    if t >= MB_I16 {
+        let mt = if t == MB_PCM { bffmpeg.avcodec.h264_enc_cabac.I_PCM } else if t == MB_I4 { bffmpeg.avcodec.h264_enc_cabac.I_NXN }
+            else { bffmpeg.avcodec.h264_enc_cabac.i16_mb_type(f.i16_mode[mbi].to_u32(), cbp >> 4u32, (cbp & 15u32) != 0u32) }
+        if f.is_idr { c.mb_type_i(mt, left && tl != MB_I4, up && tu != MB_I4) } else { c.mb_type_i_in_p(mt) }
+        if t == MB_PCM {
+            let px: [u8; 384] = [0u8; 384]
+            for i in 0u64..384u64 { px[i] = f.coef[mbi * MB_COEFS + i].to_u8() }
+            c.pcm_samples(px)
+            sc.dc[mbi] = 7u8
+            return
+        }
+        if t == MB_I4 {
+            let s = f.mb_w * 4u64
+            for k in 0u64..16u64 {
+                let x = mx * 4u64 + BLK4_X[k]
+                let y = my * 4u64 + BLK4_Y[k]
+                c.intra4x4_pred_mode(f.i4_mode[y * s + x].to_u32(), pred_i4_mode(f.i4_mode.view_of(), x, y, s).to_u32())
+            }
+        }
+        // MB_I16 and MB_I4 only: PCM has no chroma mode
+        c.intra_chroma_pred_mode(f.chroma_mode[mbi].to_u32(), (tl == MB_I16 || tl == MB_I4) && f.chroma_mode[mbi - 1u64] != 0u8
+            (tu == MB_I16 || tu == MB_I4) && f.chroma_mode[mbi - f.mb_w] != 0u8)
+    } else {
+        c.mb_type_p((t - MB_P16).to_u32())
+        if t == MB_P8X8 { for _ in 0u64..4u64 { c.sub_mb_type_p(bffmpeg.avcodec.h264_enc_cabac.SUB_8x8) } }
+        let bx = mx * 4u64
+        let by = my * 4u64
+        put_mvd(mut c, f, bx, by)
+        if t == MB_P8X16 || t == MB_P8X8 { put_mvd(mut c, f, bx + 2u64, by) }
+        if t == MB_P16X8 || t == MB_P8X8 { put_mvd(mut c, f, bx, by + 2u64) }
+        if t == MB_P8X8 { put_mvd(mut c, f, bx + 2u64, by + 2u64) }
+    }
+    if t != MB_I16 {
+        c.cbp(cbp, if left { f.cbp[mbi - 1u64].to_u32() } else { 0x0fu32 }, if up { f.cbp[mbi - f.mb_w].to_u32() } else { 0x0fu32 })
+        if cbp == 0u32 { return }
+    }
+    let qp = f.mb_qp[mbi].to_i32()
+    c.mb_qp_delta(qp - sc.prev_qp, had_dqp)
+    sc.prev_dqp = qp != sc.prev_qp
+    sc.prev_qp = qp
+    put_residual(mut c, mut sc, f, mx, my, t, cbp)
+}
+
+// Code the macroblock just recorded for good
+priv fn finish_mb(mut e: Enc, mx: u64, my: u64) {
+    if !e.cfg.cabac { return }
+    put_mb(mut e.cabac, mut e.sc, e.f, mx, my)
+    e.cabac.end_of_slice(mx + 1u64 == e.f.mb_w && my + 1u64 == e.f.mb_h)
+}
+
+// Bits, in 1/256, of the macroblock staged in the record, were it coded next. CABAC only.
+priv fn count_mb(mut e: Enc, mx: u64, my: u64) -> i32 {
+    e.est.state = e.cabac.state
+    e.est.cost = 0i32
+    let qp = e.sc.prev_qp
+    let dqp = e.sc.prev_dqp
+    put_mb(mut e.est, mut e.sc, e.f, mx, my)
+    e.sc.prev_qp = qp
+    e.sc.prev_dqp = dqp
+    e.est.cost
+}

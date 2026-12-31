@@ -5,8 +5,9 @@ namespace bffmpeg.avcodec.h264_enc
 // Encoding a frame is two passes that share nothing but the frame record:
 //   1. analyse_frame (h264_enc_mb.blood) chooses modes and motion, quantises, reconstructs into
 //      `Enc.rec_*` and fills `Enc.f` (a FrameRec). It never writes a bit of the stream.
-//   2. an entropy writer (h264_enc_cavlc.blood: write_slice_data) turns the FrameRec into slice data.
-//      It reads the record only: no pixels, no decisions.
+//   2. an entropy writer turns the FrameRec into slice data. It reads the record only: no pixels, no decisions.
+//      CAVLC (h264_enc_cavlc.blood: write_slice_data) runs after the first pass. CABAC (h264_enc_slice.blood:
+//      put_mb) follows it macroblock by macroblock, because rate estimates depend on the adapted contexts.
 // Between the two, `finish_reconstruction` deblocks the frame and prepares it as a reference.
 //
 // ---- FrameRec layout ----
@@ -132,6 +133,7 @@ pub struct Cfg {
     pub lossless: bool
     pub fps_num: u32 // 0 when the caller did not say
     pub fps_den: u32
+    pub cabac: bool // Main profile with CABAC, else Baseline with CAVLC
     pub vmv: i32 // vertical motion vectors stay in -vmv <= mv < vmv whole samples (level limit)
 }
 
@@ -154,6 +156,9 @@ pub struct Enc {
     pub best: MbBuf // the best candidate so far, its type and its cost J
     pub best_type: u8
     pub best_j: i32
+    pub cabac: bffmpeg.avcodec.h264_enc_cabac.CabacEnc // the slice being written
+    pub est: bffmpeg.avcodec.h264_enc_cabac.CabacEnc   // counts bits for count_mb
+    pub sc: SliceCtx
 }
 
 priv fn mbbuf_new() -> MbBuf {
@@ -190,7 +195,11 @@ priv fn enc_new(cfg: Cfg) -> Enc {
         y: Vec.filled<u8>(yp * 4u64, 128u8)
         u: Vec.filled<u8>(cs * (ch + PAD), 128u8), v: Vec.filled<u8>(cs * (ch + PAD), 128u8)
     }
+    let est = bffmpeg.avcodec.h264_enc_cabac.CabacEnc.new()
+    est.counting = true
     Enc {
+        cabac: bffmpeg.avcodec.h264_enc_cabac.CabacEnc.new(), est: est
+        sc: SliceCtx { dc: Vec.filled<u8>(n, 0u8), prev_qp: 0i32, prev_dqp: false }
         cfg: cfg, pw: pw, ph: ph, cw: cw, ch: ch
         src_y: Vec.filled<u8>(pw * ph, 128u8), src_u: Vec.filled<u8>(cw * ch, 128u8), src_v: Vec.filled<u8>(cw * ch, 128u8)
         rec_y: Vec.filled<u8>(pw * ph, 128u8), rec_u: Vec.filled<u8>(cw * ch, 128u8), rec_v: Vec.filled<u8>(cw * ch, 128u8)
@@ -241,18 +250,18 @@ priv fn level_index(w: u32, h: u32, fps_num: u32, fps_den: u32, kbps: u64) -> u6
     18u64
 }
 
-pub fn build_sps_rbsp(width: u32, height: u32) -> Vec<u8> { build_sps(width, height, 0u32, 1u32, 0u64) }
+pub fn build_sps_rbsp(width: u32, height: u32) -> Vec<u8> { build_sps(width, height, 0u32, 1u32, 0u64, false) }
 
 // SPS with the level taken from size, rate and `kbps`, and VUI timing when fps_num is not 0
-pub fn build_sps(width: u32, height: u32, fps_num: u32, fps_den: u32, kbps: u64) -> Vec<u8> {
+pub fn build_sps(width: u32, height: u32, fps_num: u32, fps_den: u32, kbps: u64, main: bool) -> Vec<u8> {
     let mb_w = (width + 15u32) / 16u32
     let mb_h = (height + 15u32) / 16u32
     let crop_r = (mb_w * 16u32 - width) / 2u32
     let crop_b = (mb_h * 16u32 - height) / 2u32
     let bw = bffmpeg.avcodec.audio_dsp.bw_msb_new(32u64)
     bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0x67u32, 8u32) // SPS NAL
-    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 66u32, 8u32)   // Baseline profile
-    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0xc0u32, 8u32) // constraint_set0 + set1
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, if main { 77u32 } else { 66u32 }, 8u32) // Main or Baseline profile
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, if main { 0x40u32 } else { 0xc0u32 }, 8u32) // constraint_set1, and set0 for Baseline
     bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, LEVELS[level_index(width, height, fps_num, fps_den, kbps)][0], 8u32)
     bffmpeg.avcodec.h264.write_ue(mut bw, 0u32) // sps_id
     bffmpeg.avcodec.h264.write_ue(mut bw, 0u32) // log2_max_frame_num_minus4 = 0
@@ -287,12 +296,14 @@ pub fn build_sps(width: u32, height: u32, fps_num: u32, fps_den: u32, kbps: u64)
     bffmpeg.avcodec.audio_dsp.bw_msb_finish(mut bw)
 }
 
-pub fn build_pps_rbsp(qp: i32) -> Vec<u8> {
+pub fn build_pps_rbsp(qp: i32) -> Vec<u8> { build_pps(qp, false) }
+
+pub fn build_pps(qp: i32, cabac: bool) -> Vec<u8> {
     let bw = bffmpeg.avcodec.audio_dsp.bw_msb_new(16u64)
     bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0x68u32, 8u32) // PPS NAL
     bffmpeg.avcodec.h264.write_ue(mut bw, 0u32) // pps_id
     bffmpeg.avcodec.h264.write_ue(mut bw, 0u32) // sps_id
-    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 1u32) // CAVLC
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, if cabac { 1u32 } else { 0u32 }, 1u32) // entropy_coding_mode_flag
     bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 1u32) // bottom_field = 0
     bffmpeg.avcodec.h264.write_ue(mut bw, 0u32) // num_slice_groups_minus1 = 0
     bffmpeg.avcodec.h264.write_ue(mut bw, 0u32) // ref_l0
@@ -379,7 +390,7 @@ priv fn finish_reconstruction(mut e: Enc, is_reference: bool) {
     build_hpel(mut e.r)
 }
 
-priv fn write_slice(f: FrameRec, pic_init_qp: i32, frame_num: u32, idr_pic_id: u32) -> Vec<u8> {
+priv fn write_slice(f: FrameRec, cabac: bool, cabac_data: [u8], pic_init_qp: i32, frame_num: u32, idr_pic_id: u32) -> Vec<u8> {
     let bw = bffmpeg.avcodec.audio_dsp.bw_msb_new(65536u64)
     bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, if f.is_idr { 0x65u32 } else { 0x41u32 }, 8u32) // IDR, or non-IDR reference
     bffmpeg.avcodec.h264.write_ue(mut bw, 0u32) // first_mb_in_slice
@@ -394,10 +405,18 @@ priv fn write_slice(f: FrameRec, pic_init_qp: i32, frame_num: u32, idr_pic_id: u
         bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 1u32) // ref_pic_list_mod_l0 = 0
         bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 1u32) // adaptive_ref_pic_marking = 0
     }
+    if cabac && !f.is_idr { bffmpeg.avcodec.h264.write_ue(mut bw, 0u32) } // cabac_init_idc
     bffmpeg.avcodec.h264.write_se(mut bw, f.qp - pic_init_qp) // slice_qp_delta
     bffmpeg.avcodec.h264.write_ue(mut bw, 0u32) // disable_deblocking_filter_idc = 0
     bffmpeg.avcodec.h264.write_se(mut bw, 0i32) // slice_alpha_c0_offset_div2
     bffmpeg.avcodec.h264.write_se(mut bw, 0i32) // slice_beta_offset_div2
+    if cabac {
+        while bffmpeg.avcodec.audio_dsp.bw_msb_bit_len(bw) % 8u64 != 0u64 { bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 1u32, 1u32) } // cabac_alignment_one_bit
+        let out = std.bytes.Bytes.with_capacity(cabac_data.len() + 16u64)
+        out.push_bytes(bffmpeg.avcodec.audio_dsp.bw_msb_finish(mut bw).view_of())
+        out.push_bytes(cabac_data) // ends with the stop bit
+        return std.bytes.Bytes.into_vec(move out)
+    }
     write_slice_data(mut bw, f)
     bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 1u32, 1u32) // rbsp trailing stop bit
     bffmpeg.avcodec.audio_dsp.bw_msb_finish(mut bw)
@@ -421,7 +440,7 @@ priv fn encode_gop(yuv_frames: [bffmpeg.avutil.frame.VideoFrame], g_start: u64, 
             recon.push(std.bytes.Bytes.into_vec(move pic))
         }
         let frame_num = if e.f.is_idr { 0u32 } else { (local_i & 15u64).to_u32() }
-        let rbsp = write_slice(e.f, pps_qp(cfg), frame_num, ((gop_idx + local_i) & 0xffffu64).to_u32())
+        let rbsp = write_slice(e.f, cfg.cabac, e.cabac.out.view_of(), pps_qp(cfg), frame_num, ((gop_idx + local_i) & 0xffffu64).to_u32())
         push_annexb_nal(mut out, rbsp.view_of())
     }
     std.bytes.Bytes.into_vec(move out)
@@ -431,13 +450,13 @@ priv fn encode_gop(yuv_frames: [bffmpeg.avutil.frame.VideoFrame], g_start: u64, 
 
 priv fn pps_qp(cfg: Cfg) -> i32 { if cfg.lossless { 26i32 } else { cfg.qp_i } }
 
-priv fn make_cfg(w: u32, h: u32, crf: i32, fps_num: u32, fps_den: u32) -> Cfg {
+priv fn make_cfg(w: u32, h: u32, crf: i32, fps_num: u32, fps_den: u32, cabac: bool) -> Cfg {
     // The final level is never below the one the size and frame rate alone ask for
     let vmv = LEVELS[level_index(w, h, fps_num, fps_den, 0u64)][4].to_i32()
     let lossless = crf <= 0i32
     let qi = if lossless { 0i32 } else { std.num.min(crf + 10i32, 51i32) }
     let qp = if lossless { 0i32 } else { std.num.min(qi + 3i32, 51i32) }
-    Cfg { w: w, h: h, qp_i: qi, qp_p: qp, lossless: lossless, fps_num: fps_num, fps_den: fps_den, vmv: vmv }
+    Cfg { w: w, h: h, qp_i: qi, qp_p: qp, lossless: lossless, cabac: cabac, fps_num: fps_num, fps_den: fps_den, vmv: vmv }
 }
 
 // Highest number of kilobits in any second of the stream, in steps of a GOP
@@ -462,8 +481,8 @@ priv fn assemble(cfg: Cfg, gops: Vec<Vec<u8>>) -> Vec<u8> {
     let total: u64 = 128u64
     for g in gops { total += g.len() }
     let out = std.bytes.Bytes.with_capacity(total)
-    push_annexb_nal(mut out, build_sps(cfg.w, cfg.h, cfg.fps_num, cfg.fps_den, peak_kbps(cfg, gops)).view_of())
-    push_annexb_nal(mut out, build_pps_rbsp(pps_qp(cfg)).view_of())
+    push_annexb_nal(mut out, build_sps(cfg.w, cfg.h, cfg.fps_num, cfg.fps_den, peak_kbps(cfg, gops), cfg.cabac).view_of())
+    push_annexb_nal(mut out, build_pps(pps_qp(cfg), cfg.cabac).view_of())
     for g in gops { out.push_bytes(g.view_of()) }
     std.bytes.Bytes.into_vec(move out)
 }
@@ -499,10 +518,11 @@ priv fn encode_gops(yuv: [bffmpeg.avutil.frame.VideoFrame], cfg: Cfg, keep_recon
 }
 
 // Encode 4:2:0 frames and also return the encoder's own reconstruction of each, macroblock aligned
-// (Y, then U, then V): what a decoder must produce before cropping. For tests.
-pub fn encode_with_recon(yuv: Vec<bffmpeg.avutil.frame.VideoFrame>, crf: i32) -> (Vec<u8>, Vec<Vec<u8>>) {
+// (Y, then U, then V): what a decoder must produce before cropping. For tests, which can also ask for the
+// Baseline / CAVLC form that no public entry point selects.
+pub fn encode_with_recon(yuv: Vec<bffmpeg.avutil.frame.VideoFrame>, crf: i32, cabac: bool) -> (Vec<u8>, Vec<Vec<u8>>) {
     let recon: Vec<Vec<u8>> = []
-    let bytes = encode_gops(yuv.view_of(), make_cfg(yuv[0].width, yuv[0].height, crf, 0u32, 1u32), true, mut recon)
+    let bytes = encode_gops(yuv.view_of(), make_cfg(yuv[0].width, yuv[0].height, crf, 0u32, 1u32, cabac), true, mut recon)
     (bytes, recon)
 }
 
@@ -532,7 +552,7 @@ pub fn encode_annexb_par_fps(frames: Vec<bffmpeg.avutil.frame.VideoFrame>, crf: 
     if frames.len() == 0u64 {
         fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "no frames for H.264 encode" }
     }
-    let cfg = make_cfg(frames[0].width, frames[0].height, crf, fps_num, fps_den)
+    let cfg = make_cfg(frames[0].width, frames[0].height, crf, fps_num, fps_den, true)
     if ensure_yuv420p_frames(frames, cfg.w, cfg.h)? is .Some(cf) { return encode_gops_par(cf.view_of(), cfg) }
     encode_gops_par(frames.view_of(), cfg)
 }
@@ -541,7 +561,7 @@ pub fn encode_annexb(frames: Vec<bffmpeg.avutil.frame.VideoFrame>, crf: i32) -> 
     if frames.len() == 0u64 {
         fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "no frames for H.264 encode" }
     }
-    let cfg = make_cfg(frames[0].width, frames[0].height, crf, 0u32, 1u32)
+    let cfg = make_cfg(frames[0].width, frames[0].height, crf, 0u32, 1u32, true)
     let none: Vec<Vec<u8>> = []
     if ensure_yuv420p_frames(frames, cfg.w, cfg.h)? is .Some(cf) { return encode_gops(cf.view_of(), cfg, false, mut none) }
     encode_gops(frames.view_of(), cfg, false, mut none)

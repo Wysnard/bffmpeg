@@ -42,11 +42,18 @@ priv fn scene(w: u32, h: u32, n: u64, dx: i64, dy: i64, cut: u64) -> Vec<bffmpeg
     frames
 }
 
-// Returns the mean squared luma error against the source, times 100
+// Both entropy coders. Returns the mean squared luma error against the source, times 100, of the default one
 priv fn check_roundtrip(label: str, frames: Vec<bffmpeg.avutil.frame.VideoFrame>, crf: i32) -> u64 needs { std.test.Asserts } fails { bffmpeg.avutil.error.AvError } {
-    let (bytes, recon) = bffmpeg.avcodec.h264_enc.encode_with_recon(frames, crf)
-    let public = bffmpeg.avcodec.h264.encode_annexb(frames, crf)?
-    std.test.assert_eq("$label: public API gives the same bytes", public == bytes, true)
+    let _ = check_one("$label cavlc", frames, crf, false)?
+    check_one("$label cabac", frames, crf, true)?
+}
+
+priv fn check_one(label: str, frames: Vec<bffmpeg.avutil.frame.VideoFrame>, crf: i32, cabac: bool) -> u64 needs { std.test.Asserts } fails { bffmpeg.avutil.error.AvError } {
+    let (bytes, recon) = bffmpeg.avcodec.h264_enc.encode_with_recon(frames, crf, cabac)
+    if cabac {
+        let public = bffmpeg.avcodec.h264.encode_annexb(frames, crf)?
+        std.test.assert_eq("$label: public API gives the same bytes", public == bytes, true)
+    }
     let dec = bffmpeg.avcodec.h264.decode_annexb(bytes.view_of())?
     std.test.assert_eq("$label: frame count", dec.len(), frames.len())
     let w = frames[0].width.to_u64()
@@ -124,7 +131,7 @@ test "h264 encoder counts CAVLC block bits exactly as it writes them" {
 }
 
 priv fn level_of(w: u32, h: u32, num: u32, den: u32, kbps: u64) -> u64 {
-    bffmpeg.avcodec.h264_enc.build_sps(w, h, num, den, kbps)[3].to_u64()
+    bffmpeg.avcodec.h264_enc.build_sps(w, h, num, den, kbps, true)[3].to_u64()
 }
 
 test "h264 encoder level follows size, frame rate and bit rate" {
@@ -138,6 +145,44 @@ test "h264 encoder level follows size, frame rate and bit rate" {
     std.test.assert_eq("2160p60", level_of(3840u32, 2160u32, 60u32, 1u32, 90000u64), 52u64)
     // Very wide pictures need a level for their width alone
     std.test.assert_eq("4096x16", level_of(4096u32, 16u32, 1u32, 1u32, 0u64), 40u64)
-    let sps = bffmpeg.avcodec.h264.parse_sps(bffmpeg.avcodec.h264_enc.build_sps(1280u32, 720u32, 30000u32, 1001u32, 0u64).view_of())?
+    let sps = bffmpeg.avcodec.h264.parse_sps(bffmpeg.avcodec.h264_enc.build_sps(1280u32, 720u32, 30000u32, 1001u32, 0u64, true).view_of())?
     std.test.assert_eq("width with VUI", sps.width, 1280u32)
+}
+
+test "h264 encoder CABAC block cost equals what the counting and the real encoder spend" {
+    let seed: u32 = 777u32
+    let real = bffmpeg.avcodec.h264_enc_cabac.CabacEnc.new()
+    real.init_contexts(false, 0, 30)
+    let total: i64 = 0i64
+    for n in 0u64..6000u64 {
+        let c: [i16; 16] = [0i16; 16]
+        let cat = n % 5u64
+        let max = [16u64, 15u64, 16u64, 4u64, 15u64][cat]
+        let density = (n / 7u64 % 9u64).to_u32()
+        let amp: u32 = [2u32, 4u32, 40u32, 4000u32][n / 63u64 % 4u64]
+        for i in 0u64..max {
+            seed = seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+            if (seed >> 24u32) % 9u32 < density {
+                seed = seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+                c[i] = ((seed >> 8u32) % (amp + 1u32)).to_i16() - (amp / 2u32).to_i16()
+            }
+        }
+        let est = bffmpeg.avcodec.h264_enc_cabac.CabacEnc.new()
+        est.counting = true
+        est.state = real.state
+        let wide: [i32; 16] = [0i32; 16]
+        for i in 0u64..max { wide[i] = c[i].to_i32() }
+        let a = (n & 1u64) != 0u64
+        let b = (n & 2u64) != 0u64
+        let cost = bffmpeg.avcodec.h264_enc_cabac.block_cost(real.state, cat, c, 0u64, max, n & 3u64)
+        let _ = est.residual_block(cat, wide[0u64..max], a, b)
+        let _ = real.residual_block(cat, wide[0u64..max], a, b)
+        std.test.assert_eq("block $n", cost, est.cost)
+        std.test.assert_eq("contexts after block $n", est.state == real.state, true)
+        total += cost.to_i64()
+    }
+    real.end_of_slice(true)
+    // Within a percent of the bytes really written
+    let bits = real.out.len().to_i64() * 8i64
+    std.test.assert_eq("estimate ${total / 256i64} bits, written $bits", (total / 256i64 - bits).abs() * 100i64 < bits, true)
 }

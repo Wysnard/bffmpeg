@@ -1,6 +1,7 @@
 namespace bffmpeg.avcodec.h264_enc
 
-// H.264 encoder rate-distortion costs: J = SSD + lambda2 * bits, with bits counted as CAVLC would write them.
+// H.264 encoder rate-distortion costs: J = SSD + lambda2 * bits. Bits are in 1/256: whole bits from the code
+// lengths of CAVLC, or the fractions CABAC spends with the contexts as they stand.
 
 // blkIdx of the 4x4 block at raster position y * 4 + x
 pub const RASTER_TO_BLK: [u64; 16] = [
@@ -8,12 +9,23 @@ pub const RASTER_TO_BLK: [u64; 16] = [
     8u64, 9u64, 12u64, 13u64, 10u64, 11u64, 14u64, 15u64
 ]
 
-// lambda2 * bits, lambda2 = 0.85 * 2^((qp - 12) / 3)
+// What a rate estimate needs beside the levels
+@derive(Copy)
+priv struct Rate {
+    cabac: bool
+    state: [u8] // contexts, as they are before this macroblock
+    dc: [u8] // SliceCtx.dc
+}
+
+@inline(always)
+priv fn rate_of(e: Enc) -> Rate { Rate { cabac: e.cfg.cabac, state: e.cabac.state, dc: e.sc.dc.view_of() } }
+
+// lambda2 * bits / 256, lambda2 = 0.85 * 2^((qp - 12) / 3)
 @inline(always)
 @overflow(wrap)
 priv fn rate_cost(bits: i32, qp: i32) -> i32 {
     let l = LAMBDA16[qp.to_u64()].to_i64()
-    ((l * l * bits.to_i64() * 217i64 + 32768i64) >> 16i64).to_i32()
+    ((l * l * bits.to_i64() * 217i64 + 8388608i64) >> 24i64).to_i32()
 }
 
 @overflow(wrap)
@@ -46,17 +58,28 @@ priv fn nc_of(left: i32, top: i32) -> i32 {
     if left >= 0i32 && top >= 0i32 { (left + top + 1i32) >> 1i32 } else if left >= 0i32 { left } else if top >= 0i32 { top } else { 0i32 }
 }
 
-priv fn luma_nc(f: FrameRec, b: MbBuf, mx: u64, my: u64, k: u64) -> i32 {
+// Bits of the `n` levels at coef[at]. `nb` is the level count of the left and upper neighbour of the same kind, -1
+// where there is none. `cat` as in h264_enc_cabac.blood.
+@inline(always)
+priv fn block_bits(r: Rate, cat: u64, nb: (i32, i32), intra: bool, coef: [i16], at: u64, n: u64) -> i32 {
+    if !r.cabac { return cavlc_block_bits(if n == 4u64 { -1i32 } else { nc_of(nb.0, nb.1) }, n, coef, at) << 8i32 }
+    let a = if nb.0 < 0i32 { intra } else { nb.0 > 0i32 }
+    let b = if nb.1 < 0i32 { intra } else { nb.1 > 0i32 }
+    bffmpeg.avcodec.h264_enc_cabac.block_cost(r.state, cat, coef, at, n, (if a { 1u64 } else { 0u64 }) + (if b { 2u64 } else { 0u64 }))
+}
+
+priv fn luma_near(f: FrameRec, b: MbBuf, mx: u64, my: u64, k: u64) -> (i32, i32) {
     let x = BLK4_X[k]
     let y = BLK4_Y[k]
     let s = f.mb_w * 4u64
     let i = (my * 4u64 + y) * s + mx * 4u64 + x
-    let left = if x > 0u64 { b.nz[RASTER_TO_BLK[y * 4u64 + x - 1u64]].to_i32() } else if mx > 0u64 { f.nz_y[i - 1u64].to_i32() } else { -1i32 }
-    let top = if y > 0u64 { b.nz[RASTER_TO_BLK[y * 4u64 + x - 4u64]].to_i32() } else if my > 0u64 { f.nz_y[i - s].to_i32() } else { -1i32 }
-    nc_of(left, top)
+    (
+        if x > 0u64 { b.nz[RASTER_TO_BLK[y * 4u64 + x - 1u64]].to_i32() } else if mx > 0u64 { f.nz_y[i - 1u64].to_i32() } else { -1i32 },
+        if y > 0u64 { b.nz[RASTER_TO_BLK[y * 4u64 + x - 4u64]].to_i32() } else if my > 0u64 { f.nz_y[i - s].to_i32() } else { -1i32 }
+    )
 }
 
-priv fn chroma_ac_bits(grid: [u8], b: MbBuf, at: u64, stride: u64, mx: u64, my: u64) -> i32 {
+priv fn chroma_ac_bits(r: Rate, grid: [u8], b: MbBuf, at: u64, stride: u64, mx: u64, my: u64, intra: bool) -> i32 {
     let bits: i32 = 0i32
     for k in 0u64..4u64 {
         let x = k & 1u64
@@ -64,34 +87,54 @@ priv fn chroma_ac_bits(grid: [u8], b: MbBuf, at: u64, stride: u64, mx: u64, my: 
         let i = (my * 2u64 + y) * stride + mx * 2u64 + x
         let left = if x > 0u64 { b.nz[at + k - 1u64].to_i32() } else if mx > 0u64 { grid[i - 1u64].to_i32() } else { -1i32 }
         let top = if y > 0u64 { b.nz[at + k - 2u64].to_i32() } else if my > 0u64 { grid[i - stride].to_i32() } else { -1i32 }
-        bits += cavlc_block_bits(nc_of(left, top), 15u64, b.coef.view_of(), COEF_CAC + (at - 16u64 + k) * 16u64 + 1u64)
+        bits += block_bits(r, bffmpeg.avcodec.h264_enc_cabac.CAT_CHROMA_AC, (left, top), intra, b.coef.view_of(), COEF_CAC + (at - 16u64 + k) * 16u64 + 1u64, 15u64)
     }
     bits
 }
 
-priv fn chroma_bits(f: FrameRec, b: MbBuf, mx: u64, my: u64) -> i32 {
+// Chroma levels, without their share of coded_block_pattern
+priv fn chroma_bits(r: Rate, f: FrameRec, b: MbBuf, mx: u64, my: u64, intra: bool) -> i32 {
     if b.cbp < 16u8 { return 0i32 }
-    let bits = cavlc_block_bits(-1i32, 4u64, b.coef.view_of(), COEF_CDC) + cavlc_block_bits(-1i32, 4u64, b.coef.view_of(), COEF_CDC + 4u64)
+    let bits: i32 = 0i32
+    let mbi = my * f.mb_w + mx
+    for p in 0u64..2u64 {
+        let bit = 2u8 << p.to_u8()
+        let left = if mx == 0u64 { -1i32 } else if (r.dc[mbi - 1u64] & bit) != 0u8 { 1i32 } else { 0i32 }
+        let top = if my == 0u64 { -1i32 } else if (r.dc[mbi - f.mb_w] & bit) != 0u8 { 1i32 } else { 0i32 }
+        bits += block_bits(r, bffmpeg.avcodec.h264_enc_cabac.CAT_CHROMA_DC, (left, top), intra, b.coef.view_of(), COEF_CDC + p * 4u64, 4u64)
+    }
     if b.cbp >= 32u8 {
-        bits += chroma_ac_bits(f.nz_u.view_of(), b, 16u64, f.mb_w * 2u64, mx, my) + chroma_ac_bits(f.nz_v.view_of(), b, 20u64, f.mb_w * 2u64, mx, my)
+        bits += chroma_ac_bits(r, f.nz_u.view_of(), b, 16u64, f.mb_w * 2u64, mx, my, intra) + chroma_ac_bits(r, f.nz_v.view_of(), b, 20u64, f.mb_w * 2u64, mx, my, intra)
     }
     bits
 }
 
-// Bits of coded_block_pattern (where it is coded), mb_qp_delta (assumed 0) and residual()
-priv fn residual_bits(f: FrameRec, b: MbBuf, mx: u64, my: u64, mb_type: u8) -> i32 {
-    let bits = chroma_bits(f, b, mx, my)
+// Bits of an Intra4x4 mode given its prediction
+@inline(always)
+priv fn i4_mode_bits(r: Rate, m: u8, pm: u8) -> i32 {
+    if !r.cabac { return if m == pm { 256i32 } else { 1024i32 } }
+    let flag = r.state[68].to_u64()
+    if m == pm { return bffmpeg.avcodec.h264_enc_cabac.bin_cost(flag, 1u64) }
+    let rem = (if m > pm { m - 1u8 } else { m }).to_u64()
+    let s = r.state[69].to_u64()
+    bffmpeg.avcodec.h264_enc_cabac.bin_cost(flag, 0u64) + bffmpeg.avcodec.h264_enc_cabac.bin_cost(s, rem & 1u64)
+        + bffmpeg.avcodec.h264_enc_cabac.bin_cost(s, (rem >> 1u64) & 1u64) + bffmpeg.avcodec.h264_enc_cabac.bin_cost(s, rem >> 2u64)
+}
+
+// CAVLC bits of coded_block_pattern (where it is coded), mb_qp_delta (assumed 0) and residual()
+priv fn residual_bits(r: Rate, f: FrameRec, b: MbBuf, mx: u64, my: u64, mb_type: u8) -> i32 {
     let is_i16 = mb_type == MB_I16
-    if is_i16 { bits += 1i32 + cavlc_block_bits(luma_nc(f, b, mx, my, 0u64), 16u64, b.coef.view_of(), COEF_LDC) }
+    let bits = chroma_bits(r, f, b, mx, my, mb_type >= MB_I16)
+    if is_i16 { bits += 256i32 + block_bits(r, bffmpeg.avcodec.h264_enc_cabac.CAT_I16_DC, luma_near(f, b, mx, my, 0u64), true, b.coef.view_of(), COEF_LDC, 16u64) }
     else {
         let c = b.cbp.to_u64()
-        bits += ue_bits((if mb_type == MB_I4 { INTRA_CBP_TO_GOLOMB[c] } else { INTER_CBP_TO_GOLOMB[c] }).to_u32())
-        if c != 0u64 { bits += 1i32 }
+        bits += ue_bits((if mb_type == MB_I4 { INTRA_CBP_TO_GOLOMB[c] } else { INTER_CBP_TO_GOLOMB[c] }).to_u32()) << 8i32
+        if c != 0u64 { bits += 256i32 }
     }
     let first = if is_i16 { 1u64 } else { 0u64 }
     for k in 0u64..16u64 {
         if (b.cbp >> (k >> 2u64).to_u8()) & 1u8 == 0u8 { continue }
-        bits += cavlc_block_bits(luma_nc(f, b, mx, my, k), 16u64 - first, b.coef.view_of(), k * 16u64 + first)
+        bits += block_bits(r, bffmpeg.avcodec.h264_enc_cabac.CAT_LUMA, luma_near(f, b, mx, my, k), mb_type >= MB_I16, b.coef.view_of(), k * 16u64 + first, 16u64 - first)
     }
     bits
 }
