@@ -1520,6 +1520,13 @@ priv fn mp3_pick_table(sums: [u32; 16], escapes: u32, mx: i32) -> (u32, u32) {
     (best, sel)
 }
 
+// FFmpeg 5.0 places the edge between the 24 kHz scalefactor bands 17 and 18 differently from ISO 13818-3, LAME,
+// Apple's decoder and FFmpeg 6.1. The encoder never ends a region there, so that
+// every decoder reads the same. 99 when there is no such band.
+priv fn mp3_disputed_band(rate: Mp3Rate) -> u64 {
+    if rate.ver == 2u8 && rate.sr_idx == 1u8 { 18u64 } else { 99u64 }
+}
+
 // First line of region 1 when window switching fixes the regions (there is no region 2 then); 0 for long blocks.
 priv fn mp3_fixed_region(kind: u8, rate: Mp3Rate) -> u64 {
     if kind == 0u8 { 0u64 } else if kind == 2u8 { if rate.sample_rate == 8000u32 { 72u64 } else { 36u64 } } else { sfb_long_at(rate.ver, rate.sr_idx, 8u64) }
@@ -1655,6 +1662,7 @@ priv fn mp3_split(q: [i32], last: u64, kind: u8, rate: Mp3Rate, huff: Mp3HuffEnc
     }
     let best: u32 = 0xffffffffu32
     let lim0 = std.num.min(nb, 16u64)
+    let no_edge = mp3_disputed_band(rate)
     for e0 in 1u64..(lim0 + 1u64) {
         let acc: [u32; 16] = [0u32; 16]
         let es: u32 = 0u32
@@ -1664,6 +1672,7 @@ priv fn mp3_split(q: [i32], last: u64, kind: u8, rate: Mp3Rate, huff: Mp3HuffEnc
         for n in 1u64..9u64 {
             let e1 = e0 + n
             if e1 > 22u64 { break }
+            let usable = e1 != no_edge
             if e1 <= nb {
                 for t in 1u64..16u64 { acc[t] += sums[e1 - 1u64][t] }
                 es += esc[e1 - 1u64]
@@ -1674,7 +1683,7 @@ priv fn mp3_split(q: [i32], last: u64, kind: u8, rate: Mp3Rate, huff: Mp3HuffEnc
             }
             let t_bits = if e1 < nb { tail[e1] } else { 0u32 }
             let tot = head[e0] + c1_bits + t_bits
-            if tot < best {
+            if tot < best && usable {
                 best = tot
                 out.region0 = (e0 - 1u64).to_u32()
                 out.region1 = (n - 1u64).to_u32()
