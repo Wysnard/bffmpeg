@@ -319,48 +319,75 @@ priv fn pred_chroma(mut b: MbBuf, mode: u8, top: bool, left: bool) {
     bffmpeg.avcodec.h264.pred8x8_chroma(mut b.v.items.slice_mut(0u64, CS * 9u64), 4u64, 1u64, CS, mode.to_u32(), top, left)
 }
 
-// Choose the Intra16x16 mode by SATD plus mode bits; leaves the luma prediction in e.cur and returns (mode, cost)
-priv fn choose_i16(mut e: Enc, mx: u64, my: u64, qp: i32) -> (u8, i32) {
+// Has Intra16x16 mode m (0 V, 1 H, 2 DC, 3 plane) the neighbours it reads?
+priv fn i16_usable(m: u8, top: bool, left: bool) -> bool {
+    match m {
+        0u8 => top
+        1u8 => left
+        2u8 => true
+        _ => top && left
+    }
+}
+
+// Choose the Intra16x16 mode by SATD plus mode bits; leaves the luma prediction in e.cur and returns the cost
+priv fn choose_i16(mut e: Enc, mx: u64, my: u64, qp: i32) -> i32 {
     let top = my > 0u64
     let left = mx > 0u64
     let lam = LAMBDA16[qp.to_u64()]
-    load_borders(e, mut e.cur, mx, my)
-    let modes: [u8; 3] = [2u8, 0u8, 1u8]
     let best_mode: u8 = 2u8
     let best = std.i32.MAX
-    let last: u8 = 2u8
-    for m in modes {
-        if (m == 0u8 && !top) || (m == 1u8 && !left) { continue }
+    for m in 0u8..4u8 {
+        if !i16_usable(m, top, left) { continue }
         pred_i16(mut e.cur, m, top, left)
-        last = m
         let s = satd_wh(e.fenc.view_of(), 0u64, 16u64, e.cur.y.view_of(), YO, YO, YS, 16u64, 16u64) + ((lam * i16_type_bits(e.f.is_idr, m, 0u8)) >> 4i32)
         if s < best { best = s; best_mode = m }
     }
-    if last != best_mode { pred_i16(mut e.cur, best_mode, top, left) }
-    (best_mode, best)
+    pred_i16(mut e.cur, best_mode, top, left)
+    e.cur.i16_mode = best_mode
+    best
 }
 
-// Code the chosen Intra16x16 mode in e.cur (luma already predicted by choose_i16); returns its cost J
-priv fn code_i16(mut e: Enc, mx: u64, my: u64, mode: u8, qp: i32) -> i32 {
-    pred_chroma(mut e.cur, 0u8, my > 0u64, mx > 0u64)
+// Choose the chroma mode (0 DC, 1 H, 2 V, 3 plane) the same way and leave its prediction in e.cur
+priv fn choose_chroma(mut e: Enc, mx: u64, my: u64, qp: i32) {
+    let top = my > 0u64
+    let left = mx > 0u64
+    let lam = LAMBDA16[qp.to_u64()]
+    let best_mode: u8 = 0u8
+    let best = std.i32.MAX
+    for m in 0u8..4u8 {
+        if (m == 1u8 && !left) || (m == 2u8 && !top) || (m == 3u8 && !(top && left)) { continue }
+        pred_chroma(mut e.cur, m, top, left)
+        let s = satd8x8(e.fenc.view_of(), SRC_U, 8u64, e.cur.u.view_of(), CO, CO, CS)
+            + satd8x8(e.fenc.view_of(), SRC_V, 8u64, e.cur.v.view_of(), CO, CO, CS)
+            + ((lam * ue_bits(m.to_u32())) >> 4i32)
+        if s < best { best = s; best_mode = m }
+    }
+    pred_chroma(mut e.cur, best_mode, top, left)
+    e.cur.chroma_mode = best_mode
+}
+
+// Code Intra16x16 in e.cur (luma already predicted by choose_i16); returns its cost J
+priv fn code_i16(mut e: Enc, mx: u64, my: u64, qp: i32) -> i32 {
+    choose_chroma(mut e, mx, my, qp)
     code_luma_i16(mut e.cur, e.fenc.view_of(), qp)
     code_chroma(e.f, mut e.cur, e.fenc.view_of(), mx, my, qp, true)
-    let bits = i16_type_bits(e.f.is_idr, mode, e.cur.cbp) + 1i32 + residual_bits(e.f, e.cur, mx, my, MB_I16)
+    let bits = i16_type_bits(e.f.is_idr, e.cur.i16_mode, e.cur.cbp) + ue_bits(e.cur.chroma_mode.to_u32()) + residual_bits(e.f, e.cur, mx, my, MB_I16)
     mb_ssd(e.fenc.view_of(), e.cur) + rate_cost(bits, qp)
 }
 
-priv fn commit_i16(mut e: Enc, mx: u64, my: u64, mode: u8, qp: i32) {
+priv fn commit_intra(mut e: Enc, mx: u64, my: u64, mb_type: u8, qp: i32) {
     let mbi = my * e.f.mb_w + mx
-    commit(mut e, mx, my, MB_I16, qp)
-    e.f.i16_mode[mbi] = mode
-    e.f.chroma_mode[mbi] = 0u8
+    commit(mut e, mx, my, mb_type, qp)
+    e.f.i16_mode[mbi] = e.cur.i16_mode
+    e.f.chroma_mode[mbi] = e.cur.chroma_mode
     set_motion(mut e.f, mx * 4u64, my * 4u64, 4u64, 4u64, (0i32, 0i32), (0i32, 0i32), -1i8)
 }
 
 priv fn intra_mb(mut e: Enc, mx: u64, my: u64, qp: i32) {
-    let (mode, _) = choose_i16(mut e, mx, my, qp)
-    let _ = code_i16(mut e, mx, my, mode, qp)
-    commit_i16(mut e, mx, my, mode, qp)
+    load_borders(e, mut e.cur, mx, my)
+    let _ = choose_i16(mut e, mx, my, qp)
+    let _ = code_i16(mut e, mx, my, qp)
+    commit_intra(mut e, mx, my, MB_I16, qp)
 }
 
 priv fn pcm_mb(mut e: Enc, mx: u64, my: u64) {
@@ -471,11 +498,12 @@ priv fn inter_mb(mut e: Enc, mx: u64, my: u64, qp: i32) {
 
     // Intra when its prediction is in the running at all, then on the full cost
     std.mem.swap<MbBuf>(mut e.cur, mut e.best)
-    let (mode, icost) = choose_i16(mut e, mx, my, qp)
+    load_borders(e, mut e.cur, mx, my)
+    let icost = choose_i16(mut e, mx, my, qp)
     if icost < m.cost + m.cost / 4i32 {
-        let j_intra = code_i16(mut e, mx, my, mode, qp)
+        let j_intra = code_i16(mut e, mx, my, qp)
         if j_intra < std.num.min(j_inter, j_skip) {
-            commit_i16(mut e, mx, my, mode, qp)
+            commit_intra(mut e, mx, my, MB_I16, qp)
             return
         }
     }
