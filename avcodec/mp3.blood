@@ -50,9 +50,27 @@ priv const SFB_LONG_48000: [u16; 23] = [0u16, 4u16, 8u16, 12u16, 16u16, 20u16, 2
 priv const SFB_LONG_32000: [u16; 23] = [0u16, 4u16, 8u16, 12u16, 16u16, 20u16, 24u16, 30u16, 36u16, 44u16, 54u16, 66u16, 82u16, 102u16, 126u16, 156u16, 194u16, 240u16, 296u16, 364u16, 448u16, 550u16, 576u16]
 priv const SFB_LONG_22050: [u16; 23] = [0u16, 6u16, 12u16, 18u16, 24u16, 30u16, 36u16, 44u16, 54u16, 66u16, 80u16, 96u16, 116u16, 140u16, 168u16, 200u16, 238u16, 284u16, 336u16, 396u16, 464u16, 522u16, 576u16]
 
+priv const SFB_LONG_24000: [u16; 23] = [0u16, 6u16, 12u16, 18u16, 24u16, 30u16, 36u16, 44u16, 54u16, 66u16, 80u16, 96u16, 114u16, 136u16, 162u16, 194u16, 232u16, 278u16, 332u16, 394u16, 464u16, 540u16, 576u16]
+priv const SFB_LONG_8000: [u16; 23] = [0u16, 12u16, 24u16, 36u16, 48u16, 60u16, 72u16, 88u16, 108u16, 132u16, 160u16, 192u16, 232u16, 280u16, 336u16, 400u16, 476u16, 566u16, 568u16, 570u16, 572u16, 574u16, 576u16]
+
 priv const SFB_SHORT_44100: [u16; 14] = [0u16, 4u16, 8u16, 12u16, 16u16, 22u16, 30u16, 40u16, 52u16, 66u16, 84u16, 106u16, 136u16, 192u16]
 priv const SFB_SHORT_48000: [u16; 14] = [0u16, 4u16, 8u16, 12u16, 16u16, 22u16, 28u16, 38u16, 50u16, 64u16, 80u16, 100u16, 126u16, 192u16]
 priv const SFB_SHORT_32000: [u16; 14] = [0u16, 4u16, 8u16, 12u16, 16u16, 22u16, 30u16, 42u16, 58u16, 78u16, 104u16, 138u16, 180u16, 192u16]
+
+priv const SFB_SHORT_22050: [u16; 14] = [0u16, 4u16, 8u16, 12u16, 18u16, 24u16, 32u16, 42u16, 56u16, 74u16, 100u16, 132u16, 174u16, 192u16]
+priv const SFB_SHORT_24000: [u16; 14] = [0u16, 4u16, 8u16, 12u16, 18u16, 26u16, 36u16, 48u16, 62u16, 80u16, 104u16, 136u16, 180u16, 192u16]
+priv const SFB_SHORT_16000: [u16; 14] = [0u16, 4u16, 8u16, 12u16, 18u16, 26u16, 36u16, 48u16, 62u16, 80u16, 104u16, 134u16, 174u16, 192u16]
+priv const SFB_SHORT_8000: [u16; 14] = [0u16, 8u16, 16u16, 24u16, 36u16, 52u16, 72u16, 96u16, 124u16, 160u16, 162u16, 164u16, 166u16, 192u16]
+
+// MPEG-2 scalefactor groups: [scalefac_compress range][long, short, mixed][group]
+priv const LSF_SF_COUNT: [[[u8; 4]; 3]; 6] = [
+    [[6u8, 5u8, 5u8, 5u8], [9u8, 9u8, 9u8, 9u8], [6u8, 9u8, 9u8, 9u8]],
+    [[6u8, 5u8, 7u8, 3u8], [9u8, 9u8, 12u8, 6u8], [6u8, 9u8, 12u8, 6u8]],
+    [[11u8, 10u8, 0u8, 0u8], [18u8, 18u8, 0u8, 0u8], [15u8, 18u8, 0u8, 0u8]],
+    [[7u8, 7u8, 7u8, 0u8], [12u8, 12u8, 12u8, 0u8], [6u8, 15u8, 12u8, 0u8]],
+    [[6u8, 6u8, 6u8, 3u8], [12u8, 9u8, 9u8, 6u8], [6u8, 12u8, 9u8, 6u8]],
+    [[8u8, 8u8, 5u8, 0u8], [15u8, 12u8, 9u8, 0u8], [6u8, 18u8, 9u8, 0u8]]
+]
 
 priv const ALIAS_CS: [f64; 8] = [
     0.857492925712544f64, 0.881741997317705f64, 0.949628649102733f64, 0.983314592491790f64,
@@ -349,17 +367,51 @@ priv struct GranuleInfo {
 
 priv fn sfb_long_at(ver: u8, sr_idx: u8, band: u64) -> u64 {
     let b = if band > 22u64 { 22u64 } else { band }
-    if ver != 1u8 { return SFB_LONG_22050[b].to_u64() }
-    if sr_idx == 0u8 { SFB_LONG_44100[b].to_u64() }
-    else if sr_idx == 1u8 { SFB_LONG_48000[b].to_u64() }
-    else { SFB_LONG_32000[b].to_u64() }
+    let v = if ver == 1u8 {
+        if sr_idx == 0u8 { SFB_LONG_44100[b] } else if sr_idx == 1u8 { SFB_LONG_48000[b] } else { SFB_LONG_32000[b] }
+    } else if ver == 2u8 && sr_idx == 1u8 {
+        SFB_LONG_24000[b]
+    } else if ver == 3u8 && sr_idx == 2u8 {
+        SFB_LONG_8000[b]
+    } else {
+        SFB_LONG_22050[b]
+    }
+    v.to_u64()
 }
 
-priv fn sfb_short_at(sr_idx: u8, band: u64) -> u64 {
+priv fn sfb_short_at(ver: u8, sr_idx: u8, band: u64) -> u64 {
     let b = if band > 13u64 { 13u64 } else { band }
-    if sr_idx == 0u8 { SFB_SHORT_44100[b].to_u64() }
-    else if sr_idx == 1u8 { SFB_SHORT_48000[b].to_u64() }
-    else { SFB_SHORT_32000[b].to_u64() }
+    let v = if ver == 1u8 {
+        if sr_idx == 0u8 { SFB_SHORT_44100[b] } else if sr_idx == 1u8 { SFB_SHORT_48000[b] } else { SFB_SHORT_32000[b] }
+    } else if ver == 2u8 && sr_idx == 0u8 {
+        SFB_SHORT_22050[b]
+    } else if ver == 2u8 && sr_idx == 1u8 {
+        SFB_SHORT_24000[b]
+    } else if ver == 3u8 && sr_idx == 2u8 {
+        SFB_SHORT_8000[b]
+    } else {
+        SFB_SHORT_16000[b]
+    }
+    v.to_u64()
+}
+
+// Split an MPEG-2 scalefac_compress into its table row and the bit lengths of the four groups.
+priv fn lsf_scalefactor_lengths(compress: u32, intensity_right: bool) -> (u64, [u32; 4]) {
+    if intensity_right {
+        let c = compress >> 1u32
+        if c < 180u32 { return (3u64, [c / 36u32, (c % 36u32) / 6u32, c % 6u32, 0u32]) }
+        if c < 244u32 { return (4u64, [((c - 180u32) >> 4u32), ((c - 180u32) >> 2u32) & 3u32, (c - 180u32) & 3u32, 0u32]) }
+        return (5u64, [(c - 244u32) / 3u32, (c - 244u32) % 3u32, 0u32, 0u32])
+    }
+    if compress < 400u32 {
+        return (0u64, [(compress >> 4u32) / 5u32, (compress >> 4u32) % 5u32, (compress >> 2u32) & 3u32, compress & 3u32])
+    }
+    if compress < 500u32 {
+        let c = compress - 400u32
+        return (1u64, [(c >> 2u32) / 5u32, (c >> 2u32) % 5u32, c & 3u32, 0u32])
+    }
+    let c = compress - 500u32
+    (2u64, [c / 3u32, c % 3u32, 0u32, 0u32])
 }
 
 priv fn build_synth_window() -> Vec<f64> {
@@ -733,7 +785,7 @@ priv fn decode_mp3_file_fmt(data: [u8], as_f32: bool) -> (Vec<u8>, u32, u16) fai
 
         let ngr: u64 = if hdr.mpeg_version == 1u8 { 2u64 } else { 1u64 }
         let grs: Vec<GranuleInfo> = []
-        for _ in 0u64..(ngr * hdr.channels.to_u64()) {
+        for gi_idx in 0u64..(ngr * hdr.channels.to_u64()) {
             let p23 = bffmpeg.avcodec.audio_dsp.br_msb_read(mut sbr, sdata, 12u32)
             let bv = bffmpeg.avcodec.audio_dsp.br_msb_read(mut sbr, sdata, 9u32)
             let gg = bffmpeg.avcodec.audio_dsp.br_msb_read(mut sbr, sdata, 8u32)
@@ -764,7 +816,9 @@ priv fn decode_mp3_file_fmt(data: [u8], as_f32: bool) -> (Vec<u8>, u32, u16) fai
             }
             let preflag = if hdr.mpeg_version == 1u8 {
                 bffmpeg.avcodec.audio_dsp.br_msb_read(mut sbr, sdata, 1u32) != 0u32
-            } else { false }
+            } else {
+                sfc >= 500u32 && !(gi_idx == 1u64 && hdr.mode == 1u8 && (hdr.mode_ext & 1u8) != 0u8)
+            }
             let sf_scale = bffmpeg.avcodec.audio_dsp.br_msb_read(mut sbr, sdata, 1u32)
             let c1tab = bffmpeg.avcodec.audio_dsp.br_msb_read(mut sbr, sdata, 1u32)
             grs.push(GranuleInfo {
@@ -859,12 +913,31 @@ priv fn decode_mp3_file_fmt(data: [u8], as_f32: bool) -> (Vec<u8>, u32, u16) fai
                             for b in 16u64..21u64 { sf_long[ch * 22u64 + b] = bffmpeg.avcodec.audio_dsp.br_msb_read(mut mbr, md, s2) }
                         }
                     }
+                } else {
+                    // MPEG-2 has no scalefactor sharing: every granule carries its own
+                    for b in 0u64..22u64 { sf_long[ch * 22u64 + b] = 0u32 }
+                    for b in 0u64..39u64 { sf_short[ch * 39u64 + b] = 0u32 }
+                    let short = gi.window_switching && gi.block_type == 2u32
+                    let kind: u64 = if !short { 0u64 } else if gi.mixed_block { 2u64 } else { 1u64 }
+                    let intensity = ch == 1u64 && hdr.mode == 1u8 && (hdr.mode_ext & 1u8) != 0u8
+                    let (row, slen) = lsf_scalefactor_lengths(gi.scalefac_compress, intensity)
+                    let j: u64 = 0u64
+                    for g4 in 0u64..4u64 {
+                        for _ in 0u64..LSF_SF_COUNT[row][kind][g4].to_u64() {
+                            let v = bffmpeg.avcodec.audio_dsp.br_msb_read(mut mbr, md, slen[g4])
+                            if kind == 0u64 { sf_long[ch * 22u64 + j] = v }
+                            else if kind == 1u64 { sf_short[ch * 39u64 + j] = v }
+                            else if j < 6u64 { sf_long[ch * 22u64 + j] = v }
+                            else { sf_short[ch * 39u64 + 3u64 + j] = v } // six long bands, then short band 3 on
+                            j += 1u64
+                        }
+                    }
                 }
 
                 // 2. Huffman decode 576 spectral lines
                 for i in 0u64..576u64 { is_vals[i] = 0i32 }
                 let reg1_start: u64 = if gi.window_switching && gi.block_type == 2u32 {
-                    36u64
+                    if hdr.sample_rate == 8000u32 { 72u64 } else { 36u64 }
                 } else {
                     sfb_long_at(hdr.mpeg_version, hdr.sr_idx, gi.region0_count.to_u64() + 1u64)
                 }
@@ -959,8 +1032,8 @@ priv fn decode_mp3_file_fmt(data: [u8], as_f32: bool) -> (Vec<u8>, u32, u16) fai
                         sfb = 3u64
                     }
                     while sfb < 13u64 && line < 576u64 {
-                        let start_w = sfb_short_at(hdr.sr_idx, sfb)
-                        let end_w = sfb_short_at(hdr.sr_idx, sfb + 1u64)
+                        let start_w = sfb_short_at(hdr.mpeg_version, hdr.sr_idx, sfb)
+                        let end_w = sfb_short_at(hdr.mpeg_version, hdr.sr_idx, sfb + 1u64)
                         let wlen = end_w - start_w
                         for win in 0u64..3u64 {
                             let sfv = if sfb < 12u64 { sf_short[ch * 39u64 + sfb * 3u64 + win] } else { 0u32 }

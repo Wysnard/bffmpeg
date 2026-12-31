@@ -138,3 +138,23 @@ test "mp3 round trip keeps the exact length and start" {
         }
     }
 }
+
+test "mp3 decoder matches ffmpeg on MPEG-2 and MPEG-2.5 rates" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mp3_lsf_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+        let mp3 = "$dir/a.mp3"
+        let raw = "$dir/a.raw"
+        for sr in ["24000", "22050", "16000", "8000"] {
+            // Clicks over a tone, so both long and short blocks occur
+            let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "aevalsrc=0.3*sin(2764*t)+0.5*exp(-90*mod(t\\,0.25))*sin(15000*t):s=$sr:d=1", "-c:a", "libmp3lame", "-b:a", "48k", "$mp3"])?
+            let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-i", "$mp3", "-f", "s16le", "$raw"])?
+            let data = std.sys.Fs.read(mp3)?
+            let want = std.sys.Fs.read(raw)?
+            let (pcm, _, _) = bffmpeg.avcodec.mp3.decode_mp3_file(data.view_of())?
+            assert pcm.len() == want.len()
+            assert snr_db(want.view_of(), pcm.view_of(), 1u64, 0u64) > 60.0f64
+        }
+    }
+}
