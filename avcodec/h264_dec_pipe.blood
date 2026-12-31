@@ -76,12 +76,13 @@ priv struct H264KeptPic {
 
 priv struct H264PackedPic {
     pub disp: i64,
-    pub data: Vec<u8>,
+    pub frame: std.Result<bffmpeg.avutil.frame.VideoFrame, bffmpeg.avutil.error.AvError>,
 }
 
 // What a worker keeps between runs.
 priv struct H264PipeWorker {
     pub dec: H264Decoder,
+    pub raw: Vec<u8>,                    // a packed picture on its way through the filters
 }
 
 pub struct H264Pipe {
@@ -138,6 +139,8 @@ pub struct H264Pipe {
     free: Vec<H264Pic>,
     bands: bffmpeg.avutil.pool.State,
     workers: Vec<H264PipeWorker>,
+    spare: Vec<Vec<u8>>,                 // buffers of output pictures to use again
+    max_workers: u64,
 }
 
 // A picture whose turn it is to be output. `tag` is what its first slice was fed with.
@@ -164,12 +167,21 @@ pub fn h264_pipe_new(container_w: i32, container_h: i32) -> H264Pipe {
         cur_explicit_ref_marking: false, cur_no_output_prior: false, cur_mmco: []
         prev_frame_num: 0, prev_frame_num_valid: false, recovery_frame: -1, valid_recovery_point: false, saw_end_seq: false
         next_jid: 0, jobs: [], job_bytes: 0u64, tags: Map.new(), kept: [], done: [], free: []
-        bands: bffmpeg.avutil.pool.new(), workers: []
+        bands: bffmpeg.avutil.pool.new(), workers: [], spare: [], max_workers: MAX_WORKERS
     }
 }
 
-// Pictures waiting to be decoded, and the size of their data.
-pub fn h264_pipe_backlog(p: H264Pipe) -> (u64, u64) { (p.jobs.len(), p.job_bytes) }
+priv const MAX_WORKERS: u64 = 14u64
+priv const SPARE_BYTES: u64 = 200000000u64
+
+// Sets how many cores a run may use. Every worker holds a few pictures of its own, so fewer of them need
+// less memory.
+pub fn h264_pipe_limit(mut p: H264Pipe, workers: u64) { p.max_workers = std.num.clamp(workers, 1u64, MAX_WORKERS) }
+
+// Takes back the buffer of a picture that `h264_pipe_take` gave.
+pub fn h264_pipe_recycle(mut p: H264Pipe, move data: Vec<u8>) {
+    if p.has_base && data.len() == pipe_crop(p).bytes && (p.spare.len() + 1u64) * data.len() <= SPARE_BYTES { p.spare.push(move data) }
+}
 
 // Size of an output picture, known once one has been fed.
 pub fn h264_pipe_size(p: H264Pipe) -> Option<(u32, u32)> {
@@ -210,19 +222,38 @@ priv fn pack_picture(pic: H264Pic, g: H264PipeCrop, mut out: Vec<u8>, at: u64) {
     let _ = h264_pack_plane_8(pic.v.view_of(), pic.uv_stride, g.x >> 1u64, g.y >> 1u64, g.cw, g.ch, mut out.items.slice_mut(0u64, n), off)
 }
 
-// Packs a picture and writes it, or leaves it in `packed` if there is no file.
+priv fn packed_frame(g: H264PipeCrop, move data: Vec<u8>) -> bffmpeg.avutil.frame.VideoFrame {
+    bffmpeg.avutil.frame.VideoFrame {
+        width: g.w.to_u32(), height: g.h.to_u32(), fmt: bffmpeg.avutil.frame.PixFmt.Yuv420p, pts: 0i64, data
+    }
+}
+
+// Packs a picture and writes it, or leaves it in `packed` if there is no file. `frame` is a buffer that is
+// used again and again; it holds the frame header when writing to a file.
 priv fn output_picture(
     pic: H264Pic, g: H264PipeCrop, disp: i64, file: Option<std.os.Fd>, header_len: u64, mut frame: Vec<u8>,
     writer: std.sync.Mutex<bffmpeg.avformat.frame_writer.State>, writer_ready: std.sync.Latch,
-    packed: std.sync.Mutex<Vec<H264PackedPic>>,
+    packed: std.sync.Mutex<Vec<H264PackedPic>>, spare: std.sync.Mutex<Vec<Vec<u8>>>,
+    step: bffmpeg.avfilter.video.FrameStep,
 ) -> bool needs { std.sys.Fs } {
     if file is .Some(fd) {
         pack_picture(pic, g, mut frame, 6u64)
         return bffmpeg.avformat.frame_writer.put(writer, writer_ready, fd, header_len + disp.to_u64() * (6u64 + g.bytes), mut frame, 6u64)
     }
-    let data = Vec.filled<u8>(g.bytes, 0u8)
-    pack_picture(pic, g, mut data, 0u64)
-    std.sync.Mutex.with<Vec<H264PackedPic>, ()>(packed, { mut v => v.push(H264PackedPic { disp, data }) })
+    let result: std.Result<bffmpeg.avutil.frame.VideoFrame, bffmpeg.avutil.error.AvError> = if !bffmpeg.avfilter.video.is_empty_step(step) {
+        if frame.len() != g.bytes { frame = Vec.filled<u8>(g.bytes, 0u8) }
+        pack_picture(pic, g, mut frame, 0u64)
+        let raw = packed_frame(g, std.mem.take(mut frame))
+        let made = try bffmpeg.avfilter.video.apply_step(step, raw)
+        frame = std.mem.take(mut raw.data)
+        made
+    } else {
+        let data = std.sync.Mutex.with<Vec<Vec<u8>>, Vec<u8>>(spare, { mut v => v.pop() catch { std.NotFound { .. } => [] } })
+        if data.len() != g.bytes { data = Vec.filled<u8>(g.bytes, 0u8) }
+        pack_picture(pic, g, mut data, 0u64)
+        .Ok(packed_frame(g, move data))
+    }
+    std.sync.Mutex.with<Vec<H264PackedPic>, ()>(packed, { mut v => v.push(H264PackedPic { disp, frame: result }) })
     true
 }
 
@@ -824,15 +855,12 @@ pub fn h264_pipe_want(mut p: H264Pipe, jid: i32, wanted: bool, position: u64) {
     if pipe_find_kept(p.kept, jid) is .Some(i) { p.kept[i].disp = disp }
 }
 
-pub fn h264_pipe_take(mut p: H264Pipe, position: u64) -> Option<bffmpeg.avutil.frame.VideoFrame> {
-    let g = pipe_crop(p)
+// The picture for `position`, or the error its filters gave.
+pub fn h264_pipe_take(mut p: H264Pipe, position: u64) -> Option<std.Result<bffmpeg.avutil.frame.VideoFrame, bffmpeg.avutil.error.AvError>> {
     for i in 0u64..p.done.len() {
         if p.done[i].disp != position.to_i64() { continue }
-        let data = std.mem.take(mut p.done[i].data)
-        let _ = p.done.swap_remove(i) catch { std.NotFound { .. } => return .None }
-        return .Some(bffmpeg.avutil.frame.VideoFrame {
-            width: g.w.to_u32(), height: g.h.to_u32(), fmt: bffmpeg.avutil.frame.PixFmt.Yuv420p, pts: 0i64, data
-        })
+        let taken = p.done.swap_remove(i) catch { std.NotFound { .. } => return .None }
+        return .Some(taken.frame)
     }
     .None
 }
@@ -861,13 +889,15 @@ priv fn pipe_awaits_output(p: H264Pipe, jid: i32) -> bool {
 // wait for `h264_pipe_take`. Returns false if the stream turned out to be damaged, or if writing failed.
 priv fn pipe_run(
     mut p: H264Pipe, all_refs: bool, file: Option<std.os.Fd>, header: [u8],
+    step: bffmpeg.avfilter.video.FrameStep,
 ) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
     let g = pipe_crop(p)
     for i in 0u64..p.kept.len() {
         if p.kept[i].disp < 0i64 { continue }
         let data = Vec.filled<u8>(g.bytes, 0u8)
         pack_picture(p.kept[i].pic, g, mut data, 0u64)
-        p.done.push(H264PackedPic { disp: p.kept[i].disp, data })
+        let raw = packed_frame(g, move data)
+        p.done.push(H264PackedPic { disp: p.kept[i].disp, frame: if bffmpeg.avfilter.video.is_empty_step(step) { .Ok(raw) } else { try bffmpeg.avfilter.video.apply_step(step, raw) } })
         p.kept[i].disp = DISP_SKIP
     }
 
@@ -972,7 +1002,7 @@ priv fn pipe_run(
         pub_frames.push_linear(std.sync.Mutex.new<H264PubFrame>(move pf))
     }
 
-    let n_workers = std.num.max(std.num.min(std.num.min(std.tasks.Tasks.width(), 14u64), n_sel), 1u64)
+    let n_workers = std.num.max(std.num.min(std.num.min(std.tasks.Tasks.width(), p.max_workers), n_sel), 1u64)
 
     // Closed GOPs do not depend on each other, so jobs are taken from several of them in turn. Each GOP
     // keeps its coded order, so a reference always comes before the frames that use it. At most one GOP
@@ -1057,6 +1087,7 @@ priv fn pipe_run(
     let free_pool = std.sync.Mutex.new<Vec<H264Pic>>(std.mem.replace<Vec<H264Pic>>(mut p.free, []))
     let bands = std.sync.Mutex.new<bffmpeg.avutil.pool.State>(std.mem.replace<bffmpeg.avutil.pool.State>(mut p.bands, bffmpeg.avutil.pool.new()))
     let workers = std.sync.Mutex.new<Vec<H264PipeWorker>>(std.mem.replace<Vec<H264PipeWorker>>(mut p.workers, []))
+    let spare = std.sync.Mutex.new<Vec<Vec<u8>>>(std.mem.replace<Vec<Vec<u8>>>(mut p.spare, []))
     let packed = std.sync.Mutex.new<Vec<H264PackedPic>>([])
     let pub_done = Vec.new_linear<std.sync.Mutex<Option<std.sync.Shared<H264Pic>>>>()
     for li in 0u64..n {
@@ -1090,6 +1121,9 @@ priv fn pipe_run(
         std.sync.Atomic.store<i32>(uses_sl[li], 1i32, std.sync.Ordering.Relaxed)
         drop_ref_use(li, 0u64, uses_sl, pub_sl, px_bands_sl, pub_done_sl, bands, free_pool)
     }
+    let jobs = p.jobs.view_of()
+    let pps_used = p.pps_used.view_of()
+    let cur_sps = p.cur_sps
     std.tasks.parallel_for(n_workers, { wi =>
         if wi == 0u64 && file is .Some(fd) {
             if !bffmpeg.avformat.frame_writer.start(writer, writer_ready, fd, header) {
@@ -1099,11 +1133,13 @@ priv fn pipe_run(
         let found = std.sync.Mutex.with<Vec<H264PipeWorker>, Option<H264PipeWorker>>(workers, { mut w =>
             if w.len() > 0u64 { w.try_remove(w.len() - 1u64) } else { .None }
         })
-        let wdec = match move found {
-            .Some(w) => w.dec
-            .None => h264_decoder_new()
+        let worker = match move found {
+            .Some(w) => w
+            .None => H264PipeWorker { dec: h264_decoder_new(), raw: [] }
         }
-        let base_sps = p.cur_sps
+        let pkt_buf = std.mem.take(mut worker.raw)
+        let wdec = worker.dec
+        let base_sps = cur_sps
         wdec.dpb.pool[0u64] = take_pic(free_pool, base_sps)
         wdec.cur_slot = 0
         let slot_owner = Vec.filled<i32>(17u64, -1i32)
@@ -1125,7 +1161,6 @@ priv fn pipe_run(
             v: Vec.filled(wdec.dpb.pool[0u64].uv_stride, 0u16),
         }
 
-        let pkt_buf: Vec<u8> = []
         if to_file {
             pkt_buf = Vec.filled<u8>(6u64 + g.bytes, 0u8)
             let _ = std.slice.copy_from<u8>(mut pkt_buf.items.slice_mut(0u64, 6u64), b"FRAME\n")
@@ -1184,10 +1219,10 @@ priv fn pipe_run(
             }
 
             let fi = fi_i64.to_u64()
-            let job = p.jobs[sel[fi - n_kept]]
+            let job = jobs[sel[fi - n_kept]]
             let mine = parents[fi]
             let sps = job.sps
-            let pps = p.pps_used[job.pps_idx]
+            let pps = pps_used[job.pps_idx]
             let sh = job.sh
 
             // Zero-copy grab any already-completed parents from pub_done (100% of leaf B-frame parents!)
@@ -1411,13 +1446,13 @@ priv fn pipe_run(
                 if claimed_ref { finish_reference(fi, leaf_children, leaf_deps_sl, active_refs, leaf_q, leaf_sem) }
                 if job.disp >= 0i64 {
                     let ok = std.sync.Shared.with<H264Pic, bool>(shared, { pic =>
-                        output_picture(pic, g, job.disp, file, header.len(), mut pkt_buf, writer, writer_ready, packed)
+                        output_picture(pic, g, job.disp, file, header.len(), mut pkt_buf, writer, writer_ready, packed, spare, step)
                     })
                     if !ok { std.sync.Atomic.store<u32>(any_err, 1u32, std.sync.Ordering.Release) }
                 }
                 std.sync.Shared.release<H264Pic>(move shared)
             } else if job.disp >= 0i64 {
-                if !output_picture(wdec.dpb.pool[0u64], g, job.disp, file, header.len(), mut pkt_buf, writer, writer_ready, packed) {
+                if !output_picture(wdec.dpb.pool[0u64], g, job.disp, file, header.len(), mut pkt_buf, writer, writer_ready, packed, spare, step) {
                     std.sync.Atomic.store<u32>(any_err, 1u32, std.sync.Ordering.Release)
                 }
             }
@@ -1442,7 +1477,7 @@ priv fn pipe_run(
         }
         let pic = std.mem.replace<H264Pic>(mut wdec.dpb.pool[0u64], h264_pic_empty())
         std.sync.Mutex.with<Vec<H264Pic>, ()>(free_pool, { mut v => v.push(move pic) })
-        std.sync.Mutex.with<Vec<H264PipeWorker>, ()>(workers, { mut w => w.push(H264PipeWorker { dec: wdec }) })
+        std.sync.Mutex.with<Vec<H264PipeWorker>, ()>(workers, { mut w => w.push(H264PipeWorker { dec: wdec, raw: pkt_buf }) })
     })
 
     // Collect what the next run needs.
@@ -1474,6 +1509,7 @@ priv fn pipe_run(
         bffmpeg.avutil.pool.give(bands, [std.mem.take(mut b.y), std.mem.take(mut b.u), std.mem.take(mut b.v)])
     })
     p.bands = std.sync.Mutex.into_inner<bffmpeg.avutil.pool.State>(move bands)
+    p.spare = std.sync.Mutex.into_inner<Vec<Vec<u8>>>(move spare)
     p.workers = std.sync.Mutex.into_inner<Vec<H264PipeWorker>>(move workers)
     for f in move std.sync.Mutex.into_inner<Vec<H264PackedPic>>(move packed) { p.done.push(f) }
 
@@ -1493,10 +1529,10 @@ priv fn pipe_run(
     std.sync.Atomic.load<u32>(any_err, std.sync.Ordering.Acquire) == 0u32
 }
 
-pub fn h264_pipe_run(mut p: H264Pipe, all_refs: bool) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+pub fn h264_pipe_run(mut p: H264Pipe, all_refs: bool, step: bffmpeg.avfilter.video.FrameStep) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
     let file: Option<std.os.Fd> = .None
     defer { if move file is .Some(f) { std.sys.Fs.close_quiet(move f) } }
-    pipe_run(mut p, all_refs, file, [])
+    pipe_run(mut p, all_refs, file, [], step)
 }
 
 // Raw picture bytes one run may produce. A run ends with a moment in which fewer and fewer cores have work,
@@ -1579,10 +1615,10 @@ priv fn reader_run(mut r: H264Reader, limit: u64) -> Option<Vec<bffmpeg.avutil.f
     }
     for i in 0u64..released.len() { h264_pipe_want(mut r.pipe, released[i].jid, true, i) }
     r.runs += 1u64
-    if !h264_pipe_run(mut r.pipe, released.len() == 0u64) { return .None }
+    if !h264_pipe_run(mut r.pipe, released.len() == 0u64, bffmpeg.avfilter.video.no_step()) { return .None }
     let frames: Vec<bffmpeg.avutil.frame.VideoFrame> = []
     for i in 0u64..released.len() {
-        let .Some(f) = h264_pipe_take(mut r.pipe, i) else { return .None }
+        let .Some(.Ok(f)) = h264_pipe_take(mut r.pipe, i) else { return .None }
         frames.push(f)
     }
     .Some(frames)
@@ -1618,5 +1654,5 @@ pub fn h264_try_decode_rowpipe_y4m(
     )?
     let fd: Option<std.os.Fd> = .Some(bffmpeg.avformat.frame_writer.open_output(out_path)?)
     defer { if move fd is .Some(f) { std.sys.Fs.close_quiet(move f) } }
-    pipe_run(mut p, false, fd, header.view_of())
+    pipe_run(mut p, false, fd, header.view_of(), bffmpeg.avfilter.video.no_step())
 }

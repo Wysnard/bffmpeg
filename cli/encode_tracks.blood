@@ -5,7 +5,7 @@ namespace bffmpeg.cli.encode_tracks
 
 // Raw frames held per batch. Every batch costs a key frame, so small pictures get up to a whole GOP and
 // large ones at least MIN_BATCH frames, even where those need more memory.
-priv const BATCH_BYTES: u64 = 190000000u64
+pub const BATCH_BYTES: u64 = 190000000u64
 priv const MIN_BATCH: u64 = 30u64
 
 pub struct H264Track {
@@ -35,12 +35,12 @@ pub fn h264_track_new(crf: i32, timescale: u32, fps_num: i64, fps_den: i64) -> H
 pub fn h264_track_push(mut t: H264Track, move frame: bffmpeg.avutil.frame.VideoFrame, pts: i64) needs { std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError } {
     let f = h264_track_admit(mut t, move frame, pts)?
     t.batch.push(f)
-    if t.batch.len() >= h264_batch_len(t.batch[0]) { encode_batch(mut t)? }
+    if t.batch.len() >= h264_batch_len(t.batch[0].data.len()) { encode_batch(mut t)? }
 }
 
-// How many frames like this one are encoded together.
-pub fn h264_batch_len(frame: bffmpeg.avutil.frame.VideoFrame) -> u64 {
-    std.num.clamp(BATCH_BYTES / std.num.max(frame.data.len(), 1u64), MIN_BATCH, bffmpeg.avcodec.h264_enc.MAX_GOP)
+// How many frames of this size are encoded together.
+pub fn h264_batch_len(frame_bytes: u64) -> u64 {
+    std.num.clamp(BATCH_BYTES / std.num.max(frame_bytes, 1u64), MIN_BATCH, bffmpeg.avcodec.h264_enc.MAX_GOP)
 }
 
 // Registers the next frame of the track and returns it in the track's size. Callers that keep batches of

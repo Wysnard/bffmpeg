@@ -630,6 +630,35 @@ pub fn compute_chain_sar(
     (sn, sd)
 }
 
+// A filter chain and a pixel format to convert to at the end.
+pub struct FrameStep {
+    pub filters: Vec<VideoFilter>
+    pub pix: Option<bffmpeg.avutil.frame.PixFmt>
+}
+
+pub fn no_step() -> FrameStep { FrameStep { filters: [], pix: .None } }
+
+pub fn is_empty_step(s: FrameStep) -> bool { s.filters.len() == 0u64 && s.pix.is_none() }
+
+pub fn apply_step(s: FrameStep, frame: bffmpeg.avutil.frame.VideoFrame) -> bffmpeg.avutil.frame.VideoFrame fails { bffmpeg.avutil.error.AvError } {
+    if s.filters.len() == 0u64 { return bffmpeg.swscale.scale.convert_pix_fmt(frame, s.pix ?? frame.fmt)? }
+    let made = apply_chain_to(s.filters, frame)?
+    if s.pix is .Some(pf) && made.fmt != pf { bffmpeg.swscale.scale.convert_pix_fmt(made, pf)? } else { made }
+}
+
+// Like `apply_chain`, but leaves the input as it is.
+priv fn apply_chain_to(
+    filters: Vec<VideoFilter>
+    frame: bffmpeg.avutil.frame.VideoFrame
+) -> bffmpeg.avutil.frame.VideoFrame fails { bffmpeg.avutil.error.AvError } {
+    if filters.len() > 0u64 && filters[0] is .Scale { w, h, algo } {
+        let (tw, th) = resolve_scale_dims(w, h, frame.width, frame.height)
+        let scaled = bffmpeg.swscale.scale.scale_frame_with_algo(frame, tw, th, algo)?
+        return apply_chain(filters.slice(1u64, filters.len()), move scaled)?
+    }
+    apply_chain(filters, frame.clone())?
+}
+
 pub fn apply_chain(
     filters: Vec<VideoFilter>
     move frame: bffmpeg.avutil.frame.VideoFrame
