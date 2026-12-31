@@ -10,33 +10,63 @@ namespace bffmpeg.avcodec.h264_enc
 // 6-tap filter and, at half scale, for the chroma interpolation.
 priv const REACH: i32 = 27i32
 
+// Weighted samples of the 6-tap filter: 1 -5 20 20 -5 1. They stay within 16 bits.
 @inline(always)
 @overflow(wrap)
-priv fn tap6(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32) -> i32 { a + f - 5i32 * (b + e) + 20i32 * (c + d) }
+priv fn tap6_lanes(a: simd<i16, 16>, b: simd<i16, 16>, c: simd<i16, 16>, d: simd<i16, 16>, e: simd<i16, 16>, f: simd<i16, 16>) -> simd<i16, 16> {
+    a + f - (b + e) * std.simd.i16x16.splat(5i16) + (c + d) * std.simd.i16x16.splat(20i16)
+}
 
 @inline(always)
-priv fn clip8(v: i32) -> u8 { (if v < 0i32 { 0i32 } else if v > 255i32 { 255i32 } else { v }).to_u8() }
+priv fn load_i16(p: [u8], at: u64) -> simd<i16, 16> { std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(p, at)) }
+
+@inline(always)
+priv fn to_pixels(v: simd<i16, 16>) -> simd<u8, 16> {
+    let x = std.simd.i16x16.to_array(std.simd.i16x16.max(std.simd.i16x16.splat(0i16), std.simd.i16x16.min(v, std.simd.i16x16.splat(255i16))))
+    std.simd.u8x16.from_array([
+        x[0].to_u8(), x[1].to_u8(), x[2].to_u8(), x[3].to_u8(), x[4].to_u8(), x[5].to_u8(), x[6].to_u8(), x[7].to_u8(),
+        x[8].to_u8(), x[9].to_u8(), x[10].to_u8(), x[11].to_u8(), x[12].to_u8(), x[13].to_u8(), x[14].to_u8(), x[15].to_u8(),
+    ])
+}
+
+// (a - 5 b + 20 c + 512) >> 10 of eight lanes, each a sum of two filtered samples
+@inline(always)
+@overflow(wrap)
+priv fn centre_half(a: simd<i16, 8>, b: simd<i16, 8>, c: simd<i16, 8>) -> [i32; 8] {
+    std.simd.i32x8.to_array((std.simd.i32x8.widen_i16(a) - std.simd.i32x8.widen_i16(b) * std.simd.i32x8.splat(5i32) + std.simd.i32x8.widen_i16(c) * std.simd.i32x8.splat(20i32)
+        + std.simd.i32x8.splat(512i32)) >> std.simd.i32x8.splat(10i32))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sum8(a: [i16], at: u64, bt: u64) -> simd<i16, 8> { std.simd.i16x8.load_slice(a, at) + std.simd.i16x8.load_slice(a, bt) }
 
 // One row of the three half-sample planes from six rows of whole samples. Columns 0..2 and the last three are not set.
 @overflow(wrap)
-priv fn hpel_row(r0: [u8], r1: [u8], r2: [u8], r3: [u8], r4: [u8], r5: [u8], mut t: [i32], mut b: [u8], mut h: [u8], mut j: [u8], n: u64) {
-    for x in 0u64..n {
-        let v = tap6(r0[x].to_i32(), r1[x].to_i32(), r2[x].to_i32(), r3[x].to_i32(), r4[x].to_i32(), r5[x].to_i32())
-        t[x] = v
-        h[x] = clip8((v + 16i32) >> 5i32)
+priv fn hpel_row(r0: [u8], r1: [u8], r2: [u8], r3: [u8], r4: [u8], r5: [u8], mut t: [i16], mut b: [u8], mut h: [u8], mut j: [u8], n: u64) {
+    let half = std.simd.i16x16.splat(16i16)
+    let sh = std.simd.i16x16.splat(5i16)
+    // n is a multiple of 16
+    for k in 0u64..(n / 16u64) {
+        let x = k * 16u64
+        let v = tap6_lanes(load_i16(r0, x), load_i16(r1, x), load_i16(r2, x), load_i16(r3, x), load_i16(r4, x), load_i16(r5, x))
+        std.simd.i16x16.store_slice(v, mut t, x)
+        std.simd.u8x16.store_slice(to_pixels((v + half) >> sh), mut h, x)
     }
+    // The last step overlaps the one before to end on the last column that can be set
     let m = n - 5u64
-    let a0 = r2[0u64..m]
-    let a1 = r2[1u64..(m + 1u64)]
-    let a2 = r2[2u64..(m + 2u64)]
-    let a3 = r2[3u64..(m + 3u64)]
-    let a4 = r2[4u64..(m + 4u64)]
-    let a5 = r2[5u64..(m + 5u64)]
-    for x in 0u64..m {
-        b[x + 2u64] = clip8((tap6(a0[x].to_i32(), a1[x].to_i32(), a2[x].to_i32(), a3[x].to_i32(), a4[x].to_i32(), a5[x].to_i32()) + 16i32) >> 5i32)
-    }
-    for x in 0u64..m {
-        j[x + 2u64] = clip8((tap6(t[x], t[x + 1u64], t[x + 2u64], t[x + 3u64], t[x + 4u64], t[x + 5u64]) + 512i32) >> 10i32)
+    let steps = (m + 15u64) / 16u64
+    for k in 0u64..steps {
+        let x = if k + 1u64 == steps { m - 16u64 } else { k * 16u64 }
+        let v = tap6_lanes(load_i16(r2, x), load_i16(r2, x + 1u64), load_i16(r2, x + 2u64), load_i16(r2, x + 3u64), load_i16(r2, x + 4u64), load_i16(r2, x + 5u64))
+        std.simd.u8x16.store_slice(to_pixels((v + half) >> sh), mut b, x + 2u64)
+        let p = centre_half(sum8(t, x, x + 5u64), sum8(t, x + 1u64, x + 4u64), sum8(t, x + 2u64, x + 3u64))
+        let q = centre_half(sum8(t, x + 8u64, x + 13u64), sum8(t, x + 9u64, x + 12u64), sum8(t, x + 10u64, x + 11u64))
+        let c = std.simd.i16x16.from_array([
+            p[0].to_i16(), p[1].to_i16(), p[2].to_i16(), p[3].to_i16(), p[4].to_i16(), p[5].to_i16(), p[6].to_i16(), p[7].to_i16(),
+            q[0].to_i16(), q[1].to_i16(), q[2].to_i16(), q[3].to_i16(), q[4].to_i16(), q[5].to_i16(), q[6].to_i16(), q[7].to_i16(),
+        ])
+        std.simd.u8x16.store_slice(to_pixels(c), mut j, x + 2u64)
     }
 }
 
@@ -44,7 +74,7 @@ priv fn hpel_row(r0: [u8], r1: [u8], r2: [u8], r3: [u8], r4: [u8], r5: [u8], mut
 @overflow(wrap)
 priv fn build_hpel_rows(mut r: RefPic, from: u64, to: u64) {
     let n = r.ys
-    let t = Vec.filled<i32>(n, 0i32)
+    let t = Vec.filled<i16>(n, 0i16)
     let b = Vec.filled<u8>(n, 0u8)
     let h = Vec.filled<u8>(n, 0u8)
     let j = Vec.filled<u8>(n, 0u8)
@@ -93,16 +123,22 @@ priv fn qpel_at(r: RefPic, x: i32, y: i32, mv: (i32, i32)) -> (u64, u64) {
 @overflow(wrap)
 priv fn mc_luma(r: RefPic, x: i32, y: i32, mv: (i32, i32), mut dst: [u8], doff: u64, w: u64, h: u64) {
     let (a, b) = qpel_at(r, x, y, mv)
-    if a == b {
-        copy_block(r.y.view_of(), a, r.ys, mut dst, doff, YS, w, h)
-        return
-    }
+    let s = r.y.view_of()
     for j in 0u64..h {
-        let ra = r.y.view_of()[(a + j * r.ys)..(a + j * r.ys + w)]
-        let rb = r.y.view_of()[(b + j * r.ys)..(b + j * r.ys + w)]
-        let d = doff + j * YS
-        for i in 0u64..w { dst[d + i] = ((ra[i].to_u32() + rb[i].to_u32() + 1u32) >> 1u32).to_u8() }
+        let v = mean_u8(std.simd.u8x16.load_slice(s, a + j * r.ys), std.simd.u8x16.load_slice(s, b + j * r.ys))
+        if w == 16u64 { std.simd.u8x16.store_slice(v, mut dst, doff + j * YS) }
+        else {
+            let x = std.simd.u8x16.to_array(v)
+            let _ = std.slice.copy_bytes(mut dst[(doff + j * YS)..(doff + j * YS + 8u64)], x[0u64..8u64])
+        }
     }
+}
+
+// Eight samples; reads 16, see load8x2
+@inline(always)
+priv fn low_i16(p: [u8], at: u64) -> simd<i16, 8> {
+    let x = std.simd.u8x16.to_array(std.simd.u8x16.load_slice(p, at))
+    std.simd.i16x8.from_array([x[0].to_i16(), x[1].to_i16(), x[2].to_i16(), x[3].to_i16(), x[4].to_i16(), x[5].to_i16(), x[6].to_i16(), x[7].to_i16()])
 }
 
 // Bilinear eighth-sample chroma prediction (8.4.2.2.2) of a w x h block at chroma position (x, y); mv in quarter luma samples
@@ -112,18 +148,19 @@ priv fn mc_chroma(src: [u8], cs: u64, x: i32, y: i32, mv: (i32, i32), mut dst: [
     let so = (y + p + (mv.1 >> 3i32)).to_u64() * cs + (x + p + (mv.0 >> 3i32)).to_u64()
     let dx = (mv.0 & 7i32).to_u32()
     let dy = (mv.1 & 7i32).to_u32()
-    let ca = (8u32 - dx) * (8u32 - dy)
-    let cb = dx * (8u32 - dy)
-    let cc = (8u32 - dx) * dy
-    let cd = dx * dy
+    let ca = std.simd.i16x8.splat(((8u32 - dx) * (8u32 - dy)).to_i16())
+    let cb = std.simd.i16x8.splat((dx * (8u32 - dy)).to_i16())
+    let cc = std.simd.i16x8.splat(((8u32 - dx) * dy).to_i16())
+    let cd = std.simd.i16x8.splat((dx * dy).to_i16())
+    let half = std.simd.i16x8.splat(32i16)
+    let sh = std.simd.i16x8.splat(6i16)
     for j in 0u64..h {
-        let s = src[(so + j * cs)..(so + j * cs + w + 1u64)]
-        let t = src[(so + j * cs + cs)..(so + j * cs + cs + w + 1u64)]
+        let s = so + j * cs
+        let v = (ca * low_i16(src, s) + cb * low_i16(src, s + 1u64) + cc * low_i16(src, s + cs) + cd * low_i16(src, s + cs + 1u64) + half) >> sh
+        let x = std.simd.i16x8.to_array(v)
+        let y: [u8; 8] = [x[0].to_u8(), x[1].to_u8(), x[2].to_u8(), x[3].to_u8(), x[4].to_u8(), x[5].to_u8(), x[6].to_u8(), x[7].to_u8()]
         let d = doff + j * CS
-        for i in 0u64..w {
-            let v = ca * s[i].to_u32() + cb * s[i + 1u64].to_u32() + cc * t[i].to_u32() + cd * t[i + 1u64].to_u32()
-            dst[d + i] = ((v + 32u32) >> 6u32).to_u8()
-        }
+        let _ = if w == 8u64 { std.slice.copy_bytes(mut dst[d..(d + 8u64)], y) } else { std.slice.copy_bytes(mut dst[d..(d + 4u64)], y[0u64..4u64]) }
     }
 }
 
