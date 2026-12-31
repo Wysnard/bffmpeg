@@ -280,12 +280,13 @@ priv fn mv_cost(mv: (i32, i32), pmv: (i32, i32), lam: i32) -> i32 {
 
 // ---- Search ----
 
-// May the w x h block at (x, y) use mv? Keeps every read inside the extended reference.
+// May the w x h block at (x, y) use mv? Keeps every read inside the extended reference and the level's range.
 @inline(always)
 priv fn mv_ok(e: Enc, x: i32, y: i32, w: u64, h: u64, mv: (i32, i32)) -> bool {
     let px = x + (mv.0 >> 2i32)
     let py = y + (mv.1 >> 2i32)
-    px >= -REACH && py >= -REACH && px + w.to_i32() <= e.pw.to_i32() + REACH && py + h.to_i32() <= e.ph.to_i32() + REACH
+    let v = e.cfg.vmv * 4i32
+    mv.1 >= -v && mv.1 < v && px >= -REACH && py >= -REACH && px + w.to_i32() <= e.pw.to_i32() + REACH && py + h.to_i32() <= e.ph.to_i32() + REACH
 }
 
 @inline(always)
