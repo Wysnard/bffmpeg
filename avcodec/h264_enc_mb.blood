@@ -109,19 +109,6 @@ priv fn set_motion(mut f: FrameRec, bx: u64, by: u64, w: u64, h: u64, mv: (i32, 
 
 priv const ZEROS16: [i16; 16] = [0i16; 16]
 
-// Forward transform of source minus prediction for one 4x4 block
-@inline(always)
-@overflow(wrap)
-priv fn fdct_diff(src: [u8], so: u64, ss: u64, pred: [u8], po: u64, ps: u64) -> [i32; 16] {
-    let res: [i32; 16] = [0i32; 16]
-    for y in 0u64..4u64 {
-        let s = so + y * ss
-        let p = po + y * ps
-        for x in 0u64..4u64 { res[y * 4u64 + x] = src[s + x].to_i32() - pred[p + x].to_i32() }
-    }
-    fdct4x4(res)
-}
-
 // Quantise a 4x4 or 2x2 DC array whose transform gain leaves one extra bit
 @overflow(wrap)
 priv fn quant_dc(v: i32, qp: i32, is_intra: bool) -> i32 {
@@ -138,17 +125,6 @@ priv fn quant_dc(v: i32, qp: i32, is_intra: bool) -> i32 {
 priv fn add_residual(coef: [i16], co: u64, qp: i32, dc_given: bool, dc: i32, mut dst: [u8], doff: u64, stride: u64) {
     let l = from_zigzag(std.simd.i16x16.load_slice(coef, co))
     store4x4(recon_block(l, qp, dc_given, dc, load4x4(dst, doff, stride)), mut dst, doff, stride)
-}
-
-// Store quantised levels and return how many are non-zero
-@inline(always)
-priv fn store_levels(qz: [i32; 16], first: u64, mut coef: [i16], co: u64) -> u8 {
-    let n: u8 = 0u8
-    for k in first..16u64 {
-        coef[co + k] = qz[k].to_i16()
-        if qz[k] != 0i32 { n += 1u8 }
-    }
-    n
 }
 
 @overflow(wrap)
@@ -453,12 +429,13 @@ priv fn code_luma_i4(mut e: Enc, mx: u64, my: u64, qp: i32, limit: i32) -> i32 {
             )
         }
 
+        let edge = edge4_of(e.cur.y.view_of(), po, YS, top, left, tr)
+        let src = load4x4(e.fenc.view_of(), so, 16u64)
         let short: [u8; 3] = [255u8; 3]
         let cost: [i32; 3] = [std.i32.MAX; 3]
         for m in 0u8..9u8 {
             if !i4_usable(m, top, left) { continue }
-            bffmpeg.avcodec.h264.pred4x4(mut e.cur.y.items.slice_mut(0u64, YS * 17u64), 4u64 + x * 4u64, 1u64 + y * 4u64, YS, m.to_u32(), top, left, tr)
-            let c = satd4x4(e.fenc.view_of(), so, 16u64, e.cur.y.view_of(), po, YS) + ((lam * (if m == pm { 1i32 } else { 4i32 })) >> 4i32)
+            let c = satd_4x4(diff16(src, pred4(edge, m))) + ((lam * (if m == pm { 1i32 } else { 4i32 })) >> 4i32)
             let j: u64 = 3u64
             while j > 0u64 && c < cost[j - 1u64] { j -= 1u64 }
             for t in j..3u64 {
@@ -468,39 +445,53 @@ priv fn code_luma_i4(mut e: Enc, mx: u64, my: u64, qp: i32, limit: i32) -> i32 {
             if j < 3u64 { cost[j] = c; short[j] = m }
         }
 
+        let r = rate_of(e)
         let near = luma_near(e.f, e.cur, mx, my, k)
+        let empty = block_bits(r, bffmpeg.avcodec.h264_enc_cabac.CAT_LUMA, near, true, ZEROS16, 0u64, 16u64)
+        // The first few exist even without neighbours: DC is always usable, and its place filled again where there is no other
+        let tried: [u8; 3] = [short[0], if short[1] != 255u8 { short[1] } else { short[0] }, if short[2] != 255u8 { short[2] } else { short[0] }]
+        let px = [pred4(edge, tried[0]), pred4(edge, tried[1]), pred4(edge, tried[2])]
+        let d = [diff16(src, px[0]), diff16(src, px[1]), diff16(src, px[2])]
+        let dct = fdct_quad(quad_from(d[0], d[1], d[2], d[2]))
+        let dead = quad_is_dead(dct, qp, true)
+        let levels = if dead { dct } else { quant_quad(dct, qp, true) }
         let best = std.i32.MAX
-        let best_px: [u8; 16] = [0u8; 16]
-        let best_qz: [i16; 16] = [0i16; 16]
+        let best_px = px[0]
+        let best_lv = ZEROS16
         let best_nz: u8 = 0u8
-        for m in short {
+        let best_mode: u8 = 2u8
+        for c in 0u64..3u64 {
+            let m = short[c]
             if m == 255u8 { continue }
-            bffmpeg.avcodec.h264.pred4x4(mut e.cur.y.items.slice_mut(0u64, YS * 17u64), 4u64 + x * 4u64, 1u64 + y * 4u64, YS, m.to_u32(), top, left, tr)
-            let mode_bits = i4_mode_bits(rate_of(e), m, pm)
-            let lv: [i16; 16] = [0i16; 16]
-            let j0 = ssd(e.fenc.view_of(), so, 16u64, e.cur.y.view_of(), po, YS, 4u64, 4u64) + rate_cost(mode_bits + block_bits(rate_of(e), bffmpeg.avcodec.h264_enc_cabac.CAT_LUMA, near, true, lv, 0u64, 16u64), qp)
+            let mode_bits = i4_mode_bits(r, m, pm)
+            let j0 = ssd_lanes(d[c]) + rate_cost(mode_bits + empty, qp)
             if j0 < best {
                 best = j0
                 best_nz = 0u8
-                best_qz = lv
-                e.cur.i4_mode[k] = m
-                copy_block(e.cur.y.view_of(), po, YS, mut best_px, 0u64, 4u64, 4u64, 4u64)
+                best_lv = ZEROS16
+                best_px = px[c]
+                best_mode = m
             }
-            let qz: [i32; 16] = [0i32; 16]
-            if !quant4x4(fdct_diff(e.fenc.view_of(), so, 16u64, e.cur.y.view_of(), po, YS), qp, true, mut qz) { continue }
-            let n = store_levels(qz, 0u64, mut lv, 0u64)
-            add_residual(lv, 0u64, qp, false, 0i32, mut e.cur.y.items.slice_mut(0u64, YS * 17u64), po, YS)
-            let j1 = ssd(e.fenc.view_of(), so, 16u64, e.cur.y.view_of(), po, YS, 4u64, 4u64) + rate_cost(mode_bits + block_bits(rate_of(e), bffmpeg.avcodec.h264_enc_cabac.CAT_LUMA, near, true, lv, 0u64, 16u64), qp)
+            if dead { continue }
+            let l = quad_block(levels, c)
+            let n = count_levels(l)
+            if n == 0u8 { continue }
+            let rec = recon_block(l, qp, false, 0i32, px[c])
+            let dist = ssd_lanes(diff16(src, rec))
+            if dist >= best { continue } // before its bits
+            let lv = std.simd.i16x16.to_array(to_zigzag(l))
+            let j1 = dist + rate_cost(mode_bits + block_bits(r, bffmpeg.avcodec.h264_enc_cabac.CAT_LUMA, near, true, lv, 0u64, 16u64), qp)
             if j1 < best {
                 best = j1
                 best_nz = n
-                best_qz = lv
-                e.cur.i4_mode[k] = m
-                copy_block(e.cur.y.view_of(), po, YS, mut best_px, 0u64, 4u64, 4u64, 4u64)
+                best_lv = lv
+                best_px = rec
+                best_mode = m
             }
         }
-        copy_block(best_px, 0u64, 4u64, mut e.cur.y.items.slice_mut(0u64, YS * 17u64), po, YS, 4u64, 4u64)
-        for i in 0u64..16u64 { e.cur.coef[k * 16u64 + i] = best_qz[i] }
+        store4x4(best_px, mut e.cur.y.items.slice_mut(0u64, YS * 17u64), po, YS)
+        let _ = std.slice.copy_from<i16>(mut e.cur.coef.items.slice_mut(k * 16u64, k * 16u64 + 16u64), best_lv)
+        e.cur.i4_mode[k] = best_mode
         e.cur.nz[k] = best_nz
         if best_nz != 0u8 { cbp = cbp | (1u8 << (k >> 2u64).to_u8()) }
         total += best
