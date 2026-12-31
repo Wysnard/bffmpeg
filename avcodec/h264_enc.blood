@@ -7,7 +7,7 @@ namespace bffmpeg.avcodec.h264_enc
 //      `Enc.rec_*` and fills `Enc.f` (a FrameRec). It never writes a bit of the stream.
 //   2. an entropy writer (h264_enc_cavlc.blood: write_slice_data) turns the FrameRec into slice data.
 //      It reads the record only: no pixels, no decisions.
-// Between reconstruction and use as a reference, `finish_reconstruction` is the hook for in-loop filtering.
+// Between the two, `finish_reconstruction` deblocks the frame and prepares it as a reference.
 //
 // ---- FrameRec layout ----
 // Per macroblock, index mbi = my * mb_w + mx:
@@ -351,11 +351,27 @@ priv fn extend_plane(src: [u8], w: u64, h: u64, mut dst: [u8], stride: u64, pad:
     }
 }
 
+// In-loop deblocking of the finished frame in e.rec_*, from the record. Intra prediction is over by now, so
+// it has read the unfiltered samples it must.
+priv fn deblock(mut e: Enc) {
+    let p = bffmpeg.avcodec.h264_enc_lf.LfParams {
+        mb_w: e.f.mb_w, mb_h: e.f.mb_h, y_stride: e.pw, uv_stride: e.cw, alpha_off: 0i32, beta_off: 0i32, cb_qp_off: 0i32, cr_qp_off: 0i32
+    }
+    let intra: Vec<u8> = Vec.with_capacity<u8>(e.f.mb_type.len())
+    for t in e.f.mb_type { intra.push(if t >= MB_I16 { 1u8 } else { 0u8 }) }
+    let no_ref: [i8] = []
+    let no_mv: [i16] = []
+    bffmpeg.avcodec.h264_enc_lf.deblock_frame(
+        p, e.f.mb_qp.view_of(), intra.view_of(), e.f.nz_y.view_of()
+        e.f.ref_idx.view_of(), e.f.mvx.view_of(), e.f.mvy.view_of(), no_ref, no_mv, no_mv
+        mut e.rec_y.items.slice_mut(0u64, e.pw * e.ph), mut e.rec_u.items.slice_mut(0u64, e.cw * e.ch), mut e.rec_v.items.slice_mut(0u64, e.cw * e.ch)
+    )
+}
+
 // Runs once per frame when every macroblock is reconstructed in e.rec_* and recorded in e.f, and before
-// anything uses the frame as a reference. Intra prediction is over by now, so an in-loop filter belongs
-// at the top of this function: filter e.rec_y / rec_u / rec_v (strides e.pw, e.cw) in place from e.f
-// (mb_type, mb_qp, nz_y, ref_idx, mvx, mvy), and set disable_deblocking_filter_idc in write_slice to match.
+// anything uses the frame as a reference.
 priv fn finish_reconstruction(mut e: Enc, is_reference: bool) {
+    if !e.cfg.lossless { deblock(mut e) } // PCM is never filtered: its QP counts as 0
     if !is_reference { return }
     extend_plane(e.rec_y.view_of(), e.pw, e.ph, mut e.r.y.items.slice_mut(0u64, e.r.yp), e.r.ys, PAD)
     extend_plane(e.rec_u.view_of(), e.cw, e.ch, mut e.r.u.items.slice_mut(0u64, e.r.cs * (e.ch + PAD)), e.r.cs, PAD / 2u64)
@@ -379,7 +395,9 @@ priv fn write_slice(f: FrameRec, pic_init_qp: i32, frame_num: u32, idr_pic_id: u
         bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 1u32) // adaptive_ref_pic_marking = 0
     }
     bffmpeg.avcodec.h264.write_se(mut bw, f.qp - pic_init_qp) // slice_qp_delta
-    bffmpeg.avcodec.h264.write_ue(mut bw, 1u32) // disable_deblocking_filter_idc = 1
+    bffmpeg.avcodec.h264.write_ue(mut bw, 0u32) // disable_deblocking_filter_idc = 0
+    bffmpeg.avcodec.h264.write_se(mut bw, 0i32) // slice_alpha_c0_offset_div2
+    bffmpeg.avcodec.h264.write_se(mut bw, 0i32) // slice_beta_offset_div2
     write_slice_data(mut bw, f)
     bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 1u32, 1u32) // rbsp trailing stop bit
     bffmpeg.avcodec.audio_dsp.bw_msb_finish(mut bw)
