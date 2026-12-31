@@ -1183,6 +1183,93 @@ priv fn mp3_analysis_dct32(y64: [f64; 64], tabs: Mp3DecTables, mut sb_samples: [
     }
 }
 
+// |x|^0.75 for one granule; returns the largest |x|.
+@inline(never)
+priv fn mp3_abs_p75(spec: [f64], mut p75: [f64]) -> f64 {
+    let mx = 0.0f64
+    for k in 0u64..576u64 {
+        let v = spec[k]
+        let a = if v < 0.0f64 { -v } else { v }
+        if a > mx { mx = a }
+        p75[k] = std.f64.sqrt(a * std.f64.sqrt(a))
+    }
+    mx
+}
+
+// Quantise magnitudes at `gain`; returns the index after the last non-zero line.
+@inline(never)
+@overflow(wrap)
+priv fn mp3_quantize(p75: [f64], gain: u32, mut q: [i32]) -> u64 {
+    let scale = std.f64.exp2(-(gain.to_f64() - 210.0f64) * 0.1875f64)
+    let last: u64 = 0u64
+    for k in 0u64..576u64 {
+        let f = p75[k] * scale + 0.4054f64
+        let iv = if f >= 8191.0f64 { 8191i32 } else { f.to_i32() }
+        q[k] = iv
+        if iv > 0i32 { last = k + 1u64 }
+    }
+    last
+}
+
+// Huffman bits for quantised magnitudes q[0..last] coded as big values with table 31.
+@inline(never)
+@overflow(wrap)
+priv fn mp3_big_bits(q: [i32], last: u64, h24b: [u8]) -> u64 {
+    let blen: u64 = 0u64
+    for pi in 0u64..((last + 1u64) >> 1u64) {
+        let ax = q[pi * 2u64]
+        let ay = q[pi * 2u64 + 1u64]
+        let cx = if ax >= 15i32 { 15u64 } else { ax.to_u64() }
+        let cy = if ay >= 15i32 { 15u64 } else { ay.to_u64() }
+        blen += h24b[(cx << 4u64) | cy].to_u64()
+        if cx == 15u64 { blen += 13u64 }
+        if ax > 0i32 { blen += 1u64 }
+        if cy == 15u64 { blen += 13u64 }
+        if ay > 0i32 { blen += 1u64 }
+    }
+    blen
+}
+
+priv fn mp3_bits_at(p75: [f64], gain: u32, h24b: [u8], mut q: [i32]) -> u64 {
+    let last = mp3_quantize(p75, gain, mut q)
+    mp3_big_bits(q, last, h24b)
+}
+
+// Smallest gain whose largest quantised value still fits 15 + 13 linbits.
+priv fn mp3_min_gain(max_abs: f64) -> u32 {
+    if max_abs < 1e-9f64 { return 1u32 }
+    let raw_g = 210.0f64 + 4.0f64 * std.f64.log2(max_abs / std.f64.pow(8191.0f64, 4.0f64 / 3.0f64))
+    std.f64.clamp(std.f64.ceil(raw_g), 1.0f64, 254.0f64).to_u32()
+}
+
+// Finest gain that codes one granule within `budget` bits.
+priv fn mp3_fit_gain(p75: [f64], max_abs: f64, budget: u64, h24b: [u8], mut q: [i32]) -> u32 {
+    let lo = mp3_min_gain(max_abs)
+    let hi: u32 = 255u32
+    while lo < hi {
+        let mid = (lo + hi) >> 1u32
+        if mp3_bits_at(p75, mid, h24b, mut q) <= budget { hi = mid } else { lo = mid + 1u32 }
+    }
+    hi
+}
+
+// Finest single gain at which all granules together fit `pool` bits, and the bits each one needs there.
+priv fn mp3_common_gain(p75: [Vec<f64>], max_abs: [f64], pool: u64, h24b: [u8], mut q: [i32]) -> (u32, [u64; 4]) {
+    let n = p75.len()
+    let need: [u64; 4] = [0u64; 4]
+    let lo: u32 = 1u32
+    for g in 0u64..n { lo = std.num.max(lo, mp3_min_gain(max_abs[g])) }
+    let hi: u32 = 255u32
+    while lo < hi {
+        let mid = (lo + hi) >> 1u32
+        let sum: u64 = 0u64
+        for g in 0u64..n { sum += mp3_bits_at(p75[g].view_of(), mid, h24b, mut q) }
+        if sum <= pool { hi = mid } else { lo = mid + 1u32 }
+    }
+    for g in 0u64..n { need[g] = mp3_bits_at(p75[g].view_of(), hi, h24b, mut q) }
+    (hi, need)
+}
+
 @overflow(wrap)
 pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rate: u32) -> Vec<u8> needs { std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError } {
     let nch: u64 = if channels == 1u16 { 1u64 } else { 2u64 }
@@ -1223,7 +1310,7 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
     let p0_v = planar[0].view_of()
     let p1_v = if nch >= 2u64 { planar[1].view_of() } else { planar[0].view_of() }
     let hdr_b2 = (br_idx << 4u8) | (sr_idx << 2u8)
-    let mode_bits: u8 = if nch == 1u64 { 0xc0u8 } else { 0x00u8 }
+    let mode_bits: u8 = if nch == 1u64 { 0xc0u8 } else { 0x40u8 } // mono or joint stereo
 
     let chunk_frames: u64 = 160u64
     let chunk_bytes = chunk_frames * slot_bytes
@@ -1242,9 +1329,17 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
             let sb_samples = Vec.filled<f64>(32u64 * 18u64, 0.0f64)
             let all_mdct: Vec<Vec<f64>> = []
             for _ in 0u64..gr_count { all_mdct.push(Vec.filled<f64>(576u64, 0.0f64)) }
-            let abs_p75: [f64; 576] = [0.0f64; 576]
-            let signs_neg: [bool; 576] = [false; 576]
-            let q_buf: [i32; 576] = [0i32; 576]
+            let ms_spec: Vec<Vec<f64>> = []
+            let p75: Vec<Vec<f64>> = []
+            let ms_p75: Vec<Vec<f64>> = []
+            for _ in 0u64..gr_count {
+                ms_spec.push(Vec.filled<f64>(576u64, 0.0f64))
+                p75.push(Vec.filled<f64>(576u64, 0.0f64))
+                ms_p75.push(Vec.filled<f64>(576u64, 0.0f64))
+            }
+            let max_abs = Vec.filled<f64>(gr_count, 0.0f64)
+            let ms_max = Vec.filled<f64>(gr_count, 0.0f64)
+            let q_buf = Vec.filled<i32>(576u64, 0i32)
             let gr_bit_lens: [u32; 4] = [0u32; 4]
             let gr_gains: [u32; 4] = [210u32; 4]
             let gr_bigvals: [u32; 4] = [0u32; 4]
@@ -1297,8 +1392,6 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
                 let cur_bytes = mp3_frame_offset(f_start + lf + 1u64, eff_br, eff_sr) - mp3_frame_offset(f_start + lf, eff_br, eff_sr)
                 let main_bytes = cur_bytes - 4u64 - side_bytes
                 let bits_per_gr = (main_bytes * 8u64) / gr_count
-                // part2_3_length is a 12-bit field
-                if bits_per_gr > 4095u64 { bits_per_gr = 4095u64 }
                 for gr in 0u64..2u64 {
                     for ch in 0u64..nch {
                         let g_idx = gr * nch + ch
@@ -1371,86 +1464,71 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
                     }
                 }
 
-                // Fast binary-search rate control: precompute |spec|^0.75 ONCE per granule!
+                // Joint stereo: at the quantiser step that makes L/R fill the frame, use M/S if it costs fewer bits.
+                // The transform is orthonormal, so the same step means the same total noise either way.
                 for g in 0u64..gr_count {
-                    let max_abs = 0.0f64
-                    for k in 0u64..576u64 {
-                        let sv = all_mdct[g][k]
-                        let a = if sv < 0.0f64 { -sv } else { sv }
-                        signs_neg[k] = sv < 0.0f64
-                        if a > max_abs { max_abs = a }
-                        abs_p75[k] = if a > 0.0f64 { std.f64.sqrt(a * std.f64.sqrt(a)) } else { 0.0f64 }
+                    max_abs[g] = mp3_abs_p75(all_mdct[g].view_of(), mut p75[g].items.slice_mut(0u64, 576u64))
+                }
+                let pool = bits_per_gr * gr_count
+                let use_ms = false
+                let (common, need) = mp3_common_gain(p75.view_of(), max_abs.view_of(), pool, h24b_v, mut q_buf.items.slice_mut(0u64, 576u64))
+                if nch == 2u64 {
+                    let lr_bits: u64 = 0u64
+                    let ms_bits: u64 = 0u64
+                    for g in 0u64..gr_count { lr_bits += need[g] }
+                    for gr in 0u64..2u64 {
+                        for k in 0u64..576u64 {
+                            let l = all_mdct[gr * 2u64][k]
+                            let rr = all_mdct[gr * 2u64 + 1u64][k]
+                            ms_spec[gr * 2u64][k] = (l + rr) * 0.7071067811865475244f64
+                            ms_spec[gr * 2u64 + 1u64][k] = (l - rr) * 0.7071067811865475244f64
+                        }
                     }
-                    if max_abs < 1e-9f64 {
+                    for g in 0u64..gr_count {
+                        ms_max[g] = mp3_abs_p75(ms_spec[g].view_of(), mut ms_p75[g].items.slice_mut(0u64, 576u64))
+                        ms_bits += mp3_bits_at(ms_p75[g].view_of(), common, h24b_v, mut q_buf.items.slice_mut(0u64, 576u64))
+                    }
+                    if ms_bits < lr_bits && lr_bits > 0u64 {
+                        use_ms = true
+                        for g in 0u64..gr_count {
+                            max_abs[g] = ms_max[g]
+                            for k in 0u64..576u64 {
+                                p75[g][k] = ms_p75[g][k]
+                                all_mdct[g][k] = ms_spec[g][k]
+                            }
+                        }
+                        let (_, ms_need) = mp3_common_gain(p75.view_of(), max_abs.view_of(), pool, h24b_v, mut q_buf.items.slice_mut(0u64, 576u64))
+                        need = ms_need
+                    }
+                }
+
+                // Share the frame's bits by need, then fit every granule/channel to its own budget.
+                let need_sum: u64 = 0u64
+                for g in 0u64..gr_count { need_sum += need[g] }
+                let spare = if pool > need_sum { (pool - need_sum) / gr_count } else { 0u64 }
+                let carry: u64 = 0u64
+                for g in 0u64..gr_count {
+                    // Independent channels keep half of an equal split so a quiet one is not starved.
+                    let share = need[g] + spare
+                    if !use_ms { share = (share + bits_per_gr) >> 1u64 }
+                    let budget = share + carry
+                    if budget > 4095u64 { budget = 4095u64 }
+                    if max_abs[g] < 1e-9f64 {
                         gr_bit_lens[g] = 0u32
                         gr_gains[g] = 210u32
                         gr_bigvals[g] = 0u32
-                        continue
-                    }
-                    // Smallest gain whose largest quantised value still fits 15 + 13 linbits
-                    let raw_g = 210.0f64 + 4.0f64 * std.f64.log2(max_abs / std.f64.pow(8191.0f64, 4.0f64 / 3.0f64))
-                    let lo: u32 = std.f64.clamp(std.f64.ceil(raw_g), 1.0f64, 254.0f64).to_u32()
-                    let hi: u32 = 254u32
-                    let best_gg = hi
-
-                    while lo <= hi {
-                        let mid = (lo + hi) >> 1u32
-                        let scale_p75 = std.f64.exp2(-(mid.to_f64() - 210.0f64) * 0.1875f64)
-                        let last_nz: u64 = 0u64
+                        for k in 0u64..576u64 { gr_q[g][k] = 0i32 }
+                    } else {
+                        let gain = mp3_fit_gain(p75[g].view_of(), max_abs[g], budget, h24b_v, mut gr_q[g].items.slice_mut(0u64, 576u64))
+                        let last = mp3_quantize(p75[g].view_of(), gain, mut gr_q[g].items.slice_mut(0u64, 576u64))
+                        gr_bit_lens[g] = mp3_big_bits(gr_q[g].view_of(), last, h24b_v).to_u32()
+                        gr_gains[g] = gain
+                        gr_bigvals[g] = ((last + 1u64) >> 1u64).to_u32()
                         for k in 0u64..576u64 {
-                            let iv = (abs_p75[k] * scale_p75 + 0.4054f64).to_i32()
-                            if iv > 8191i32 { iv = 8191i32 }
-                            q_buf[k] = iv
-                            if iv > 0i32 { last_nz = k + 1u64 }
-                        }
-                        let bv_pairs = (last_nz + 1u64) >> 1u64
-                        let blen: u64 = 0u64
-                        for pi in 0u64..bv_pairs {
-                            let ax = q_buf[pi * 2u64]
-                            let ay = q_buf[pi * 2u64 + 1u64]
-                            let cx = if ax >= 15i32 { 15u64 } else { ax.to_u64() }
-                            let cy = if ay >= 15i32 { 15u64 } else { ay.to_u64() }
-                            blen += h24b_v[(cx << 4u64) | cy].to_u64()
-                            if cx == 15u64 { blen += 13u64 }
-                            if ax > 0i32 { blen += 1u64 }
-                            if cy == 15u64 { blen += 13u64 }
-                            if ay > 0i32 { blen += 1u64 }
-                        }
-                        if blen <= bits_per_gr {
-                            best_gg = mid
-                            if mid == 0u32 { break }
-                            hi = mid - 1u32
-                        } else {
-                            lo = mid + 1u32
+                            if all_mdct[g][k] < 0.0f64 { gr_q[g][k] = -gr_q[g][k] }
                         }
                     }
-
-                    let scale_f = std.f64.exp2(-(best_gg.to_f64() - 210.0f64) * 0.1875f64)
-                    let last_nz_f: u64 = 0u64
-                    let blen_f: u64 = 0u64
-                    for k in 0u64..576u64 {
-                        let iv = (abs_p75[k] * scale_f + 0.4054f64).to_i32()
-                        if iv > 8191i32 { iv = 8191i32 }
-                        gr_q[g][k] = if iv > 0i32 && signs_neg[k] { -iv } else { iv }
-                        if iv > 0i32 { last_nz_f = k + 1u64 }
-                    }
-                    let bv_f = (last_nz_f + 1u64) >> 1u64
-                    for pi in 0u64..bv_f {
-                        let x = gr_q[g][pi * 2u64]
-                        let y = gr_q[g][pi * 2u64 + 1u64]
-                        let ax = if x < 0i32 { -x } else { x }
-                        let ay = if y < 0i32 { -y } else { y }
-                        let cx = if ax >= 15i32 { 15u64 } else { ax.to_u64() }
-                        let cy = if ay >= 15i32 { 15u64 } else { ay.to_u64() }
-                        blen_f += h24b_v[(cx << 4u64) | cy].to_u64()
-                        if cx == 15u64 { blen_f += 13u64 }
-                        if ax > 0i32 { blen_f += 1u64 }
-                        if cy == 15u64 { blen_f += 13u64 }
-                        if ay > 0i32 { blen_f += 1u64 }
-                    }
-                    gr_bit_lens[g] = blen_f.to_u32()
-                    gr_gains[g] = best_gg
-                    gr_bigvals[g] = bv_f.to_u32()
+                    carry = share + carry - gr_bit_lens[g].to_u64()
                 }
 
                 // Write frame directly into slice[dst_off .. dst_off + cur_bytes]
@@ -1458,7 +1536,7 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
                 slice[dst_off] = 0xffu8
                 slice[dst_off + 1u64] = 0xfbu8
                 slice[dst_off + 2u64] = hdr_b2 | (if cur_bytes > frame_bytes { 0x02u8 } else { 0u8 })
-                slice[dst_off + 3u64] = mode_bits
+                slice[dst_off + 3u64] = mode_bits | (if use_ms { 0x20u8 } else { 0u8 })
 
                 let sbw = bffmpeg.avcodec.audio_dsp.bw_msb_new(32u64)
                 bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 0u32, 9u32)

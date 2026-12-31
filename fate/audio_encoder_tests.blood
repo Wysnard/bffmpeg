@@ -90,3 +90,16 @@ test "mp3 encoder quality keeps rising with bitrate" {
         assert prev > 50.0f64
     }
 }
+
+test "mp3 joint stereo codes dual mono almost as well as mono" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let snr: [f64; 2] = [0.0f64, 0.0f64]
+        for ch in 1u64..3u64 {
+            let src = test_pcm(48000u64, ch, 48000u32)
+            let mp3 = bffmpeg.avcodec.mp3.encode_mp3_file(src.view_of(), 48000u32, ch.to_u16(), 192000u32)?
+            let (pcm, _, _) = bffmpeg.avcodec.mp3.decode_mp3_file(mp3.view_of())?
+            snr[ch - 1u64] = snr_db(src.view_of(), pcm.view_of(), ch, 1057u64)
+        }
+        assert snr[1] > snr[0] - 7.0f64
+    }
+}
