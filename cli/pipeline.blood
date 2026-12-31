@@ -5013,58 +5013,158 @@ priv fn mp4_encode_video(
     bffmpeg.cli.pipeline_m2.emit_video_frames_at(frames, vs.sync.fps_num, vs.sync.fps_den, out_fmt, enc_opts, vs.sync.mode == FrameSyncMode.Vfr)?
 }
 
+// Video codecs each MP4 -> file route can really write; the first is what an unnamed codec means.
+priv fn mp4_video_codecs_for(out_fmt: str) -> Vec<str> {
+    match out_fmt {
+        "h264" | "264" => ["h264", "libx264"]
+        "avi" | "mkv" | "matroska" => ["ffv1"]
+        "webm" | "ivf" => ["vp9", "libvpx-vp9", "av1", "libaom-av1", "libsvtav1"]
+        "vp9" => ["vp9", "libvpx-vp9"]
+        "av1" => ["av1", "libaom-av1", "libsvtav1"]
+        "y4m" | "yuv4mpegpipe" | "rawvideo" | "framecrc" | "framemd5" | "crc" | "md5" | "null" => ["rawvideo"]
+        _ => []
+    }
+}
+
+priv fn mp4_requested_codec(specific: str, all: str) -> str {
+    std.text.ascii_lower_str(if specific.is_empty() { all } else { specific })
+}
+
+// Refuses every option the decode/encode routes below cannot honour, instead of ignoring it.
+priv fn mp4_check_output_options(
+    opts: bffmpeg.cli.args.CliOptions
+    out_fmt: str
+    is_video: bool
+    codecs: Vec<str>
+) fails { bffmpeg.avutil.error.AvError } {
+    let kind = if is_video { "video" } else { "audio" }
+    let codec = if is_video { mp4_requested_codec(opts.codec_video, opts.codec_all) } else { mp4_requested_codec(opts.codec_audio, opts.codec_all) }
+    if codec == "copy" {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "stream copy (-c copy) from MP4 can only write .mp4, .mov, .m4a, .m4v or -f crc/md5/null; '$out_fmt' output needs decoding, so omit -c copy" }
+    }
+    if !codec.is_empty() && !codecs.contains(codec) {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "$kind codec '$codec' cannot be written to '$out_fmt' output from MP4 (supported here: ${std.text.join(codecs, ", ")})" }
+    }
+    if !opts.audio_filter.is_empty() {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "audio filters (-af '${opts.audio_filter}') are not supported on MP4 input" }
+    }
+    if opts.sample_rate > 0u32 || opts.channels > 0u16 {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "audio resampling/remix (-ar/-ac) is not supported on MP4 input" }
+    }
+    if is_video {
+        if !opts.codec_audio.is_empty() && !opts.disable_audio {
+            fail bffmpeg.avutil.error.AvError.Unsupported { msg: "-c:a '${opts.codec_audio}' has no effect: '$out_fmt' output from MP4 holds only video (pass -an to drop the audio track)" }
+        }
+        if opts.audio_bitrate_set {
+            fail bffmpeg.avutil.error.AvError.Unsupported { msg: "-b:a has no effect: '$out_fmt' output from MP4 holds only video" }
+        }
+        if opts.video_bitrate_set {
+            fail bffmpeg.avutil.error.AvError.Unsupported { msg: "-b:v is not supported on MP4 input; use -crf to choose the quality" }
+        }
+        if opts.gop_size_set {
+            fail bffmpeg.avutil.error.AvError.Unsupported { msg: "-g is not supported on MP4 input: the encoders choose their own key frame interval" }
+        }
+        let has_crf = codecs.contains("h264") || codecs.contains("vp9") || codecs.contains("av1")
+        if opts.crf_set && !has_crf {
+            fail bffmpeg.avutil.error.AvError.Unsupported { msg: "-crf/-q:v has no effect on '$out_fmt' output" }
+        }
+        if !opts.sws_flags.is_empty() && !opts.video_filter.contains("scale=") {
+            fail bffmpeg.avutil.error.AvError.Unsupported { msg: "-sws_flags needs a scale filter (-vf scale=W:H or -s WxH) on MP4 input" }
+        }
+        return
+    }
+    if !opts.video_filter.is_empty() || !opts.pix_fmt.is_empty() || !opts.out_fps_spec.is_empty() || !opts.in_fps_spec.is_empty()
+        || !opts.codec_video.is_empty() || opts.video_bitrate_set || opts.gop_size_set || opts.crf_set || !opts.sws_flags.is_empty()
+    {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "video options (-vf/-s/-pix_fmt/-r/-c:v/-b:v/-g/-crf/-q/-sws_flags) have no effect on '$out_fmt' output, which holds only audio" }
+    }
+    if opts.audio_bitrate_set && !mp4_audio_is_lossy(out_fmt, codec) {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "-b:a has no effect on lossless '$out_fmt' output" }
+    }
+}
+
+priv fn mp4_audio_is_lossy(out_fmt: str, codec: str) -> bool {
+    out_fmt == "mp3" || out_fmt == "aac" || out_fmt == "adts" || out_fmt == "opus" || codec == "opus" || codec == "libopus" || codec == "vorbis" || codec == "libvorbis"
+}
+
+// Audio codecs each route can write.
+priv fn mp4_audio_codecs_for(out_fmt: str) -> Vec<str> {
+    match out_fmt {
+        "wav" | "s16le" | "crc" | "md5" | "null" => ["pcm_s16le"]
+        "flac" => ["flac"]
+        _ => []
+    }
+}
+
+priv fn mp4_can_decode(tr: bffmpeg.avformat.mp4.Mp4Track) -> bool {
+    if tr.handler_type == "vide" { return tr.codec_tag == "avc1" || tr.codec_tag == "avc3" }
+    tr.handler_type == "soun" && tr.codec_tag == "mp4a"
+}
+
+// MP4 -> MP4 with at least one re-encoded track. `mp4_video_stream_new`/`mp4_stream_next` give the output
+// frames and `mp4_audio_stream_new`/`mp4_audio_next` the PCM, both already trimmed; what is missing is the
+// muxer (bffmpeg.avformat.mp4_write.mux_mp4) and per-frame packets from the H.264 encoder.
+priv fn run_mp4_transcode(
+    _fd: std.os.Fd
+    _mp4: bffmpeg.avformat.mp4.Mp4File
+    _selected: Vec<u64>
+    out_fmt: str
+    _opts: bffmpeg.cli.args.CliOptions
+    _sig_w: std.sys.SignalWatcher
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    fail bffmpeg.avutil.error.AvError.Unsupported { msg: "re-encoding, filtering or changing the rate of tracks for '$out_fmt' output from MP4 is not supported yet; use `-c copy` alone for a lossless remux/trim, or write one track to .h264, .y4m, .wav, .aac, .mp3 or .opus" }
+}
+
 priv fn run_mp4_source(
     fd: std.os.Fd
     file_size: u64
     opts: bffmpeg.cli.args.CliOptions
     sig_w: std.sys.SignalWatcher
 ) needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
-    if !opts.video_filter.is_empty() {
-        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "video filters (-vf '${opts.video_filter}') cannot be applied to compressed MP4 streams in Milestone 1 (only lossless stream-copy `-c copy` is supported on MP4)" }
-    }
-    if !opts.audio_filter.is_empty() {
-        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "audio filters (-af '${opts.audio_filter}') cannot be applied to compressed MP4 streams in Milestone 1 (only lossless stream-copy `-c copy` is supported on MP4)" }
-    }
-    if opts.sample_rate > 0u32 || opts.channels > 0u16 {
-        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "audio resampling/remix (-ar/-ac) cannot be applied to compressed MP4 streams in Milestone 1 (stream-copy only)" }
-    }
-    if !opts.codec_all.is_empty() && opts.codec_all != "copy" {
-        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "MP4 transcoding with '-c ${opts.codec_all}' is not implemented in Milestone 1 (use `-c copy` for lossless MP4 remux/trim)" }
-    }
-    if !opts.codec_video.is_empty() && opts.codec_video != "copy" {
-        validate_requested_codec(opts.codec_video, false)?
-        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "MP4 video transcoding with '${opts.codec_video}' is not yet supported in Milestone 1 (use `-c copy` for lossless MP4 remux/trim)" }
-    }
-    if !opts.codec_audio.is_empty() && opts.codec_audio != "copy" {
-        validate_requested_codec(opts.codec_audio, true)?
-        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "MP4 audio transcoding with '${opts.codec_audio}' is not yet supported in Milestone 1 (use `-c copy` for lossless MP4 remux/trim)" }
-    }
-
     let mp4 = bffmpeg.avformat.mp4.parse_from_fd(fd, file_size)?
     let selected = resolve_mp4_map_tracks(mp4, opts.map_specs, opts.disable_audio, opts.disable_video, opts.disable_subtitles, opts.disable_data)?
     let out_fmt_str = resolve_output_fmt(opts)
-    let copies_packets = opts.codec_all == "copy" || opts.codec_video == "copy"
-        || out_fmt_str == "mp4" || out_fmt_str == "mov" || out_fmt_str == "m4a" || out_fmt_str == "m4v"
-        || out_fmt_str == "crc" || out_fmt_str == "md5" || out_fmt_str == "null"
-    if copies_packets && !opts.pix_fmt.is_empty() {
-        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "-pix_fmt '${opts.pix_fmt}' cannot be applied when MP4 packets are stream-copied; choose a decoded output such as .y4m" }
-    }
+    let vcodec = mp4_requested_codec(opts.codec_video, opts.codec_all)
+    let acodec = mp4_requested_codec(opts.codec_audio, opts.codec_all)
+    let any_copy = opts.codec_all == "copy" || opts.codec_video == "copy" || opts.codec_audio == "copy"
+    let all_copy_or_unset = (vcodec.is_empty() || vcodec == "copy") && (acodec.is_empty() || acodec == "copy")
+    let is_mp4_out = out_fmt_str == "mp4" || out_fmt_str == "mov" || out_fmt_str == "m4a" || out_fmt_str == "m4v"
+    let changes_data = !opts.video_filter.is_empty() || !opts.audio_filter.is_empty() || !opts.pix_fmt.is_empty() || opts.sample_rate > 0u32 || opts.channels > 0u16
 
-    if out_fmt_str == "mp4" || out_fmt_str == "mov" || out_fmt_str == "m4a" || out_fmt_str == "m4v" {
+    if is_mp4_out && (!all_copy_or_unset || changes_data || (!any_copy && (!opts.out_fps_spec.is_empty() || !opts.in_fps_spec.is_empty()))) {
+        run_mp4_transcode(fd, mp4, selected, out_fmt_str, opts, sig_w)?
+        return
+    }
+    if is_mp4_out {
         if is_stdout_path(opts.output_path) {
             fail bffmpeg.avutil.error.AvError.Unsupported { msg: "MP4 muxer does not support non-seekable stdout output ('${opts.output_path}')" }
         }
-        if opts.codec_all.is_empty() && opts.codec_video.is_empty() && opts.codec_audio.is_empty() && opts.log_level >= 24i32 {
+        if !any_copy && opts.log_level >= 24i32 {
             std.sys.Stdio.eprintln("bffmpeg: note: no codec specified for MP4 output; stream-copying packets (-c copy)")
         }
         bffmpeg.avformat.mp4.remux_stream_copy(fd, mp4, selected, opts.ss_us, opts.duration_us, opts.max_frames, opts.output_path, sig_w)?
         return
     }
 
-    if out_fmt_str == "crc" || out_fmt_str == "md5" || out_fmt_str == "null" {
-        let is_explicit_copy = opts.codec_all == "copy" || opts.codec_video == "copy" || opts.codec_audio == "copy"
-        if (out_fmt_str == "crc" || out_fmt_str == "md5") && !is_explicit_copy {
-            fail bffmpeg.avutil.error.AvError.Unsupported { msg: "MP4 decoded-frame hashing (-f $out_fmt_str without -c copy) requires lossy codec decoders not implemented in Milestone 1; pass `-c copy` to hash compressed packets" }
+    // Without `-c copy`, a hash of one track is a hash of its decoded data, as in FFmpeg.
+    let has_video = false
+    let has_audio = false
+    for ti in selected {
+        if mp4.tracks[ti].handler_type == "vide" { has_video = true }
+        if mp4.tracks[ti].handler_type == "soun" { has_audio = true }
+    }
+    let is_hash = out_fmt_str == "crc" || out_fmt_str == "md5"
+    if is_hash && !any_copy && has_video && has_audio {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "-f $out_fmt_str of decoded audio and video together is not supported on MP4 input; pick one track with -an or -vn, or pass `-c copy` to hash the compressed packets" }
+    }
+    let null_needs_decode = false
+    if out_fmt_str == "null" && !any_copy {
+        // Decode what this build can decode, so that `-f null` reports broken or unsupported options.
+        for ti in selected { if mp4_can_decode(mp4.tracks[ti]) { null_needs_decode = true } }
+    }
+    if (is_hash || out_fmt_str == "null") && (any_copy || (out_fmt_str == "null" && !null_needs_decode)) {
+        if !all_copy_or_unset || changes_data {
+            fail bffmpeg.avutil.error.AvError.Unsupported { msg: "-vf/-af/-pix_fmt/-ar/-ac or a second codec cannot be combined with stream copy (-c copy) on MP4 input" }
         }
         let crc: u32 = 1u32
         let md5_st = bffmpeg.avutil.md5.new()
@@ -5166,31 +5266,36 @@ priv fn run_mp4_source(
         return
     }
 
-    let is_sink_fmt = out_fmt_str == "y4m" || out_fmt_str == "yuv4mpegpipe" || out_fmt_str == "rawvideo" || out_fmt_str == "framecrc" || out_fmt_str == "framemd5"
-    if is_sink_fmt || out_fmt_str == "avi" || out_fmt_str == "mkv" || out_fmt_str == "matroska" {
+    let vcodecs = mp4_video_codecs_for(out_fmt_str)
+    if vcodecs.len() > 0u64 && (has_video || !is_hash) && (has_video || out_fmt_str != "null") {
         for ti in selected {
-            let tr = mp4.tracks[ti]
-            if tr.handler_type != "vide" || (tr.codec_tag != "avc1" && tr.codec_tag != "avc3") { continue }
-            if is_sink_fmt {
+            if mp4.tracks[ti].handler_type != "vide" || !mp4_can_decode(mp4.tracks[ti]) { continue }
+            mp4_check_output_options(opts, out_fmt_str, true, vcodecs)?
+            if has_audio && !opts.disable_audio && opts.log_level >= 24i32 && (out_fmt_str == "mkv" || out_fmt_str == "matroska" || out_fmt_str == "webm" || out_fmt_str == "avi") {
+                std.sys.Stdio.eprintln("bffmpeg: warning: the audio track is not written to '$out_fmt_str' output from MP4 (pass -an to silence this)")
+            }
+            if vcodecs[0] == "rawvideo" {
                 mp4_decode_video_to_sink(fd, mp4, ti, out_fmt_str, opts, sig_w)?
             } else {
                 mp4_encode_video(fd, mp4, ti, out_fmt_str, opts, sig_w)?
             }
             return
         }
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "'$out_fmt_str' output from MP4 needs an H.264 video track; none is selected" }
     }
 
-    if out_fmt_str == "wav" || out_fmt_str == "flac" || bffmpeg.avutil.frame.parse_pcm_codec(out_fmt_str).is_some() {
+    let acodecs = mp4_audio_codecs_for(out_fmt_str)
+    if acodecs.len() > 0u64 {
         for ti in selected {
-            let tr = mp4.tracks[ti]
-            if tr.handler_type == "soun" && tr.codec_tag == "mp4a" {
-                mp4_decode_audio(fd, mp4, ti, out_fmt_str, opts, sig_w)?
-                return
-            }
+            if mp4.tracks[ti].handler_type != "soun" || !mp4_can_decode(mp4.tracks[ti]) { continue }
+            mp4_check_output_options(opts, out_fmt_str, false, acodecs)?
+            mp4_decode_audio(fd, mp4, ti, out_fmt_str, opts, sig_w)?
+            return
         }
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "'$out_fmt_str' output from MP4 needs an AAC audio track; none is selected" }
     }
 
-    fail bffmpeg.avutil.error.AvError.Unsupported { msg: "MP4 output format '$out_fmt_str' not supported in Milestone 1 (use .mp4/.mov or -c copy -f crc/md5/null)" }
+    fail bffmpeg.avutil.error.AvError.Unsupported { msg: "'$out_fmt_str' output from MP4 is not supported (see `bffmpeg -formats`)" }
 }
 
 // ---------- STREAMING Y4M VIDEO PIPELINE ----------
