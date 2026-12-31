@@ -4981,7 +4981,15 @@ priv fn mp4_decode_audio(
     if st.decoded == 0u64 && mp4.tracks[track].samples.len() > 0u64 {
         fail bffmpeg.avutil.error.AvError.BadHeader { msg: "no audio frame could be decoded from '${opts.input_path}'" }
     }
-    if pcm.len() == 0u64 { mp4_warn_empty(opts) }
+    if st.channels > 2u16 && mp4_audio_is_lossy(out_fmt, mp4_requested_codec(opts.codec_audio, opts.codec_all)) {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "the $out_fmt encoder takes 1 or 2 channels, but this track has ${st.channels}; use .wav or .flac" }
+    }
+    if pcm.len() == 0u64 {
+        if out_fmt != "wav" && out_fmt != "s16le" && out_fmt != "crc" && out_fmt != "md5" && out_fmt != "null" {
+            fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "nothing to encode: no audio lies inside the requested -ss/-t range" }
+        }
+        mp4_warn_empty(opts)
+    }
     bffmpeg.cli.pipeline_m2.emit_hash_or_wav(pcm.view_of(), st.rate, st.channels, 16u16, out_fmt, opts.output_path, opts)?
 }
 
@@ -5116,6 +5124,11 @@ priv fn mp4_audio_codecs_for(out_fmt: str) -> Vec<str> {
     match out_fmt {
         "wav" | "s16le" | "crc" | "md5" | "null" => ["pcm_s16le"]
         "flac" => ["flac"]
+        "aac" | "adts" => ["aac"]
+        "mp3" => ["mp3", "libmp3lame"]
+        "opus" => ["opus", "libopus"]
+        "ogg" | "oga" => ["flac", "vorbis", "libvorbis", "opus", "libopus"]
+        "mka" => ["pcm_s16le", "flac"]
         _ => []
     }
 }
