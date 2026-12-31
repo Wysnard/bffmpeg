@@ -247,6 +247,21 @@ priv fn satd8x8(a: [u8], ao: u64, ast: u64, b: [u8], bo: u64, bo2: u64, bst: u64
     sum >> 1i32
 }
 
+// Same measure for one 4x4 block against one prediction
+@overflow(wrap)
+priv fn satd4x4(a: [u8], ao: u64, ast: u64, b: [u8], bo: u64, bst: u64) -> i32 {
+    let d: [i32; 16] = [0i32; 16]
+    for y in 0u64..4u64 {
+        let p = a[(ao + y * ast)..(ao + y * ast + 4u64)]
+        let q = b[(bo + y * bst)..(bo + y * bst + 4u64)]
+        for i in 0u64..4u64 { d[y * 4u64 + i] = p[i].to_i32() - q[i].to_i32() }
+    }
+    let h = hadamard4x4(d)
+    let sum: i32 = 0i32
+    for v in h { sum += if v < 0i32 { -v } else { v } }
+    sum >> 1i32
+}
+
 priv fn satd_wh(a: [u8], ao: u64, ast: u64, b: [u8], bo: u64, bo2: u64, bst: u64, w: u64, h: u64) -> i32 {
     let sum: i32 = 0i32
     for k in 0u64..(h / 8u64) {

@@ -149,7 +149,9 @@ pub struct Enc {
     pub r: RefPic
     pub fenc: Vec<u8>
     pub cur: MbBuf  // the candidate being built
-    pub best: MbBuf // the best candidate so far, when more than one is tried
+    pub best: MbBuf // the best candidate so far, its type and its cost J
+    pub best_type: u8
+    pub best_j: i32
 }
 
 priv fn mbbuf_new() -> MbBuf {
@@ -189,7 +191,7 @@ priv fn enc_new(cfg: Cfg) -> Enc {
         cfg: cfg, pw: pw, ph: ph, cw: cw, ch: ch
         src_y: Vec.filled<u8>(pw * ph, 128u8), src_u: Vec.filled<u8>(cw * ch, 128u8), src_v: Vec.filled<u8>(cw * ch, 128u8)
         rec_y: Vec.filled<u8>(pw * ph, 128u8), rec_u: Vec.filled<u8>(cw * ch, 128u8), rec_v: Vec.filled<u8>(cw * ch, 128u8)
-        f: f, r: r, fenc: Vec.filled<u8>(384u64, 0u8), cur: mbbuf_new(), best: mbbuf_new()
+        f: f, r: r, fenc: Vec.filled<u8>(384u64, 0u8), cur: mbbuf_new(), best: mbbuf_new(), best_type: 0u8, best_j: 0i32
     }
 }
 

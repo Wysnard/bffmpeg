@@ -375,19 +375,152 @@ priv fn code_i16(mut e: Enc, mx: u64, my: u64, qp: i32) -> i32 {
     mb_ssd(e.fenc.view_of(), e.cur) + rate_cost(bits, qp)
 }
 
-priv fn commit_intra(mut e: Enc, mx: u64, my: u64, mb_type: u8, qp: i32) {
+// Has Intra4x4 mode m the neighbours it reads?
+priv fn i4_usable(m: u8, top: bool, left: bool) -> bool {
+    match m {
+        0u8 | 3u8 | 7u8 => top
+        1u8 | 8u8 => left
+        2u8 => true
+        _ => top && left
+    }
+}
+
+// Is the block above and to the right of block (x, y) of the macroblock decoded before it?
+priv fn i4_top_right(f: FrameRec, mx: u64, my: u64, x: u64, y: u64) -> bool {
+    if y == 0u64 { my > 0u64 && (x < 3u64 || mx + 1u64 < f.mb_w) }
+    else { x < 3u64 && RASTER_TO_BLK[(y - 1u64) * 4u64 + x + 1u64] < RASTER_TO_BLK[y * 4u64 + x] }
+}
+
+// Intra4x4 luma in e.cur, whose borders are loaded: chooses each block's mode (the three best by SATD
+// compete on full cost), codes and reconstructs it. Returns the luma cost J without cbp, or gives up with
+// i32.MAX once the cost passes `limit`.
+@overflow(wrap)
+priv fn code_luma_i4(mut e: Enc, mx: u64, my: u64, qp: i32, limit: i32) -> i32 {
+    let lam = LAMBDA16[qp.to_u64()]
+    let total: i32 = 0i32
+    let cbp: u8 = 0u8
+    let s4 = e.f.mb_w * 4u64
+    for k in 0u64..16u64 { e.cur.nz[k] = 0u8 }
+    for k in 0u64..16u64 {
+        let x = BLK4_X[k]
+        let y = BLK4_Y[k]
+        let so = y * 64u64 + x * 4u64
+        let po = YO + y * 4u64 * YS + x * 4u64
+        let top = y > 0u64 || my > 0u64
+        let left = x > 0u64 || mx > 0u64
+        let tr = i4_top_right(e.f, mx, my, x, y)
+        let gi = (my * 4u64 + y) * s4 + mx * 4u64 + x
+        let pm: u8 = if !top || !left { 2u8 } else {
+            std.num.min(
+                if x > 0u64 { e.cur.i4_mode[RASTER_TO_BLK[y * 4u64 + x - 1u64]] } else { e.f.i4_mode[gi - 1u64] }
+                if y > 0u64 { e.cur.i4_mode[RASTER_TO_BLK[y * 4u64 + x - 4u64]] } else { e.f.i4_mode[gi - s4] }
+            )
+        }
+
+        let short: [u8; 3] = [255u8; 3]
+        let cost: [i32; 3] = [std.i32.MAX; 3]
+        for m in 0u8..9u8 {
+            if !i4_usable(m, top, left) { continue }
+            bffmpeg.avcodec.h264.pred4x4(mut e.cur.y.items.slice_mut(0u64, YS * 17u64), 4u64 + x * 4u64, 1u64 + y * 4u64, YS, m.to_u32(), top, left, tr)
+            let c = satd4x4(e.fenc.view_of(), so, 16u64, e.cur.y.view_of(), po, YS) + ((lam * (if m == pm { 1i32 } else { 4i32 })) >> 4i32)
+            let j: u64 = 3u64
+            while j > 0u64 && c < cost[j - 1u64] { j -= 1u64 }
+            for t in j..3u64 {
+                let r = 2u64 + j - t
+                if r > j { cost[r] = cost[r - 1u64]; short[r] = short[r - 1u64] }
+            }
+            if j < 3u64 { cost[j] = c; short[j] = m }
+        }
+
+        let nc = luma_nc(e.f, e.cur, mx, my, k)
+        let best = std.i32.MAX
+        let best_px: [u8; 16] = [0u8; 16]
+        let best_qz: [i16; 16] = [0i16; 16]
+        let best_nz: u8 = 0u8
+        for m in short {
+            if m == 255u8 { continue }
+            bffmpeg.avcodec.h264.pred4x4(mut e.cur.y.items.slice_mut(0u64, YS * 17u64), 4u64 + x * 4u64, 1u64 + y * 4u64, YS, m.to_u32(), top, left, tr)
+            let mode_bits: i32 = if m == pm { 1i32 } else { 4i32 }
+            let lv: [i16; 16] = [0i16; 16]
+            let j0 = ssd(e.fenc.view_of(), so, 16u64, e.cur.y.view_of(), po, YS, 4u64, 4u64) + rate_cost(mode_bits + cavlc_block_bits(nc, 16u64, lv, 0u64), qp)
+            if j0 < best {
+                best = j0
+                best_nz = 0u8
+                best_qz = lv
+                e.cur.i4_mode[k] = m
+                copy_block(e.cur.y.view_of(), po, YS, mut best_px, 0u64, 4u64, 4u64, 4u64)
+            }
+            let qz: [i32; 16] = [0i32; 16]
+            if !quant4x4(fdct_diff(e.fenc.view_of(), so, 16u64, e.cur.y.view_of(), po, YS), qp, true, mut qz) { continue }
+            let n = store_levels(qz, 0u64, mut lv, 0u64)
+            add_residual(lv, 0u64, qp, false, 0i32, mut e.cur.y.items.slice_mut(0u64, YS * 17u64), po, YS)
+            let j1 = ssd(e.fenc.view_of(), so, 16u64, e.cur.y.view_of(), po, YS, 4u64, 4u64) + rate_cost(mode_bits + cavlc_block_bits(nc, 16u64, lv, 0u64), qp)
+            if j1 < best {
+                best = j1
+                best_nz = n
+                best_qz = lv
+                e.cur.i4_mode[k] = m
+                copy_block(e.cur.y.view_of(), po, YS, mut best_px, 0u64, 4u64, 4u64, 4u64)
+            }
+        }
+        copy_block(best_px, 0u64, 4u64, mut e.cur.y.items.slice_mut(0u64, YS * 17u64), po, YS, 4u64, 4u64)
+        for i in 0u64..16u64 { e.cur.coef[k * 16u64 + i] = best_qz[i] }
+        e.cur.nz[k] = best_nz
+        if best_nz != 0u8 { cbp = cbp | (1u8 << (k >> 2u64).to_u8()) }
+        total += best
+        if total >= limit { return std.i32.MAX }
+    }
+    e.cur.cbp = (e.cur.cbp & 0xf0u8) | cbp
+    total
+}
+
+// The candidate in e.cur costs j: keep it in e.best if that is the lowest yet
+priv fn consider(mut e: Enc, mb_type: u8, j: i32) -> bool {
+    if j >= e.best_j { return false }
+    e.best_j = j
+    e.best_type = mb_type
+    std.mem.swap<MbBuf>(mut e.cur, mut e.best)
+    true
+}
+
+// Try the intra types; e.cur must hold choose_i16's prediction and borders
+priv fn consider_intra(mut e: Enc, mx: u64, my: u64, qp: i32) {
+    let j16 = code_i16(mut e, mx, my, qp)
+    if consider(mut e, MB_I16, j16) {
+        // The chroma just coded serves Intra4x4 too
+        load_borders(e, mut e.cur, mx, my)
+        copy_block(e.best.u.view_of(), CO, CS, mut e.cur.u.items.slice_mut(0u64, CS * 9u64), CO, CS, 8u64, 8u64)
+        copy_block(e.best.v.view_of(), CO, CS, mut e.cur.v.items.slice_mut(0u64, CS * 9u64), CO, CS, 8u64, 8u64)
+        for i in COEF_CDC..MB_COEFS { e.cur.coef[i] = e.best.coef[i] }
+        for k in 16u64..24u64 { e.cur.nz[k] = e.best.nz[k] }
+        e.cur.chroma_mode = e.best.chroma_mode
+        e.cur.cbp = e.best.cbp
+    }
+    let fixed = chroma_ssd(e.fenc.view_of(), e.cur)
+        + rate_cost((if e.f.is_idr { 1i32 } else { 5i32 }) + ue_bits(e.cur.chroma_mode.to_u32()) + 3i32 + chroma_bits(e.f, e.cur, mx, my), qp) // mb_type; cbp and qp delta are about 3 bits
+    let j4 = code_luma_i4(mut e, mx, my, qp, e.best_j - fixed)
+    if j4 != std.i32.MAX { let _ = consider(mut e, MB_I4, j4 + fixed) }
+}
+
+// Write the winning candidate, of intra type, to the picture
+priv fn commit_intra(mut e: Enc, mx: u64, my: u64, qp: i32) {
     let mbi = my * e.f.mb_w + mx
-    commit(mut e, mx, my, mb_type, qp)
+    std.mem.swap<MbBuf>(mut e.cur, mut e.best)
+    commit(mut e, mx, my, e.best_type, qp)
     e.f.i16_mode[mbi] = e.cur.i16_mode
     e.f.chroma_mode[mbi] = e.cur.chroma_mode
     set_motion(mut e.f, mx * 4u64, my * 4u64, 4u64, 4u64, (0i32, 0i32), (0i32, 0i32), -1i8)
+    if e.best_type == MB_I4 {
+        for k in 0u64..16u64 { e.f.i4_mode[(my * 4u64 + BLK4_Y[k]) * e.f.mb_w * 4u64 + mx * 4u64 + BLK4_X[k]] = e.cur.i4_mode[k] }
+    }
 }
 
 priv fn intra_mb(mut e: Enc, mx: u64, my: u64, qp: i32) {
+    e.best_j = std.i32.MAX
     load_borders(e, mut e.cur, mx, my)
     let _ = choose_i16(mut e, mx, my, qp)
-    let _ = code_i16(mut e, mx, my, qp)
-    commit_intra(mut e, mx, my, MB_I16, qp)
+    consider_intra(mut e, mx, my, qp)
+    commit_intra(mut e, mx, my, qp)
 }
 
 priv fn pcm_mb(mut e: Enc, mx: u64, my: u64) {
@@ -495,19 +628,21 @@ priv fn inter_mb(mut e: Enc, mx: u64, my: u64, qp: i32) {
     let mvd = (mv.0 - pmv.0, mv.1 - pmv.1)
     let bits = 2i32 + se_bits(mvd.0) + se_bits(mvd.1) + residual_bits(e.f, e.cur, mx, my, MB_P16) // skip run, mb_type
     let j_inter = mb_ssd(e.fenc.view_of(), e.cur) + rate_cost(bits, qp)
+    e.best_j = j_skip
+    e.best_type = MB_P_SKIP
+    let _ = consider(mut e, MB_P16, j_inter)
 
     // Intra when its prediction is in the running at all, then on the full cost
-    std.mem.swap<MbBuf>(mut e.cur, mut e.best)
     load_borders(e, mut e.cur, mx, my)
     let icost = choose_i16(mut e, mx, my, qp)
-    if icost < m.cost + m.cost / 4i32 {
-        let j_intra = code_i16(mut e, mx, my, qp)
-        if j_intra < std.num.min(j_inter, j_skip) {
-            commit_intra(mut e, mx, my, MB_I16, qp)
+    if icost < m.cost + m.cost / 2i32 {
+        consider_intra(mut e, mx, my, qp)
+        if e.best_type >= MB_I16 {
+            commit_intra(mut e, mx, my, qp)
             return
         }
     }
-    if j_skip <= j_inter {
+    if e.best_type == MB_P_SKIP {
         predict_inter(mut e, mx, my, 0u64, 0u64, 16u64, 16u64, smv)
         commit_skip(mut e, mx, my, smv, qp)
         return
