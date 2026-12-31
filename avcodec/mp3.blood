@@ -2040,18 +2040,38 @@ priv fn mp3_gain_at(shape: Mp3Shape, level: f64, max_abs: f64) -> u32 {
 }
 
 // Lowest common noise level at which all granules together fit `pool` bits, and the bits each one needs there.
-priv fn mp3_common_level(p75: [Vec<f64>], max_abs: [f64], shapes: [Mp3Shape; 4], pool: u64, kinds: [u8; 4], rate: Mp3Rate, huff: Mp3HuffEnc, mut q: [i32]) -> (f64, [u64; 4]) {
+// `guess` only speeds up the search.
+priv fn mp3_common_level(p75: [Vec<f64>], max_abs: [f64], shapes: [Mp3Shape; 4], pool: u64, guess: f64, kinds: [u8; 4], rate: Mp3Rate, huff: Mp3HuffEnc, mut q: [i32]) -> (f64, [u64; 4]) {
     let n = p75.len()
     let need: [u64; 4] = [0u64; 4]
     let lo: i64 = -240i64
     let hi: i64 = 255i64
+    let at = std.f64.clamp(guess, -240.0f64, 254.0f64).to_i64()
+    let step: i64 = 2i64
+    let near = true
     while lo < hi {
-        let mid = (lo + hi) >> 1i64
+        let mid = if near { std.num.clamp(at, lo, hi - 1i64) } else { (lo + hi) >> 1i64 }
         let sum: u64 = 0u64
-        for g in 0u64..n { sum += mp3_shaped_bits(p75[g].view_of(), max_abs[g], shapes[g], mid.to_f64(), kinds[g], rate, huff, mut q) }
-        if sum <= pool { hi = mid } else { lo = mid + 1i64 }
+        let bits: [u64; 4] = [0u64; 4]
+        for g in 0u64..n {
+            bits[g] = mp3_shaped_bits(p75[g].view_of(), max_abs[g], shapes[g], mid.to_f64(), kinds[g], rate, huff, mut q)
+            sum += bits[g]
+        }
+        if sum <= pool {
+            if near && lo > -240i64 { near = false }
+            hi = mid
+            need = bits
+            at = mid - step
+        } else {
+            if near && hi < 255i64 { near = false }
+            lo = mid + 1i64
+            at = mid + step
+        }
+        step = step * 3i64
     }
-    for g in 0u64..n { need[g] = mp3_shaped_bits(p75[g].view_of(), max_abs[g], shapes[g], hi.to_f64(), kinds[g], rate, huff, mut q) }
+    if hi == 255i64 {
+        for g in 0u64..n { need[g] = mp3_shaped_bits(p75[g].view_of(), max_abs[g], shapes[g], 255.0f64, kinds[g], rate, huff, mut q) }
+    }
     (hi.to_f64(), need)
 }
 
@@ -2507,6 +2527,7 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
             let written: u64 = 0u64
             let usual_noise = 0.0f64
             let have_noise = false
+            let last_common = 0.0f64
 
             for lf in 0u64..f_cnt {
                 let pos = (f_start + lf) * spf
@@ -2541,7 +2562,7 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
                 // M/S noise lands in both outputs, so both M and S have to respect the lower threshold.
                 let pool = bits_per_gr * gr_count
                 let use_ms = false
-                let (common, need) = mp3_common_level(shaped.view_of(), max_abs.view_of(), shapes, pool, kind, rate, huff, mut q_buf.items.slice_mut(0u64, 576u64))
+                let (common, need) = mp3_common_level(shaped.view_of(), max_abs.view_of(), shapes, pool, last_common, kind, rate, huff, mut q_buf.items.slice_mut(0u64, 576u64))
                 if nch == 2u64 {
                     let lr_bits: u64 = 0u64
                     let ms_bits: u64 = 0u64
@@ -2578,7 +2599,7 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
                             }
                             for b in 0u64..39u64 { thr[g][b] = ms_thr[g][b] }
                         }
-                        let (ms_common, ms_need) = mp3_common_level(shaped.view_of(), max_abs.view_of(), shapes, pool, kind, rate, huff, mut q_buf.items.slice_mut(0u64, 576u64))
+                        let (ms_common, ms_need) = mp3_common_level(shaped.view_of(), max_abs.view_of(), shapes, pool, common, kind, rate, huff, mut q_buf.items.slice_mut(0u64, 576u64))
                         need = ms_need
                         common = ms_common
                     }
@@ -2603,13 +2624,14 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
                     let least = if lf + 1u64 == f_cnt { most } else if held + main_bytes > max_back { held + main_bytes - max_back } else { 0u64 }
                     least = std.num.max(least, main_bytes / 2u64)
                     pool = std.num.min(std.num.clamp(wish, least * 8u64, most * 8u64), 4095u64 * gr_count)
-                    let (new_common, new_need) = mp3_common_level(shaped.view_of(), max_abs.view_of(), shapes, pool, kind, rate, huff, mut q_buf.items.slice_mut(0u64, 576u64))
+                    let (new_common, new_need) = mp3_common_level(shaped.view_of(), max_abs.view_of(), shapes, pool, common, kind, rate, huff, mut q_buf.items.slice_mut(0u64, 576u64))
                     common = new_common
                     need = new_need
                 }
 
                 // The noise estimate is rough where few lines are coded: measure, correct the scalefactors and
                 // keep the attempt with the least noise above the thresholds.
+                last_common = common
                 let best_audible = 1e30f64
                 let best_shapes = shapes
                 let best_common = common
@@ -2641,7 +2663,7 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
                         }
                     }
                     shapes = mp3_shape_frame(want, all_mdct.view_of(), p75.view_of(), kind, share_sf, nch, long_bands, short_bands, rate, mut shaped, mut max_abs)
-                    let (c, n) = mp3_common_level(shaped.view_of(), max_abs.view_of(), shapes, pool, kind, rate, huff, mut q_buf.items.slice_mut(0u64, 576u64))
+                    let (c, n) = mp3_common_level(shaped.view_of(), max_abs.view_of(), shapes, pool, common, kind, rate, huff, mut q_buf.items.slice_mut(0u64, 576u64))
                     common = c
                     need = n
                 }
