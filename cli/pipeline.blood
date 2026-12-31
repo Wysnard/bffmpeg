@@ -17,6 +17,12 @@ priv enum InputKind {
     Flac
     RawPcm
     Mp4
+    Mkv
+    Ogg
+    Mp3
+    Aac
+    H264
+    Ivf
     Y4m
     Avi
     Image
@@ -52,6 +58,12 @@ priv fn detect_input_kind(forced_fmt: str, path: str, head: [u8]) -> InputKind f
         if f == "au" { return InputKind.Au }
         if f == "flac" { return InputKind.Flac }
         if f == "mp4" || f == "mov" || f == "m4a" || f == "m4v" { return InputKind.Mp4 }
+        if f == "mkv" || f == "matroska" || f == "webm" || f == "mka" { return InputKind.Mkv }
+        if f == "ogg" || f == "oga" || f == "opus" || f == "ogv" { return InputKind.Ogg }
+        if f == "mp3" { return InputKind.Mp3 }
+        if f == "aac" || f == "adts" { return InputKind.Aac }
+        if f == "h264" || f == "264" { return InputKind.H264 }
+        if f == "ivf" || f == "vp9" || f == "av1" { return InputKind.Ivf }
         if f == "yuv4mpegpipe" || f == "y4m" { return InputKind.Y4m }
         if f == "avi" { return InputKind.Avi }
         if f == "image2" || is_image_ext(f) { return InputKind.Image }
@@ -89,28 +101,35 @@ priv fn detect_input_kind(forced_fmt: str, path: str, head: [u8]) -> InputKind f
     if head.len() >= 4u64 && head[0] == 0x2eu8 && head[1] == 0x73u8 && head[2] == 0x6eu8 && head[3] == 0x64u8 {
         return InputKind.Au
     }
+    if bffmpeg.avformat.mkv.is_mkv(head) {
+        return InputKind.Mkv
+    }
+    if bffmpeg.avformat.ogg.is_ogg(head) {
+        return InputKind.Ogg
+    }
+    if bffmpeg.avformat.ivf.is_ivf(head) {
+        return InputKind.Ivf
+    }
+    if bffmpeg.avcodec.h264.is_annexb_h264(head) {
+        return InputKind.H264
+    }
+    if bffmpeg.avcodec.aac.is_adts(head) {
+        return InputKind.Aac
+    }
+    if bffmpeg.avcodec.mp3.is_mp3(head) {
+        return InputKind.Mp3
+    }
     if bffmpeg.avcodec.image_codec.is_pnm(head) || bffmpeg.avcodec.image_codec.probe_image(head).is_some() {
         return InputKind.Image
     }
 
     let ext = ext_lower(path)
-    // Recognize common Milestone 2+/3+ formats explicitly so users get actionable guidance instead of "unable to detect".
-    if (head.len() >= 3u64 && head[0] == 'I' && head[1] == 'D' && head[2] == '3')
-        || (head.len() >= 2u64 && head[0] == 0xffu8 && (head[1] & 0xe0u8) == 0xe0u8 && ext == "mp3")
-        || ext == "mp3"
-    {
-        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "MP3 input is not supported yet (planned for Milestone 3). Works today: WAV, FLAC, AIFF/AIFC, AU, raw PCM, MP4/MOV (-c copy), Y4M, AVI (FFV1 v3), and 10 image formats" }
-    }
-    if (head.len() >= 4u64 && head[0] == 0x1au8 && head[1] == 0x45u8 && head[2] == 0xdfu8 && head[3] == 0xa3u8)
-        || ext == "mkv" || ext == "webm" || ext == "mka"
-    {
-        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "Matroska/WebM input is not supported yet (planned for Milestone 2). Works today: WAV, FLAC, AIFF/AIFC, AU, raw PCM, MP4/MOV (-c copy), Y4M, AVI (FFV1 v3), and 10 image formats" }
-    }
-    if (head.len() >= 4u64 && head[0] == 'O' && head[1] == 'g' && head[2] == 'g' && head[3] == 'S')
-        || ext == "ogg" || ext == "opus" || ext == "oga" || ext == "ogv"
-    {
-        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "Ogg/Opus/Vorbis input is not supported yet (planned for Milestone 2/3). Works today: WAV, FLAC, AIFF/AIFC, AU, raw PCM, MP4/MOV (-c copy), Y4M, AVI (FFV1 v3), and 10 image formats" }
-    }
+    if ext == "mp3" { return InputKind.Mp3 }
+    if ext == "aac" { return InputKind.Aac }
+    if ext == "h264" || ext == "264" { return InputKind.H264 }
+    if ext == "ivf" { return InputKind.Ivf }
+    if ext == "mkv" || ext == "webm" || ext == "mka" { return InputKind.Mkv }
+    if ext == "ogg" || ext == "opus" || ext == "oga" || ext == "ogv" { return InputKind.Ogg }
     if ext == "aac" || ext == "wma" || ext == "wmv" || ext == "flv" || ext == "ts" || ext == "m2ts" || ext == "mpg" || ext == "mpeg" {
         fail bffmpeg.avutil.error.AvError.Unsupported { msg: "'$ext' input is not supported yet in Milestone 1. Works today: WAV, FLAC, AIFF/AIFC, AU, raw PCM, MP4/MOV (-c copy), Y4M, AVI (FFV1 v3), and 10 image formats" }
     }
@@ -743,6 +762,30 @@ pub fn run_probe(opts: bffmpeg.cli.args.CliOptions) needs { std.sys.Fs, std.sys.
                 }
             }
         }
+        InputKind.Mkv => {
+            let b = bffmpeg.cli.pipeline_m2.probe_mkv(opts.input_path, file_size, opts.json_output)?
+            out.push_bytes(b.view_of())
+        }
+        InputKind.Ogg => {
+            let b = bffmpeg.cli.pipeline_m2.probe_ogg(opts.input_path, file_size, opts.json_output)?
+            out.push_bytes(b.view_of())
+        }
+        InputKind.Mp3 => {
+            let b = bffmpeg.cli.pipeline_m2.probe_mp3(opts.input_path, file_size, opts.json_output)?
+            out.push_bytes(b.view_of())
+        }
+        InputKind.Aac => {
+            let b = bffmpeg.cli.pipeline_m2.probe_aac(opts.input_path, file_size, opts.json_output)?
+            out.push_bytes(b.view_of())
+        }
+        InputKind.H264 => {
+            let b = bffmpeg.cli.pipeline_m2.probe_h264(opts.input_path, file_size, opts.json_output)?
+            out.push_bytes(b.view_of())
+        }
+        InputKind.Ivf => {
+            let b = bffmpeg.cli.pipeline_m2.probe_ivf(opts.input_path, file_size, opts.json_output)?
+            out.push_bytes(b.view_of())
+        }
         InputKind.RawPcm => {
             let sr = if opts.input_rate > 0u32 { opts.input_rate } else { 44100u32 }
             let ch = if opts.input_channels > 0u16 { opts.input_channels } else { 2u16 }
@@ -985,6 +1028,10 @@ pub fn run_transcode(opts: bffmpeg.cli.args.CliOptions) needs { std.sys.Fs, std.
         fail bffmpeg.avutil.error.AvError.Unsupported { msg: "reading from stdin ('${opts.input_path}') is not implemented in Milestone 1; pass a file path" }
     }
     let out_fmt = resolve_output_fmt(opts)
+    if opts.inputs.len() >= 2u64 {
+        bffmpeg.cli.pipeline_m2.run_multi_input(opts, out_fmt)?
+        return
+    }
     if opts.output_path.is_empty() && out_fmt != "null" && out_fmt != "crc" && out_fmt != "md5" && out_fmt != "framecrc" && out_fmt != "framemd5" {
         fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "missing output path" }
     }
@@ -1019,18 +1066,60 @@ pub fn run_transcode(opts: bffmpeg.cli.args.CliOptions) needs { std.sys.Fs, std.
     match kind {
         InputKind.Wav | InputKind.Aiff | InputKind.Au | InputKind.RawPcm => {
             validate_single_stream_map(opts.map_specs, false)?
-            run_audio_pcm_source(fd, file_size, head.view_of(), kind, opts, sig_w)?
+            if (out_fmt == "ogg" || out_fmt == "oga" || out_fmt == "opus" || out_fmt == "mp3" || out_fmt == "aac" || out_fmt == "adts" || out_fmt == "mkv" || out_fmt == "mka") && kind == InputKind.Wav {
+                let raw = bffmpeg.cli.pipeline_m2.read_all_file(opts.input_path)?
+                let d = raw.view_of()
+                let wi = bffmpeg.avformat.wav.parse_with_file_size(d, d.len()) catch {
+                    bffmpeg.avformat.wav.WavError.BadHeader { msg } => fail bffmpeg.avutil.error.AvError.BadHeader { msg }
+                    bffmpeg.avformat.wav.WavError.Unsupported { msg } => fail bffmpeg.avutil.error.AvError.Unsupported { msg }
+                    bffmpeg.avformat.wav.WavError.Truncated { msg } => fail bffmpeg.avutil.error.AvError.Truncated { msg }
+                }
+                bffmpeg.cli.pipeline_m2.emit_hash_or_wav(d[wi.data_offset..(wi.data_offset + wi.data_size)], wi.sample_rate, wi.channels, wi.bits_per_sample, out_fmt, opts.output_path, opts)?
+            } else {
+                run_audio_pcm_source(fd, file_size, head.view_of(), kind, opts, sig_w)?
+            }
         }
         InputKind.Flac => {
             validate_single_stream_map(opts.map_specs, false)?
-            run_audio_flac_source(fd, file_size, opts, sig_w)?
+            if out_fmt == "ogg" || out_fmt == "oga" || out_fmt == "opus" || out_fmt == "mp3" || out_fmt == "aac" || out_fmt == "adts" || out_fmt == "mkv" || out_fmt == "mka" {
+                let raw = bffmpeg.cli.pipeline_m2.read_all_file(opts.input_path)?
+                let dec_a = flac.decode(raw.view_of(), 134217728u64) catch {
+                    e => fail bffmpeg.avutil.error.AvError.BadHeader { msg: "FLAC decode: $e" }
+                }
+                bffmpeg.cli.pipeline_m2.emit_hash_or_wav(dec_a.pcm_le.view_of(), dec_a.format.sample_rate, dec_a.format.channels.to_u16(), dec_a.format.bits_per_sample.to_u16(), out_fmt, opts.output_path, opts)?
+            } else {
+                run_audio_flac_source(fd, file_size, opts, sig_w)?
+            }
         }
         InputKind.Mp4 => {
             run_mp4_source(fd, file_size, opts, sig_w)?
         }
+        InputKind.Mkv => {
+            bffmpeg.cli.pipeline_m2.run_mkv_source(opts, out_fmt)?
+        }
+        InputKind.Ogg => {
+            bffmpeg.cli.pipeline_m2.run_ogg_source(opts, out_fmt)?
+        }
+        InputKind.Mp3 => {
+            bffmpeg.cli.pipeline_m2.run_mp3_source(opts, out_fmt)?
+        }
+        InputKind.Aac => {
+            bffmpeg.cli.pipeline_m2.run_aac_source(opts, out_fmt)?
+        }
+        InputKind.H264 => {
+            bffmpeg.cli.pipeline_m2.run_h264_source(opts, out_fmt)?
+        }
+        InputKind.Ivf => {
+            bffmpeg.cli.pipeline_m2.run_ivf_source(opts, out_fmt)?
+        }
         InputKind.Y4m => {
             validate_single_stream_map(opts.map_specs, true)?
-            run_y4m_source(fd, file_size, head.view_of(), opts, sig_w)?
+            if out_fmt == "mkv" || out_fmt == "matroska" || out_fmt == "webm" || out_fmt == "h264" || out_fmt == "264" || out_fmt == "ivf" || out_fmt == "vp9" || out_fmt == "av1" || !opts.out_fps_spec.is_empty() || !opts.in_fps_spec.is_empty() || opts.ffv1_level == 0i32 || opts.ffv1_level == 1i32 {
+                let (frames, fnum, fden) = bffmpeg.cli.pipeline_m2.read_all_y4m_frames(opts.input_path)?
+                bffmpeg.cli.pipeline_m2.emit_video_frames(frames, fnum, fden, out_fmt, opts)?
+            } else {
+                run_y4m_source(fd, file_size, head.view_of(), opts, sig_w)?
+            }
         }
         InputKind.Avi => {
             validate_single_stream_map(opts.map_specs, true)?
@@ -3762,7 +3851,21 @@ priv fn run_avi_source(
         fail bffmpeg.avutil.error.AvError.Unsupported { msg: "AVI input contains an audio stream (${info.audio_sample_rate} Hz, ${info.audio_channels} ch); Milestone 1 AVI pipeline is video-only (pass -an or -map 0:v to discard audio explicitly)" }
     }
     if info.fourcc != "FFV1" {
-        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "AVI FourCC '${info.fourcc}' is not supported in Milestone 1 (supported: FFV1)" }
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "AVI FourCC '${info.fourcc}' is not supported (supported: FFV1)" }
+    }
+    if info.extradata.len() == 0u64 {
+        // FFV1 v0/v1 (no configuration record; header is in-band in keyframe!)
+        let v1dec = bffmpeg.avcodec.ffv1_v1.make_v1_decoder(info.width, info.height)
+        let frames: Vec<bffmpeg.avutil.frame.VideoFrame> = []
+        let pkt_b = std.bytes.Bytes.with_capacity(65536u64)
+        for fi in 0u64..info.frame_offsets.len() {
+            let (off, sz) = info.frame_offsets[fi]
+            pkt_b.clear()
+            let _ = std.sys.Fs.read_at(fd, off, sz.to_u64(), mut pkt_b)?
+            frames.push(bffmpeg.avcodec.ffv1_v1.decode_v1_frame(mut v1dec, pkt_b.view_of())?)
+        }
+        bffmpeg.cli.pipeline_m2.emit_video_frames(frames, info.fps_num.to_i64(), info.fps_den.to_i64(), out_fmt_str, opts)?
+        return
     }
     let dec = bffmpeg.avcodec.ffv1_codec.make_decoder(info.width, info.height, info.extradata.view_of())?
     let pix_fmt = bffmpeg.avcodec.ffv1_codec.from_ffv1_pix_fmt(dec.format())?

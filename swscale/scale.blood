@@ -1,11 +1,224 @@
 namespace bffmpeg.swscale.scale
 
-// Pure-Blood swscale: fast fixed-point bilinear image/video scaling and pixel format conversion
-// across rgb24, rgba, bgr24, gray, yuv420p, yuv422p, and yuv444p.
+// Pure-Blood swscale: SIMD-accelerated bicubic, area-box, bilinear, and nearest-neighbor
+// video/image scaling and pixel format conversion across rgb24, rgba, bgr24, gray, yuv420p/422p/444p.
+
+@derive(Copy, Eq)
+pub enum ScaleAlgo {
+    Auto
+    Bicubic
+    Bilinear
+    Area
+    Neighbor
+}
+
+pub fn parse_scale_algo(name: str) -> Option<ScaleAlgo> {
+    let s = std.text.ascii_lower_str(name)
+    match s {
+        "auto" => .Some(ScaleAlgo.Auto)
+        "bicubic" | "cubic" | "lanczos" | "spline" => .Some(ScaleAlgo.Bicubic)
+        "bilinear" | "fast_bilinear" => .Some(ScaleAlgo.Bilinear)
+        "area" | "box" => .Some(ScaleAlgo.Area)
+        "neighbor" | "nearest" | "point" => .Some(ScaleAlgo.Neighbor)
+        _ => .None
+    }
+}
 
 @inline(always)
 priv fn clamp_u8(v: i64) -> u8 {
     if v <= 0i64 { 0u8 } else if v >= 255i64 { 255u8 } else { v.to_u8() }
+}
+
+@inline(always)
+priv fn clamp_idx(i: i64, limit: u64) -> u64 {
+    if i <= 0i64 { 0u64 } else if i.to_u64() >= limit { limit - 1u64 } else { i.to_u64() }
+}
+
+// Catmull-Rom cubic weights (a = -0.5, matching FFmpeg swscale bicubic sharpness) for fractional t in [0, 1).
+@inline(always)
+priv fn cubic_weights_f32x4(t: f32) -> simd<f32, 4> {
+    let t2 = t * t
+    let t3 = t2 * t
+    let w0 = -0.5f32 * t + t2 - 0.5f32 * t3
+    let w1 = 1.0f32 - 2.5f32 * t2 + 1.5f32 * t3
+    let w2 = 0.5f32 * t + 2.0f32 * t2 - 1.5f32 * t3
+    let w3 = -0.5f32 * t2 + 0.5f32 * t3
+    std.simd.f32x4.from_array([w0, w1, w2, w3])
+}
+
+// SIMD-accelerated separable 4-tap Catmull-Rom bicubic plane scaler.
+// Horizontal pass computes 4-tap SIMD dot products into a float intermediate strip;
+// vertical pass computes 4 output columns in parallel with `std.simd.f32x4.fma`!
+priv fn scale_plane_bicubic_simd(
+    src: [u8]
+    src_off: u64
+    sw: u64
+    sh: u64
+    mut dst: Vec<u8>
+    dw: u64
+    dh: u64
+) {
+    if sw == dw && sh == dh {
+        let len = sw * sh
+        for i in 0u64..len {
+            dst.push(src[src_off + i])
+        }
+        return
+    }
+
+    // Precompute horizontal source indices & 4-tap SIMD weight vectors
+    let hx0 = Vec.with_capacity<u64>(dw)
+    let hx1 = Vec.with_capacity<u64>(dw)
+    let hx2 = Vec.with_capacity<u64>(dw)
+    let hx3 = Vec.with_capacity<u64>(dw)
+    let hw = Vec.with_capacity<simd<f32, 4>>(dw)
+    let scale_x = sw.to_f64() / dw.to_f64()
+    for dx in 0u64..dw {
+        let sx_f = (dx.to_f64() + 0.5f64) * scale_x - 0.5f64
+        let ix = std.f64.floor(sx_f).to_i64()
+        let t = (sx_f - ix.to_f64()).to_f32()
+        hx0.push(clamp_idx(ix - 1i64, sw))
+        hx1.push(clamp_idx(ix, sw))
+        hx2.push(clamp_idx(ix + 1i64, sw))
+        hx3.push(clamp_idx(ix + 2i64, sw))
+        hw.push(cubic_weights_f32x4(t))
+    }
+
+    // Pass 1: horizontal bicubic filter into f32 buffer of size (sh * dw)
+    let horiz = Vec.filled<f32>(sh * dw, 0.0f32)
+    for sy in 0u64..sh {
+        let srow = src_off + sy * sw
+        let drow = sy * dw
+        for dx in 0u64..dw {
+            let p = std.simd.f32x4.from_array([
+                src[srow + hx0[dx]].to_f32()
+                src[srow + hx1[dx]].to_f32()
+                src[srow + hx2[dx]].to_f32()
+                src[srow + hx3[dx]].to_f32()
+            ])
+            let prod = std.simd.f32x4.mul(p, hw[dx])
+            horiz[drow + dx] = std.simd.f32x4.reduce_add(prod)
+        }
+    }
+
+    // Pass 2: vertical bicubic filter, 4 columns at a time via std.simd.f32x4 FMA
+    let h_view = horiz.view_of()
+    let scale_y = sh.to_f64() / dh.to_f64()
+    let half = std.simd.f32x4.splat(0.5f32)
+    for dy in 0u64..dh {
+        let sy_f = (dy.to_f64() + 0.5f64) * scale_y - 0.5f64
+        let iy = std.f64.floor(sy_f).to_i64()
+        let t = (sy_f - iy.to_f64()).to_f32()
+        let wy = cubic_weights_f32x4(t)
+        let w0 = std.simd.f32x4.splat(std.simd.f32x4.lane(wy, 0u64))
+        let w1 = std.simd.f32x4.splat(std.simd.f32x4.lane(wy, 1u64))
+        let w2 = std.simd.f32x4.splat(std.simd.f32x4.lane(wy, 2u64))
+        let w3 = std.simd.f32x4.splat(std.simd.f32x4.lane(wy, 3u64))
+        let r0 = clamp_idx(iy - 1i64, sh) * dw
+        let r1 = clamp_idx(iy, sh) * dw
+        let r2 = clamp_idx(iy + 1i64, sh) * dw
+        let r3 = clamp_idx(iy + 2i64, sh) * dw
+
+        let dx: u64 = 0u64
+        while dx + 4u64 <= dw {
+            let v0 = std.simd.f32x4.load_slice(h_view, r0 + dx)
+            let v1 = std.simd.f32x4.load_slice(h_view, r1 + dx)
+            let v2 = std.simd.f32x4.load_slice(h_view, r2 + dx)
+            let v3 = std.simd.f32x4.load_slice(h_view, r3 + dx)
+            let acc = std.simd.f32x4.mul(v0, w0)
+            acc = std.simd.f32x4.fma(v1, w1, acc)
+            acc = std.simd.f32x4.fma(v2, w2, acc)
+            acc = std.simd.f32x4.fma(v3, w3, acc)
+            acc = std.simd.f32x4.add(acc, half)
+            acc = std.simd.f32x4.clamp(acc, 0.0f32, 255.0f32)
+            let u = std.simd.f32x4.to_u32(acc)
+            dst.push(std.simd.u32x4.lane(u, 0u64).to_u8())
+            dst.push(std.simd.u32x4.lane(u, 1u64).to_u8())
+            dst.push(std.simd.u32x4.lane(u, 2u64).to_u8())
+            dst.push(std.simd.u32x4.lane(u, 3u64).to_u8())
+            dx += 4u64
+        }
+        let s0 = std.simd.f32x4.lane(wy, 0u64)
+        let s1 = std.simd.f32x4.lane(wy, 1u64)
+        let s2 = std.simd.f32x4.lane(wy, 2u64)
+        let s3 = std.simd.f32x4.lane(wy, 3u64)
+        while dx < dw {
+            let v = h_view[r0 + dx] * s0 + h_view[r1 + dx] * s1 + h_view[r2 + dx] * s2 + h_view[r3 + dx] * s3 + 0.5f32
+            let c = std.f32.clamp(v, 0.0f32, 255.0f32)
+            dst.push(c.to_u32().to_u8())
+            dx += 1u64
+        }
+    }
+}
+
+priv fn scale_packed_bicubic_simd(
+    src: [u8]
+    sw: u64
+    sh: u64
+    bpp: u64
+    mut dst: Vec<u8>
+    dw: u64
+    dh: u64
+) {
+    // Deinterleave channels, run SIMD bicubic per plane, re-interleave
+    let s_plane_len = sw * sh
+    let d_plane_len = dw * dh
+    let planes: Vec<Vec<u8>> = []
+    for ch in 0u64..bpp {
+        let sp = Vec.with_capacity<u8>(s_plane_len)
+        for i in 0u64..s_plane_len {
+            sp.push(src[i * bpp + ch])
+        }
+        let dp = Vec.with_capacity<u8>(d_plane_len)
+        scale_plane_bicubic_simd(sp.view_of(), 0u64, sw, sh, mut dp, dw, dh)
+        planes.push(dp)
+    }
+    for i in 0u64..d_plane_len {
+        for ch in 0u64..bpp {
+            dst.push(planes[ch][i])
+        }
+    }
+}
+
+priv fn scale_plane_neighbor(
+    src: [u8]
+    src_off: u64
+    sw: u64
+    sh: u64
+    mut dst: Vec<u8>
+    dw: u64
+    dh: u64
+) {
+    for dy in 0u64..dh {
+        let sy = (dy * sh) / dh
+        let srow = src_off + sy * sw
+        for dx in 0u64..dw {
+            let sx = (dx * sw) / dw
+            dst.push(src[srow + sx])
+        }
+    }
+}
+
+priv fn scale_packed_neighbor(
+    src: [u8]
+    sw: u64
+    sh: u64
+    bpp: u64
+    mut dst: Vec<u8>
+    dw: u64
+    dh: u64
+) {
+    for dy in 0u64..dh {
+        let sy = (dy * sh) / dh
+        let srow = sy * sw * bpp
+        for dx in 0u64..dw {
+            let sx = (dx * sw) / dw
+            let off = srow + sx * bpp
+            for ch in 0u64..bpp {
+                dst.push(src[off + ch])
+            }
+        }
+    }
 }
 
 // Scale a single 8-bit plane: area-averaged box filter when downscaling (prevents aliasing on 2x-8x shrinks),
@@ -143,10 +356,60 @@ priv fn scale_packed(
     }
 }
 
+priv fn scale_plane_dispatch(
+    src: [u8]
+    src_off: u64
+    sw: u64
+    sh: u64
+    mut dst: Vec<u8>
+    dw: u64
+    dh: u64
+    algo: ScaleAlgo
+) {
+    match algo {
+        ScaleAlgo.Bicubic => scale_plane_bicubic_simd(src, src_off, sw, sh, mut dst, dw, dh)
+        ScaleAlgo.Neighbor => scale_plane_neighbor(src, src_off, sw, sh, mut dst, dw, dh)
+        ScaleAlgo.Auto => {
+            if sw >= dw * 2u64 && sh >= dh * 2u64 {
+                scale_plane_u8(src, src_off, sw, sh, mut dst, dw, dh)
+            } else {
+                scale_plane_bicubic_simd(src, src_off, sw, sh, mut dst, dw, dh)
+            }
+        }
+        ScaleAlgo.Bilinear | ScaleAlgo.Area => scale_plane_u8(src, src_off, sw, sh, mut dst, dw, dh)
+    }
+}
+
+priv fn scale_packed_dispatch(
+    src: [u8]
+    sw: u64
+    sh: u64
+    bpp: u64
+    mut dst: Vec<u8>
+    dw: u64
+    dh: u64
+    algo: ScaleAlgo
+) {
+    match algo {
+        ScaleAlgo.Bicubic | ScaleAlgo.Auto => scale_packed_bicubic_simd(src, sw, sh, bpp, mut dst, dw, dh)
+        ScaleAlgo.Neighbor => scale_packed_neighbor(src, sw, sh, bpp, mut dst, dw, dh)
+        ScaleAlgo.Bilinear | ScaleAlgo.Area => scale_packed(src, sw, sh, bpp, mut dst, dw, dh)
+    }
+}
+
 pub fn scale_frame(
     frame: bffmpeg.avutil.frame.VideoFrame
     out_w: u32
     out_h: u32
+) -> bffmpeg.avutil.frame.VideoFrame fails { bffmpeg.avutil.error.AvError } {
+    scale_frame_with_algo(frame, out_w, out_h, ScaleAlgo.Auto)?
+}
+
+pub fn scale_frame_with_algo(
+    frame: bffmpeg.avutil.frame.VideoFrame
+    out_w: u32
+    out_h: u32
+    algo: ScaleAlgo
 ) -> bffmpeg.avutil.frame.VideoFrame fails { bffmpeg.avutil.error.AvError } {
     let need = bffmpeg.avutil.frame.checked_video_bytes(out_w, out_h, frame.fmt)?
     if frame.width == out_w && frame.height == out_h {
@@ -168,13 +431,13 @@ pub fn scale_frame(
 
     match frame.fmt {
         bffmpeg.avutil.frame.PixFmt.Gray8 => {
-            scale_plane_u8(src, 0u64, sw, sh, mut dst, dw, dh)
+            scale_plane_dispatch(src, 0u64, sw, sh, mut dst, dw, dh, algo)
         }
         bffmpeg.avutil.frame.PixFmt.Rgb24 | bffmpeg.avutil.frame.PixFmt.Bgr24 => {
-            scale_packed(src, sw, sh, 3u64, mut dst, dw, dh)
+            scale_packed_dispatch(src, sw, sh, 3u64, mut dst, dw, dh, algo)
         }
         bffmpeg.avutil.frame.PixFmt.Rgba => {
-            scale_packed(src, sw, sh, 4u64, mut dst, dw, dh)
+            scale_packed_dispatch(src, sw, sh, 4u64, mut dst, dw, dh, algo)
         }
         bffmpeg.avutil.frame.PixFmt.Yuv420p => {
             let scw = (sw + 1u64) / 2u64
@@ -183,24 +446,24 @@ pub fn scale_frame(
             let dch = (dh + 1u64) / 2u64
             let sy = sw * sh
             let sc = scw * sch
-            scale_plane_u8(src, 0u64, sw, sh, mut dst, dw, dh)
-            scale_plane_u8(src, sy, scw, sch, mut dst, dcw, dch)
-            scale_plane_u8(src, sy + sc, scw, sch, mut dst, dcw, dch)
+            scale_plane_dispatch(src, 0u64, sw, sh, mut dst, dw, dh, algo)
+            scale_plane_dispatch(src, sy, scw, sch, mut dst, dcw, dch, algo)
+            scale_plane_dispatch(src, sy + sc, scw, sch, mut dst, dcw, dch, algo)
         }
         bffmpeg.avutil.frame.PixFmt.Yuv422p => {
             let scw = (sw + 1u64) / 2u64
             let dcw = (dw + 1u64) / 2u64
             let sy = sw * sh
             let sc = scw * sh
-            scale_plane_u8(src, 0u64, sw, sh, mut dst, dw, dh)
-            scale_plane_u8(src, sy, scw, sh, mut dst, dcw, dh)
-            scale_plane_u8(src, sy + sc, scw, sh, mut dst, dcw, dh)
+            scale_plane_dispatch(src, 0u64, sw, sh, mut dst, dw, dh, algo)
+            scale_plane_dispatch(src, sy, scw, sh, mut dst, dcw, dh, algo)
+            scale_plane_dispatch(src, sy + sc, scw, sh, mut dst, dcw, dh, algo)
         }
         bffmpeg.avutil.frame.PixFmt.Yuv444p => {
             let sy = sw * sh
-            scale_plane_u8(src, 0u64, sw, sh, mut dst, dw, dh)
-            scale_plane_u8(src, sy, sw, sh, mut dst, dw, dh)
-            scale_plane_u8(src, sy * 2u64, sw, sh, mut dst, dw, dh)
+            scale_plane_dispatch(src, 0u64, sw, sh, mut dst, dw, dh, algo)
+            scale_plane_dispatch(src, sy, sw, sh, mut dst, dw, dh, algo)
+            scale_plane_dispatch(src, sy * 2u64, sw, sh, mut dst, dw, dh, algo)
         }
     }
 

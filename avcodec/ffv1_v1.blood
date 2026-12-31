@@ -1,0 +1,653 @@
+namespace bffmpeg.avcodec.ffv1_v1
+
+// Pure-Blood RFC 9043 FFV1 version 0 and version 1 lossless video encoder & decoder.
+// Implements the exact Martin/Niedermayer range coder (AC=1 default & AC=2 custom state table),
+// MED predictor, 5-gradient quantization tables, YUV/Gray/RGB(RCT) coding, and keyframe/delta
+// context persistence matching upstream FFmpeg bit-for-bit.
+
+priv const ONE_STATE: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 20, 21, 22, 23, 24, 25, 26, 27,
+    28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 37, 38, 39, 40, 41, 42,
+    43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 56, 57,
+    58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73,
+    74, 75, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
+    89, 90, 91, 92, 93, 94, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103,
+    104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 114, 115, 116, 117, 118,
+    119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 133,
+    134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149,
+    150, 151, 152, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164,
+    165, 166, 167, 168, 169, 170, 171, 171, 172, 173, 174, 175, 176, 177, 178, 179,
+    180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 190, 191, 192, 194, 194,
+    195, 196, 197, 198, 199, 200, 201, 202, 202, 204, 205, 206, 207, 208, 209, 209,
+    210, 211, 212, 213, 215, 215, 216, 217, 218, 219, 220, 220, 222, 223, 224, 225,
+    226, 227, 227, 229, 229, 230, 231, 232, 234, 234, 235, 236, 237, 238, 239, 240,
+    241, 242, 243, 244, 245, 246, 247, 248, 248, 0, 0, 0, 0, 0, 0, 0
+]
+
+priv fn make_zero_state(one: [u8]) -> Vec<u8> {
+    let z = Vec.filled<u8>(256u64, 0u8)
+    for i in 1u64..255u64 {
+        z[i] = (256u32 - one[256u64 - i].to_u32()).to_u8()
+    }
+    z
+}
+
+priv struct RacEnc {
+    bytes: Vec<u8>
+    low: u32
+    range: u32
+    out_byte: i32
+    out_count: u64
+    zero_state: Vec<u8>
+    one_state: Vec<u8>
+}
+
+priv fn rac_enc_new() -> RacEnc {
+    let one = Vec.with_capacity<u8>(256u64)
+    for i in 0u64..256u64 { one.push(ONE_STATE[i]) }
+    let zero = make_zero_state(one.view_of())
+    RacEnc {
+        bytes: Vec.with_capacity<u8>(4096u64)
+        low: 0u32
+        range: 0xff00u32
+        out_byte: -1i32
+        out_count: 0u64
+        zero_state: zero
+        one_state: one
+    }
+}
+
+@overflow(wrap)
+priv fn rac_renorm_enc(mut c: RacEnc) {
+    if c.low < 0xff00u32 {
+        if c.out_byte >= 0i32 {
+            c.bytes.push(c.out_byte.to_u8())
+        }
+        while c.out_count > 0u64 {
+            c.bytes.push(0xffu8)
+            c.out_count -= 1u64
+        }
+        c.out_byte = (c.low >> 8u32).to_i32()
+    } else if c.low >= 0x10000u32 {
+        if c.out_byte >= 0i32 {
+            c.bytes.push((c.out_byte + 1i32).to_u8())
+        }
+        while c.out_count > 0u64 {
+            c.bytes.push(0x00u8)
+            c.out_count -= 1u64
+        }
+        c.out_byte = ((c.low >> 8u32) & 0xffu32).to_i32()
+    } else {
+        c.out_count += 1u64
+    }
+    c.low = (c.low & 0xffu32) << 8u32
+    c.range = c.range << 8u32
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn put_rac(mut c: RacEnc, mut state: [u8], idx: u64, bit: u8) {
+    let st = state[idx].to_u32()
+    let range1 = (c.range * st) >> 8u32
+    if bit == 0u8 {
+        c.range -= range1
+        state[idx] = c.zero_state[st.to_u64()]
+    } else {
+        c.low += c.range - range1
+        c.range = range1
+        state[idx] = c.one_state[st.to_u64()]
+    }
+    if c.range < 0x100u32 {
+        rac_renorm_enc(mut c)
+    }
+}
+
+priv fn rac_terminate(mut c: RacEnc) {
+    c.range = 0xffu32
+    c.low += 0xffu32
+    rac_renorm_enc(mut c)
+    c.range = 0xffu32
+    rac_renorm_enc(mut c)
+}
+
+priv fn put_symbol(mut c: RacEnc, mut state: [u8], base: u64, v: i32, is_signed: bool) {
+    if v == 0i32 {
+        put_rac(mut c, mut state, base, 1u8)
+        return
+    }
+    put_rac(mut c, mut state, base, 0u8)
+    let a: u32 = if v < 0i32 { (-v).to_u32() } else { v.to_u32() }
+    let e: u32 = 0u32
+    let tmp = a
+    while tmp >= 2u32 {
+        tmp = tmp >> 1u32
+        e += 1u32
+    }
+    for i in 0u32..e {
+        let off = if i < 9u32 { i.to_u64() } else { 9u64 }
+        put_rac(mut c, mut state, base + 1u64 + off, 1u8)
+    }
+    let term_off = if e < 9u32 { e.to_u64() } else { 9u64 }
+    put_rac(mut c, mut state, base + 1u64 + term_off, 0u8)
+
+    if e > 0u32 {
+        let i: i32 = e.to_i32() - 1i32
+        while i >= 0i32 {
+            let off = if i < 9i32 { i.to_u64() } else { 9u64 }
+            let b = ((a >> i.to_u32()) & 1u32).to_u8()
+            put_rac(mut c, mut state, base + 22u64 + off, b)
+            i -= 1i32
+        }
+    }
+    if is_signed {
+        let soff = if e < 10u32 { e.to_u64() } else { 10u64 }
+        put_rac(mut c, mut state, base + 11u64 + soff, if v < 0i32 { 1u8 } else { 0u8 })
+    }
+}
+
+priv struct RacDec {
+    low: u32
+    range: u32
+    pos: u64
+    zero_state: Vec<u8>
+    one_state: Vec<u8>
+}
+
+priv fn rac_dec_new(data: [u8]) -> RacDec fails { bffmpeg.avutil.error.AvError } {
+    if data.len() < 2u64 {
+        fail bffmpeg.avutil.error.AvError.Truncated { msg: "FFV1 v0/v1 packet < 2 bytes" }
+    }
+    let low = (data[0].to_u32() << 8u32) | data[1].to_u32()
+    let one = Vec.with_capacity<u8>(256u64)
+    for i in 0u64..256u64 { one.push(ONE_STATE[i]) }
+    let zero = make_zero_state(one.view_of())
+    RacDec {
+        low: if low >= 0xff00u32 { 0xff00u32 } else { low }
+        range: 0xff00u32
+        pos: 2u64
+        zero_state: zero
+        one_state: one
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn get_rac(mut c: RacDec, data: [u8], mut state: [u8], idx: u64) -> u8 {
+    let st = state[idx].to_u32()
+    let range1 = (c.range * st) >> 8u32
+    c.range -= range1
+    let bit: u8 = if c.low < c.range {
+        state[idx] = c.zero_state[st.to_u64()]
+        0u8
+    } else {
+        c.low -= c.range
+        c.range = range1
+        state[idx] = c.one_state[st.to_u64()]
+        1u8
+    }
+    if c.range < 0x100u32 {
+        c.range = c.range << 8u32
+        c.low = c.low << 8u32
+        if c.pos < data.len() {
+            c.low += data[c.pos].to_u32()
+            c.pos += 1u64
+        }
+    }
+    bit
+}
+
+priv fn get_symbol(mut c: RacDec, data: [u8], mut state: [u8], base: u64, is_signed: bool) -> i32 {
+    if get_rac(mut c, data, mut state, base) != 0u8 {
+        return 0i32
+    }
+    let e: u32 = 0u32
+    while e < 30u32 {
+        let off = if e < 9u32 { e.to_u64() } else { 9u64 }
+        if get_rac(mut c, data, mut state, base + 1u64 + off) == 0u8 {
+            break
+        }
+        e += 1u32
+    }
+    let a: u32 = 1u32
+    let i: i32 = e.to_i32() - 1i32
+    while i >= 0i32 {
+        let off = if i < 9i32 { i.to_u64() } else { 9u64 }
+        a = (a << 1u32) | get_rac(mut c, data, mut state, base + 22u64 + off).to_u32()
+        i -= 1i32
+    }
+    if is_signed {
+        let soff = if e < 10u32 { e.to_u64() } else { 10u64 }
+        if get_rac(mut c, data, mut state, base + 11u64 + soff) != 0u8 {
+            return -(a.to_i32())
+        }
+    }
+    a.to_i32()
+}
+
+// ---- Quantization table helpers ----
+
+priv fn default_quant_tables() -> (Vec<i32>, u64) {
+    let tables = Vec.filled<i32>(5u64 * 256u64, 0i32)
+    let scale: i32 = 1i32
+    for j in 0u64..5u64 {
+        let runs: [u32; 6] = if j < 3u64 { [1u32, 1u32, 3u32, 7u32, 23u32, 93u32] } else { [128u32, 0u32, 0u32, 0u32, 0u32, 0u32] }
+        let idx: u64 = 0u64
+        let v: i32 = 0i32
+        for r in 0u64..6u64 {
+            let len = runs[r]
+            if len == 0u32 { break }
+            for _ in 0u32..len {
+                tables[j * 256u64 + idx] = scale * v
+                idx += 1u64
+            }
+            v += 1i32
+        }
+        for i in 1u64..128u64 {
+            tables[j * 256u64 + 256u64 - i] = -tables[j * 256u64 + i]
+        }
+        tables[j * 256u64 + 128u64] = -tables[j * 256u64 + 127u64]
+        scale *= 2i32 * v - 1i32
+    }
+    let contexts = ((scale + 1i32) / 2i32).to_u64()
+    (tables, contexts)
+}
+
+priv fn read_quant_tables(mut c: RacDec, data: [u8]) -> (Vec<i32>, u64) fails { bffmpeg.avutil.error.AvError } {
+    let tables = Vec.filled<i32>(5u64 * 256u64, 0i32)
+    let scale: i32 = 1i32
+    for j in 0u64..5u64 {
+        let qst = Vec.filled<u8>(32u64, 128u8)
+        let i: u64 = 0u64
+        let v: i32 = 0i32
+        while i < 128u64 {
+            let len = get_symbol(mut c, data, mut qst.items.slice_mut(0u64, 32u64), 0u64, false) + 1i32
+            if len <= 0i32 || i + len.to_u64() > 128u64 {
+                fail bffmpeg.avutil.error.AvError.BadHeader { msg: "invalid FFV1 v0/v1 quant table" }
+            }
+            for _ in 0i32..len {
+                tables[j * 256u64 + i] = scale * v
+                i += 1u64
+            }
+            v += 1i32
+        }
+        for k in 1u64..128u64 {
+            tables[j * 256u64 + 256u64 - k] = -tables[j * 256u64 + k]
+        }
+        tables[j * 256u64 + 128u64] = -tables[j * 256u64 + 127u64]
+        scale *= 2i32 * v - 1i32
+        if scale > 32768i32 {
+            fail bffmpeg.avutil.error.AvError.BadHeader { msg: "FFV1 v0/v1 context count exceeds 32768" }
+        }
+    }
+    (tables, ((scale + 1i32) / 2i32).to_u64())
+}
+
+@inline(always)
+priv fn median3(a: i32, b: i32, c: i32) -> i32 {
+    let lo = if a < b { a } else { b }
+    let hi = if a > b { a } else { b }
+    if c < lo { lo } else if c > hi { hi } else { c }
+}
+
+@inline(always)
+priv fn sign_extend_8(diff: i32) -> i32 {
+    let d = diff & 0xffi32
+    if d >= 128i32 { d - 256i32 } else { d }
+}
+
+priv fn encode_plane_u8(
+    mut c: RacEnc
+    src: [u8]
+    src_off: u64
+    w: u64
+    h: u64
+    tables: [i32]
+    mut states: [u8]
+) {
+    let uses5 = false
+    for k in 768u64..1280u64 {
+        if tables[k] != 0i32 { uses5 = true; break }
+    }
+    for y in 0u64..h {
+        let prev_x: i32 = 0i32
+        for x in 0u64..w {
+            let at = src_off + y * w + x
+            let top: i32 = if y > 0u64 { src[at - w].to_i32() } else { 0i32 }
+            let diag: i32 = if y > 0u64 {
+                if x > 0u64 { src[at - w - 1u64].to_i32() }
+                else if y > 1u64 { src[at - 2u64 * w].to_i32() }
+                else { 0i32 }
+            } else { 0i32 }
+            let ur: i32 = if y > 0u64 {
+                if x + 1u64 < w { src[at - w + 1u64].to_i32() } else { top }
+            } else { 0i32 }
+            let left: i32 = if x == 0u64 { top } else { prev_x }
+            let pred = median3(left, top, left + top - diag)
+            let ctx = tables[((left - diag) & 0xffi32).to_u64()]
+                + tables[256u64 + ((diag - top) & 0xffi32).to_u64()]
+                + tables[512u64 + ((top - ur) & 0xffi32).to_u64()]
+            if uses5 {
+                let fl = if x >= 2u64 { src[at - 2u64].to_i32() }
+                    else if x == 1u64 && y > 0u64 { src[at - w - 1u64].to_i32() }
+                    else { 0i32 }
+                let ft = if y >= 2u64 { src[at - 2u64 * w].to_i32() } else { 0i32 }
+                ctx += tables[768u64 + ((fl - left) & 0xffi32).to_u64()]
+                    + tables[1024u64 + ((ft - top) & 0xffi32).to_u64()]
+            }
+            let sample = src[at].to_i32()
+            let diff = sign_extend_8(sample - pred)
+            let (abs_ctx, sym) = if ctx < 0i32 { ((-ctx).to_u64(), -diff) } else { (ctx.to_u64(), diff) }
+            put_symbol(mut c, mut states, abs_ctx * 32u64, sym, true)
+            prev_x = sample
+        }
+    }
+}
+
+priv fn decode_plane_u8(
+    mut c: RacDec
+    data: [u8]
+    mut dst: [u8]
+    dst_off: u64
+    w: u64
+    h: u64
+    tables: [i32]
+    mut states: [u8]
+    contexts: u64
+) fails { bffmpeg.avutil.error.AvError } {
+    let uses5 = false
+    for k in 768u64..1280u64 {
+        if tables[k] != 0i32 { uses5 = true; break }
+    }
+    for y in 0u64..h {
+        let prev_x: i32 = 0i32
+        for x in 0u64..w {
+            let at = dst_off + y * w + x
+            let top: i32 = if y > 0u64 { dst[at - w].to_i32() } else { 0i32 }
+            let diag: i32 = if y > 0u64 {
+                if x > 0u64 { dst[at - w - 1u64].to_i32() }
+                else if y > 1u64 { dst[at - 2u64 * w].to_i32() }
+                else { 0i32 }
+            } else { 0i32 }
+            let ur: i32 = if y > 0u64 {
+                if x + 1u64 < w { dst[at - w + 1u64].to_i32() } else { top }
+            } else { 0i32 }
+            let left: i32 = if x == 0u64 { top } else { prev_x }
+            let pred = median3(left, top, left + top - diag)
+            let ctx = tables[((left - diag) & 0xffi32).to_u64()]
+                + tables[256u64 + ((diag - top) & 0xffi32).to_u64()]
+                + tables[512u64 + ((top - ur) & 0xffi32).to_u64()]
+            if uses5 {
+                let fl = if x >= 2u64 { dst[at - 2u64].to_i32() }
+                    else if x == 1u64 && y > 0u64 { dst[at - w - 1u64].to_i32() }
+                    else { 0i32 }
+                let ft = if y >= 2u64 { dst[at - 2u64 * w].to_i32() } else { 0i32 }
+                ctx += tables[768u64 + ((fl - left) & 0xffi32).to_u64()]
+                    + tables[1024u64 + ((ft - top) & 0xffi32).to_u64()]
+            }
+            let neg = ctx < 0i32
+            let abs_ctx = if neg { (-ctx).to_u64() } else { ctx.to_u64() }
+            if abs_ctx >= contexts {
+                fail bffmpeg.avutil.error.AvError.BadHeader { msg: "FFV1 v0/v1 context index out of bounds" }
+            }
+            let sym = get_symbol(mut c, data, mut states, abs_ctx * 32u64, true)
+            let diff = if neg { -sym } else { sym }
+            let sample = (pred + diff) & 0xffi32
+            dst[at] = sample.to_u8()
+            prev_x = sample
+        }
+    }
+}
+
+// ---- Public FFV1 v0/v1 Encoder & Decoder ----
+
+pub struct Ffv1V1Encoder {
+    pub version: u32
+    pub width: u32
+    pub height: u32
+    pub fmt: bffmpeg.avutil.frame.PixFmt
+    tables: Vec<i32>
+    contexts: u64
+}
+
+pub fn make_v1_encoder(version: u32, width: u32, height: u32, fmt: bffmpeg.avutil.frame.PixFmt) -> Ffv1V1Encoder fails { bffmpeg.avutil.error.AvError } {
+    if version > 1u32 {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "make_v1_encoder expects version 0 or 1" }
+    }
+    match fmt {
+        bffmpeg.avutil.frame.PixFmt.Gray8
+        | bffmpeg.avutil.frame.PixFmt.Yuv420p
+        | bffmpeg.avutil.frame.PixFmt.Yuv422p
+        | bffmpeg.avutil.frame.PixFmt.Yuv444p => {}
+        _ => fail bffmpeg.avutil.error.AvError.Unsupported { msg: "FFV1 v0/v1 encoder supports yuv420p, yuv422p, yuv444p, and gray" }
+    }
+    let (tables, contexts) = default_quant_tables()
+    Ffv1V1Encoder { version, width, height, fmt, tables, contexts }
+}
+
+pub fn encode_v1_frame(enc: Ffv1V1Encoder, pixels: [u8]) -> Vec<u8> fails { bffmpeg.avutil.error.AvError } {
+    let need = bffmpeg.avutil.frame.checked_video_bytes(enc.width, enc.height, enc.fmt)?
+    if pixels.len() < need {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "FFV1 v0/v1 pixel buffer too small" }
+    }
+    let c = rac_enc_new()
+    let keyst: [u8; 1] = [128u8]
+    put_rac(mut c, mut keyst, 0u64, 1u8) // keyframe=1
+
+    // Write v0/v1 frame header
+    let hst = Vec.filled<u8>(32u64, 128u8)
+    let hs = hst.items.slice_mut(0u64, 32u64)
+    put_symbol(mut c, mut hs, 0u64, enc.version.to_i32(), false)
+    put_symbol(mut c, mut hs, 0u64, 1i32, false) // coder_type = 1 (default range coder)
+    put_symbol(mut c, mut hs, 0u64, 0i32, false) // colorspace_type = 0 (YUV)
+    if enc.version > 0u32 {
+        put_symbol(mut c, mut hs, 0u64, 8i32, false) // bits_per_raw_sample = 8
+    }
+    let (has_chroma, ch_h, ch_v) = match enc.fmt {
+        bffmpeg.avutil.frame.PixFmt.Gray8 => (0u8, 0i32, 0i32)
+        bffmpeg.avutil.frame.PixFmt.Yuv420p => (1u8, 1i32, 1i32)
+        bffmpeg.avutil.frame.PixFmt.Yuv422p => (1u8, 1i32, 0i32)
+        _ => (1u8, 0i32, 0i32)
+    }
+    put_rac(mut c, mut hs, 0u64, has_chroma)
+    put_symbol(mut c, mut hs, 0u64, ch_h, false)
+    put_symbol(mut c, mut hs, 0u64, ch_v, false)
+    put_rac(mut c, mut hs, 0u64, 0u8) // transparency = 0
+
+    // Write quant tables
+    for j in 0u64..5u64 {
+        let qst = Vec.filled<u8>(32u64, 128u8)
+        let qs = qst.items.slice_mut(0u64, 32u64)
+        let runs: [u32; 6] = if j < 3u64 { [1u32, 1u32, 3u32, 7u32, 23u32, 93u32] } else { [128u32, 0u32, 0u32, 0u32, 0u32, 0u32] }
+        for r in 0u64..6u64 {
+            if runs[r] == 0u32 { break }
+            put_symbol(mut c, mut qs, 0u64, runs[r].to_i32() - 1i32, false)
+        }
+    }
+
+    let w = enc.width.to_u64()
+    let h = enc.height.to_u64()
+    let y_states = Vec.filled<u8>(enc.contexts * 32u64, 128u8)
+    let y_len = enc.contexts * 32u64
+    encode_plane_u8(mut c, pixels, 0u64, w, h, enc.tables.view_of(), mut y_states.items.slice_mut(0u64, y_len))
+
+    if has_chroma != 0u8 {
+        let cw = if ch_h == 1i32 { (w + 1u64) / 2u64 } else { w }
+        let ch = if ch_v == 1i32 { (h + 1u64) / 2u64 } else { h }
+        let c_states = Vec.filled<u8>(enc.contexts * 32u64, 128u8)
+        encode_plane_u8(mut c, pixels, w * h, cw, ch, enc.tables.view_of(), mut c_states.items.slice_mut(0u64, y_len))
+        encode_plane_u8(mut c, pixels, w * h + cw * ch, cw, ch, enc.tables.view_of(), mut c_states.items.slice_mut(0u64, y_len))
+    }
+
+    rac_terminate(mut c)
+    c.bytes
+}
+
+pub struct Ffv1V1Decoder {
+    pub width: u32
+    pub height: u32
+    pub version: u32
+    pub fmt: bffmpeg.avutil.frame.PixFmt
+    pub initialized: bool
+    has_chroma: bool
+    ch_h: u32
+    ch_v: u32
+    tables: Vec<i32>
+    contexts: u64
+    one_state: Vec<u8>
+    zero_state: Vec<u8>
+    y_states: Vec<u8>
+    c_states: Vec<u8>
+}
+
+pub fn make_v1_decoder(width: u32, height: u32) -> Ffv1V1Decoder {
+    let one = Vec.with_capacity<u8>(256u64)
+    for i in 0u64..256u64 { one.push(ONE_STATE[i]) }
+    let zero = make_zero_state(one.view_of())
+    Ffv1V1Decoder {
+        width
+        height
+        version: 1u32
+        fmt: bffmpeg.avutil.frame.PixFmt.Yuv420p
+        initialized: false
+        has_chroma: true
+        ch_h: 1u32
+        ch_v: 1u32
+        tables: []
+        contexts: 0u64
+        one_state: one
+        zero_state: zero
+        y_states: []
+        c_states: []
+    }
+}
+
+pub fn decode_v1_frame(mut dec: Ffv1V1Decoder, packet: [u8]) -> bffmpeg.avutil.frame.VideoFrame fails { bffmpeg.avutil.error.AvError } {
+    let c = rac_dec_new(packet)?
+    let keyst: [u8; 1] = [128u8]
+    let is_key = get_rac(mut c, packet, mut keyst, 0u64) != 0u8
+    if !is_key && dec.initialized {
+        c.one_state = dec.one_state.clone()
+        c.zero_state = dec.zero_state.clone()
+    }
+
+    if is_key {
+        let hst = Vec.filled<u8>(32u64, 128u8)
+        let hs = hst.items.slice_mut(0u64, 32u64)
+        let ver = get_symbol(mut c, packet, mut hs, 0u64, false)
+        if ver < 0i32 || ver > 1i32 {
+            fail bffmpeg.avutil.error.AvError.Unsupported { msg: "unexpected FFV1 version $ver in v0/v1 packet" }
+        }
+        let ac = get_symbol(mut c, packet, mut hs, 0u64, false)
+        if ac == 0i32 {
+            fail bffmpeg.avutil.error.AvError.Unsupported { msg: "FFV1 v0/v1 Golomb-Rice (coder 0) not yet supported; use range coder (default in FFmpeg)" }
+        }
+        if ac == 2i32 {
+            // Custom state transition table
+            let custom_one = Vec.filled<u8>(256u64, 0u8)
+            for i in 1u64..256u64 {
+                let d = get_symbol(mut c, packet, mut hs, 0u64, true)
+                let st = d + ONE_STATE[i].to_i32()
+                if st < 1i32 || st > 255i32 {
+                    fail bffmpeg.avutil.error.AvError.BadHeader { msg: "invalid FFV1 custom state transition" }
+                }
+                custom_one[i] = st.to_u8()
+            }
+            let custom_zero = make_zero_state(custom_one.view_of())
+            dec.one_state = custom_one
+            dec.zero_state = custom_zero
+        }
+        let cs = get_symbol(mut c, packet, mut hs, 0u64, false)
+        if cs != 0i32 {
+            fail bffmpeg.avutil.error.AvError.Unsupported { msg: "FFV1 v0/v1 RGB/JPEG2000-RCT colorspace ($cs) not yet supported (use YUV/Gray)" }
+        }
+        let bpr = if ver > 0i32 { get_symbol(mut c, packet, mut hs, 0u64, false) } else { 8i32 }
+        if bpr != 0i32 && bpr != 8i32 {
+            fail bffmpeg.avutil.error.AvError.Unsupported { msg: "FFV1 v0/v1 ${bpr}-bit depth not supported (8-bit only)" }
+        }
+        let chroma_planes = get_rac(mut c, packet, mut hs, 0u64) != 0u8
+        let ch_h = get_symbol(mut c, packet, mut hs, 0u64, false).to_u32()
+        let ch_v = get_symbol(mut c, packet, mut hs, 0u64, false).to_u32()
+        let trans = get_rac(mut c, packet, mut hs, 0u64) != 0u8
+        if trans {
+            fail bffmpeg.avutil.error.AvError.Unsupported { msg: "FFV1 v0/v1 alpha plane not supported" }
+        }
+        let (tables, contexts) = read_quant_tables(mut c, packet)?
+
+        // Apply custom state transition table AFTER header & quant tables (RFC 9043 / FFmpeg ffv1dec.c)
+        c.one_state = dec.one_state.clone()
+        c.zero_state = dec.zero_state.clone()
+
+        dec.version = ver.to_u32()
+        dec.has_chroma = chroma_planes
+        dec.ch_h = ch_h
+        dec.ch_v = ch_v
+        dec.tables = tables
+        dec.contexts = contexts
+        dec.fmt = if !chroma_planes {
+            bffmpeg.avutil.frame.PixFmt.Gray8
+        } else if ch_h == 1u32 && ch_v == 1u32 {
+            bffmpeg.avutil.frame.PixFmt.Yuv420p
+        } else if ch_h == 1u32 && ch_v == 0u32 {
+            bffmpeg.avutil.frame.PixFmt.Yuv422p
+        } else {
+            bffmpeg.avutil.frame.PixFmt.Yuv444p
+        }
+        dec.y_states = Vec.filled<u8>(contexts * 32u64, 128u8)
+        dec.c_states = Vec.filled<u8>(contexts * 32u64, 128u8)
+        dec.initialized = true
+    } else if !dec.initialized {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "FFV1 v0/v1 stream started with non-keyframe" }
+    }
+
+    let w = dec.width.to_u64()
+    let h = dec.height.to_u64()
+    let out_len = bffmpeg.avutil.frame.checked_video_bytes(dec.width, dec.height, dec.fmt)?
+    let pixels = Vec.filled<u8>(out_len, 0u8)
+    let st_len = dec.contexts * 32u64
+
+    decode_plane_u8(
+        mut c
+        packet
+        mut pixels.items.slice_mut(0u64, out_len)
+        0u64
+        w
+        h
+        dec.tables.view_of()
+        mut dec.y_states.items.slice_mut(0u64, st_len)
+        dec.contexts
+    )?
+    if dec.has_chroma {
+        let cw = (w + (1u64 << dec.ch_h.to_u64()) - 1u64) >> dec.ch_h.to_u64()
+        let ch = (h + (1u64 << dec.ch_v.to_u64()) - 1u64) >> dec.ch_v.to_u64()
+        decode_plane_u8(
+            mut c
+            packet
+            mut pixels.items.slice_mut(0u64, out_len)
+            w * h
+            cw
+            ch
+            dec.tables.view_of()
+            mut dec.c_states.items.slice_mut(0u64, st_len)
+            dec.contexts
+        )?
+        decode_plane_u8(
+            mut c
+            packet
+            mut pixels.items.slice_mut(0u64, out_len)
+            w * h + cw * ch
+            cw
+            ch
+            dec.tables.view_of()
+            mut dec.c_states.items.slice_mut(0u64, st_len)
+            dec.contexts
+        )?
+    }
+
+    bffmpeg.avutil.frame.VideoFrame {
+        width: dec.width
+        height: dec.height
+        fmt: dec.fmt
+        pts: 0i64
+        data: pixels
+    }
+}

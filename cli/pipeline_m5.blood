@@ -1,0 +1,468 @@
+namespace bffmpeg.cli.pipeline_m5
+
+// Milestone 5 Pipeline Router:
+// - Subtitles (SRT / WebVTT / ASS transcode, trim, probe, and `-vf subtitles=` / `drawtext=` burn-in)
+// - MPEG-TS (.ts / -f mpegts) demux, mux, probe
+// - HTTP/1.1 (`http://...`) input fetch
+// - HLS (.m3u8 / -f hls -hls_time N) demux, mux, probe
+// - DASH (.mpd / -f dash) demux, mux, probe
+// - Hardware acceleration (`-hwaccel`) validation & SIMD dispatch
+
+priv fn bytes_to_str(data: [u8]) -> str {
+    std.text.from_utf8_lossy(data)
+}
+
+priv fn read_y4m_all(data: [u8]) -> (bffmpeg.avformat.y4m.Y4mHeader, Vec<bffmpeg.avutil.frame.VideoFrame>) fails { bffmpeg.avutil.error.AvError } {
+    let hdr = bffmpeg.avformat.y4m.parse_header(data)?
+    let frames: Vec<bffmpeg.avutil.frame.VideoFrame> = []
+    let pos = hdr.header_end
+    let n = data.len()
+    while pos + 6u64 <= n {
+        let nl = pos
+        while nl < n && data[nl] != '\n' { nl += 1u64 }
+        if nl >= n { break }
+        let fstart = nl + 1u64
+        if fstart + hdr.frame_bytes > n { break }
+        frames.push(bffmpeg.avutil.frame.VideoFrame {
+            width: hdr.width
+            height: hdr.height
+            fmt: hdr.pix_fmt
+            pts: frames.len().to_i64()
+            data: data[fstart..(fstart + hdr.frame_bytes)].to_vec()
+        })
+        pos = fstart + hdr.frame_bytes
+    }
+    (hdr, frames)
+}
+
+priv fn write_y4m_all(hdr: bffmpeg.avformat.y4m.Y4mHeader, frames: Vec<bffmpeg.avutil.frame.VideoFrame>) -> Vec<u8> fails { bffmpeg.avutil.error.AvError } {
+    let out = std.bytes.Bytes.with_capacity(frames.len() * hdr.frame_bytes + 128u64)
+    bffmpeg.avformat.y4m.write_header(mut out, hdr.width, hdr.height, hdr.fps_num, hdr.fps_den, hdr.sar_num, hdr.sar_den, hdr.interlace, hdr.pix_fmt)?
+    for f in frames {
+        bffmpeg.avformat.y4m.write_frame(mut out, f.data.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn write_wav_s16le(pcm: [u8], sr: u32, ch: u16) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64u64 + pcm.len())
+    bffmpeg.avformat.wav.write_header(mut out, 1u16, ch, sr, 16u16, pcm.len().to_u32(), bffmpeg.avformat.wav.default_wav_channel_mask(ch))
+    out.push_bytes(pcm)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn path_ext_lower(p: str) -> str {
+    let b = std.bytes.of_str(p)
+    let end = b.len()
+    for i in 0u64..b.len() { if b[i] == '?' { end = i; break } }
+    let dot: i64 = -1i64
+    for i in 0u64..end { if b[i] == '.' { dot = i.to_i64() } }
+    if dot < 0i64 || (dot.to_u64() + 1u64) >= end { return "" }
+    std.text.ascii_lower_str(bytes_to_str(b[(dot.to_u64() + 1u64)..end]))
+}
+
+priv fn extract_drawtext_val(s: str, key: str) -> str {
+    let b = std.bytes.of_str(s)
+    let kb = std.bytes.of_str(key)
+    let ls: u64 = 0u64
+    for i in 0u64..(b.len() + 1u64) {
+        if i == b.len() || b[i] == ':' {
+            let part = b[ls..i]
+            if part.len() > kb.len() + 1u64 && part[kb.len()] == '=' {
+                let m = true
+                for k in 0u64..kb.len() { if part[k] != kb[k] { m = false; break } }
+                if m {
+                    let v = part[(kb.len() + 1u64)..part.len()]
+                    let a: u64 = 0u64
+                    let e = v.len()
+                    if e >= 2u64 && (v[0] == '\'' || v[0] == '"') && v[e - 1u64] == v[0] { a = 1u64; e -= 1u64 }
+                    return bytes_to_str(v[a..e])
+                }
+            }
+            ls = i + 1u64
+        }
+    }
+    ""
+}
+
+priv fn parse_i64_simple(s: str) -> i64 {
+    let b = std.bytes.of_str(s)
+    let v: i64 = 0i64
+    for i in 0u64..b.len() {
+        if b[i] >= '0' && b[i] <= '9' { v = v * 10i64 + (b[i] - '0').to_i64() }
+    }
+    v
+}
+
+pub fn vf_has_m5_overlay(vf: str) -> bool {
+    vf.contains("subtitles=") || vf.contains("drawtext=")
+}
+
+pub fn apply_subtitle_and_drawtext_filters(
+    mut frames: Vec<bffmpeg.avutil.frame.VideoFrame>
+    vf: str
+    fps_num: i64
+    fps_den: i64
+) -> bool
+    needs { std.sys.Fs }
+    fails { bffmpeg.avutil.error.AvError }
+{
+    if vf.is_empty() { return false }
+    let applied = false
+    let b = std.bytes.of_str(vf)
+    let ls: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= b.len() {
+        if i == b.len() || b[i] == ',' {
+            let tok = bytes_to_str(b[ls..i]).trim()
+            if tok.starts_with("subtitles=") {
+                let sp = tok[10u64..tok.len()].clone()
+                let spb = std.bytes.of_str(sp)
+                let a: u64 = 0u64
+                let e = spb.len()
+                if e >= 2u64 && (spb[0] == '\'' || spb[0] == '"') && spb[e - 1u64] == spb[0] { a = 1u64; e -= 1u64 }
+                let clean_path = bytes_to_str(spb[a..e])
+                let raw = bffmpeg.cli.pipeline_m2.read_all_file(clean_path.clone())?
+                let track = bffmpeg.avformat.subtitles.parse_subtitles(raw.view_of(), clean_path)?
+                bffmpeg.avfilter.subtitles.burn_subtitles_onto_frames(mut frames, track, fps_num, fps_den)
+                applied = true
+            } else if tok.starts_with("drawtext=") {
+                let rest = tok[9u64..tok.len()].clone()
+                let text = extract_drawtext_val(rest.clone(), "text")
+                let xs = extract_drawtext_val(rest.clone(), "x")
+                let ys = extract_drawtext_val(rest.clone(), "y")
+                let x_pos: i64 = if !xs.is_empty() { parse_i64_simple(xs) } else { -1i64 }
+                let y_pos: i64 = if !ys.is_empty() { parse_i64_simple(ys) } else { 12i64 }
+                if !text.is_empty() {
+                    for fi in 0u64..frames.len() {
+                        let f = frames[fi].clone()
+                        bffmpeg.avfilter.subtitles.burn_text_onto_frame(mut f, text, x_pos, y_pos)
+                        frames[fi] = f
+                    }
+                    applied = true
+                }
+            }
+            ls = i + 1u64
+        }
+        i += 1u64
+    }
+    applied
+}
+
+// ---- Probe for M5 Formats (Subtitles, MPEG-TS, HLS, DASH, HTTP) ----
+
+pub fn try_probe_m5(opts: bffmpeg.cli.args.CliOptions) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Dns }
+    fails { bffmpeg.avutil.error.AvError, std.sys.IoError }
+{
+    let path = opts.input_path.clone()
+    let ext = path_ext_lower(path.clone())
+    let is_http = bffmpeg.avformat.http.is_http_url(path.clone())
+    let is_sub = ext == "srt" || ext == "vtt" || ext == "webvtt" || ext == "ass" || ext == "ssa"
+    let is_ts = ext == "ts" || ext == "m2ts"
+    let is_hls = bffmpeg.avformat.hls.is_hls_path(path.clone())
+    let is_dash = bffmpeg.avformat.dash.is_dash_path(path.clone())
+
+    if !is_http && !is_sub && !is_ts && !is_hls && !is_dash { return false }
+
+    if is_hls {
+        let hls_res = bffmpeg.avformat.hls.fetch_hls_stream(path.clone(), opts.user_agent.clone(), opts.http_headers.clone())?
+        let ts = bffmpeg.avformat.mpegts.demux_mpegts(hls_res.ts_bytes.view_of())?
+        let dur_ms = (hls_res.total_duration_sec * 1000.0f64).to_u64()
+        std.sys.Stdio.write_out("Input #0, hls, from '$path':\n  Segments: ${hls_res.segment_count}, Duration: ${dur_ms / 1000u64}.${dur_ms % 1000u64} s\n")?
+        if ts.has_video { std.sys.Stdio.write_out("  Stream #0:0: Video: h264, ${ts.video_pts_list.len()} packets\n")? }
+        if ts.has_audio {
+            let ac = if ts.audio_type == bffmpeg.avformat.mpegts.STREAM_TYPE_AAC { "aac" } else { "mp3" }
+            std.sys.Stdio.write_out("  Stream #0:1: Audio: ${ac}, ${ts.audio_pts_list.len()} packets\n")?
+        }
+        return true
+    }
+
+    if is_dash {
+        let xml = bffmpeg.avformat.http.fetch_resource(path.clone(), opts.user_agent.clone(), opts.http_headers.clone())?
+        let man = bffmpeg.avformat.dash.parse_dash_mpd(xml.view_of(), path.clone())?
+        std.sys.Stdio.write_out("Input #0, dash, from '$path':\n  Stream #0:0: Video: h264 (${man.codecs}), ${man.width}x${man.height}, ${man.segment_count} segments\n")?
+        return true
+    }
+
+    let raw = bffmpeg.avformat.http.fetch_resource(path.clone(), opts.user_agent.clone(), opts.http_headers.clone())?
+
+    if is_sub {
+        let track = bffmpeg.avformat.subtitles.parse_subtitles(raw.view_of(), path.clone())?
+        let fname = bffmpeg.avformat.subtitles.sub_format_name(track.format)
+        std.sys.Stdio.write_out("Input #0, ${fname}, from '$path':\n  Stream #0:0: Subtitle: ${fname}, ${track.cues.len()} cues\n")?
+        return true
+    }
+
+    if is_ts || bffmpeg.avformat.mpegts.is_mpegts(raw.view_of()) {
+        let ts = bffmpeg.avformat.mpegts.demux_mpegts(raw.view_of())?
+        std.sys.Stdio.write_out("Input #0, mpegts, from '$path':\n  Packets: ${ts.packet_count} (188-byte TS)\n")?
+        if ts.has_video { std.sys.Stdio.write_out("  Stream #0:0: Video: h264, ${ts.video_pts_list.len()} PES frames\n")? }
+        if ts.has_audio {
+            let ac = if ts.audio_type == bffmpeg.avformat.mpegts.STREAM_TYPE_AAC { "aac" } else { "mp3" }
+            std.sys.Stdio.write_out("  Stream #0:1: Audio: ${ac}, ${ts.audio_pts_list.len()} PES frames\n")?
+        }
+        return true
+    }
+
+    if is_http {
+        let rv = raw.view_of()
+        if rv.len() >= 12u64 && bytes_to_str(rv[0u64..4u64]) == "RIFF" {
+            let wi = bffmpeg.avformat.wav.parse_with_file_size(rv, rv.len()) catch {
+                _ => fail bffmpeg.avutil.error.AvError.BadHeader { msg: "invalid WAV over HTTP" }
+            }
+            std.sys.Stdio.write_out("Input #0, wav (http), from '$path':\n  Stream #0:0: Audio: pcm, ${wi.sample_rate} Hz, ${wi.channels} ch, ${rv.len()} bytes\n")?
+            return true
+        }
+        if rv.len() >= 10u64 && bytes_to_str(rv[0u64..10u64]) == "YUV4MPEG2 " {
+            let (hdr, fs) = read_y4m_all(rv)?
+            std.sys.Stdio.write_out("Input #0, yuv4mpegpipe (http), from '$path':\n  Stream #0:0: Video: rawvideo, ${hdr.width}x${hdr.height}, ${fs.len()} frames\n")?
+            return true
+        }
+        std.sys.Stdio.write_out("Input #0, http, from '$path': ${rv.len()} bytes\n")?
+        return true
+    }
+
+    false
+}
+
+// ---- M5 Transcode / Mux / Demux Entry Point ----
+
+pub fn try_run_m5(opts: bffmpeg.cli.args.CliOptions) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Dns }
+    fails { bffmpeg.avutil.error.AvError, std.sys.IoError }
+{
+    if !opts.hwaccel.is_empty() && opts.hwaccel != "none" {
+        let _ = bffmpeg.hwaccel.hwaccel.parse_hwaccel(opts.hwaccel.clone())?
+    }
+
+    let in_ext = path_ext_lower(opts.input_path.clone())
+    let out_ext = if !opts.output_fmt.is_empty() { std.text.ascii_lower_str(opts.output_fmt.clone()) } else { path_ext_lower(opts.output_path.clone()) }
+    let in_is_http = bffmpeg.avformat.http.is_http_url(opts.input_path.clone())
+    let in_is_sub = in_ext == "srt" || in_ext == "vtt" || in_ext == "webvtt" || in_ext == "ass" || in_ext == "ssa" || in_ext == "tx3g"
+    let out_is_sub = out_ext == "srt" || out_ext == "vtt" || out_ext == "webvtt" || out_ext == "ass" || out_ext == "ssa" || out_ext == "tx3g" || out_ext == "mov_text"
+    let in_is_ts = in_ext == "ts" || in_ext == "m2ts"
+    let out_is_ts = out_ext == "ts" || out_ext == "mpegts"
+    let in_is_hls = bffmpeg.avformat.hls.is_hls_path(opts.input_path.clone())
+    let out_is_hls = out_ext == "m3u8" || out_ext == "hls"
+    let in_is_dash = bffmpeg.avformat.dash.is_dash_path(opts.input_path.clone())
+    let out_is_dash = out_ext == "mpd" || out_ext == "dash"
+    let has_overlay = vf_has_m5_overlay(opts.video_filter.clone())
+
+    if !in_is_http && !in_is_sub && !out_is_sub && !in_is_ts && !out_is_ts && !in_is_hls && !out_is_hls && !in_is_dash && !out_is_dash && !has_overlay {
+        return false
+    }
+
+    // 1. Subtitle-to-Subtitle conversion (SRT <-> WebVTT <-> ASS) with optional -ss/-t trim
+    if in_is_sub && out_is_sub {
+        let raw = bffmpeg.avformat.http.fetch_resource(opts.input_path.clone(), opts.user_agent.clone(), opts.http_headers.clone())?
+        let track = bffmpeg.avformat.subtitles.parse_subtitles(raw.view_of(), opts.input_path.clone())?
+        if opts.ss_us > 0i64 || opts.duration_us >= 0i64 {
+            let ss_ms = opts.ss_us / 1000i64
+            let dur_ms = if opts.duration_us > 0i64 { opts.duration_us / 1000i64 } else { 0i64 }
+            track = bffmpeg.avformat.subtitles.trim_subtitles(track, ss_ms, dur_ms)
+        }
+        let out_bytes = if out_ext == "vtt" || out_ext == "webvtt" {
+            bffmpeg.avformat.subtitles.write_webvtt(track)
+        } else if out_ext == "ass" || out_ext == "ssa" {
+            bffmpeg.avformat.subtitles.write_ass(track)
+        } else if out_ext == "tx3g" || out_ext == "mov_text" {
+            let txt = if track.cues.len() > 0u64 { track.cues[0].text.clone() } else { "" }
+            bffmpeg.avformat.subtitles.encode_tx3g_sample(txt)
+        } else {
+            bffmpeg.avformat.subtitles.write_srt(track)
+        }
+        bffmpeg.cli.pipeline_m2.write_all_file(opts.output_path.clone(), out_bytes.view_of())?
+        if opts.log_level >= 32i32 {
+            std.sys.Stdio.eprintln("bffmpeg: ${opts.output_path}  fmt=${out_ext}  ${out_bytes.len()} B")
+        }
+        return true
+    }
+
+    // 2. Subtitle Burn-In / Drawtext filter (`-vf subtitles=...` or `-vf drawtext=...`) on Y4M -> Y4M / H.264
+    if has_overlay && in_ext == "y4m" {
+        let raw = bffmpeg.avformat.http.fetch_resource(opts.input_path.clone(), opts.user_agent.clone(), opts.http_headers.clone())?
+        let (hdr, frames) = read_y4m_all(raw.view_of())?
+        let _ = apply_subtitle_and_drawtext_filters(mut frames, opts.video_filter.clone(), hdr.fps_num, hdr.fps_den)?
+        if out_ext == "h264" || out_ext == "264" || opts.codec_video == "h264" || opts.codec_video == "libx264" {
+            let h264_bytes = bffmpeg.avcodec.h264.encode_annexb(frames, opts.crf)?
+            bffmpeg.cli.pipeline_m2.write_all_file(opts.output_path.clone(), h264_bytes.view_of())?
+        } else {
+            let out_bytes = write_y4m_all(hdr, frames)?
+            bffmpeg.cli.pipeline_m2.write_all_file(opts.output_path.clone(), out_bytes.view_of())?
+        }
+        if opts.log_level >= 32i32 {
+            std.sys.Stdio.eprintln("bffmpeg: ${opts.output_path}  fmt=${out_ext} (overlay burned in)")
+        }
+        return true
+    }
+
+    // 3. MPEG-TS / HLS / DASH Muxing (from Y4M, H.264, WAV — single or multi-input!)
+    if out_is_ts || out_is_hls || out_is_dash {
+        let v_packets: Vec<bffmpeg.avformat.mpegts.TsPacketInput> = []
+        let a_packets: Vec<bffmpeg.avformat.mpegts.TsPacketInput> = []
+        let h264_frames_raw: Vec<Vec<u8>> = []
+        let v_w: u32 = 160u32
+        let v_h: u32 = 120u32
+        let fps_n: u32 = 10u32
+        let fps_d: u32 = 1u32
+        let total_dur_sec: f64 = 1.0f64
+        let a_type = bffmpeg.avformat.mpegts.STREAM_TYPE_AAC
+
+        let in_paths: Vec<str> = []
+        if opts.inputs.len() > 0u64 {
+            for idx in 0u64..opts.inputs.len() { in_paths.push(opts.inputs[idx].path.clone()) }
+        } else {
+            in_paths.push(opts.input_path.clone())
+        }
+        for inp in in_paths {
+            let ie = path_ext_lower(inp)
+            let raw = bffmpeg.avformat.http.fetch_resource(inp, opts.user_agent, opts.http_headers)?
+            if ie == "y4m" {
+                let (hdr, frames) = read_y4m_all(raw.view_of())?
+                v_w = hdr.width
+                v_h = hdr.height
+                fps_n = if hdr.fps_num > 0i64 { hdr.fps_num.to_u32() } else { 10u32 }
+                fps_d = if hdr.fps_den > 0i64 { hdr.fps_den.to_u32() } else { 1u32 }
+                let nframes = frames.len()
+                total_dur_sec = (nframes.to_f64() * fps_d.to_f64()) / fps_n.to_f64()
+                for fi in 0u64..nframes {
+                    let one_v: Vec<bffmpeg.avutil.frame.VideoFrame> = [frames[fi].clone()]
+                    let h264_f = bffmpeg.avcodec.h264.encode_annexb(one_v, opts.crf)?
+                    let pts90k = (fi * 90000u64 * fps_d.to_u64()) / fps_n.to_u64()
+                    v_packets.push(bffmpeg.avformat.mpegts.TsPacketInput { data: h264_f.clone(), pts90k, is_video: true })
+                    h264_frames_raw.push(h264_f)
+                }
+            } else if ie == "h264" || ie == "264" {
+                v_packets.push(bffmpeg.avformat.mpegts.TsPacketInput { data: raw.clone(), pts90k: 0u64, is_video: true })
+                h264_frames_raw.push(raw)
+            } else if ie == "wav" {
+                let rv = raw.view_of()
+                let wi = bffmpeg.avformat.wav.parse_with_file_size(rv, rv.len()) catch {
+                    _ => fail bffmpeg.avutil.error.AvError.BadHeader { msg: "invalid WAV for TS/HLS mux" }
+                }
+                let end = if wi.data_offset + wi.data_size <= rv.len() { wi.data_offset + wi.data_size } else { rv.len() }
+                let adts = bffmpeg.avcodec.aac.encode_aac_adts(rv[wi.data_offset..end], wi.sample_rate, wi.channels)
+                a_type = bffmpeg.avformat.mpegts.STREAM_TYPE_AAC
+                let av = adts.view_of()
+                let pos: u64 = 0u64
+                let fidx: u64 = 0u64
+                while pos + 7u64 <= av.len() {
+                    if av[pos] != 0xffu8 || (av[pos + 1u64] & 0xf0u8) != 0xf0u8 { break }
+                    let flen = (((av[pos + 3u64] & 0x03u8).to_u64() << 11u64) | (av[pos + 4u64].to_u64() << 3u64) | ((av[pos + 5u64] >> 5u8).to_u64()))
+                    if flen < 7u64 || pos + flen > av.len() { break }
+                    let pts90k = (fidx * 1024u64 * 90000u64) / wi.sample_rate.to_u64()
+                    a_packets.push(bffmpeg.avformat.mpegts.TsPacketInput { data: av[pos..(pos + flen)].to_vec(), pts90k, is_video: false })
+                    pos += flen
+                    fidx += 1u64
+                }
+                let adur = (fidx * 1024u64).to_f64() / wi.sample_rate.to_f64()
+                if adur > total_dur_sec { total_dur_sec = adur }
+            }
+        }
+
+        if out_is_dash {
+            let seg_sec = if opts.hls_time > 0u32 { opts.hls_time.to_f64() } else { 2.0f64 }
+            let nsegs = bffmpeg.avformat.dash.write_dash_package(opts.output_path.clone(), v_w, v_h, fps_n, fps_d, h264_frames_raw, seg_sec)?
+            if opts.log_level >= 32i32 { std.sys.Stdio.eprintln("bffmpeg: ${opts.output_path}  fmt=dash  ${nsegs} fMP4 segments") }
+            return true
+        }
+        if out_is_hls {
+            let seg_sec = if opts.hls_time > 0u32 { opts.hls_time.to_f64() } else { 2.0f64 }
+            let nsegs = bffmpeg.avformat.hls.write_hls_package(opts.output_path.clone(), v_packets, bffmpeg.avformat.mpegts.STREAM_TYPE_H264, a_packets, a_type, seg_sec, total_dur_sec)?
+            if opts.log_level >= 32i32 { std.sys.Stdio.eprintln("bffmpeg: ${opts.output_path}  fmt=hls  ${nsegs} TS segments") }
+            return true
+        }
+        let ts_bytes = bffmpeg.avformat.mpegts.mux_mpegts(v_packets, bffmpeg.avformat.mpegts.STREAM_TYPE_H264, a_packets, a_type)
+        bffmpeg.cli.pipeline_m2.write_all_file(opts.output_path.clone(), ts_bytes.view_of())?
+        if opts.log_level >= 32i32 { std.sys.Stdio.eprintln("bffmpeg: ${opts.output_path}  fmt=mpegts  ${ts_bytes.len() / 1024u64} KB") }
+        return true
+    }
+
+    // 4. Demuxing HLS (.m3u8) or MPEG-TS (.ts) -> Y4M / WAV / H.264
+    if in_is_hls || in_is_ts {
+        let ts_bytes = if in_is_hls {
+            let h = bffmpeg.avformat.hls.fetch_hls_stream(opts.input_path.clone(), opts.user_agent.clone(), opts.http_headers.clone())?
+            h.ts_bytes
+        } else {
+            bffmpeg.avformat.http.fetch_resource(opts.input_path.clone(), opts.user_agent.clone(), opts.http_headers.clone())?
+        }
+        let ts = bffmpeg.avformat.mpegts.demux_mpegts(ts_bytes.view_of())?
+        if out_ext == "wav" && ts.has_audio {
+            let (pcm, sr, ch) = if ts.audio_type == bffmpeg.avformat.mpegts.STREAM_TYPE_AAC {
+                bffmpeg.avcodec.aac.decode_aac_adts(ts.audio_stream.view_of())?
+            } else {
+                bffmpeg.avcodec.mp3.decode_mp3_file(ts.audio_stream.view_of())?
+            }
+            let wav_bytes = write_wav_s16le(pcm.view_of(), sr, ch)
+            bffmpeg.cli.pipeline_m2.write_all_file(opts.output_path.clone(), wav_bytes.view_of())?
+            return true
+        }
+        if ts.has_video {
+            if out_ext == "h264" || out_ext == "264" {
+                bffmpeg.cli.pipeline_m2.write_all_file(opts.output_path.clone(), ts.video_stream.view_of())?
+            } else {
+                let frames = bffmpeg.avcodec.h264.decode_annexb(ts.video_stream.view_of())?
+                let f0_w = frames[0].width
+                let f0_h = frames[0].height
+                let hdr = bffmpeg.avformat.y4m.Y4mHeader {
+                    width: f0_w, height: f0_h, fps_num: 10i64, fps_den: 1i64, sar_num: 0i64, sar_den: 0i64,
+                    interlace: 'p', pix_fmt: bffmpeg.avutil.frame.PixFmt.Yuv420p, header_end: 0u64,
+                    frame_bytes: (f0_w.to_u64() * f0_h.to_u64() * 3u64) / 2u64
+                }
+                let out_y4m = write_y4m_all(hdr, frames)?
+                bffmpeg.cli.pipeline_m2.write_all_file(opts.output_path.clone(), out_y4m.view_of())?
+            }
+            return true
+        }
+    }
+
+    // 5. Demuxing DASH (.mpd) -> Y4M / H.264
+    if in_is_dash {
+        let (_, annexb) = bffmpeg.avformat.dash.fetch_dash_h264(opts.input_path.clone(), opts.user_agent.clone(), opts.http_headers.clone())?
+        if out_ext == "h264" || out_ext == "264" {
+            bffmpeg.cli.pipeline_m2.write_all_file(opts.output_path.clone(), annexb.view_of())?
+        } else {
+            let frames = bffmpeg.avcodec.h264.decode_annexb(annexb.view_of())?
+            let f0_w = frames[0].width
+            let f0_h = frames[0].height
+            let hdr = bffmpeg.avformat.y4m.Y4mHeader {
+                width: f0_w, height: f0_h, fps_num: 10i64, fps_den: 1i64, sar_num: 0i64, sar_den: 0i64,
+                interlace: 'p', pix_fmt: bffmpeg.avutil.frame.PixFmt.Yuv420p, header_end: 0u64,
+                frame_bytes: (f0_w.to_u64() * f0_h.to_u64() * 3u64) / 2u64
+            }
+            let out_y4m = write_y4m_all(hdr, frames)?
+            bffmpeg.cli.pipeline_m2.write_all_file(opts.output_path.clone(), out_y4m.view_of())?
+        }
+        return true
+    }
+
+    // 6. Generic HTTP media input -> local transcode / download
+    if in_is_http {
+        let raw = bffmpeg.avformat.http.fetch_resource(opts.input_path.clone(), opts.user_agent.clone(), opts.http_headers.clone())?
+        if out_ext == in_ext || opts.codec_audio == "copy" || opts.codec_video == "copy" {
+            bffmpeg.cli.pipeline_m2.write_all_file(opts.output_path.clone(), raw.view_of())?
+            return true
+        }
+        let rv = raw.view_of()
+        if rv.len() >= 12u64 && bytes_to_str(rv[0u64..4u64]) == "RIFF" && out_ext == "aac" {
+            let wi = bffmpeg.avformat.wav.parse_with_file_size(rv, rv.len()) catch {
+                _ => fail bffmpeg.avutil.error.AvError.BadHeader { msg: "invalid WAV over HTTP" }
+            }
+            let end = if wi.data_offset + wi.data_size <= rv.len() { wi.data_offset + wi.data_size } else { rv.len() }
+            let adts = bffmpeg.avcodec.aac.encode_aac_adts(rv[wi.data_offset..end], wi.sample_rate, wi.channels)
+            bffmpeg.cli.pipeline_m2.write_all_file(opts.output_path.clone(), adts.view_of())?
+            return true
+        }
+        if rv.len() >= 10u64 && bytes_to_str(rv[0u64..10u64]) == "YUV4MPEG2 " && (out_ext == "h264" || out_ext == "264") {
+            let (_, frames) = read_y4m_all(rv)?
+            let h264 = bffmpeg.avcodec.h264.encode_annexb(frames, opts.crf)?
+            bffmpeg.cli.pipeline_m2.write_all_file(opts.output_path.clone(), h264.view_of())?
+            return true
+        }
+        bffmpeg.cli.pipeline_m2.write_all_file(opts.output_path.clone(), rv)?
+        return true
+    }
+
+    false
+}

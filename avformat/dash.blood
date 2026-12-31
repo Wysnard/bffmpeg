@@ -1,0 +1,485 @@
+namespace bffmpeg.avformat.dash
+
+// Pure-Blood MPEG-DASH (.mpd) + Fragmented MP4 (fMP4 init + moof/mdat .m4s) Demuxer & Muxer for Milestone 5.
+// Writes ISO/IEC 23009-1 DASH MPD manifests + fMP4 init/media segments and parses/fetches local or HTTP DASH MPDs.
+
+pub struct DashManifest {
+    pub width: u32
+    pub height: u32
+    pub init_uri: str
+    pub media_template: str
+    pub start_number: u64
+    pub segment_count: u64
+    pub duration_sec: f64
+    pub codecs: str
+}
+
+priv fn bytes_to_str(data: [u8]) -> str {
+    std.text.from_utf8_lossy(data)
+}
+
+pub fn is_dash_path(path: str) -> bool {
+    let b = std.bytes.of_str(path)
+    let end = b.len()
+    for i in 0u64..b.len() { if b[i] == '?' { end = i; break } }
+    std.text.ascii_lower_str(bytes_to_str(b[0u64..end])).ends_with(".mpd")
+}
+
+priv fn box_wrap(fourcc: [u8], body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8u64 + body.len())
+    out.push_u32_be((8u64 + body.len()).to_u32())
+    out.push_bytes(fourcc)
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn full_box(fourcc: [u8], ver_flags: u32, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(12u64 + body.len())
+    out.push_u32_be((12u64 + body.len()).to_u32())
+    out.push_bytes(fourcc)
+    out.push_u32_be(ver_flags)
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_avcc(sps_nal: [u8], pps_nal: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16u64 + sps_nal.len() + pps_nal.len())
+    b.push_byte(1u8)
+    b.push_byte(if sps_nal.len() > 1u64 { sps_nal[1] } else { 66u8 })
+    b.push_byte(if sps_nal.len() > 2u64 { sps_nal[2] } else { 0xc0u8 })
+    b.push_byte(if sps_nal.len() > 3u64 { sps_nal[3] } else { 31u8 })
+    b.push_byte(0xffu8)
+    b.push_byte(0xe1u8)
+    b.push_u16_be(sps_nal.len().to_u16())
+    b.push_bytes(sps_nal)
+    b.push_byte(1u8)
+    b.push_u16_be(pps_nal.len().to_u16())
+    b.push_bytes(pps_nal)
+    box_wrap(b"avcC", b.view_of())
+}
+
+pub fn annexb_to_avcc_sample(annexb: [u8]) -> Vec<u8> {
+    let nalus = bffmpeg.avcodec.h264.split_annexb_nalus(annexb)
+    let out = std.bytes.Bytes.with_capacity(annexb.len() + 16u64)
+    for n in nalus {
+        if n.len() == 0u64 { continue }
+        let nt = n[0] & 0x1fu8
+        if nt == 7u8 || nt == 8u8 { continue }
+        out.push_u32_be(n.len().to_u32())
+        out.push_bytes(n.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn build_fmp4_init(width: u32, height: u32, timescale: u32, sps_nal: [u8], pps_nal: [u8]) -> Vec<u8> {
+    let ftyp_b = std.bytes.Bytes.with_capacity(24u64)
+    ftyp_b.push_bytes(b"iso5")
+    ftyp_b.push_u32_be(512u32)
+    ftyp_b.push_bytes(b"iso5iso6dashavc1mp41")
+    let ftyp = box_wrap(b"ftyp", ftyp_b.view_of())
+
+    let mvhd_b = std.bytes.Bytes.with_capacity(100u64)
+    mvhd_b.push_u32_be(0u32); mvhd_b.push_u32_be(0u32)
+    mvhd_b.push_u32_be(timescale)
+    mvhd_b.push_u32_be(0u32)
+    mvhd_b.push_u32_be(0x00010000u32)
+    mvhd_b.push_u16_be(0x0100u16)
+    for _ in 0u64..10u64 { mvhd_b.push_byte(0u8) }
+    mvhd_b.push_u32_be(0x00010000u32); mvhd_b.push_u32_be(0u32); mvhd_b.push_u32_be(0u32)
+    mvhd_b.push_u32_be(0u32); mvhd_b.push_u32_be(0x00010000u32); mvhd_b.push_u32_be(0u32)
+    mvhd_b.push_u32_be(0u32); mvhd_b.push_u32_be(0u32); mvhd_b.push_u32_be(0x40000000u32)
+    for _ in 0u64..24u64 { mvhd_b.push_byte(0u8) }
+    mvhd_b.push_u32_be(2u32)
+    let mvhd = full_box(b"mvhd", 0u32, mvhd_b.view_of())
+
+    let tkhd_b = std.bytes.Bytes.with_capacity(84u64)
+    tkhd_b.push_u32_be(0u32); tkhd_b.push_u32_be(0u32)
+    tkhd_b.push_u32_be(1u32)
+    tkhd_b.push_u32_be(0u32); tkhd_b.push_u32_be(0u32)
+    tkhd_b.push_u32_be(0u32); tkhd_b.push_u32_be(0u32)
+    tkhd_b.push_u16_be(0u16); tkhd_b.push_u16_be(0u16); tkhd_b.push_u16_be(0u16); tkhd_b.push_u16_be(0u16)
+    tkhd_b.push_u32_be(0x00010000u32); tkhd_b.push_u32_be(0u32); tkhd_b.push_u32_be(0u32)
+    tkhd_b.push_u32_be(0u32); tkhd_b.push_u32_be(0x00010000u32); tkhd_b.push_u32_be(0u32)
+    tkhd_b.push_u32_be(0u32); tkhd_b.push_u32_be(0u32); tkhd_b.push_u32_be(0x40000000u32)
+    tkhd_b.push_u32_be(width << 16u32)
+    tkhd_b.push_u32_be(height << 16u32)
+    let tkhd = full_box(b"tkhd", 3u32, tkhd_b.view_of())
+
+    let mdhd_b = std.bytes.Bytes.with_capacity(24u64)
+    mdhd_b.push_u32_be(0u32); mdhd_b.push_u32_be(0u32)
+    mdhd_b.push_u32_be(timescale)
+    mdhd_b.push_u32_be(0u32)
+    mdhd_b.push_u16_be(0x55c4u16); mdhd_b.push_u16_be(0u16)
+    let mdhd = full_box(b"mdhd", 0u32, mdhd_b.view_of())
+
+    let hdlr_b = std.bytes.Bytes.with_capacity(32u64)
+    hdlr_b.push_u32_be(0u32)
+    hdlr_b.push_bytes(b"vide")
+    hdlr_b.push_u32_be(0u32); hdlr_b.push_u32_be(0u32); hdlr_b.push_u32_be(0u32)
+    hdlr_b.push_bytes(b"VideoHandler\0")
+    let hdlr = full_box(b"hdlr", 0u32, hdlr_b.view_of())
+
+    let vmhd_b = std.bytes.Bytes.with_capacity(8u64)
+    for _ in 0u64..8u64 { vmhd_b.push_byte(0u8) }
+    let vmhd = full_box(b"vmhd", 1u32, vmhd_b.view_of())
+    let url_box = full_box(b"url ", 1u32, b"")
+    let dref_b = std.bytes.Bytes.with_capacity(16u64)
+    dref_b.push_u32_be(1u32)
+    dref_b.push_bytes(url_box.view_of())
+    let dinf = box_wrap(b"dinf", full_box(b"dref", 0u32, dref_b.view_of()).view_of())
+
+    let avcc = build_avcc(sps_nal, pps_nal)
+    let avc1_b = std.bytes.Bytes.with_capacity(96u64 + avcc.len())
+    for _ in 0u64..6u64 { avc1_b.push_byte(0u8) }
+    avc1_b.push_u16_be(1u16)
+    for _ in 0u64..16u64 { avc1_b.push_byte(0u8) }
+    avc1_b.push_u16_be(width.to_u16())
+    avc1_b.push_u16_be(height.to_u16())
+    avc1_b.push_u32_be(0x00480000u32)
+    avc1_b.push_u32_be(0x00480000u32)
+    avc1_b.push_u32_be(0u32)
+    avc1_b.push_u16_be(1u16)
+    for _ in 0u64..32u64 { avc1_b.push_byte(0u8) }
+    avc1_b.push_u16_be(0x0018u16)
+    avc1_b.push_u16_be(0xffffu16)
+    avc1_b.push_bytes(avcc.view_of())
+    let avc1 = box_wrap(b"avc1", avc1_b.view_of())
+    let stsd_b = std.bytes.Bytes.with_capacity(4u64 + avc1.len())
+    stsd_b.push_u32_be(1u32)
+    stsd_b.push_bytes(avc1.view_of())
+    let stsd = full_box(b"stsd", 0u32, stsd_b.view_of())
+
+    let zero4 = std.bytes.Bytes.with_capacity(4u64); zero4.push_u32_be(0u32)
+    let zero8 = std.bytes.Bytes.with_capacity(8u64); zero8.push_u32_be(0u32); zero8.push_u32_be(0u32)
+    let stts = full_box(b"stts", 0u32, zero4.view_of())
+    let stsc = full_box(b"stsc", 0u32, zero4.view_of())
+    let stsz = full_box(b"stsz", 0u32, zero8.view_of())
+    let stco = full_box(b"stco", 0u32, zero4.view_of())
+
+    let stbl_b = std.bytes.Bytes.with_capacity(256u64)
+    stbl_b.push_bytes(stsd.view_of()); stbl_b.push_bytes(stts.view_of()); stbl_b.push_bytes(stsc.view_of())
+    stbl_b.push_bytes(stsz.view_of()); stbl_b.push_bytes(stco.view_of())
+    let stbl = box_wrap(b"stbl", stbl_b.view_of())
+
+    let minf_b = std.bytes.Bytes.with_capacity(300u64)
+    minf_b.push_bytes(vmhd.view_of()); minf_b.push_bytes(dinf.view_of()); minf_b.push_bytes(stbl.view_of())
+    let minf = box_wrap(b"minf", minf_b.view_of())
+
+    let mdia_b = std.bytes.Bytes.with_capacity(400u64)
+    mdia_b.push_bytes(mdhd.view_of()); mdia_b.push_bytes(hdlr.view_of()); mdia_b.push_bytes(minf.view_of())
+    let mdia = box_wrap(b"mdia", mdia_b.view_of())
+
+    let trak_b = std.bytes.Bytes.with_capacity(512u64)
+    trak_b.push_bytes(tkhd.view_of()); trak_b.push_bytes(mdia.view_of())
+    let trak = box_wrap(b"trak", trak_b.view_of())
+
+    let trex_b = std.bytes.Bytes.with_capacity(20u64)
+    trex_b.push_u32_be(1u32)
+    trex_b.push_u32_be(1u32)
+    trex_b.push_u32_be(0u32); trex_b.push_u32_be(0u32); trex_b.push_u32_be(0u32)
+    let mvex = box_wrap(b"mvex", full_box(b"trex", 0u32, trex_b.view_of()).view_of())
+
+    let moov_b = std.bytes.Bytes.with_capacity(700u64)
+    moov_b.push_bytes(mvhd.view_of()); moov_b.push_bytes(trak.view_of()); moov_b.push_bytes(mvex.view_of())
+    let moov = box_wrap(b"moov", moov_b.view_of())
+
+    let out = std.bytes.Bytes.with_capacity(ftyp.len() + moov.len())
+    out.push_bytes(ftyp.view_of())
+    out.push_bytes(moov.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn build_fmp4_media_segment(seq_num: u32, base_decode_time: u64, sample_dur: u32, samples: Vec<Vec<u8>>) -> Vec<u8> {
+    let styp_b = std.bytes.Bytes.with_capacity(20u64)
+    styp_b.push_bytes(b"msdh")
+    styp_b.push_u32_be(0u32)
+    styp_b.push_bytes(b"msdhmsix")
+    let styp = box_wrap(b"styp", styp_b.view_of())
+
+    let mfhd_b = std.bytes.Bytes.with_capacity(4u64)
+    mfhd_b.push_u32_be(seq_num)
+    let mfhd = full_box(b"mfhd", 0u32, mfhd_b.view_of())
+
+    let tfhd_b = std.bytes.Bytes.with_capacity(8u64)
+    tfhd_b.push_u32_be(1u32)
+    tfhd_b.push_u32_be(sample_dur)
+    let tfhd = full_box(b"tfhd", 0x020008u32, tfhd_b.view_of())
+
+    let tfdt_b = std.bytes.Bytes.with_capacity(8u64)
+    tfdt_b.push_u64_be(base_decode_time)
+    let tfdt = full_box(b"tfdt", 0x01000000u32, tfdt_b.view_of())
+
+    let trun_size = 12u64 + 8u64 + samples.len() * 4u64
+    let traf_size = 8u64 + tfhd.len() + tfdt.len() + trun_size
+    let moof_size = 8u64 + mfhd.len() + traf_size
+    let data_offset = (moof_size + 8u64).to_u32()
+
+    let trun_b = std.bytes.Bytes.with_capacity(8u64 + samples.len() * 4u64)
+    trun_b.push_u32_be(samples.len().to_u32())
+    trun_b.push_u32_be(data_offset)
+    for i in 0u64..samples.len() { trun_b.push_u32_be(samples[i].len().to_u32()) }
+    let trun = full_box(b"trun", 0x000201u32, trun_b.view_of())
+
+    let traf_b = std.bytes.Bytes.with_capacity(traf_size)
+    traf_b.push_bytes(tfhd.view_of()); traf_b.push_bytes(tfdt.view_of()); traf_b.push_bytes(trun.view_of())
+    let traf = box_wrap(b"traf", traf_b.view_of())
+
+    let moof_b = std.bytes.Bytes.with_capacity(moof_size)
+    moof_b.push_bytes(mfhd.view_of()); moof_b.push_bytes(traf.view_of())
+    let moof = box_wrap(b"moof", moof_b.view_of())
+
+    let mdat_b = std.bytes.Bytes.with_capacity(8192u64)
+    for i in 0u64..samples.len() { mdat_b.push_bytes(samples[i].view_of()) }
+    let mdat = box_wrap(b"mdat", mdat_b.view_of())
+
+    let out = std.bytes.Bytes.with_capacity(styp.len() + moof.len() + mdat.len())
+    out.push_bytes(styp.view_of())
+    out.push_bytes(moof.view_of())
+    out.push_bytes(mdat.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn split_dir_and_stem(path: str) -> (str, str) {
+    let b = std.bytes.of_str(path)
+    let last_slash: i64 = -1i64
+    let last_dot: i64 = -1i64
+    for i in 0u64..b.len() {
+        if b[i] == '/' { last_slash = i.to_i64(); last_dot = -1i64 }
+        else if b[i] == '.' { last_dot = i.to_i64() }
+    }
+    let dir = if last_slash >= 0i64 { bytes_to_str(b[0u64..(last_slash.to_u64() + 1u64)]) } else { "" }
+    let ns: u64 = if last_slash >= 0i64 { last_slash.to_u64() + 1u64 } else { 0u64 }
+    let ne: u64 = if last_dot > last_slash { last_dot.to_u64() } else { b.len() }
+    (dir, bytes_to_str(b[ns..ne]))
+}
+
+priv fn pad3(n: u64) -> str {
+    if n < 10u64 { "00${n}" } else if n < 100u64 { "0${n}" } else { "${n}" }
+}
+
+pub fn write_dash_package(
+    mpd_path: str
+    width: u32
+    height: u32
+    fps_num: u32
+    fps_den: u32
+    h264_frames: Vec<Vec<u8>>
+    seg_sec: f64
+) -> u64
+    needs { std.sys.Fs }
+    fails { bffmpeg.avutil.error.AvError, std.sys.IoError }
+{
+    if h264_frames.len() == 0u64 {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "no H.264 frames for DASH muxing" }
+    }
+    let (dir, stem) = split_dir_and_stem(mpd_path.clone())
+    let sps = bffmpeg.avcodec.h264.build_sps_rbsp(width, height)
+    let pps = bffmpeg.avcodec.h264.build_pps_rbsp(23i32)
+    let nal0 = bffmpeg.avcodec.h264.split_annexb_nalus(h264_frames[0].view_of())
+    for n in nal0 {
+        if n.len() > 0u64 && (n[0] & 0x1fu8) == 7u8 { sps = n.clone() }
+        if n.len() > 0u64 && (n[0] & 0x1fu8) == 8u8 { pps = n.clone() }
+    }
+
+    let timescale: u32 = 90000u32
+    let sample_dur: u32 = ((timescale.to_u64() * fps_den.to_u64()) / (if fps_num > 0u32 { fps_num.to_u64() } else { 25u64 })).to_u32()
+    let init_bytes = build_fmp4_init(width, height, timescale, sps.view_of(), pps.view_of())
+    let init_name = "${stem}_init.mp4"
+    bffmpeg.cli.pipeline_m2.write_all_file("${dir}${init_name}", init_bytes.view_of())?
+
+    let fps_f = fps_num.to_f64() / (if fps_den > 0u32 { fps_den.to_f64() } else { 1.0f64 })
+    let frames_per_seg = std.f64.round(if seg_sec > 0.1f64 { seg_sec * fps_f } else { 2.0f64 * fps_f }).to_u64()
+    if frames_per_seg == 0u64 { frames_per_seg = 1u64 }
+
+    let seg_idx: u64 = 0u64
+    let fi: u64 = 0u64
+    while fi < h264_frames.len() {
+        let batch: Vec<Vec<u8>> = []
+        let base_t = fi * sample_dur.to_u64()
+        for _ in 0u64..frames_per_seg {
+            if fi >= h264_frames.len() { break }
+            batch.push(annexb_to_avcc_sample(h264_frames[fi].view_of()))
+            fi += 1u64
+        }
+        let seg_bytes = build_fmp4_media_segment((seg_idx + 1u64).to_u32(), base_t, sample_dur, batch)
+        let seg_name = "${stem}_chunk_${pad3(seg_idx)}.m4s"
+        bffmpeg.cli.pipeline_m2.write_all_file("${dir}${seg_name}", seg_bytes.view_of())?
+        seg_idx += 1u64
+    }
+
+    let total_ms = ((h264_frames.len().to_f64() / fps_f) * 1000.0f64).to_u64()
+    let seg_dur_ticks = frames_per_seg * sample_dur.to_u64()
+    let mpd_buf = std.bytes.Bytes.with_capacity(1024u64)
+    mpd_buf.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n")
+    mpd_buf.push_str("<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" type=\"static\" mediaPresentationDuration=\"PT${total_ms / 1000u64}.${pad3(total_ms % 1000u64)}S\" minBufferTime=\"PT1.000S\" profiles=\"urn:mpeg:dash:profile:isoff-live:2011\">\n")
+    mpd_buf.push_str("  <Period id=\"0\" start=\"PT0.0S\">\n")
+    mpd_buf.push_str("    <AdaptationSet id=\"0\" contentType=\"video\" mimeType=\"video/mp4\" segmentAlignment=\"true\">\n")
+    mpd_buf.push_str("      <Representation id=\"0\" codecs=\"avc1.42c01f\" width=\"${width}\" height=\"${height}\" frameRate=\"${fps_num}/${fps_den}\" bandwidth=\"500000\">\n")
+    mpd_buf.push_str("        <SegmentTemplate timescale=\"${timescale}\" duration=\"${seg_dur_ticks}\" initialization=\"${init_name}\" media=\"${stem}_chunk_")
+    mpd_buf.push_bytes(b"$Number%03d$")
+    mpd_buf.push_str(".m4s\" startNumber=\"0\"/>\n")
+    mpd_buf.push_str("      </Representation>\n")
+    mpd_buf.push_str("    </AdaptationSet>\n")
+    mpd_buf.push_str("  </Period>\n")
+    mpd_buf.push_str("</MPD>\n")
+    let mpd_bytes = std.bytes.Bytes.into_vec(move mpd_buf)
+    bffmpeg.cli.pipeline_m2.write_all_file(mpd_path, mpd_bytes.view_of())?
+    seg_idx
+}
+
+priv fn extract_xml_attr(xml: [u8], key: [u8]) -> Option<str> {
+    let kl = key.len()
+    if xml.len() < kl + 3u64 { return .None }
+    for i in 0u64..(xml.len() - kl - 2u64) {
+        let ok = true
+        for k in 0u64..kl { if xml[i + k] != key[k] { ok = false; break } }
+        if ok && xml[i + kl] == '=' && xml[i + kl + 1u64] == '"' {
+            let s = i + kl + 2u64
+            let e = s
+            while e < xml.len() && xml[e] != '"' { e += 1u64 }
+            return .Some(bytes_to_str(xml[s..e]))
+        }
+    }
+    .None
+}
+
+priv fn parse_u64_str(s: str) -> u64 {
+    let b = std.bytes.of_str(s)
+    let v: u64 = 0u64
+    for i in 0u64..b.len() {
+        if b[i] >= '0' && b[i] <= '9' { v = v * 10u64 + (b[i] - '0').to_u64() }
+    }
+    v
+}
+
+pub fn parse_dash_mpd(xml: [u8], base_url: str) -> DashManifest fails { bffmpeg.avutil.error.AvError } {
+    let w = match extract_xml_attr(xml, b"width") { .Some(s) => parse_u64_str(s).to_u32(), .None => 0u32 }
+    let h = match extract_xml_attr(xml, b"height") { .Some(s) => parse_u64_str(s).to_u32(), .None => 0u32 }
+    let init_rel = match extract_xml_attr(xml, b"initialization") { .Some(s) => s, .None => "" }
+    let media_rel = match extract_xml_attr(xml, b"media") { .Some(s) => s, .None => "" }
+    let start_num = match extract_xml_attr(xml, b"startNumber") { .Some(s) => parse_u64_str(s), .None => 0u64 }
+    let codecs = match extract_xml_attr(xml, b"codecs") { .Some(s) => s, .None => "avc1" }
+    let timescale = match extract_xml_attr(xml, b"timescale") { .Some(s) => parse_u64_str(s), .None => 90000u64 }
+    let seg_dur = match extract_xml_attr(xml, b"duration") { .Some(s) => parse_u64_str(s), .None => 180000u64 }
+    let dur_sec: f64 = 0.0f64
+    match extract_xml_attr(xml, b"mediaPresentationDuration") {
+        .Some(ds) => {
+            let db = std.bytes.of_str(ds)
+            let cur: f64 = 0.0f64
+            let in_frac = false
+            let div: f64 = 1.0f64
+            for i in 0u64..db.len() {
+                let c = db[i]
+                if c >= '0' && c <= '9' {
+                    if !in_frac { cur = cur * 10.0f64 + (c - '0').to_f64() }
+                    else { div *= 10.0f64; cur += (c - '0').to_f64() / div }
+                } else if c == '.' { in_frac = true }
+                else if c == 'M' { dur_sec += cur * 60.0f64; cur = 0.0f64; in_frac = false; div = 1.0f64 }
+                else if c == 'S' { dur_sec += cur; cur = 0.0f64; in_frac = false; div = 1.0f64 }
+            }
+        }
+        .None => {}
+    }
+    let seg_s = if timescale > 0u64 { seg_dur.to_f64() / timescale.to_f64() } else { 2.0f64 }
+    let seg_cnt = if dur_sec > 0.0f64 && seg_s > 0.01f64 { std.f64.ceil(dur_sec / seg_s).to_u64() } else { 1u64 }
+    let init_uri = if !init_rel.is_empty() { bffmpeg.avformat.http.resolve_relative_url(base_url.clone(), init_rel) } else { "" }
+    DashManifest { width: w, height: h, init_uri, media_template: media_rel, start_number: start_num, segment_count: seg_cnt, duration_sec: dur_sec, codecs }
+}
+
+priv fn expand_dash_number(tmpl: str, num: u64) -> str {
+    let b = std.bytes.of_str(tmpl)
+    let out = std.bytes.Bytes.with_capacity(b.len() + 8u64)
+    let i: u64 = 0u64
+    while i < b.len() {
+        if i + 7u64 <= b.len() && bytes_to_str(b[i..(i + 7u64)]) == "$$Number" {
+            let end = i + 7u64
+            while end < b.len() && b[end] != '$' { end += 1u64 }
+            let fmt = bytes_to_str(b[(i + 7u64)..end])
+            if fmt == "%03d" { out.push_str(pad3(num)) } else { out.push_u64(num) }
+            i = if end < b.len() { end + 1u64 } else { end }
+        } else {
+            out.push_byte(b[i])
+            i += 1u64
+        }
+    }
+    bytes_to_str(out.view_of())
+}
+
+pub fn fetch_dash_h264(
+    mpd_url: str
+    user_agent: str
+    extra_headers: str
+) -> (DashManifest, Vec<u8>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns }
+    fails { bffmpeg.avutil.error.AvError }
+{
+    let xml = bffmpeg.avformat.http.fetch_resource(mpd_url.clone(), user_agent.clone(), extra_headers.clone())?
+    let man = parse_dash_mpd(xml.view_of(), mpd_url.clone())?
+    let out = std.bytes.Bytes.with_capacity(65536u64)
+
+    if !man.init_uri.is_empty() {
+        let init = bffmpeg.avformat.http.fetch_resource(man.init_uri.clone(), user_agent.clone(), extra_headers.clone())?
+        let iv = init.view_of()
+        let lim = if iv.len() > 16u64 { iv.len() - 16u64 } else { 0u64 }
+        for i in 0u64..lim {
+            if iv[i] == 'a' && iv[i + 1u64] == 'v' && iv[i + 2u64] == 'c' && iv[i + 3u64] == 'C' {
+                let p = i + 9u64
+                if p < iv.len() {
+                    let nsps = (iv[p] & 0x1fu8).to_u64()
+                    p += 1u64
+                    for _ in 0u64..nsps {
+                        if p + 2u64 > iv.len() { break }
+                        let sl = (iv[p].to_u64() << 8u64) | iv[p + 1u64].to_u64()
+                        p += 2u64
+                        if p + sl <= iv.len() {
+                            out.push_u32_be(1u32)
+                            out.push_bytes(iv[p..(p + sl)])
+                            p += sl
+                        }
+                    }
+                    if p < iv.len() {
+                        let npps = iv[p].to_u64()
+                        p += 1u64
+                        for _ in 0u64..npps {
+                            if p + 2u64 > iv.len() { break }
+                            let pl = (iv[p].to_u64() << 8u64) | iv[p + 1u64].to_u64()
+                            p += 2u64
+                            if p + pl <= iv.len() {
+                                out.push_u32_be(1u32)
+                                out.push_bytes(iv[p..(p + pl)])
+                                p += pl
+                            }
+                        }
+                    }
+                }
+                break
+            }
+        }
+    }
+
+    for si in 0u64..man.segment_count {
+        let rel = expand_dash_number(man.media_template, man.start_number + si)
+        let uri = bffmpeg.avformat.http.resolve_relative_url(mpd_url, rel)
+        let seg = bffmpeg.avformat.http.fetch_resource(uri, user_agent, extra_headers)?
+        let sv = seg.view_of()
+        let pos: u64 = 0u64
+        while pos + 8u64 <= sv.len() {
+            let bsz = ((sv[pos].to_u64() << 24u64) | (sv[pos + 1u64].to_u64() << 16u64) | (sv[pos + 2u64].to_u64() << 8u64) | sv[pos + 3u64].to_u64())
+            if bsz < 8u64 || pos + bsz > sv.len() { break }
+            if sv[pos + 4u64] == 'm' && sv[pos + 5u64] == 'd' && sv[pos + 6u64] == 'a' && sv[pos + 7u64] == 't' {
+                let p = pos + 8u64
+                let end = pos + bsz
+                while p + 4u64 <= end {
+                    let nlen = ((sv[p].to_u64() << 24u64) | (sv[p + 1u64].to_u64() << 16u64) | (sv[p + 2u64].to_u64() << 8u64) | sv[p + 3u64].to_u64())
+                    p += 4u64
+                    if nlen == 0u64 || p + nlen > end { break }
+                    out.push_u32_be(1u32)
+                    out.push_bytes(sv[p..(p + nlen)])
+                    p += nlen
+                }
+            }
+            pos += bsz
+        }
+    }
+    (man, std.bytes.Bytes.into_vec(move out))
+}

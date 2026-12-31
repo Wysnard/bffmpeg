@@ -1,19 +1,33 @@
 namespace bffmpeg.cli.args
 
-// FFmpeg-compatible CLI argument parser.
-// Preserves FFmpeg's positional distinction between input options (before -i) and output options (after -i).
+// FFmpeg-compatible CLI argument parser covering Milestones 1–5.
+// Preserves FFmpeg's positional distinction between input options (before -i) and output options (after -i),
+// and supports multiple `-i` inputs, `-r`, `-level`, `-sws_flags`, `-c:s`, `-hwaccel`, HLS/DASH/HTTP flags,
+// and `play` / `ffplay` playback mode.
 
 @derive(Copy, Eq)
 pub enum CliMode {
     NoArgs
     Transcode
     Probe
+    Play
     Version
     Help
     ListFormats
     ListCodecs
     ListFilters
     ListPixFmts
+    ListHwaccels
+}
+
+pub struct InputSpec {
+    pub path: str
+    pub fmt: str
+    pub rate: u32
+    pub channels: u16
+    pub ss_us: i64
+    pub dur_us: i64
+    pub fps_spec: str
 }
 
 pub struct CliOptions {
@@ -22,16 +36,34 @@ pub struct CliOptions {
     pub input_fmt: str
     pub input_rate: u32
     pub input_channels: u16
+    pub inputs: Vec<InputSpec>
     pub output_path: str
     pub output_fmt: str
     pub codec_all: str
     pub codec_audio: str
     pub codec_video: str
+    pub codec_subtitle: str
     pub sample_rate: u32
     pub channels: u16
     pub pix_fmt: str
     pub audio_filter: str
     pub video_filter: str
+    pub in_fps_spec: str
+    pub out_fps_spec: str
+    pub ffv1_level: i32
+    pub sws_flags: str
+    pub audio_bitrate: u32
+    pub video_bitrate: u32
+    pub crf: i32
+    pub gop_size: u32
+    pub hwaccel: str
+    pub hls_time: u32
+    pub http_headers: str
+    pub user_agent: str
+    pub play_autoexit: bool
+    pub play_nodisp: bool
+    pub play_width: u32
+    pub play_height: u32
     pub ss_us: i64
     pub duration_us: i64
     pub in_ss_us: i64
@@ -62,16 +94,34 @@ pub fn default_options() -> CliOptions {
         input_fmt: ""
         input_rate: 0u32
         input_channels: 0u16
+        inputs: []
         output_path: ""
         output_fmt: ""
         codec_all: ""
         codec_audio: ""
         codec_video: ""
+        codec_subtitle: ""
         sample_rate: 0u32
         channels: 0u16
         pix_fmt: ""
         audio_filter: ""
         video_filter: ""
+        in_fps_spec: ""
+        out_fps_spec: ""
+        ffv1_level: 3i32
+        sws_flags: ""
+        audio_bitrate: 128000u32
+        video_bitrate: 1000000u32
+        crf: 28i32
+        gop_size: 30u32
+        hwaccel: "none"
+        hls_time: 2u32
+        http_headers: ""
+        user_agent: "bffmpeg/1.0"
+        play_autoexit: false
+        play_nodisp: false
+        play_width: 0u32
+        play_height: 0u32
         ss_us: 0i64
         duration_us: -1i64
         in_ss_us: 0i64
@@ -114,6 +164,30 @@ priv fn parse_pos_u32(val: str, flag: str) -> u32 fails { bffmpeg.avutil.error.A
     v.to_u32()
 }
 
+priv fn parse_bitrate(val: str, flag: str) -> u32 fails { bffmpeg.avutil.error.AvError } {
+    let s = std.text.ascii_lower_str(val.trim())
+    if s.is_empty() {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "empty bitrate for $flag" }
+    }
+    let mult: u64 = 1u64
+    let num_s = s.clone()
+    if s.ends_with("k") {
+        mult = 1000u64
+        num_s = s[0u64..(s.len() - 1u64)].clone()
+    } else if s.ends_with("m") {
+        mult = 1000000u64
+        num_s = s[0u64..(s.len() - 1u64)].clone()
+    }
+    let v = std.num.parse_u64(num_s) catch {
+        _ => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "invalid bitrate for $flag: $val" }
+    }
+    let total = v * mult
+    if total == 0u64 || total > 4294967295u64 {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "bitrate out of range for $flag: $val" }
+    }
+    total.to_u32()
+}
+
 priv fn parse_log_level(lvl: str) -> (str, i32) fails { bffmpeg.avutil.error.AvError } {
     let clean = std.text.ascii_lower_str(lvl)
     if clean == "quiet" || clean == "-8" { return ("quiet", -8i32) }
@@ -136,6 +210,13 @@ pub fn parse(args: Vec<str>) -> CliOptions fails { bffmpeg.avutil.error.AvError 
     }
 
     let seen_input = false
+    let pending_fmt = ""
+    let pending_rate: u32 = 0u32
+    let pending_ch: u16 = 0u16
+    let pending_ss: i64 = 0i64
+    let pending_dur: i64 = -1i64
+    let pending_fps = ""
+
     let in_ss_us: i64 = 0i64
     let in_dur_us: i64 = -1i64
     let in_to_us: i64 = -1i64
@@ -149,6 +230,9 @@ pub fn parse(args: Vec<str>) -> CliOptions fails { bffmpeg.avutil.error.AvError 
         let a = args[i]
         if a == "probe" && !seen_input && opts.mode == CliMode.Transcode && opts.output_path.is_empty() {
             opts.mode = CliMode.Probe
+            i += 1u64
+        } else if (a == "play" || a == "ffplay") && !seen_input && opts.mode == CliMode.Transcode && opts.output_path.is_empty() {
+            opts.mode = CliMode.Play
             i += 1u64
         } else if a == "-version" || a == "--version" || a == "-V" {
             opts.mode = CliMode.Version
@@ -168,17 +252,45 @@ pub fn parse(args: Vec<str>) -> CliOptions fails { bffmpeg.avutil.error.AvError 
         } else if a == "-pix_fmts" {
             opts.mode = CliMode.ListPixFmts
             return opts
+        } else if a == "-hwaccels" {
+            opts.mode = CliMode.ListHwaccels
+            return opts
         } else if a == "-i" {
-            if !opts.input_path.is_empty() {
-                fail bffmpeg.avutil.error.AvError.Unsupported { msg: "multiple inputs (-i) are not supported in Milestone 1" }
+            let p = need_val(args, i, a)?
+            let spec = InputSpec {
+                path: p.clone()
+                fmt: pending_fmt.clone()
+                rate: pending_rate
+                channels: pending_ch
+                ss_us: pending_ss
+                dur_us: pending_dur
+                fps_spec: pending_fps.clone()
             }
-            opts.input_path = need_val(args, i, a)?
+            if opts.inputs.len() == 0u64 {
+                opts.input_path = p
+                opts.input_fmt = pending_fmt.clone()
+                opts.input_rate = pending_rate
+                opts.input_channels = pending_ch
+                opts.in_fps_spec = pending_fps.clone()
+            }
+            opts.inputs.push(spec)
+            pending_fmt = ""
+            pending_rate = 0u32
+            pending_ch = 0u16
+            pending_ss = 0i64
+            pending_dur = -1i64
+            pending_fps = ""
             seen_input = true
             i += 2u64
         } else if a == "-f" {
             let v = need_val(args, i, a)?
-            if !seen_input {
-                opts.input_fmt = v
+            // Look ahead: if another -i appears later, this -f applies to the next input!
+            let has_later_i = false
+            for k in (i + 2u64)..n {
+                if args[k] == "-i" { has_later_i = true; break }
+            }
+            if !seen_input || has_later_i {
+                pending_fmt = v
             } else {
                 opts.output_fmt = v
             }
@@ -192,10 +304,17 @@ pub fn parse(args: Vec<str>) -> CliOptions fails { bffmpeg.avutil.error.AvError 
         } else if a == "-c:v" || a == "-vcodec" || a == "-codec:v" {
             opts.codec_video = need_val(args, i, a)?
             i += 2u64
+        } else if a == "-c:s" || a == "-scodec" || a == "-codec:s" {
+            opts.codec_subtitle = need_val(args, i, a)?
+            i += 2u64
         } else if a == "-ar" {
             let v = parse_pos_u32(need_val(args, i, a)?, a)?
-            if !seen_input {
-                opts.input_rate = v
+            let has_later_i = false
+            for k in (i + 2u64)..n {
+                if args[k] == "-i" { has_later_i = true; break }
+            }
+            if !seen_input || has_later_i {
+                pending_rate = v
             } else {
                 opts.sample_rate = v
             }
@@ -205,11 +324,81 @@ pub fn parse(args: Vec<str>) -> CliOptions fails { bffmpeg.avutil.error.AvError 
             if v > 32u32 {
                 fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "channel count $v exceeds max 32" }
             }
-            if !seen_input {
-                opts.input_channels = v.to_u16()
+            let has_later_i = false
+            for k in (i + 2u64)..n {
+                if args[k] == "-i" { has_later_i = true; break }
+            }
+            if !seen_input || has_later_i {
+                pending_ch = v.to_u16()
             } else {
                 opts.channels = v.to_u16()
             }
+            i += 2u64
+        } else if a == "-r" {
+            let v = need_val(args, i, a)?
+            let _ = bffmpeg.avfilter.fps.parse_frame_rate(v)?
+            let has_later_i = false
+            for k in (i + 2u64)..n {
+                if args[k] == "-i" { has_later_i = true; break }
+            }
+            if !seen_input || has_later_i {
+                pending_fps = v
+            } else {
+                opts.out_fps_spec = v
+            }
+            i += 2u64
+        } else if a == "-level" {
+            let v = need_val(args, i, a)?
+            let lv = std.num.parse_i64(v) catch {
+                _ => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "invalid -level '$v'" }
+            }
+            opts.ffv1_level = lv.to_i32()
+            i += 2u64
+        } else if a == "-sws_flags" {
+            let v = need_val(args, i, a)?
+            if bffmpeg.swscale.scale.parse_scale_algo(v).is_none() {
+                fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "unsupported -sws_flags '$v' (supported: bicubic, bilinear, area, neighbor, auto)" }
+            }
+            opts.sws_flags = v
+            i += 2u64
+        } else if a == "-b:a" || a == "-ab" {
+            opts.audio_bitrate = parse_bitrate(need_val(args, i, a)?, a)?
+            i += 2u64
+        } else if a == "-b:v" || a == "-vb" {
+            opts.video_bitrate = parse_bitrate(need_val(args, i, a)?, a)?
+            i += 2u64
+        } else if a == "-crf" || a == "-q:v" || a == "-q:a" {
+            let v = std.num.parse_i64(need_val(args, i, a)?) catch {
+                _ => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "invalid integer for $a" }
+            }
+            opts.crf = v.to_i32()
+            i += 2u64
+        } else if a == "-g" {
+            opts.gop_size = parse_pos_u32(need_val(args, i, a)?, a)?
+            i += 2u64
+        } else if a == "-hwaccel" {
+            opts.hwaccel = std.text.ascii_lower_str(need_val(args, i, a)?)
+            i += 2u64
+        } else if a == "-hls_time" || a == "-seg_duration" {
+            opts.hls_time = parse_pos_u32(need_val(args, i, a)?, a)?
+            i += 2u64
+        } else if a == "-headers" {
+            opts.http_headers = need_val(args, i, a)?
+            i += 2u64
+        } else if a == "-user_agent" {
+            opts.user_agent = need_val(args, i, a)?
+            i += 2u64
+        } else if a == "-autoexit" {
+            opts.play_autoexit = true
+            i += 1u64
+        } else if a == "-nodisp" {
+            opts.play_nodisp = true
+            i += 1u64
+        } else if a == "-x" && opts.mode == CliMode.Play {
+            opts.play_width = parse_pos_u32(need_val(args, i, a)?, a)?
+            i += 2u64
+        } else if a == "-y" && opts.mode == CliMode.Play {
+            opts.play_height = parse_pos_u32(need_val(args, i, a)?, a)?
             i += 2u64
         } else if a == "-af" || a == "-filter:a" {
             opts.audio_filter = need_val(args, i, a)?
@@ -231,17 +420,27 @@ pub fn parse(args: Vec<str>) -> CliOptions fails { bffmpeg.avutil.error.AvError 
             i += 2u64
         } else if a == "-ss" {
             let v = bffmpeg.avutil.rational.parse_time_us(need_val(args, i, a)?)?
-            if !seen_input { in_ss_us = v } else { out_ss_us = v }
+            if !seen_input {
+                in_ss_us = v
+                pending_ss = v
+            } else {
+                out_ss_us = v
+            }
             i += 2u64
         } else if a == "-t" {
             let v = bffmpeg.avutil.rational.parse_time_us(need_val(args, i, a)?)?
-            if !seen_input { in_dur_us = v } else { out_dur_us = v }
+            if !seen_input {
+                in_dur_us = v
+                pending_dur = v
+            } else {
+                out_dur_us = v
+            }
             i += 2u64
         } else if a == "-to" {
             let v = bffmpeg.avutil.rational.parse_time_us(need_val(args, i, a)?)?
             if !seen_input { in_to_us = v } else { out_to_us = v }
             i += 2u64
-        } else if a == "-frames:v" || a == "-vframes" {
+        } else if a == "-frames:v" || a == "-vframes" || a == "-frames" {
             let f = parse_pos_u32(need_val(args, i, a)?, a)?
             opts.max_frames = f.to_i64()
             i += 2u64
@@ -259,10 +458,10 @@ pub fn parse(args: Vec<str>) -> CliOptions fails { bffmpeg.avutil.error.AvError 
             i += 1u64
         } else if a == "-movflags" {
             let v = std.text.ascii_lower_str(need_val(args, i, a)?)
-            if v == "+faststart" || v == "faststart" {
+            if v == "+faststart" || v == "faststart" || v.contains("frag_keyframe") || v.contains("empty_moov") {
                 opts.faststart = true
             } else {
-                fail bffmpeg.avutil.error.AvError.Unsupported { msg: "movflags '$v' is not implemented in Milestone 1 (supported: +faststart)" }
+                fail bffmpeg.avutil.error.AvError.Unsupported { msg: "movflags '$v' is not supported (supported: +faststart, frag_keyframe)" }
             }
             i += 2u64
         } else if a == "-y" {
@@ -271,7 +470,7 @@ pub fn parse(args: Vec<str>) -> CliOptions fails { bffmpeg.avutil.error.AvError 
         } else if a == "-n" {
             opts.never_overwrite = true
             i += 1u64
-        } else if a == "-hide_banner" || a == "-nostats" || a == "-stats" || a == "-nostdin" {
+        } else if a == "-hide_banner" || a == "-nostats" || a == "-stats" || a == "-nostdin" || a == "-shortest" {
             opts.hide_banner = true
             i += 1u64
         } else if a == "-bitexact" {
@@ -289,19 +488,13 @@ pub fn parse(args: Vec<str>) -> CliOptions fails { bffmpeg.avutil.error.AvError 
             opts.loglevel = clean
             opts.log_level = num
             i += 2u64
-        } else if a == "-threads" {
+        } else if a == "-threads" || a == "-preset" || a == "-profile:v" || a == "-tune" || a == "-strict" {
             let v = need_val(args, i, a)?
-            opts.threads_requested = v
+            if a == "-threads" { opts.threads_requested = v }
             i += 2u64
         } else if a == "-map" {
             opts.map_specs.push(need_val(args, i, a)?)
             i += 2u64
-        } else if a == "-r" {
-            let _ = need_val(args, i, a)?
-            fail bffmpeg.avutil.error.AvError.Unsupported { msg: "frame rate conversion (-r) is not implemented in Milestone 1" }
-        } else if a == "-strict" {
-            let _ = need_val(args, i, a)?
-            fail bffmpeg.avutil.error.AvError.Unsupported { msg: "option '$a' is not implemented in Milestone 1" }
         } else if a == "-of" || a == "-print_format" {
             let v = need_val(args, i, a)?
             let vl = std.text.ascii_lower_str(v)
@@ -317,17 +510,20 @@ pub fn parse(args: Vec<str>) -> CliOptions fails { bffmpeg.avutil.error.AvError 
             opts.json_output = true
             i += 1u64
         } else if a.starts_with("-") && a != "-" {
-            fail bffmpeg.avutil.error.AvError.Unsupported { msg: "unrecognized option '$a' (run `bffmpeg -help` for supported Milestone 1 flags)" }
+            fail bffmpeg.avutil.error.AvError.Unsupported { msg: "unrecognized option '$a' (run `bffmpeg -help` for supported flags)" }
         } else {
-            if opts.mode == CliMode.Probe {
+            if opts.mode == CliMode.Probe || opts.mode == CliMode.Play {
                 if !opts.input_path.is_empty() {
-                    fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "probe accepts a single input file (got '${opts.input_path}' and '$a')" }
+                    fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "expected a single input file (got '${opts.input_path}' and '$a')" }
                 }
                 opts.input_path = a.clone()
+                if !pending_fmt.is_empty() { opts.input_fmt = pending_fmt.clone() }
+                if pending_rate > 0u32 { opts.input_rate = pending_rate }
+                if pending_ch > 0u16 { opts.input_channels = pending_ch }
                 seen_input = true
             } else {
                 if !opts.output_path.is_empty() {
-                    fail bffmpeg.avutil.error.AvError.Unsupported { msg: "multiple output files ('${opts.output_path}' and '$a') are not supported in Milestone 1" }
+                    fail bffmpeg.avutil.error.AvError.Unsupported { msg: "multiple output files ('${opts.output_path}' and '$a') are not supported" }
                 }
                 opts.output_path = a.clone()
             }
@@ -335,9 +531,6 @@ pub fn parse(args: Vec<str>) -> CliOptions fails { bffmpeg.avutil.error.AvError 
         }
     }
 
-    // Resolve input vs output trim window after parsing all flags (order-independent, matching FFmpeg!).
-    // Input -to is measured in input timeline (relative to 0, so effective input duration = in_to - in_ss).
-    // Output -to is measured in output timeline (starting at 0 after input -ss, so output duration = out_to - out_ss).
     let eff_in_dur: i64 = in_dur_us
     if in_to_us >= 0i64 {
         if in_to_us < in_ss_us {

@@ -1,0 +1,287 @@
+namespace bffmpeg.avformat.http
+
+// Pure-Blood HTTP/1.1 Protocol Client for Milestone 5 (over `std.sys.Net` + `std.sys.Dns`).
+// Supports GET, redirects (301/302/303/307/308), chunked transfer encoding, Content-Length,
+// custom `-headers` and `-user_agent`, and transparent local-or-HTTP resource fetching for HLS/DASH.
+
+pub struct HttpUrl {
+    pub scheme: str
+    pub host: str
+    pub port: u16
+    pub path: str
+}
+
+pub struct HttpResponse {
+    pub status: u32
+    pub content_type: str
+    pub location: str
+    pub body: Vec<u8>
+}
+
+priv fn bytes_to_str(data: [u8]) -> str {
+    std.text.from_utf8_lossy(data)
+}
+
+pub fn is_http_url(s: str) -> bool {
+    s.starts_with("http://") || s.starts_with("https://")
+}
+
+pub fn parse_url(url: str) -> HttpUrl fails { bffmpeg.avutil.error.AvError } {
+    let b = std.bytes.of_str(url)
+    let start: u64 = 0u64
+    let default_port: u16 = 80u16
+    if url.starts_with("http://") {
+        start = 7u64
+    } else if url.starts_with("https://") {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "TLS/https:// requires TLS transport; use http:// URL or local file" }
+    } else {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "invalid HTTP URL: $url" }
+    }
+
+    let slash = b.len()
+    for i in start..b.len() {
+        if b[i] == '/' { slash = i; break }
+    }
+    let hostport = b[start..slash]
+    let path = if slash < b.len() { bytes_to_str(b[slash..b.len()]) } else { "/" }
+    let colon: i64 = -1i64
+    for i in 0u64..hostport.len() {
+        if hostport[i] == ':' { colon = i.to_i64() }
+    }
+    let host = if colon >= 0i64 { bytes_to_str(hostport[0u64..colon.to_u64()]) } else { bytes_to_str(hostport) }
+    let port: u16 = if colon >= 0i64 {
+        let pb = hostport[(colon.to_u64() + 1u64)..hostport.len()]
+        let v: u32 = 0u32
+        for k in 0u64..pb.len() {
+            if pb[k] >= '0' && pb[k] <= '9' { v = v * 10u32 + (pb[k] - '0').to_u32() }
+        }
+        if v == 0u32 || v > 65535u32 { default_port } else { v.to_u16() }
+    } else { default_port }
+
+    HttpUrl { scheme: "http", host, port, path }
+}
+
+pub fn resolve_relative_url(base_url: str, rel: str) -> str {
+    if is_http_url(rel.clone()) { return rel.clone() }
+    let rb = std.bytes.of_str(rel)
+    if rb.len() == 0u64 { return base_url.clone() }
+    if is_http_url(base_url.clone()) {
+        let bb = std.bytes.of_str(base_url)
+        if rb[0] == '/' {
+            let slash_cnt: u32 = 0u32
+            let origin_end = bb.len()
+            for i in 0u64..bb.len() {
+                if bb[i] == '/' {
+                    slash_cnt += 1u32
+                    if slash_cnt == 3u32 { origin_end = i; break }
+                }
+            }
+            let origin = bytes_to_str(bb[0u64..origin_end])
+            return "${origin}${rel}"
+        }
+        let last_slash: i64 = -1i64
+        for i in 0u64..bb.len() { if bb[i] == '/' { last_slash = i.to_i64() } }
+        if last_slash >= 7i64 {
+            let dir = bytes_to_str(bb[0u64..(last_slash.to_u64() + 1u64)])
+            return "${dir}${rel}"
+        }
+        return "${base_url}/${rel}"
+    }
+    if rb[0] == '/' { return rel.clone() }
+    let bb = std.bytes.of_str(base_url)
+    let last_slash: i64 = -1i64
+    for i in 0u64..bb.len() { if bb[i] == '/' { last_slash = i.to_i64() } }
+    if last_slash >= 0i64 {
+        let dir = bytes_to_str(bb[0u64..(last_slash.to_u64() + 1u64)])
+        return "${dir}${rel}"
+    }
+    rel.clone()
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 { return .None }
+    for i in 0u64..(buf.len() - 3u64) {
+        if buf[i] == '\r' && buf[i + 1u64] == '\n' && buf[i + 2u64] == '\r' && buf[i + 3u64] == '\n' {
+            return .Some(i + 4u64)
+        }
+    }
+    .None
+}
+
+priv fn decode_chunked(raw: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let pos: u64 = 0u64
+    let n = raw.len()
+    while pos < n {
+        let sz: u64 = 0u64
+        let nl = n
+        let semi = n
+        for i in pos..n {
+            if raw[i] == ';' && semi == n { semi = i }
+            if raw[i] == '\n' { nl = i; break }
+        }
+        let hex_end = if semi < nl { semi } else if nl > pos && raw[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+        for i in pos..hex_end {
+            let c = raw[i]
+            let d: i32 = if c >= '0' && c <= '9' { (c - '0').to_i32() }
+                else if c >= 'a' && c <= 'f' { (c - 'a').to_i32() + 10i32 }
+                else if c >= 'A' && c <= 'F' { (c - 'A').to_i32() + 10i32 }
+                else { -1i32 }
+            if d >= 0i32 { sz = (sz << 4u64) | d.to_u64() }
+        }
+        if nl >= n { break }
+        pos = nl + 1u64
+        if sz == 0u64 { break }
+        let take = if pos + sz <= n { sz } else { n - pos }
+        out.push_bytes(raw[pos..(pos + take)])
+        pos += take
+        if pos < n && raw[pos] == '\r' { pos += 1u64 }
+        if pos < n && raw[pos] == '\n' { pos += 1u64 }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn close_socket_quiet(move fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    std.sys.Net.close(move fd) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn resolve_ipv4(host: str) -> std.sys.Ipv4Addr
+    needs { std.sys.Dns }
+    fails { bffmpeg.avutil.error.AvError }
+{
+    if host == "localhost" {
+        return std.sys.Ipv4Addr { addr: 0x7f000001u32 }
+    }
+    let direct: Option<std.sys.Ipv4Addr> = try { .Some(std.sys.Ipv4Addr.parse(host)?) } catch { std.Malformed { .. } => .None }
+    match direct {
+        .Some(ip) => return ip
+        .None => {}
+    }
+    let addrs = std.sys.Dns.resolve(host) catch {
+        _ => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "DNS lookup failed for host: $host" }
+    }
+    for a in addrs {
+        let parsed: Option<std.sys.Ipv4Addr> = try { .Some(std.sys.Ipv4Addr.parse(a)?) } catch { std.Malformed { .. } => .None }
+        match parsed {
+            .Some(ip) => return ip
+            .None => {}
+        }
+    }
+    fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "no IPv4 address resolved for host: $host" }
+}
+
+pub fn http_get(
+    url_in: str
+    user_agent: str
+    extra_headers: str
+    max_redirects: u32
+) -> HttpResponse
+    needs { std.sys.Net, std.sys.Dns }
+    fails { bffmpeg.avutil.error.AvError }
+{
+    let cur_url = url_in.clone()
+    let ua = if !user_agent.is_empty() { user_agent.clone() } else { "bffmpeg/1.0" }
+    let redirects: u32 = 0u32
+    loop {
+        let u = parse_url(cur_url)?
+        let ip = resolve_ipv4(u.host)?
+        let saddr = std.sys.SocketAddr.V4 { ip, port: u.port }
+        let fd = std.sys.Net.connect(saddr, .None) catch {
+            std.sys.IoError { .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "HTTP connect failed to ${u.host}:${u.port}" }
+        }
+
+        let host_hdr = if u.port == 80u16 { u.host.clone() } else { "${u.host}:${u.port}" }
+        let req = std.bytes.Bytes.with_capacity(256u64)
+        req.push_str("GET ${u.path} HTTP/1.1\r\nHost: ${host_hdr}\r\nUser-Agent: ${ua}\r\nAccept: */*\r\nConnection: close\r\n")
+        if !extra_headers.is_empty() {
+            req.push_str(extra_headers)
+            if !extra_headers.ends_with("\n") { req.push_str("\r\n") }
+        }
+        req.push_str("\r\n")
+
+        let send_ok: bool = try { std.sys.Net.send(fd, req.view_of())?; true } catch { std.sys.IoError { .. } => false }
+        if !send_ok {
+            let _ = close_socket_quiet(move fd)
+            fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "HTTP send failed for $cur_url" }
+        }
+
+        let raw = std.bytes.Bytes.with_capacity(16384u64)
+        loop {
+            let n: u64 = try { std.sys.Net.recv_upto(fd, mut raw, 32768u64)? } catch { std.sys.IoError { .. } => 0u64 }
+            if n == 0u64 { break }
+        }
+        let _ = close_socket_quiet(move fd)
+
+        let rv = raw.view_of()
+        let .Some(body_off) = find_header_end(rv) else {
+            fail bffmpeg.avutil.error.AvError.BadHeader { msg: "malformed HTTP response from $cur_url" }
+        }
+        let hb = rv[0u64..body_off]
+        let status: u32 = 0u32
+        let content_type: str = ""
+        let location: str = ""
+        let is_chunked = false
+
+        let ls: u64 = 0u64
+        let first_line = true
+        for i in 0u64..hb.len() {
+            if hb[i] == '\n' {
+                let end = if i > ls && hb[i - 1u64] == '\r' { i - 1u64 } else { i }
+                let lb = hb[ls..end]
+                ls = i + 1u64
+                if first_line {
+                    first_line = false
+                    let sp: i64 = -1i64
+                    for k in 0u64..lb.len() { if lb[k] == ' ' { sp = k.to_i64(); break } }
+                    if sp >= 0i64 {
+                        let p = sp.to_u64() + 1u64
+                        while p < lb.len() && lb[p] >= '0' && lb[p] <= '9' {
+                            status = status * 10u32 + (lb[p] - '0').to_u32()
+                            p += 1u64
+                        }
+                    }
+                } else {
+                    let col: i64 = -1i64
+                    for k in 0u64..lb.len() { if lb[k] == ':' { col = k.to_i64(); break } }
+                    if col > 0i64 {
+                        let kname = std.text.ascii_lower_str(bytes_to_str(lb[0u64..col.to_u64()]).trim())
+                        let kval = bytes_to_str(lb[(col.to_u64() + 1u64)..lb.len()]).trim()
+                        if kname == "content-type" { content_type = kval }
+                        else if kname == "location" { location = kval }
+                        else if kname == "transfer-encoding" && std.text.ascii_lower_str(kval).starts_with("chunked") {
+                            is_chunked = true
+                        }
+                    }
+                }
+            }
+        }
+
+        if (status == 301u32 || status == 302u32 || status == 303u32 || status == 307u32 || status == 308u32) && !location.is_empty() && redirects < max_redirects {
+            cur_url = resolve_relative_url(cur_url, location)
+            redirects += 1u32
+            continue
+        }
+        if status < 200u32 || status >= 300u32 {
+            fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "HTTP error $status fetching $cur_url" }
+        }
+        let body_raw = rv[body_off..rv.len()]
+        let body = if is_chunked { decode_chunked(body_raw) } else { body_raw.to_vec() }
+        return HttpResponse { status, content_type, location, body }
+    }
+}
+
+pub fn fetch_resource(
+    path_or_url: str
+    user_agent: str
+    extra_headers: str
+) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns }
+    fails { bffmpeg.avutil.error.AvError }
+{
+    if is_http_url(path_or_url.clone()) {
+        let resp = http_get(path_or_url, user_agent, extra_headers, 5u32)?
+        return resp.body
+    }
+    bffmpeg.cli.pipeline_m2.read_all_file(path_or_url)?
+}

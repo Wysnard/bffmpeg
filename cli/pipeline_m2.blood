@@ -1,0 +1,1263 @@
+namespace bffmpeg.cli.pipeline_m2
+
+// Milestone 2 pipelines:
+// - Matroska (.mkv/.mka) and WebM (.webm) probe, demux, remux, trim, and muxing
+// - Ogg (.ogg/.oga/.opus) probe, demux (OggFLAC + M3 Opus/Vorbis hook), and muxing
+// - FFV1 v0/v1 (-level 0 / -level 1) encoding & decoding
+// - Frame-rate conversion (-r) with exact rational CFR drop/duplicate
+// - Multi-input muxing (-i in0 -i in1 ... -map ...)
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for i in 0u64..s.len() {
+        let ch = s.byte(i)
+        if ch == '"' { out.push_str("\\\"") }
+        else if ch == '\\' { out.push_str("\\\\") }
+        else if ch == '\n' { out.push_str("\\n") }
+        else if ch == '\r' { out.push_str("\\r") }
+        else if ch == '\t' { out.push_str("\\t") }
+        else { out.push_byte(ch) }
+    }
+    out.push_byte('"')
+}
+
+priv fn push_secs_6(mut out: std.bytes.Bytes, us: u64) {
+    let sec = us / 1000000u64
+    let frac = us % 1000000u64
+    out.push_u64(sec)
+    out.push_byte('.')
+    let d: u64 = 100000u64
+    while d >= 1u64 {
+        out.push_byte((48u64 + ((frac / d) % 10u64)).to_u8())
+        d = d / 10u64
+    }
+}
+
+priv fn ext_lower(path: str) -> str {
+    let dot_idx: i64 = -1i64
+    for i in 0u64..path.len() {
+        if path.byte(i) == '.' { dot_idx = i.to_i64() }
+    }
+    if dot_idx < 0i64 || (dot_idx.to_u64() + 1u64) >= path.len() { return "" }
+    std.text.ascii_lower_str(path[(dot_idx.to_u64() + 1u64)..path.len()].clone())
+}
+
+priv fn remove_tmp_quiet(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+pub fn write_all_file(path: str, data: [u8]) needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    if path == "-" || path == "pipe:" || path == "pipe:1" || path == "/dev/stdout" {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "container muxer requires a file path (not stdout)" }
+    }
+    let tmp = "${path}.bffmpeg.tmp"
+    let ok = false
+    defer {
+        if !ok {
+            let _ = remove_tmp_quiet(tmp)
+        }
+    }
+    std.sys.Fs.write(tmp, data.to_vec())?
+    std.sys.Fs.rename(tmp, path)?
+    ok = true
+}
+
+pub fn read_all_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError } {
+    std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "cannot read '$path': $kind" }
+    }
+}
+
+// ---- Matroska / WebM Probe ----
+
+pub fn probe_mkv(path: str, file_size: u64, json_output: bool) -> std.bytes.Bytes needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError } {
+    let raw = read_all_file(path)?
+    let mkv = bffmpeg.avformat.mkv.parse_mkv(raw.view_of(), false)?
+    let dur_ns: u64 = if mkv.duration_ticks > 0.0f64 {
+        (mkv.duration_ticks * mkv.timestamp_scale.to_f64()).to_u64()
+    } else {
+        0u64
+    }
+    let dur_us = dur_ns / 1000u64
+    let dur_ms = dur_us / 1000u64
+    let br_bps = if dur_ms > 0u64 { (file_size * 8000u64) / dur_ms } else { 0u64 }
+    let fmt_name = if mkv.doc_type == "webm" { "matroska,webm" } else { "matroska,webm" }
+    let out = std.bytes.Bytes.with_capacity(512u64)
+
+    if json_output {
+        out.push_str("{\"format\":{\"filename\":")
+        push_json_str(mut out, path)
+        out.push_str(",\"format_name\":")
+        push_json_str(mut out, fmt_name)
+        out.push_str(",\"size\":\"")
+        out.push_u64(file_size)
+        out.push_str("\",\"duration\":\"")
+        push_secs_6(mut out, dur_us)
+        out.push_str("\",\"bit_rate\":\"")
+        out.push_u64(br_bps)
+        out.push_str("\",\"nb_streams\":")
+        out.push_u64(mkv.tracks.len())
+        out.push_str("},\"streams\":[")
+        for i in 0u64..mkv.tracks.len() {
+            let t = mkv.tracks[i]
+            if i > 0u64 { out.push_byte(',') }
+            let ctype = if t.track_type == bffmpeg.avformat.mkv.TRACK_VIDEO { "video" }
+                else if t.track_type == bffmpeg.avformat.mkv.TRACK_AUDIO { "audio" }
+                else if t.track_type == bffmpeg.avformat.mkv.TRACK_SUBTITLE { "subtitle" }
+                else { "data" }
+            let cname = bffmpeg.avformat.mkv.pcm_codec_name_for_track(t)
+            out.push_str("{\"index\":")
+            out.push_u64(i)
+            out.push_str(",\"id\":")
+            out.push_u64(t.track_number)
+            out.push_str(",\"codec_type\":")
+            push_json_str(mut out, ctype)
+            out.push_str(",\"codec_name\":")
+            push_json_str(mut out, cname)
+            if t.track_type == bffmpeg.avformat.mkv.TRACK_VIDEO {
+                out.push_str(",\"width\":")
+                out.push_u64(t.width.to_u64())
+                out.push_str(",\"height\":")
+                out.push_u64(t.height.to_u64())
+            } else if t.track_type == bffmpeg.avformat.mkv.TRACK_AUDIO {
+                out.push_str(",\"sample_rate\":")
+                out.push_u64(t.sample_rate.to_u64())
+                out.push_str(",\"channels\":")
+                out.push_u64(t.channels.to_u64())
+            }
+            out.push_byte('}')
+        }
+        out.push_str("]}\n")
+    } else {
+        out.push_str("Input #0, ${mkv.doc_type}, from '$path':\n")
+        out.push_str("  Duration: ")
+        push_secs_6(mut out, dur_us)
+        out.push_str(" s, bitrate: ")
+        out.push_u64(br_bps / 1000u64)
+        out.push_str(" kb/s, size: ")
+        out.push_u64(file_size)
+        out.push_str(" bytes\n")
+        for i in 0u64..mkv.tracks.len() {
+            let t = mkv.tracks[i]
+            let cname = bffmpeg.avformat.mkv.pcm_codec_name_for_track(t)
+            if t.track_type == bffmpeg.avformat.mkv.TRACK_VIDEO {
+                out.push_str("  Stream #0:${i}: Video: ${cname}, ${t.width}x${t.height}\n")
+            } else if t.track_type == bffmpeg.avformat.mkv.TRACK_AUDIO {
+                out.push_str("  Stream #0:${i}: Audio: ${cname}, ${t.sample_rate.to_u64()} Hz, ${t.channels} ch\n")
+            } else if t.track_type == bffmpeg.avformat.mkv.TRACK_SUBTITLE {
+                out.push_str("  Stream #0:${i}: Subtitle: ${cname}\n")
+            } else {
+                out.push_str("  Stream #0:${i}: Data: ${cname}\n")
+            }
+        }
+    }
+    out
+}
+
+// ---- Ogg Probe ----
+
+pub fn probe_ogg(path: str, file_size: u64, json_output: bool) -> std.bytes.Bytes needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError } {
+    let raw = read_all_file(path)?
+    let streams = bffmpeg.avformat.ogg.parse_ogg(raw.view_of())?
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    let dur_us: u64 = 0u64
+    if streams.len() > 0u64 && streams[0].total_granules > 0i64 {
+        let g = streams[0].total_granules.to_u64()
+        let sr = if streams[0].codec_name == "opus" { 48000u64 } else if streams[0].sample_rate > 0u32 { streams[0].sample_rate.to_u64() } else { 44100u64 }
+        let adj = if streams[0].codec_name == "opus" && g > streams[0].pre_skip.to_u64() { g - streams[0].pre_skip.to_u64() } else { g }
+        dur_us = (adj * 1000000u64) / sr
+    }
+    let dur_ms = dur_us / 1000u64
+    let br_bps = if dur_ms > 0u64 { (file_size * 8000u64) / dur_ms } else { 0u64 }
+
+    if json_output {
+        out.push_str("{\"format\":{\"filename\":")
+        push_json_str(mut out, path)
+        out.push_str(",\"format_name\":\"ogg\",\"size\":\"")
+        out.push_u64(file_size)
+        out.push_str("\",\"duration\":\"")
+        push_secs_6(mut out, dur_us)
+        out.push_str("\",\"bit_rate\":\"")
+        out.push_u64(br_bps)
+        out.push_str("\",\"nb_streams\":")
+        out.push_u64(streams.len())
+        out.push_str("},\"streams\":[")
+        for i in 0u64..streams.len() {
+            let s = streams[i]
+            if i > 0u64 { out.push_byte(',') }
+            out.push_str("{\"index\":")
+            out.push_u64(i)
+            out.push_str(",\"codec_type\":\"audio\",\"codec_name\":")
+            push_json_str(mut out, s.codec_name)
+            out.push_str(",\"sample_rate\":")
+            out.push_u64(s.sample_rate.to_u64())
+            out.push_str(",\"channels\":")
+            out.push_u64(s.channels.to_u64())
+            out.push_byte('}')
+        }
+        out.push_str("]}\n")
+    } else {
+        out.push_str("Input #0, ogg, from '$path':\n")
+        out.push_str("  Duration: ")
+        push_secs_6(mut out, dur_us)
+        out.push_str(" s, bitrate: ")
+        out.push_u64(br_bps / 1000u64)
+        out.push_str(" kb/s, size: ")
+        out.push_u64(file_size)
+        out.push_str(" bytes\n")
+        for i in 0u64..streams.len() {
+            let s = streams[i]
+            out.push_str("  Stream #0:${i}: Audio: ${s.codec_name}, ${s.sample_rate} Hz, ${s.channels} ch\n")
+        }
+    }
+    out
+}
+
+// ---- Hash / PCM helpers for M2 pipelines ----
+
+pub fn emit_hash_or_wav(
+    pcm_le: [u8]
+    sample_rate: u32
+    channels: u16
+    bits: u16
+    out_fmt: str
+    out_path: str
+    opts: bffmpeg.cli.args.CliOptions
+) needs { std.sys.Fs, std.sys.Stdio } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    if out_fmt == "null" {
+        return
+    }
+    if out_fmt == "crc" {
+        let crc = bffmpeg.avutil.adler32.update(1u32, pcm_le)
+        let b = std.bytes.Bytes.with_capacity(20u64)
+        b.push_str("CRC=0x")
+        bffmpeg.avutil.adler32.push_hex8(mut b, crc)
+        b.push_byte('\n')
+        if out_path == "-" || out_path.is_empty() {
+            std.sys.Stdio.write_out(b.view_of())?
+        } else {
+            write_all_file(out_path, b.view_of())?
+        }
+        return
+    }
+    if out_fmt == "md5" {
+        let st = bffmpeg.avutil.md5.new()
+        bffmpeg.avutil.md5.update(mut st, pcm_le)
+        let dig = bffmpeg.avutil.md5.finish(mut st)
+        let b = std.bytes.Bytes.with_capacity(48u64)
+        b.push_str("MD5=")
+        bffmpeg.avutil.md5.push_hex(mut b, dig)
+        b.push_byte('\n')
+        if out_path == "-" || out_path.is_empty() {
+            std.sys.Stdio.write_out(b.view_of())?
+        } else {
+            write_all_file(out_path, b.view_of())?
+        }
+        return
+    }
+    if out_fmt == "wav" {
+        let hdr = std.bytes.Bytes.with_capacity(44u64 + pcm_le.len())
+        let fmt_tag: u16 = if bits == 32u16 && opts.codec_audio == "pcm_f32le" { 3u16 } else { 1u16 }
+        bffmpeg.avformat.wav.write_header(mut hdr, fmt_tag, channels, sample_rate, bits, pcm_le.len().to_u32(), 0u32)
+        hdr.push_bytes(pcm_le)
+        write_all_file(out_path, hdr.view_of())?
+        return
+    }
+    if out_fmt == "flac" {
+        let ffmt = flac.Format { sample_rate, channels: channels.to_u8(), bits_per_sample: bits.to_u8() }
+        let enc_bytes = flac.encode(ffmt, pcm_le) catch {
+            e => fail bffmpeg.avutil.error.AvError.BadHeader { msg: "FLAC encode: $e" }
+        }
+        write_all_file(out_path, enc_bytes.view_of())?
+        return
+    }
+    if out_fmt == "mp3" {
+        let mp3_bytes = bffmpeg.avcodec.mp3.encode_mp3_file(pcm_le, sample_rate, channels, opts.audio_bitrate)?
+        write_all_file(out_path, mp3_bytes.view_of())?
+        return
+    }
+    if out_fmt == "aac" || out_fmt == "adts" {
+        let aac_bytes = bffmpeg.avcodec.aac.encode_aac_adts(pcm_le, sample_rate, channels)
+        write_all_file(out_path, aac_bytes.view_of())?
+        return
+    }
+    if out_fmt == "opus" {
+        let opus_bytes = bffmpeg.avcodec.opus.encode_opus_ogg(pcm_le, sample_rate, channels)
+        write_all_file(out_path, opus_bytes.view_of())?
+        return
+    }
+    if out_fmt == "ogg" || out_fmt == "oga" {
+        let ac = std.text.ascii_lower_str(opts.codec_audio)
+        if ac == "vorbis" || ac == "libvorbis" {
+            let vb = bffmpeg.avcodec.vorbis.encode_vorbis_ogg(pcm_le, sample_rate, channels)
+            write_all_file(out_path, vb.view_of())?
+            return
+        }
+        if ac == "opus" || ac == "libopus" {
+            let ob = bffmpeg.avcodec.opus.encode_opus_ogg(pcm_le, sample_rate, channels)
+            write_all_file(out_path, ob.view_of())?
+            return
+        }
+        let ffmt = flac.Format { sample_rate, channels: channels.to_u8(), bits_per_sample: bits.to_u8() }
+        let enc = flac.Encoder.new(ffmt) catch {
+            e => fail bffmpeg.avutil.error.AvError.BadHeader { msg: "OggFLAC encoder init: $e" }
+        }
+        let bos = bffmpeg.avformat.ogg.build_ogg_flac_bos(enc.streaminfo())
+        let cmt = bffmpeg.avformat.ogg.build_ogg_flac_comment()
+        let hdrs: Vec<Vec<u8>> = [bos, cmt]
+        let pkts: Vec<(Vec<u8>, i64)> = []
+        let bs = enc.block_size()
+        let frame_stride = channels.to_u64() * (bits.to_u64() / 8u64)
+        let total_samples = pcm_le.len() / frame_stride
+        let pos_s: u64 = 0u64
+        while pos_s < total_samples {
+            let take = if total_samples - pos_s > bs { bs } else { total_samples - pos_s }
+            let b0 = pos_s * frame_stride
+            let b1 = (pos_s + take) * frame_stride
+            let pkt = enc.encode_frame(pcm_le[b0..b1]) catch {
+                e => fail bffmpeg.avutil.error.AvError.BadHeader { msg: "OggFLAC frame encode: $e" }
+            }
+            pos_s += take
+            pkts.push((pkt, pos_s.to_i64()))
+        }
+        let ogg_bytes = bffmpeg.avformat.ogg.mux_ogg_stream(0x12345678u32, hdrs, pkts)
+        write_all_file(out_path, ogg_bytes.view_of())?
+        return
+    }
+    if out_fmt == "mkv" || out_fmt == "mka" {
+        let codec_id = if opts.codec_audio == "flac" { "A_FLAC" } else { "A_PCM/INT/LIT" }
+        let t = bffmpeg.avformat.mkv.default_track(1u64, bffmpeg.avformat.mkv.TRACK_AUDIO, codec_id)
+        t.sample_rate = sample_rate.to_f64()
+        t.channels = channels
+        t.bit_depth = bits
+        let pkts: Vec<bffmpeg.avformat.mkv.MkvPacket> = []
+        if codec_id == "A_FLAC" {
+            let ffmt = flac.Format { sample_rate, channels: channels.to_u8(), bits_per_sample: bits.to_u8() }
+            let enc = flac.Encoder.new(ffmt) catch {
+                e => fail bffmpeg.avutil.error.AvError.BadHeader { msg: "MKV FLAC init: $e" }
+            }
+            let sh = enc.stream_header()
+            for b in sh { t.codec_private.push(b) }
+            let bs = enc.block_size()
+            let frame_stride = channels.to_u64() * (bits.to_u64() / 8u64)
+            let total_samples = pcm_le.len() / frame_stride
+            let pos_s: u64 = 0u64
+            while pos_s < total_samples {
+                let take = if total_samples - pos_s > bs { bs } else { total_samples - pos_s }
+                let pkt = enc.encode_frame(pcm_le[(pos_s * frame_stride)..((pos_s + take) * frame_stride)]) catch {
+                    e => fail bffmpeg.avutil.error.AvError.BadHeader { msg: "MKV FLAC encode: $e" }
+                }
+                let pts_ns = ((pos_s * 1000000000u64) / sample_rate.to_u64()).to_i64()
+                pkts.push(bffmpeg.avformat.mkv.MkvPacket {
+                    track_number: 1u64
+                    pts_ns
+                    duration_ns: 0u64
+                    is_keyframe: true
+                    data: pkt
+                })
+                pos_s += take
+            }
+        } else {
+            // Chunk PCM into 20ms packets
+            let frame_stride = channels.to_u64() * (bits.to_u64() / 8u64)
+            let chunk_samples = (sample_rate.to_u64() / 50u64)
+            let total_samples = pcm_le.len() / frame_stride
+            let pos_s: u64 = 0u64
+            while pos_s < total_samples {
+                let take = if total_samples - pos_s > chunk_samples { chunk_samples } else { total_samples - pos_s }
+                let pts_ns = ((pos_s * 1000000000u64) / sample_rate.to_u64()).to_i64()
+                pkts.push(bffmpeg.avformat.mkv.MkvPacket {
+                    track_number: 1u64
+                    pts_ns
+                    duration_ns: 0u64
+                    is_keyframe: true
+                    data: pcm_le[(pos_s * frame_stride)..((pos_s + take) * frame_stride)].to_vec()
+                })
+                pos_s += take
+            }
+        }
+        let mkv_bytes = bffmpeg.avformat.mkv.mux_mkv("matroska", [t], pkts)
+        write_all_file(out_path, mkv_bytes.view_of())?
+        return
+    }
+    fail bffmpeg.avutil.error.AvError.Unsupported { msg: "unsupported audio output format '$out_fmt'" }
+}
+
+// ---- Matroska / WebM Transcode & Stream-Copy Remux ----
+
+pub fn run_mkv_source(
+    opts: bffmpeg.cli.args.CliOptions
+    out_fmt: str
+) needs { std.sys.Fs, std.sys.Stdio } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    let raw = read_all_file(opts.input_path)?
+    let mkv = bffmpeg.avformat.mkv.parse_mkv(raw.view_of(), true)?
+    let is_copy = opts.codec_all == "copy" || (opts.codec_video == "copy" && opts.codec_audio == "copy")
+
+    // Filter selected tracks (respect -vn, -an, -sn, -map)
+    let kept_tracks: Vec<bffmpeg.avformat.mkv.MkvTrack> = []
+    for idx in 0u64..mkv.tracks.len() {
+        let t = mkv.tracks[idx]
+        if opts.disable_video && t.track_type == bffmpeg.avformat.mkv.TRACK_VIDEO { continue }
+        if opts.disable_audio && t.track_type == bffmpeg.avformat.mkv.TRACK_AUDIO { continue }
+        if opts.disable_subtitles && t.track_type == bffmpeg.avformat.mkv.TRACK_SUBTITLE { continue }
+        if opts.map_specs.len() > 0u64 {
+            let matched = false
+            for ms in opts.map_specs {
+                if ms == "0" || ms == "0:${idx}" { matched = true }
+                if (ms == "0:v" || ms == "0:v:0" || ms == "0:v?") && t.track_type == bffmpeg.avformat.mkv.TRACK_VIDEO { matched = true }
+                if (ms == "0:a" || ms == "0:a:0" || ms == "0:a?") && t.track_type == bffmpeg.avformat.mkv.TRACK_AUDIO { matched = true }
+                if (ms == "0:s" || ms == "0:s:0" || ms == "0:s?") && t.track_type == bffmpeg.avformat.mkv.TRACK_SUBTITLE { matched = true }
+            }
+            if !matched { continue }
+        }
+        kept_tracks.push(bffmpeg.avformat.mkv.MkvTrack {
+            track_number: t.track_number
+            track_uid: t.track_uid
+            track_type: t.track_type
+            codec_id: t.codec_id.clone()
+            codec_private: t.codec_private.clone()
+            default_duration_ns: t.default_duration_ns
+            width: t.width
+            height: t.height
+            display_width: t.display_width
+            display_height: t.display_height
+            sample_rate: t.sample_rate
+            channels: t.channels
+            bit_depth: t.bit_depth
+            codec_delay_ns: t.codec_delay_ns
+            seek_pre_roll_ns: t.seek_pre_roll_ns
+            language: t.language.clone()
+            name: t.name.clone()
+        })
+    }
+
+    // Stream-copy MKV/WebM -> MKV/WebM (with -ss / -t trim!)
+    if is_copy && (out_fmt == "mkv" || out_fmt == "matroska" || out_fmt == "webm" || out_fmt == "mka") {
+        let ss_ns = opts.ss_us * 1000i64
+        let end_ns: i64 = if opts.duration_us >= 0i64 { ss_ns + opts.duration_us * 1000i64 } else { -1i64 }
+        let kept_pkts: Vec<bffmpeg.avformat.mkv.MkvPacket> = []
+        for p in mkv.packets {
+            let ok_trk = false
+            for kt in kept_tracks {
+                if kt.track_number == p.track_number { ok_trk = true; break }
+            }
+            if !ok_trk { continue }
+            if p.pts_ns < ss_ns { continue }
+            if end_ns >= 0i64 && p.pts_ns >= end_ns { continue }
+            kept_pkts.push(bffmpeg.avformat.mkv.MkvPacket {
+                track_number: p.track_number
+                pts_ns: p.pts_ns - ss_ns
+                duration_ns: p.duration_ns
+                is_keyframe: p.is_keyframe
+                data: p.data.clone()
+            })
+        }
+        let doc_type = if out_fmt == "webm" { "webm" } else { "matroska" }
+        let out_bytes = bffmpeg.avformat.mkv.mux_mkv(doc_type, kept_tracks, kept_pkts)
+        write_all_file(opts.output_path, out_bytes.view_of())?
+        return
+    }
+
+    // Stream-copy hash of MKV packets
+    if is_copy && (out_fmt == "crc" || out_fmt == "md5" || out_fmt == "null") {
+        if out_fmt == "null" { return }
+        let crc: u32 = 1u32
+        let md5_st = bffmpeg.avutil.md5.new()
+        for p in mkv.packets {
+            let ok_trk = false
+            for kt in kept_tracks {
+                if kt.track_number == p.track_number { ok_trk = true; break }
+            }
+            if !ok_trk { continue }
+            if out_fmt == "crc" { crc = bffmpeg.avutil.adler32.update(crc, p.data.view_of()) }
+            else { bffmpeg.avutil.md5.update(mut md5_st, p.data.view_of()) }
+        }
+        let b = std.bytes.Bytes.with_capacity(48u64)
+        if out_fmt == "crc" {
+            b.push_str("CRC=0x")
+            bffmpeg.avutil.adler32.push_hex8(mut b, crc)
+            b.push_byte('\n')
+        } else {
+            b.push_str("MD5=")
+            bffmpeg.avutil.md5.push_hex(mut b, bffmpeg.avutil.md5.finish(mut md5_st))
+            b.push_byte('\n')
+        }
+        std.sys.Stdio.write_out(b.view_of())?
+        return
+    }
+
+    // Decode first video track if FFV1 -> Y4M/AVI/CRC/MD5/MKV
+    for t in kept_tracks {
+        if t.track_type == bffmpeg.avformat.mkv.TRACK_VIDEO && t.codec_id == "V_FFV1" {
+            let use_v1 = t.codec_private.len() == 0u64
+            let frames: Vec<bffmpeg.avutil.frame.VideoFrame> = []
+            if use_v1 {
+                let dec = bffmpeg.avcodec.ffv1_v1.make_v1_decoder(t.width, t.height)
+                for p in mkv.packets {
+                    if p.track_number != t.track_number { continue }
+                    frames.push(bffmpeg.avcodec.ffv1_v1.decode_v1_frame(mut dec, p.data.view_of())?)
+                }
+            } else {
+                let dec = bffmpeg.avcodec.ffv1_codec.make_decoder(t.width, t.height, t.codec_private.view_of())?
+                let pf = bffmpeg.avcodec.ffv1_codec.from_ffv1_pix_fmt(dec.format())?
+                for p in mkv.packets {
+                    if p.track_number != t.track_number { continue }
+                    let pix = dec.decode(p.data.view_of()) catch {
+                        e => fail bffmpeg.avutil.error.AvError.BadHeader { msg: "MKV FFV1 decode: $e" }
+                    }
+                    frames.push(bffmpeg.avutil.frame.VideoFrame { width: t.width, height: t.height, fmt: pf, pts: p.pts_ns, data: pix })
+                }
+            }
+            let fps_num: i64 = if t.default_duration_ns > 0u64 { (1000000000u64 / t.default_duration_ns).to_i64() } else { 25i64 }
+            emit_video_frames(frames, fps_num, 1i64, out_fmt, opts)?
+            return
+        }
+    }
+
+    // Decode first audio track (PCM or FLAC) -> WAV/FLAC/Ogg/CRC/MD5
+    for t in kept_tracks {
+        if t.track_type == bffmpeg.avformat.mkv.TRACK_AUDIO {
+            let sr = if t.sample_rate > 0.0f64 { t.sample_rate.to_u32() } else { 44100u32 }
+            let ch = if t.channels > 0u16 { t.channels } else { 2u16 }
+            let bits = if t.bit_depth > 0u16 { t.bit_depth } else { 16u16 }
+            if t.codec_id == "A_PCM/INT/LIT" || t.codec_id == "A_PCM/FLOAT/IEEE" {
+                let pcm = std.bytes.Bytes.new()
+                for p in mkv.packets {
+                    if p.track_number == t.track_number { pcm.push_bytes(p.data.view_of()) }
+                }
+                emit_hash_or_wav(pcm.view_of(), sr, ch, bits, out_fmt, opts.output_path, opts)?
+                return
+            }
+            if t.codec_id == "A_FLAC" {
+                let dec = flac.Decoder.from_stream_header(t.codec_private.view_of()) catch {
+                    e => fail bffmpeg.avutil.error.AvError.BadHeader { msg: "MKV FLAC header: $e" }
+                }
+                let pcm = std.bytes.Bytes.new()
+                let frame_pcm: Vec<u8> = []
+                for p in mkv.packets {
+                    if p.track_number != t.track_number { continue }
+                    let _ = dec.decode_frame_into(p.data.view_of(), mut frame_pcm) catch {
+                        e => fail bffmpeg.avutil.error.AvError.BadHeader { msg: "MKV FLAC decode: $e" }
+                    }
+                    pcm.push_bytes(frame_pcm.view_of())
+                }
+                let info = dec.info()
+                emit_hash_or_wav(pcm.view_of(), info.format.sample_rate, info.format.channels.to_u16(), info.format.bits_per_sample.to_u16(), out_fmt, opts.output_path, opts)?
+                return
+            }
+        }
+    }
+
+    fail bffmpeg.avutil.error.AvError.Unsupported { msg: "no decodable track found in Matroska/WebM file '${opts.input_path}'" }
+}
+
+// ---- Ogg Demux / Transcode ----
+
+pub fn run_ogg_source(
+    opts: bffmpeg.cli.args.CliOptions
+    out_fmt: str
+) needs { std.sys.Fs, std.sys.Stdio } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    let raw = read_all_file(opts.input_path)?
+    let streams = bffmpeg.avformat.ogg.parse_ogg(raw.view_of())?
+    let s = streams[0]
+    let is_copy = opts.codec_all == "copy" || opts.codec_audio == "copy"
+
+    if is_copy && (out_fmt == "ogg" || out_fmt == "oga" || out_fmt == "opus") {
+        let hdrs: Vec<Vec<u8>> = []
+        let audio: Vec<(Vec<u8>, i64)> = []
+        for p in s.packets {
+            if p.granule_pos == 0i64 && audio.len() == 0u64 {
+                hdrs.push(p.data.clone())
+            } else {
+                audio.push((p.data.clone(), p.granule_pos))
+            }
+        }
+        let out_bytes = bffmpeg.avformat.ogg.mux_ogg_stream(s.serial, hdrs, audio)
+        write_all_file(opts.output_path, out_bytes.view_of())?
+        return
+    }
+
+    if s.codec_name == "flac" {
+        if s.packets.len() == 0u64 || s.packets[0].data.len() < 51u64 {
+            fail bffmpeg.avutil.error.AvError.BadHeader { msg: "truncated OggFLAC BOS packet" }
+        }
+        let si = s.packets[0].data.view_of()[17u64..51u64]
+        let dec = flac.Decoder.from_streaminfo(si) catch {
+            e => fail bffmpeg.avutil.error.AvError.BadHeader { msg: "OggFLAC streaminfo: $e" }
+        }
+        let pcm = std.bytes.Bytes.new()
+        let frame_pcm: Vec<u8> = []
+        for i in 1u64..s.packets.len() {
+            let p = s.packets[i]
+            // Skip FLAC metadata header packets (granule == 0 and first byte isn't 0xff sync)
+            if p.data.len() < 2u64 { continue }
+            if p.data[0] != 0xffu8 || (p.data[1] & 0xfcu8) != 0xf8u8 { continue }
+            let _ = dec.decode_frame_into(p.data.view_of(), mut frame_pcm) catch {
+                e => fail bffmpeg.avutil.error.AvError.BadHeader { msg: "OggFLAC decode: $e" }
+            }
+            pcm.push_bytes(frame_pcm.view_of())
+        }
+        let info = dec.info()
+        emit_hash_or_wav(pcm.view_of(), info.format.sample_rate, info.format.channels.to_u16(), info.format.bits_per_sample.to_u16(), out_fmt, opts.output_path, opts)?
+        return
+    }
+
+    if s.codec_name == "vorbis" {
+        if s.packets.len() < 3u64 {
+            fail bffmpeg.avutil.error.AvError.BadHeader { msg: "OggVorbis requires 3 header packets" }
+        }
+        let dec = bffmpeg.avcodec.vorbis.make_decoder(s.packets[0].data.view_of(), s.packets[2].data.view_of())?
+        let pcm = std.bytes.Bytes.new()
+        for i in 3u64..s.packets.len() {
+            bffmpeg.avcodec.vorbis.decode_packet(mut dec, s.packets[i].data.view_of(), mut pcm)
+        }
+        emit_hash_or_wav(pcm.view_of(), dec.sample_rate, dec.channels, 16u16, out_fmt, opts.output_path, opts)?
+        return
+    }
+
+    if s.codec_name == "opus" {
+        let dec = bffmpeg.avcodec.opus.make_decoder(s.channels, s.pre_skip)
+        let pcm = std.bytes.Bytes.new()
+        for i in 2u64..s.packets.len() {
+            bffmpeg.avcodec.opus.decode_packet(mut dec, s.packets[i].data.view_of(), mut pcm)
+        }
+        emit_hash_or_wav(pcm.view_of(), 48000u32, dec.channels, 16u16, out_fmt, opts.output_path, opts)?
+        return
+    }
+
+    fail bffmpeg.avutil.error.AvError.Unsupported { msg: "Ogg codec '${s.codec_name}' decode not supported" }
+}
+
+pub fn probe_mp3(path: str, file_size: u64, json_output: bool) -> std.bytes.Bytes needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError } {
+    let raw = read_all_file(path)?
+    let info = bffmpeg.avcodec.mp3.probe_mp3(raw.view_of())?
+    let dur_us = if info.sample_rate > 0u32 { (info.total_samples * 1000000u64) / info.sample_rate.to_u64() } else { 0u64 }
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    if json_output {
+        out.push_str("{\"format\":{\"filename\":")
+        push_json_str(mut out, path)
+        out.push_str(",\"format_name\":\"mp3\",\"size\":\"")
+        out.push_u64(file_size)
+        out.push_str("\",\"duration\":\"")
+        push_secs_6(mut out, dur_us)
+        out.push_str("\",\"bit_rate\":\"")
+        out.push_u64(info.bit_rate.to_u64())
+        out.push_str("\",\"nb_streams\":1},\"streams\":[{\"index\":0,\"codec_type\":\"audio\",\"codec_name\":\"mp3\",\"sample_rate\":")
+        out.push_u64(info.sample_rate.to_u64())
+        out.push_str(",\"channels\":")
+        out.push_u64(info.channels.to_u64())
+        out.push_str("}]}\n")
+    } else {
+        out.push_str("Input #0, mp3, from '$path':\n  Duration: ")
+        push_secs_6(mut out, dur_us)
+        out.push_str(" s, bitrate: ${info.bit_rate / 1000u32} kb/s\n  Stream #0:0: Audio: mp3, ${info.sample_rate} Hz, ${info.channels} ch\n")
+    }
+    out
+}
+
+pub fn run_mp3_source(opts: bffmpeg.cli.args.CliOptions, out_fmt: str) needs { std.sys.Fs, std.sys.Stdio } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    let raw = read_all_file(opts.input_path)?
+    let (pcm, sr, ch) = bffmpeg.avcodec.mp3.decode_mp3_file(raw.view_of())?
+    emit_hash_or_wav(pcm.view_of(), sr, ch, 16u16, out_fmt, opts.output_path, opts)?
+}
+
+pub fn probe_aac(path: str, file_size: u64, json_output: bool) -> std.bytes.Bytes needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError } {
+    let raw = read_all_file(path)?
+    let info = bffmpeg.avcodec.aac.probe_aac_adts(raw.view_of())?
+    let dur_us = if info.sample_rate > 0u32 { (info.total_samples * 1000000u64) / info.sample_rate.to_u64() } else { 0u64 }
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    if json_output {
+        out.push_str("{\"format\":{\"filename\":")
+        push_json_str(mut out, path)
+        out.push_str(",\"format_name\":\"aac\",\"size\":\"")
+        out.push_u64(file_size)
+        out.push_str("\",\"duration\":\"")
+        push_secs_6(mut out, dur_us)
+        out.push_str("\",\"nb_streams\":1},\"streams\":[{\"index\":0,\"codec_type\":\"audio\",\"codec_name\":\"aac\",\"sample_rate\":")
+        out.push_u64(info.sample_rate.to_u64())
+        out.push_str(",\"channels\":")
+        out.push_u64(info.channels.to_u64())
+        out.push_str("}]}\n")
+    } else {
+        out.push_str("Input #0, aac, from '$path':\n  Duration: ")
+        push_secs_6(mut out, dur_us)
+        out.push_str(" s\n  Stream #0:0: Audio: aac (LC), ${info.sample_rate} Hz, ${info.channels} ch\n")
+    }
+    out
+}
+
+pub fn probe_h264(path: str, file_size: u64, json_output: bool) -> std.bytes.Bytes needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError } {
+    let raw = read_all_file(path)?
+    let nalus = bffmpeg.avcodec.h264.split_annexb_nalus(raw.view_of())
+    let w: u32 = 0u32
+    let h: u32 = 0u32
+    let slices: u64 = 0u64
+    for n in nalus {
+        if n.len() == 0u64 { continue }
+        let nt = n[0] & 0x1fu8
+        if nt == 7u8 && w == 0u32 {
+            let rbsp = bffmpeg.avcodec.h264.rbsp_unescape(n.view_of())
+            let sps = bffmpeg.avcodec.h264.parse_sps(rbsp.view_of())?
+            w = sps.width
+            h = sps.height
+        } else if nt == 1u8 || nt == 5u8 {
+            slices += 1u64
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    if json_output {
+        out.push_str("{\"format\":{\"filename\":")
+        push_json_str(mut out, path)
+        out.push_str(",\"format_name\":\"h264\",\"size\":\"")
+        out.push_u64(file_size)
+        out.push_str("\",\"nb_streams\":1},\"streams\":[{\"index\":0,\"codec_type\":\"video\",\"codec_name\":\"h264\",\"width\":")
+        out.push_u64(w.to_u64())
+        out.push_str(",\"height\":")
+        out.push_u64(h.to_u64())
+        out.push_str(",\"nb_frames\":")
+        out.push_u64(slices)
+        out.push_str("}]}\n")
+    } else {
+        out.push_str("Input #0, h264, from '$path':\n  Stream #0:0: Video: h264, yuv420p, ${w}x${h}, ${slices} frames\n")
+    }
+    out
+}
+
+pub fn run_h264_source(opts: bffmpeg.cli.args.CliOptions, out_fmt: str) needs { std.sys.Fs, std.sys.Stdio } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    let raw = read_all_file(opts.input_path)?
+    let frames = bffmpeg.avcodec.h264.decode_annexb(raw.view_of())?
+    emit_video_frames(frames, 25i64, 1i64, out_fmt, opts)?
+}
+
+pub fn probe_ivf(path: str, file_size: u64, json_output: bool) -> std.bytes.Bytes needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError } {
+    let raw = read_all_file(path)?
+    let ivf = bffmpeg.avformat.ivf.parse_ivf(raw.view_of())?
+    let cname = if ivf.fourcc == "VP90" { "vp9" } else if ivf.fourcc == "AV01" { "av1" } else { std.text.ascii_lower_str(ivf.fourcc) }
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    if json_output {
+        out.push_str("{\"format\":{\"filename\":")
+        push_json_str(mut out, path)
+        out.push_str(",\"format_name\":\"ivf\",\"size\":\"")
+        out.push_u64(file_size)
+        out.push_str("\",\"nb_streams\":1},\"streams\":[{\"index\":0,\"codec_type\":\"video\",\"codec_name\":")
+        push_json_str(mut out, cname)
+        out.push_str(",\"width\":")
+        out.push_u64(ivf.width.to_u64())
+        out.push_str(",\"height\":")
+        out.push_u64(ivf.height.to_u64())
+        out.push_str(",\"nb_frames\":")
+        out.push_u64(ivf.frames.len())
+        out.push_str("}]}\n")
+    } else {
+        out.push_str("Input #0, ivf, from '$path':\n  Stream #0:0: Video: $cname, yuv420p, ${ivf.width}x${ivf.height}, ${ivf.frames.len()} frames\n")
+    }
+    out
+}
+
+pub fn run_ivf_source(opts: bffmpeg.cli.args.CliOptions, out_fmt: str) needs { std.sys.Fs, std.sys.Stdio } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    let raw = read_all_file(opts.input_path)?
+    let ivf = bffmpeg.avformat.ivf.parse_ivf(raw.view_of())?
+    let frames: Vec<bffmpeg.avutil.frame.VideoFrame> = []
+    for f in ivf.frames {
+        if ivf.fourcc == "VP90" {
+            frames.push(bffmpeg.avcodec.vp9.decode_vp9_frame(f.data.view_of())?)
+        } else if ivf.fourcc == "AV01" {
+            let (_, vf) = bffmpeg.avcodec.av1.decode_av1_packet(f.data.view_of())?
+            frames.push(vf)
+        } else {
+            fail bffmpeg.avutil.error.AvError.Unsupported { msg: "IVF codec '${ivf.fourcc}' not supported (supported: VP90, AV01)" }
+        }
+    }
+    emit_video_frames(frames, ivf.fps_num.to_i64(), ivf.fps_den.to_i64(), out_fmt, opts)?
+}
+
+pub fn run_aac_source(opts: bffmpeg.cli.args.CliOptions, out_fmt: str) needs { std.sys.Fs, std.sys.Stdio } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    let raw = read_all_file(opts.input_path)?
+    let (pcm, sr, ch) = bffmpeg.avcodec.aac.decode_aac_adts(raw.view_of())?
+    emit_hash_or_wav(pcm.view_of(), sr, ch, 16u16, out_fmt, opts.output_path, opts)?
+}
+
+// ---- Shared Video Frame Emitter (supports -r fps conversion, -vf filters, FFV1 v0/v1/v3, Y4M, MKV, AVI, CRC, MD5) ----
+
+pub fn emit_video_frames(
+    frames: Vec<bffmpeg.avutil.frame.VideoFrame>
+    in_fps_num: i64
+    in_fps_den: i64
+    out_fmt: str
+    opts: bffmpeg.cli.args.CliOptions
+) needs { std.sys.Fs, std.sys.Stdio } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    if frames.len() == 0u64 {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "no video frames to output" }
+    }
+    let filters = bffmpeg.avfilter.video.parse_chain(opts.video_filter)?
+    let target_pix: Option<bffmpeg.avutil.frame.PixFmt> = if !opts.pix_fmt.is_empty() {
+        let .Some(pf) = bffmpeg.avutil.frame.parse_pix_fmt(opts.pix_fmt) else {
+            fail bffmpeg.avutil.error.AvError.Unsupported { msg: "unsupported -pix_fmt '${opts.pix_fmt}'" }
+        }
+        .Some(pf)
+    } else {
+        .None
+    }
+
+    let in_fps = if !opts.in_fps_spec.is_empty() {
+        bffmpeg.avfilter.fps.parse_frame_rate(opts.in_fps_spec)?
+    } else {
+        bffmpeg.avutil.rational.make(if in_fps_num > 0i64 { in_fps_num } else { 25i64 }, if in_fps_den > 0i64 { in_fps_den } else { 1i64 })?
+    }
+    let out_fps = if !opts.out_fps_spec.is_empty() {
+        bffmpeg.avfilter.fps.parse_frame_rate(opts.out_fps_spec)?
+    } else {
+        in_fps
+    }
+    let do_fps = out_fps.num != in_fps.num || out_fps.den != in_fps.den
+
+    // Apply filters + pix_fmt + CFR -r duplication/dropping
+    let out_frames: Vec<bffmpeg.avutil.frame.VideoFrame> = []
+    let emitted: u64 = 0u64
+    for i in 0u64..frames.len() {
+        let copies = if do_fps {
+            bffmpeg.avfilter.fps.cfr_emit_count(i, in_fps, out_fps, emitted)
+        } else {
+            1u64
+        }
+        if copies == 0u64 { continue }
+        let base = bffmpeg.avutil.frame.VideoFrame {
+            width: frames[i].width
+            height: frames[i].height
+            fmt: frames[i].fmt
+            pts: emitted.to_i64()
+            data: frames[i].data.clone()
+        }
+        let filtered = if filters.len() > 0u64 { bffmpeg.avfilter.video.apply_chain(filters, move base)? } else { base }
+        let final_f = if target_pix is .Some(tpf) { bffmpeg.swscale.scale.convert_pix_fmt(filtered, tpf)? } else { filtered }
+        for _ in 0u64..copies {
+            if opts.max_frames >= 0i64 && emitted.to_i64() >= opts.max_frames { break }
+            out_frames.push(bffmpeg.avutil.frame.VideoFrame {
+                width: final_f.width
+                height: final_f.height
+                fmt: final_f.fmt
+                pts: emitted.to_i64()
+                data: final_f.data.clone()
+            })
+            emitted += 1u64
+        }
+        if opts.max_frames >= 0i64 && emitted.to_i64() >= opts.max_frames { break }
+    }
+    if out_frames.len() == 0u64 {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "no output video frames produced" }
+    }
+
+    if out_fmt == "null" { return }
+    if out_fmt == "crc" {
+        let crc: u32 = 1u32
+        for f in out_frames { crc = bffmpeg.avutil.adler32.update(crc, f.data.view_of()) }
+        let b = std.bytes.Bytes.with_capacity(20u64)
+        b.push_str("CRC=0x")
+        bffmpeg.avutil.adler32.push_hex8(mut b, crc)
+        b.push_byte('\n')
+        std.sys.Stdio.write_out(b.view_of())?
+        return
+    }
+    if out_fmt == "md5" {
+        let st = bffmpeg.avutil.md5.new()
+        for f in out_frames { bffmpeg.avutil.md5.update(mut st, f.data.view_of()) }
+        let b = std.bytes.Bytes.with_capacity(48u64)
+        b.push_str("MD5=")
+        bffmpeg.avutil.md5.push_hex(mut b, bffmpeg.avutil.md5.finish(mut st))
+        b.push_byte('\n')
+        std.sys.Stdio.write_out(b.view_of())?
+        return
+    }
+    if out_fmt == "h264" || out_fmt == "264" {
+        let h264_bytes = bffmpeg.avcodec.h264.encode_annexb(out_frames, opts.crf)?
+        write_all_file(opts.output_path, h264_bytes.view_of())?
+        return
+    }
+    if out_fmt == "ivf" || out_fmt == "vp9" || out_fmt == "av1" || out_fmt == "webm" {
+        let vc = std.text.ascii_lower_str(opts.codec_video)
+        let is_av1 = out_fmt == "av1" || vc == "av1" || vc == "libaom-av1"
+        let f0_w = out_frames[0].width
+        let f0_h = out_frames[0].height
+        let pkts: Vec<Vec<u8>> = []
+        let qi: u32 = if opts.crf <= 0i32 { 0u32 } else if opts.crf * 4i32 > 255i32 { 255u32 } else { (opts.crf * 4i32).to_u32() }
+        for f in out_frames {
+            if is_av1 {
+                pkts.push(bffmpeg.avcodec.av1.encode_av1_frame(f, qi))
+            } else {
+                pkts.push(bffmpeg.avcodec.vp9.encode_vp9_frame(f, qi)?)
+            }
+        }
+        if out_fmt == "webm" {
+            let t = bffmpeg.avformat.mkv.default_track(1u64, bffmpeg.avformat.mkv.TRACK_VIDEO, if is_av1 { "V_AV1" } else { "V_VP9" })
+            t.width = f0_w
+            t.height = f0_h
+            t.default_duration_ns = (out_fps.den.to_u64() * 1000000000u64) / out_fps.num.to_u64()
+            let mpkts: Vec<bffmpeg.avformat.mkv.MkvPacket> = []
+            for i in 0u64..pkts.len() {
+                let pts_ns = ((i * out_fps.den.to_u64() * 1000000000u64) / out_fps.num.to_u64()).to_i64()
+                mpkts.push(bffmpeg.avformat.mkv.MkvPacket { track_number: 1u64, pts_ns, duration_ns: 0u64, is_keyframe: true, data: pkts[i].clone() })
+            }
+            let webm_bytes = bffmpeg.avformat.mkv.mux_mkv("webm", [t], mpkts)
+            write_all_file(opts.output_path, webm_bytes.view_of())?
+        } else {
+            let ivf_bytes = bffmpeg.avformat.ivf.mux_ivf(if is_av1 { "AV01" } else { "VP90" }, f0_w, f0_h, out_fps.num.to_u32(), out_fps.den.to_u32(), pkts)
+            write_all_file(opts.output_path, ivf_bytes.view_of())?
+        }
+        return
+    }
+    if out_fmt == "y4m" || out_fmt == "yuv4mpegpipe" {
+        let f0 = out_frames[0]
+        let out = std.bytes.Bytes.with_capacity(64u64 + out_frames.len() * (f0.data.len() + 6u64))
+        bffmpeg.avformat.y4m.write_header(mut out, f0.width, f0.height, out_fps.num, out_fps.den, 1i64, 1i64, 'p', f0.fmt)?
+        for f in out_frames {
+            out.push_bytes(b"FRAME\n")
+            out.push_bytes(f.data.view_of())
+        }
+        write_all_file(opts.output_path, out.view_of())?
+        return
+    }
+    if out_fmt == "avi" {
+        let f0_w = out_frames[0].width
+        let f0_h = out_frames[0].height
+        let f0_fmt = out_frames[0].fmt
+        let use_v1 = opts.ffv1_level == 0i32 || opts.ffv1_level == 1i32
+        let pkts: Vec<Vec<u8>> = []
+        let extradata: Vec<u8> = []
+        if use_v1 {
+            let enc = bffmpeg.avcodec.ffv1_v1.make_v1_encoder(opts.ffv1_level.to_u32(), f0_w, f0_h, f0_fmt)?
+            for f in out_frames {
+                pkts.push(bffmpeg.avcodec.ffv1_v1.encode_v1_frame(enc, f.data.view_of())?)
+            }
+        } else {
+            let enc = bffmpeg.avcodec.ffv1_codec.make_encoder(f0_w, f0_h, f0_fmt)?
+            extradata = enc.configuration()
+            for f in out_frames {
+                let p = enc.encode(f.data.view_of()) catch {
+                    e => fail bffmpeg.avutil.error.AvError.BadHeader { msg: "FFV1 encode: $e" }
+                }
+                pkts.push(p)
+            }
+        }
+        let movi_body = std.bytes.Bytes.new()
+        let idx1_body = std.bytes.Bytes.new()
+        let rel_off: u32 = 4u32
+        let max_pkt: u32 = 0u32
+        for p in pkts {
+            let sz = p.len().to_u32()
+            if sz > max_pkt { max_pkt = sz }
+            movi_body.push_bytes(b"00dc")
+            movi_body.push_u32_le(sz)
+            movi_body.push_bytes(p.view_of())
+            if (sz & 1u32) == 1u32 { movi_body.push_byte(0u8) }
+            idx1_body.push_bytes(b"00dc")
+            idx1_body.push_u32_le(0x10u32)
+            idx1_body.push_u32_le(rel_off)
+            idx1_body.push_u32_le(sz)
+            rel_off += 8u32 + sz + (sz & 1u32)
+        }
+        let hdr = bffmpeg.avformat.avi.build_ffv1_avi_header(
+            f0_w
+            f0_h
+            out_fps.num.to_u32()
+            out_fps.den.to_u32()
+            1i64
+            1i64
+            extradata.view_of()
+            pkts.len().to_u32()
+            max_pkt
+            movi_body.len()
+            idx1_body.len()
+        )
+        let full = std.bytes.Bytes.with_capacity(hdr.len() + movi_body.len() + 8u64 + idx1_body.len())
+        full.push_bytes(hdr.view_of())
+        full.push_bytes(movi_body.view_of())
+        full.push_bytes(b"idx1")
+        full.push_u32_le(idx1_body.len().to_u32())
+        full.push_bytes(idx1_body.view_of())
+        write_all_file(opts.output_path, full.view_of())?
+        return
+    }
+    if out_fmt == "mkv" || out_fmt == "matroska" {
+        let f0_w = out_frames[0].width
+        let f0_h = out_frames[0].height
+        let f0_fmt = out_frames[0].fmt
+        let t = bffmpeg.avformat.mkv.default_track(1u64, bffmpeg.avformat.mkv.TRACK_VIDEO, "V_FFV1")
+        t.width = f0_w
+        t.height = f0_h
+        t.default_duration_ns = (out_fps.den.to_u64() * 1000000000u64) / out_fps.num.to_u64()
+        let pkts: Vec<bffmpeg.avformat.mkv.MkvPacket> = []
+        let use_v1 = opts.ffv1_level == 0i32 || opts.ffv1_level == 1i32
+        if use_v1 {
+            let enc = bffmpeg.avcodec.ffv1_v1.make_v1_encoder(opts.ffv1_level.to_u32(), f0_w, f0_h, f0_fmt)?
+            for i in 0u64..out_frames.len() {
+                let p = bffmpeg.avcodec.ffv1_v1.encode_v1_frame(enc, out_frames[i].data.view_of())?
+                let pts_ns = ((i * out_fps.den.to_u64() * 1000000000u64) / out_fps.num.to_u64()).to_i64()
+                pkts.push(bffmpeg.avformat.mkv.MkvPacket { track_number: 1u64, pts_ns, duration_ns: 0u64, is_keyframe: true, data: p })
+            }
+        } else {
+            let enc = bffmpeg.avcodec.ffv1_codec.make_encoder(f0_w, f0_h, f0_fmt)?
+            t.codec_private = enc.configuration()
+            for i in 0u64..out_frames.len() {
+                let p = enc.encode(out_frames[i].data.view_of()) catch {
+                    e => fail bffmpeg.avutil.error.AvError.BadHeader { msg: "MKV FFV1 encode: $e" }
+                }
+                let pts_ns = ((i * out_fps.den.to_u64() * 1000000000u64) / out_fps.num.to_u64()).to_i64()
+                pkts.push(bffmpeg.avformat.mkv.MkvPacket { track_number: 1u64, pts_ns, duration_ns: 0u64, is_keyframe: true, data: p })
+            }
+        }
+        let mkv_bytes = bffmpeg.avformat.mkv.mux_mkv("matroska", [t], pkts)
+        write_all_file(opts.output_path, mkv_bytes.view_of())?
+        return
+    }
+    fail bffmpeg.avutil.error.AvError.Unsupported { msg: "video output format '$out_fmt' not supported for this stream" }
+}
+
+// Read all frames from a Y4M file into memory (used for -r / FFV1 v0/v1 / MKV / multi-input).
+pub fn read_all_y4m_frames(path: str) -> (Vec<bffmpeg.avutil.frame.VideoFrame>, i64, i64) needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError } {
+    let raw = read_all_file(path)?
+    let d = raw.view_of()
+    let hdr = bffmpeg.avformat.y4m.parse_header(d)?
+    let frames: Vec<bffmpeg.avutil.frame.VideoFrame> = []
+    let pos = hdr.header_end
+    let n = d.len()
+    let idx: i64 = 0i64
+    while pos + 6u64 <= n {
+        let nl = std.bytes.find_byte(d, pos, n, '\n')
+        if nl == n { break }
+        let pstart = nl + 1u64
+        if pstart + hdr.frame_bytes > n { break }
+        frames.push(bffmpeg.avutil.frame.VideoFrame {
+            width: hdr.width
+            height: hdr.height
+            fmt: hdr.pix_fmt
+            pts: idx
+            data: d[pstart..(pstart + hdr.frame_bytes)].to_vec()
+        })
+        idx += 1i64
+        pos = pstart + hdr.frame_bytes
+    }
+    (frames, hdr.fps_num, hdr.fps_den)
+}
+
+// ---- Multi-Input Muxer (`bffmpeg -i in0 -i in1 ... [-map ...] out.mkv|out.mp4|out.webm`) ----
+
+pub fn run_multi_input(
+    opts: bffmpeg.cli.args.CliOptions
+    out_fmt: str
+) needs { std.sys.Fs, std.sys.Stdio } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    if opts.inputs.len() < 2u64 {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "run_multi_input requires >= 2 inputs" }
+    }
+    if out_fmt != "mkv" && out_fmt != "matroska" && out_fmt != "webm" {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "multi-input muxing currently targets Matroska/WebM (.mkv/.webm); got '$out_fmt'" }
+    }
+
+    let tracks: Vec<bffmpeg.avformat.mkv.MkvTrack> = []
+    let all_pkts: Vec<bffmpeg.avformat.mkv.MkvPacket> = []
+    let next_track: u64 = 1u64
+
+    for in_idx in 0u64..opts.inputs.len() {
+        let inp = opts.inputs[in_idx]
+        let raw = read_all_file(inp.path)?
+        let d = raw.view_of()
+        let ext = ext_lower(inp.path)
+
+        if d.len() >= 10u64 && d[0] == 'Y' && d[1] == 'U' && d[2] == 'V' && d[3] == '4' {
+            // Y4M video input -> encode FFV1 into MKV track
+            let (frames, fps_num, fps_den) = read_all_y4m_frames(inp.path)?
+            if frames.len() == 0u64 { continue }
+            let f0 = frames[0]
+            let t = bffmpeg.avformat.mkv.default_track(next_track, bffmpeg.avformat.mkv.TRACK_VIDEO, "V_FFV1")
+            t.width = f0.width
+            t.height = f0.height
+            let fn_u = if fps_num > 0i64 { fps_num.to_u64() } else { 25u64 }
+            let fd_u = if fps_den > 0i64 { fps_den.to_u64() } else { 1u64 }
+            t.default_duration_ns = (fd_u * 1000000000u64) / fn_u
+            let enc = bffmpeg.avcodec.ffv1_codec.make_encoder(f0.width, f0.height, f0.fmt)?
+            t.codec_private = enc.configuration()
+            for fi in 0u64..frames.len() {
+                let p = enc.encode(frames[fi].data.view_of()) catch {
+                    e => fail bffmpeg.avutil.error.AvError.BadHeader { msg: "multi-input FFV1 encode: $e" }
+                }
+                let pts_ns = ((fi * fd_u * 1000000000u64) / fn_u).to_i64()
+                all_pkts.push(bffmpeg.avformat.mkv.MkvPacket { track_number: next_track, pts_ns, duration_ns: 0u64, is_keyframe: true, data: p })
+            }
+            tracks.push(t)
+            next_track += 1u64
+        } else if d.len() >= 12u64 && d[0] == 'R' && d[1] == 'I' && d[2] == 'F' && d[3] == 'F' && d[8] == 'W' && d[9] == 'A' && d[10] == 'V' && d[11] == 'E' {
+            // WAV audio input -> PCM or FLAC track in MKV
+            let wi = bffmpeg.avformat.wav.parse_with_file_size(d, d.len()) catch {
+                bffmpeg.avformat.wav.WavError.BadHeader { msg } => fail bffmpeg.avutil.error.AvError.BadHeader { msg }
+                bffmpeg.avformat.wav.WavError.Unsupported { msg } => fail bffmpeg.avutil.error.AvError.Unsupported { msg }
+                bffmpeg.avformat.wav.WavError.Truncated { msg } => fail bffmpeg.avutil.error.AvError.Truncated { msg }
+            }
+            let pcm = d[wi.data_offset..(wi.data_offset + wi.data_size)]
+            let use_flac = opts.codec_audio == "flac"
+            let t = bffmpeg.avformat.mkv.default_track(next_track, bffmpeg.avformat.mkv.TRACK_AUDIO, if use_flac { "A_FLAC" } else { "A_PCM/INT/LIT" })
+            t.sample_rate = wi.sample_rate.to_f64()
+            t.channels = wi.channels
+            t.bit_depth = wi.bits_per_sample
+            let stride = wi.channels.to_u64() * (wi.bits_per_sample.to_u64() / 8u64)
+            let total_s = pcm.len() / stride
+            if use_flac {
+                let ffmt = flac.Format { sample_rate: wi.sample_rate, channels: wi.channels.to_u8(), bits_per_sample: wi.bits_per_sample.to_u8() }
+                let enc = flac.Encoder.new(ffmt) catch {
+                    e => fail bffmpeg.avutil.error.AvError.BadHeader { msg: "multi-input FLAC init: $e" }
+                }
+                for b in enc.stream_header() { t.codec_private.push(b) }
+                let bs = enc.block_size()
+                let pos_s: u64 = 0u64
+                while pos_s < total_s {
+                    let take = if total_s - pos_s > bs { bs } else { total_s - pos_s }
+                    let pkt = enc.encode_frame(pcm[(pos_s * stride)..((pos_s + take) * stride)]) catch {
+                        e => fail bffmpeg.avutil.error.AvError.BadHeader { msg: "multi-input FLAC encode: $e" }
+                    }
+                    all_pkts.push(bffmpeg.avformat.mkv.MkvPacket {
+                        track_number: next_track
+                        pts_ns: ((pos_s * 1000000000u64) / wi.sample_rate.to_u64()).to_i64()
+                        duration_ns: 0u64
+                        is_keyframe: true
+                        data: pkt
+                    })
+                    pos_s += take
+                }
+            } else {
+                let chunk_s = wi.sample_rate.to_u64() / 50u64
+                let pos_s: u64 = 0u64
+                while pos_s < total_s {
+                    let take = if total_s - pos_s > chunk_s { chunk_s } else { total_s - pos_s }
+                    all_pkts.push(bffmpeg.avformat.mkv.MkvPacket {
+                        track_number: next_track
+                        pts_ns: ((pos_s * 1000000000u64) / wi.sample_rate.to_u64()).to_i64()
+                        duration_ns: 0u64
+                        is_keyframe: true
+                        data: pcm[(pos_s * stride)..((pos_s + take) * stride)].to_vec()
+                    })
+                    pos_s += take
+                }
+            }
+            tracks.push(t)
+            next_track += 1u64
+        } else if d.len() >= 4u64 && d[0] == 'f' && d[1] == 'L' && d[2] == 'a' && d[3] == 'C' {
+            // Raw FLAC input -> decode and re-packetize cleanly into MKV A_FLAC
+            let dec_audio = flac.decode(d, 134217728u64) catch {
+                e => fail bffmpeg.avutil.error.AvError.BadHeader { msg: "multi-input FLAC decode: $e" }
+            }
+            let enc = flac.Encoder.new(dec_audio.format) catch {
+                e => fail bffmpeg.avutil.error.AvError.BadHeader { msg: "multi-input FLAC enc: $e" }
+            }
+            let t = bffmpeg.avformat.mkv.default_track(next_track, bffmpeg.avformat.mkv.TRACK_AUDIO, "A_FLAC")
+            t.sample_rate = dec_audio.format.sample_rate.to_f64()
+            t.channels = dec_audio.format.channels.to_u16()
+            t.bit_depth = dec_audio.format.bits_per_sample.to_u16()
+            for b in enc.stream_header() { t.codec_private.push(b) }
+            let stride = dec_audio.format.channels.to_u64() * (dec_audio.format.bits_per_sample.to_u64() / 8u64)
+            let pcm = dec_audio.pcm_le.view_of()
+            let total_s = pcm.len() / stride
+            let bs = enc.block_size()
+            let pos_s: u64 = 0u64
+            while pos_s < total_s {
+                let take = if total_s - pos_s > bs { bs } else { total_s - pos_s }
+                let pkt = enc.encode_frame(pcm[(pos_s * stride)..((pos_s + take) * stride)]) catch {
+                    e => fail bffmpeg.avutil.error.AvError.BadHeader { msg: "multi-input FLAC frame: $e" }
+                }
+                all_pkts.push(bffmpeg.avformat.mkv.MkvPacket {
+                    track_number: next_track
+                    pts_ns: ((pos_s * 1000000000u64) / dec_audio.format.sample_rate.to_u64()).to_i64()
+                    duration_ns: 0u64
+                    is_keyframe: true
+                    data: pkt
+                })
+                pos_s += take
+            }
+            tracks.push(t)
+            next_track += 1u64
+        } else if bffmpeg.avformat.mkv.is_mkv(d) {
+            // Matroska / WebM input -> copy its tracks & packets with renumbered TrackNumbers
+            let src = bffmpeg.avformat.mkv.parse_mkv(d, true)?
+            for st in src.tracks {
+                let old_num = st.track_number
+                let new_num = next_track
+                let nt = bffmpeg.avformat.mkv.MkvTrack {
+                    track_number: new_num
+                    track_uid: new_num
+                    track_type: st.track_type
+                    codec_id: st.codec_id.clone()
+                    codec_private: st.codec_private.clone()
+                    default_duration_ns: st.default_duration_ns
+                    width: st.width
+                    height: st.height
+                    display_width: st.display_width
+                    display_height: st.display_height
+                    sample_rate: st.sample_rate
+                    channels: st.channels
+                    bit_depth: st.bit_depth
+                    codec_delay_ns: st.codec_delay_ns
+                    seek_pre_roll_ns: st.seek_pre_roll_ns
+                    language: st.language.clone()
+                    name: st.name.clone()
+                }
+                for p in src.packets {
+                    if p.track_number == old_num {
+                        all_pkts.push(bffmpeg.avformat.mkv.MkvPacket {
+                            track_number: new_num
+                            pts_ns: p.pts_ns
+                            duration_ns: p.duration_ns
+                            is_keyframe: p.is_keyframe
+                            data: p.data.clone()
+                        })
+                    }
+                }
+                tracks.push(nt)
+                next_track += 1u64
+            }
+        } else if ext == "srt" || ext == "vtt" || ext == "ass" || ext == "ssa" {
+            let sub_tr = bffmpeg.avformat.subtitles.parse_subtitles(d, inp.path)?
+            let t = bffmpeg.avformat.mkv.default_track(next_track, bffmpeg.avformat.mkv.TRACK_SUBTITLE, if ext == "ass" || ext == "ssa" { "S_TEXT/ASS" } else { "S_TEXT/UTF8" })
+            for c in sub_tr.cues {
+                let s_ns = c.start_ms * 1000000i64
+                let dur_ns = if c.end_ms > c.start_ms { (c.end_ms - c.start_ms).to_u64() * 1000000u64 } else { 1000000000u64 }
+                all_pkts.push(bffmpeg.avformat.mkv.MkvPacket {
+                    track_number: next_track
+                    pts_ns: s_ns
+                    duration_ns: dur_ns
+                    is_keyframe: true
+                    data: std.bytes.of_str(c.text)
+                })
+            }
+            tracks.push(t)
+            next_track += 1u64
+        } else {
+            fail bffmpeg.avutil.error.AvError.Unsupported { msg: "multi-input muxer does not support input '${inp.path}'" }
+        }
+    }
+
+    // Sort all_pkts by pts_ns (stable insertion sort)
+    let n = all_pkts.len()
+    for i in 1u64..n {
+        let j = i
+        while j > 0u64 && all_pkts[j - 1u64].pts_ns > all_pkts[j].pts_ns {
+            let tmp = bffmpeg.avformat.mkv.MkvPacket {
+                track_number: all_pkts[j - 1u64].track_number
+                pts_ns: all_pkts[j - 1u64].pts_ns
+                duration_ns: all_pkts[j - 1u64].duration_ns
+                is_keyframe: all_pkts[j - 1u64].is_keyframe
+                data: all_pkts[j - 1u64].data.clone()
+            }
+            all_pkts[j - 1u64] = bffmpeg.avformat.mkv.MkvPacket {
+                track_number: all_pkts[j].track_number
+                pts_ns: all_pkts[j].pts_ns
+                duration_ns: all_pkts[j].duration_ns
+                is_keyframe: all_pkts[j].is_keyframe
+                data: all_pkts[j].data.clone()
+            }
+            all_pkts[j] = tmp
+            j -= 1u64
+        }
+    }
+
+    let doc_type = if out_fmt == "webm" { "webm" } else { "matroska" }
+    let out_bytes = bffmpeg.avformat.mkv.mux_mkv(doc_type, tracks, all_pkts)
+    write_all_file(opts.output_path, out_bytes.view_of())?
+}

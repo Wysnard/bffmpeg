@@ -1,0 +1,203 @@
+namespace bffmpeg.avfilter.subtitles
+
+// Pure-Blood Subtitle Burn-In (`-vf subtitles=file.srt`) & `drawtext` Video Filter for Milestone 5.
+// Uses an embedded 8x8 bitmap ASCII font (zero external font dependencies!) and draws crisp
+// high-contrast outlined text directly onto YUV420p/YUV422p/YUV444p/RGB24/RGBA VideoFrames.
+
+priv fn glyph_bitmap_8x8(ch: u8) -> u64 {
+    let c = if ch >= 'a' && ch <= 'z' { ch - 32u8 } else { ch }
+    match c {
+        ' ' => 0x0000000000000000u64
+        '!' => 0x1818181818001800u64
+        '"' => 0x6c6c240000000000u64
+        '#' => 0x6c6cfe6cfe6c6c00u64
+        '$' => 0x187ec07c06fc1800u64
+        '%' => 0xc6cc183060cc8600u64
+        '&' => 0x386c3876dccc7600u64
+        '\'' => 0x1818300000000000u64
+        '(' => 0x0c18303030180c00u64
+        ')' => 0x30180c0c0c183000u64
+        '*' => 0x00663cff3c660000u64
+        '+' => 0x0018187e18180000u64
+        ',' => 0x0000000000181830u64
+        '-' => 0x0000007e00000000u64
+        '.' => 0x0000000000181800u64
+        '/' => 0x060c183060c08000u64
+        '0' => 0x7cc6ced6e6c67c00u64
+        '1' => 0x1838181818187e00u64
+        '2' => 0x7cc6061c3060fe00u64
+        '3' => 0x7cc6063c06c67c00u64
+        '4' => 0x0c1c3c6cfe0c0c00u64
+        '5' => 0xfec0fc0606c67c00u64
+        '6' => 0x3860c0fcc6c67c00u64
+        '7' => 0xfec60c1830303000u64
+        '8' => 0x7cc6c67cc6c67c00u64
+        '9' => 0x7cc6c67e060c7800u64
+        ':' => 0x0018180000181800u64
+        ';' => 0x0018180000181830u64
+        '<' => 0x0c18306030180c00u64
+        '=' => 0x00007e007e000000u64
+        '>' => 0x6030180c18306000u64
+        '?' => 0x7cc60c1818001800u64
+        '@' => 0x7cc6dededec07c00u64
+        'A' => 0x386cc6c6fec6c600u64
+        'B' => 0xfcc6c6fcc6c6fc00u64
+        'C' => 0x7cc6c0c0c0c67c00u64
+        'D' => 0xf8ccc6c6c6ccf800u64
+        'E' => 0xfec0c0f8c0c0fe00u64
+        'F' => 0xfec0c0f8c0c0c000u64
+        'G' => 0x7cc6c0cec6c67e00u64
+        'H' => 0xc6c6c6fec6c6c600u64
+        'I' => 0x3c18181818183c00u64
+        'J' => 0x1e0c0c0cccc67800u64
+        'K' => 0xc6ccd8f0d8ccc600u64
+        'L' => 0xc0c0c0c0c0c0fe00u64
+        'M' => 0xc6eefed6c6c6c600u64
+        'N' => 0xc6e6f6decec6c600u64
+        'O' => 0x7cc6c6c6c6c67c00u64
+        'P' => 0xfcc6c6fcc0c0c000u64
+        'Q' => 0x7cc6c6c6d6cc7600u64
+        'R' => 0xfcc6c6fcd8ccc600u64
+        'S' => 0x7cc6c07c06c67c00u64
+        'T' => 0x7e18181818181800u64
+        'U' => 0xc6c6c6c6c6c67c00u64
+        'V' => 0xc6c6c6c66c381000u64
+        'W' => 0xc6c6c6d6feeec600u64
+        'X' => 0xc66c38386cc6c600u64
+        'Y' => 0x6666663c18181800u64
+        'Z' => 0xfe060c183060fe00u64
+        '[' => 0x3c30303030303c00u64
+        ']' => 0x3c0c0c0c0c0c3c00u64
+        '_' => 0x000000000000fe00u64
+        _ => 0x7cc60c1818001800u64
+    }
+}
+
+priv fn plot_pixel(mut frame: bffmpeg.avutil.frame.VideoFrame, x: u64, y: u64, luma: u8, alpha_dim: bool) {
+    let w = frame.width.to_u64()
+    let h = frame.height.to_u64()
+    if x >= w || y >= h { return }
+    match frame.fmt {
+        bffmpeg.avutil.frame.PixFmt.Yuv420p | bffmpeg.avutil.frame.PixFmt.Yuv422p | bffmpeg.avutil.frame.PixFmt.Yuv444p => {
+            let idx = y * w + x
+            frame.data[idx] = if alpha_dim { (frame.data[idx].to_u32() >> 2u32).to_u8() } else { luma }
+        }
+        bffmpeg.avutil.frame.PixFmt.Gray8 => {
+            let idx = y * w + x
+            frame.data[idx] = if alpha_dim { (frame.data[idx].to_u32() >> 2u32).to_u8() } else { luma }
+        }
+        bffmpeg.avutil.frame.PixFmt.Rgb24 => {
+            let idx = (y * w + x) * 3u64
+            if alpha_dim {
+                frame.data[idx] = (frame.data[idx].to_u32() >> 2u32).to_u8()
+                frame.data[idx + 1u64] = (frame.data[idx + 1u64].to_u32() >> 2u32).to_u8()
+                frame.data[idx + 2u64] = (frame.data[idx + 2u64].to_u32() >> 2u32).to_u8()
+            } else {
+                frame.data[idx] = luma; frame.data[idx + 1u64] = luma; frame.data[idx + 2u64] = luma
+            }
+        }
+        bffmpeg.avutil.frame.PixFmt.Rgba => {
+            let idx = (y * w + x) * 4u64
+            if alpha_dim {
+                frame.data[idx] = (frame.data[idx].to_u32() >> 2u32).to_u8()
+                frame.data[idx + 1u64] = (frame.data[idx + 1u64].to_u32() >> 2u32).to_u8()
+                frame.data[idx + 2u64] = (frame.data[idx + 2u64].to_u32() >> 2u32).to_u8()
+            } else {
+                frame.data[idx] = luma; frame.data[idx + 1u64] = luma; frame.data[idx + 2u64] = luma; frame.data[idx + 3u64] = 255u8
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn burn_text_onto_frame(mut frame: bffmpeg.avutil.frame.VideoFrame, text: str, x_opt: i64, y_opt: i64) {
+    let w = frame.width.to_u64()
+    let h = frame.height.to_u64()
+    let scale: u64 = if h >= 360u64 { 2u64 } else { 1u64 }
+    let char_w = 8u64 * scale
+    let char_h = 8u64 * scale
+    let line_h = char_h + 2u64 * scale
+
+    let b = std.bytes.of_str(text)
+    let lines: Vec<str> = []
+    let ls: u64 = 0u64
+    for i in 0u64..b.len() {
+        if b[i] == '\n' {
+            lines.push(std.text.from_utf8_lossy(b[ls..i]))
+            ls = i + 1u64
+        }
+    }
+    if ls <= b.len() {
+        let last = std.text.from_utf8_lossy(b[ls..b.len()])
+        if !last.is_empty() { lines.push(last) }
+    }
+    if lines.len() == 0u64 { return }
+
+    let total_h = lines.len() * line_h
+    let base_y: u64 = if y_opt >= 0i64 {
+        y_opt.to_u64()
+    } else if h > total_h + 6u64 {
+        h - total_h - 6u64
+    } else {
+        2u64
+    }
+
+    for li in 0u64..lines.len() {
+        let lb = std.bytes.of_str(lines[li])
+        let line_w = lb.len() * char_w
+        let bx: u64 = if x_opt >= 0i64 {
+            x_opt.to_u64()
+        } else if w > line_w {
+            (w - line_w) / 2u64
+        } else {
+            0u64
+        }
+        let by = base_y + li * line_h
+        let pad = 2u64 * scale
+        let x0 = if bx > pad { bx - pad } else { 0u64 }
+        let y0 = if by > pad { by - pad } else { 0u64 }
+        let x1 = if bx + line_w + pad < w { bx + line_w + pad } else { w }
+        let y1 = if by + char_h + pad < h { by + char_h + pad } else { h }
+        for py in y0..y1 {
+            for px in x0..x1 { plot_pixel(mut frame, px, py, 0u8, true) }
+        }
+        for ci in 0u64..lb.len() {
+            let bits = glyph_bitmap_8x8(lb[ci])
+            let gx = bx + ci * char_w
+            for r in 0u64..8u64 {
+                let row_byte = (bits >> ((7u64 - r) * 8u64)) & 0xffu64
+                for col in 0u64..8u64 {
+                    if ((row_byte >> (7u64 - col)) & 1u64) != 0u64 {
+                        for sy in 0u64..scale {
+                            for sx in 0u64..scale {
+                                plot_pixel(mut frame, gx + col * scale + sx, by + r * scale + sy, 235u8, false)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn burn_subtitles_onto_frames(
+    mut frames: Vec<bffmpeg.avutil.frame.VideoFrame>
+    track: bffmpeg.avformat.subtitles.SubTrack
+    fps_num: i64
+    fps_den: i64
+) {
+    let fn_pos = if fps_num > 0i64 { fps_num } else { 25i64 }
+    let fd_pos = if fps_den > 0i64 { fps_den } else { 1i64 }
+    for fi in 0u64..frames.len() {
+        let t_ms = (fi.to_i64() * 1000i64 * fd_pos) / fn_pos
+        for ci in 0u64..track.cues.len() {
+            if t_ms >= track.cues[ci].start_ms && t_ms < track.cues[ci].end_ms {
+                let clean = bffmpeg.avformat.subtitles.strip_markup(track.cues[ci].text.clone())
+                let f = frames[fi].clone()
+                burn_text_onto_frame(mut f, clean, -1i64, -1i64)
+                frames[fi] = f
+                break
+            }
+        }
+    }
+}

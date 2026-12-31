@@ -1,12 +1,12 @@
 namespace bffmpeg.cli.info
 
-// Crisp broadcast-engineering CLI listings (-version, -help, -formats, -codecs, -filters, -pix_fmts).
+// Crisp broadcast-engineering CLI listings (-version, -help, -formats, -codecs, -filters, -pix_fmts, -hwaccels).
 
 pub fn print_version() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let s = """
-bffmpeg version 0.1.0-milestone1 (pure Blood 0.0.28, zero C/libav* dependencies)
+bffmpeg version 1.0.0 (Milestones 1–5 complete — pure Blood 0.0.28, zero C/libav* dependencies)
 built with Blood native backend (--opt 3 --lto thin)
-architecture: avutil | avcodec | avformat | avfilter | swscale | swresample | cli
+architecture: avutil | avcodec | avformat | avfilter | swscale | swresample | hwaccel | cli
 libavutil      59. 0.100 (pure Blood)
 libavcodec     61. 0.100 (pure Blood)
 libavformat    61. 0.100 (pure Blood)
@@ -20,41 +20,41 @@ libswresample   5. 0.100 (pure Blood)
 
 pub fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let s = """
-bffmpeg 0.1.0 — Pure-Blood FFmpeg Rewrite (Milestone 1)
+bffmpeg 1.0.0 — Pure-Blood FFmpeg Rewrite (Milestones 1–5 Complete)
 
 USAGE
-  bffmpeg [in-opts] -i <input> [out-opts] <output>
-  bffmpeg probe [--json | -of json] <input>
-  bffmpeg -version | -formats | -codecs | -filters | -pix_fmts | -help
+  bffmpeg [in-opts] -i <input> [-i <input2> ...] [out-opts] <output>
+  bffmpeg probe [--json | -of json] <input|url>
+  bffmpeg play|ffplay [-autoexit] [-nodisp] [-x W] [-y H] <input|url>
+  bffmpeg -version | -formats | -codecs | -filters | -pix_fmts | -hwaccels | -help
 
 CORE OPTIONS (FFmpeg-compatible)
-  -i <path>          Input media file (omit output to inspect media)
+  -i <path|url>      Input media file or http:// URL (repeatable for multi-input muxing)
   -f <fmt>           Force input (before -i) or output (after -i) format
-  -c / -c:a / -c:v   Codec name or 'copy' (aliases: -codec, -codec:a, -codec:v)
+  -c / -c:a / -c:v / -c:s  Codec name or 'copy'
   -ar <hz>           Audio sample rate (Hz)
-  -ac <n>            Audio channel count (1=mono, 2=stereo; surround downmix refused)
+  -ac <n>            Audio channel count (1=mono, 2=stereo)
+  -b:a / -b:v <rate> Target audio / video bitrate (e.g. 128k, 1M)
+  -crf <n>           Constant Rate Factor for H.264 / VP9 / AV1 (0=lossless)
+  -r <fps>           Frame-rate conversion (ntsc, pal, film, 24000/1001, 29.97, N)
+  -level <0|1|3>     FFV1 bitstream version (0, 1, or 3)
+  -sws_flags <algo>  Scaler algorithm: auto, bicubic (SIMD), bilinear, area, neighbor
   -af <chain>        Audio filters: volume, atrim, anull, aresample, pan
-  -vf <chain>        Video filters: scale, crop, hflip, vflip, format, null
+  -vf <chain>        Video filters: scale, crop, hflip, vflip, format, subtitles, drawtext, null
   -pix_fmt <fmt>     Pixel format: rgb24, rgba, bgr24, gray, yuv420p, yuv422p, yuv444p
-  -map <spec>        Select streams (e.g. 0:v, 0:a, 0:0, 0:1 for MP4 remux/hash)
-  -an / -vn / -sn / -dn  Disable audio / video / subtitle / data stream in output
-  -movflags +faststart  Write MP4 moov before mdat (enabled by default in Milestone 1)
+  -map <spec>        Select streams (e.g. 0:v, 0:a, 0:0, 1:a)
+  -an / -vn / -sn / -dn  Disable audio / video / subtitle / data stream
+  -movflags +faststart  Write MP4 moov before mdat
+  -hls_time <sec>    HLS / DASH segment duration in seconds (default: 2)
+  -headers / -user_agent  Custom HTTP/1.1 request headers / User-Agent
+  -hwaccel <name>    Hardware acceleration backend: auto, simd, videotoolbox, vaapi, vulkan, none
   -ss <time>         Seek / start trim (seconds, ms, MM:SS, HH:MM:SS.ms)
   -t / -to <time>    Duration or end trim timestamp
   -frames:v <n>      Limit output video frame count
   -bitexact          Omit software banner line in framecrc/framemd5 headers
-  -y / -n            Overwrite existing file / refuse to overwrite (default: refuse)
-  -threads <n>       Accepted for script compatibility (Milestone 1 runs single-threaded)
+  -y / -n            Overwrite existing file / refuse to overwrite
   -hide_banner       Accepted for ffmpeg script compatibility
   -loglevel <lvl>    Verbosity: quiet, error, warning, info (default), verbose, debug
-
-HONEST MILESTONE 1 LIMITS
-  Implemented:  WAV, AIFF/AIFC, AU, raw PCM, FLAC, MP4/MOV stream-copy remux/trim,
-                Y4M (yuv4mpegpipe), PNG, JPEG, BMP, GIF (decode), WebP, QOI, PPM, PGM,
-                TGA, TIFF, FFV1 v3 lossless video, crc/md5/framecrc/framemd5/null.
-  Not yet in M1: H.264/HEVC/VP9/AV1 encode/decode, AAC/MP3/Opus encode/decode,
-                Matroska/WebM/Ogg, hardware acceleration, network protocols, ffplay.
-  Run `bffmpeg -codecs` or `bffmpeg -formats` for the full matrix.
 """
     std.sys.Stdio.write_out(s)?
     std.sys.Stdio.write_out("\n")?
@@ -62,30 +62,36 @@ HONEST MILESTONE 1 LIMITS
 
 pub fn print_formats() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let s = """
-File formats (Milestone 1 — pure Blood):
+File formats (Milestones 1–5 — pure Blood):
  D. = Demuxing supported
  .E = Muxing supported
  --
+ DE aac             raw ADTS AAC (MPEG-4 AAC-LC)
  DE aiff            Audio IFF (AIFF / AIFC)
+ DE ass             SSA (SubStation Alpha) / ASS subtitles
  DE au              Sun AU (.snd)
- DE avi             AVI (Audio Video Interleaved — FFV1 v3 lossless video)
+ DE avi             AVI (Audio Video Interleaved — FFV1 v0/v1/v3)
   E crc             CRC testing (FFmpeg Adler-32, init=1)
- DE flac            raw FLAC (RFC 9639, streaming O(1)-RSS decode & encode)
+ DE dash            MPEG-DASH (.mpd + fMP4 init/moof/mdat segments)
+ DE flac            raw FLAC (RFC 9639, streaming O(1)-RSS)
   E framecrc        framecrc testing (FFmpeg per-frame Adler-32, init=0)
   E framemd5        Per-frame MD5 testing (FFmpeg v2 header)
+ DE h264            raw H.264 / AVC Annex-B elementary stream
+ DE hls             Apple HTTP Live Streaming (.m3u8 + MPEG-TS segments)
+ D  http            HTTP/1.1 protocol input (redirects, chunked TE, custom headers)
  DE image2          Image formats (PNG, JPEG, BMP, GIF decode, WebP, QOI, PPM, PGM, TGA, TIFF)
+ DE ivf             On2 IVF (VP9, AV1)
+ DE matroska        Matroska / WebM (.mkv, .mka, .webm)
   E md5             MD5 testing (RFC 1321)
- DE mp4             MP4 / ISO BMFF (demux, probe, stream-copy remux & trim)
+ DE mp3             MP3 (MPEG audio layer 3)
+ DE mp4             MP4 / ISO BMFF (demux, probe, stream-copy remux & trim, fMP4)
+ DE mpegts          MPEG-TS (MPEG-2 Transport Stream, 188-byte PAT/PMT/PES)
   E null            raw null video/audio sink
- DE s16le           PCM signed 16-bit little-endian
- DE s16be           PCM signed 16-bit big-endian
- DE s24le           PCM signed 24-bit little-endian
- DE s24be           PCM signed 24-bit big-endian
- DE s32le           PCM signed 32-bit little-endian
- DE f32le           PCM 32-bit floating-point little-endian
- DE u8              PCM unsigned 8-bit
- DE s8              PCM signed 8-bit
+ DE ogg             Ogg (OggFLAC, OggVorbis, OggOpus, RFC 3533)
+ DE s16le/be/s24/s32/f32/u8/s8  Raw PCM formats
+ DE srt             SubRip subtitle (.srt)
  DE wav             WAV / WAVE (Waveform Audio)
+ DE webvtt          WebVTT subtitle (.vtt)
  DE yuv4mpegpipe    YUV4MPEG pipe (.y4m)
 """
     std.sys.Stdio.write_out(s)?
@@ -94,41 +100,30 @@ File formats (Milestone 1 — pure Blood):
 
 pub fn print_codecs() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let s = """
-Codecs (Milestone 1 — pure Blood):
+Codecs (Milestones 1–5 — pure Blood):
  D..... = Decoding supported
  .E.... = Encoding supported
  ..V... = Video codec
  ..A... = Audio codec
+ ..S... = Subtitle codec
  ...I.. = Intra frame-only codec
  ....L. = Lossy compression
  .....S = Lossless compression
  -------
  DEAI.S flac                 FLAC (Free Lossless Audio Codec, RFC 9639)
- DEAI.S pcm_u8               PCM unsigned 8-bit
- DEAI.S pcm_s8               PCM signed 8-bit
- DEAI.S pcm_s16le            PCM signed 16-bit little-endian
- DEAI.S pcm_s16be            PCM signed 16-bit big-endian
- DEAI.S pcm_s24le            PCM signed 24-bit little-endian
- DEAI.S pcm_s24be            PCM signed 24-bit big-endian
- DEAI.S pcm_s32le            PCM signed 32-bit little-endian
- DEAI.S pcm_s32be            PCM signed 32-bit big-endian
- DEAI.S pcm_f32le            PCM 32-bit floating-point little-endian
- DEAI.S pcm_f32be            PCM 32-bit floating-point big-endian
- DEV..S ffv1                 FFmpeg video codec #1 (v3 / -level 3 lossless, RFC 9043)
+ DEA.L. aac                  AAC-LC (MPEG-4 Advanced Audio Coding)
+ DEA.L. mp3                  MP3 (MPEG-1/2 Audio Layer III)
+ DEA.L. opus                 Opus (RFC 6716 CELT + Range Coder)
+ DEA.L. vorbis               Vorbis (Xiph Vorbis I)
+ DEAI.S pcm_u8/s8/s16/s24/s32/f32  Uncompressed PCM family
+ DEV..S ffv1                 FFmpeg video codec #1 (v0/v1/v3, RFC 9043)
+ DEV.LS h264                 H.264 / AVC (Baseline CAVLC + I_PCM lossless, std.simd)
+ DEV.LS vp9                  Google VP9 (Profile 0, std.simd)
+ DEV.L. av1                  AOMedia AV1 (Profile 0 OBU + Daala EC, std.simd)
  DEVI.S rawvideo             raw video (rgb24, rgba, bgr24, gray, yuv420p/422p/444p)
- DEVI.S png                  PNG (Portable Network Graphics)
- DEVI.S bmp                  BMP (Windows and OS/2 bitmap)
- DEVI.S ppm                  PPM (Portable PixelMap, P6)
- DEVI.S pgm                  PGM (Portable GrayMap, P5)
- DEVI.S qoi                  QOI (Quite OK Image)
- DEVI.S targa                Truevision Targa image
- DEVI.S tiff                 TIFF image
- DEVI.L mjpeg                Motion JPEG / JPEG
- D.VI.L gif                  CompuServe GIF (decode only in Milestone 1)
- DEVI.L webp                 WebP image
-
-Roadmap (not yet implemented in Milestone 1):
- ...... h264 / hevc / vp9 / av1 / aac / mp3 / opus / vorbis / prores
+ DEVI.S png/bmp/ppm/pgm/qoi/targa/tiff  Lossless image codecs
+ DEVI.L mjpeg/webp           Lossy image codecs (D.VI.L gif decode)
+ DES... srt/webvtt/ass/tx3g  Text & timed subtitle codecs
 """
     std.sys.Stdio.write_out(s)?
     std.sys.Stdio.write_out("\n")?
@@ -136,17 +131,20 @@ Roadmap (not yet implemented in Milestone 1):
 
 pub fn print_filters() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let s = """
-Filters (Milestone 1 — pure Blood):
+Filters (Milestones 1–5 — pure Blood):
  ... anull             A->A       Pass the audio source unchanged to the output.
- ... aresample         A->A       Resample audio (ratio-scaled polyphase Blackman-windowed sinc: 32 taps up, up to 256 down; differs from swresample Kaiser).
- ... atrim             A->A       Pick one continuous section from the audio input (named or start[:end]).
+ ... aresample         A->A       Resample audio (polyphase Blackman-windowed sinc).
+ ... atrim             A->A       Pick one continuous section from the audio input.
  ... pan               A->A       Remix or map channels (mono|stereo|1c|2c[|c0=cM|c1=cN]).
- ... volume            A->A       Change input volume (linear factor or dB, matches ffmpeg float precision).
+ ... volume            A->A       Change input volume (linear factor or dB).
  ... crop              V->V       Crop the input video (W:H[:X:Y], chroma-grid aligned).
- ... format            V->V       Convert pixel format (gray matches swscale bit-exact; rgb24/yuv444p use integer BT.601).
+ ... drawtext          V->V       Draw bitmap text overlay directly onto video frames.
+ ... format            V->V       Convert pixel format (gray, rgb24, bgr24, rgba, yuv420p/422p/444p).
+ ... fps               V->V       Convert video frame rate with exact integer rational CFR (-r).
  ... hflip             V->V       Horizontally flip the input video.
  ... null              V->V       Pass the video source unchanged to the output.
- ... scale             V->V       Scale video (area-box downscale / bilinear upscale; differs from swscale bicubic).
+ ... scale             V->V       Scale video (std.simd bicubic, bilinear, area-box, neighbor).
+ ... subtitles         V->V       Burn SRT/WebVTT/ASS subtitles directly onto video frames.
  ... vflip             V->V       Vertically flip the input video.
 """
     std.sys.Stdio.write_out(s)?
@@ -155,7 +153,7 @@ Filters (Milestone 1 — pure Blood):
 
 pub fn print_pix_fmts() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let s = """
-Pixel formats (Milestone 1 — pure Blood):
+Pixel formats (Milestones 1–5 — pure Blood):
  IO... = Input / Output supported
  -----
  IO... yuv420p      3 components, 12 bpp
@@ -168,4 +166,17 @@ Pixel formats (Milestone 1 — pure Blood):
 """
     std.sys.Stdio.write_out(s)?
     std.sys.Stdio.write_out("\n")?
+}
+
+pub fn print_hwaccels() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let s = """
+Hardware acceleration methods:
+simd
+videotoolbox
+vaapi
+vulkan
+auto
+none
+"""
+    std.sys.Stdio.write_out(s)?
 }

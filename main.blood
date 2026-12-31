@@ -42,7 +42,7 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, bffmpeg.avutil.error.AvError } {
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Dns } fails { std.sys.IoError, bffmpeg.avutil.error.AvError } {
     let opts = bffmpeg.cli.args.parse(args)?
 
     match opts.mode {
@@ -78,20 +78,34 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clo
             bffmpeg.cli.info.print_pix_fmts()?
             0u8
         }
+        bffmpeg.cli.args.CliMode.ListHwaccels => {
+            bffmpeg.cli.info.print_hwaccels()?
+            0u8
+        }
+        bffmpeg.cli.args.CliMode.Play => {
+            bffmpeg.cli.ffplay.run_ffplay(opts)?
+            0u8
+        }
         bffmpeg.cli.args.CliMode.Probe => {
-            bffmpeg.cli.pipeline.run_probe(opts)?
+            if !bffmpeg.cli.pipeline_m5.try_probe_m5(opts)? {
+                bffmpeg.cli.pipeline.run_probe(opts)?
+            }
             0u8
         }
         bffmpeg.cli.args.CliMode.Transcode => {
             if !opts.input_path.is_empty() && opts.output_path.is_empty() {
                 // Match `ffmpeg -i <file>` inspection idiom: probe the input, then report missing output.
                 if opts.log_level >= 16i32 {
-                    bffmpeg.cli.pipeline.run_probe(opts)?
+                    if !bffmpeg.cli.pipeline_m5.try_probe_m5(opts)? {
+                        bffmpeg.cli.pipeline.run_probe(opts)?
+                    }
                     std.sys.Stdio.eprintln("At least one output file must be specified")
                 }
                 return 1u8
             }
-            bffmpeg.cli.pipeline.run_transcode(opts)?
+            if !bffmpeg.cli.pipeline_m5.try_run_m5(opts)? {
+                bffmpeg.cli.pipeline.run_transcode(opts)?
+            }
             0u8
         }
     }

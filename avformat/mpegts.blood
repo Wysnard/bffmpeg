@@ -1,0 +1,390 @@
+namespace bffmpeg.avformat.mpegts
+
+// Pure-Blood ISO/IEC 13818-1 MPEG-2 Transport Stream (.ts) Demuxer & Muxer for Milestone 5 (and HLS).
+// Implements 188-byte TS packets, MPEG-2 PSI CRC-32, PAT (PID 0), PMT (PID 0x1000),
+// PES framing with 90 kHz PTS and PCR adaptation fields, H.264 / AAC-ADTS / MP3 elementary streams.
+
+pub const TS_PACKET_SIZE: u64 = 188u64
+pub const TS_SYNC_BYTE: u8 = 0x47u8
+pub const PID_PAT: u16 = 0x0000u16
+pub const PID_PMT: u16 = 0x1000u16
+pub const PID_VIDEO: u16 = 0x0100u16
+pub const PID_AUDIO: u16 = 0x0101u16
+
+pub const STREAM_TYPE_MP3: u8 = 0x03u8
+pub const STREAM_TYPE_AAC: u8 = 0x0fu8
+pub const STREAM_TYPE_H264: u8 = 0x1bu8
+
+pub fn is_mpegts(data: [u8]) -> bool {
+    if data.len() < TS_PACKET_SIZE * 2u64 { return false }
+    if data[0] != TS_SYNC_BYTE || data[TS_PACKET_SIZE] != TS_SYNC_BYTE { return false }
+    if data.len() >= TS_PACKET_SIZE * 3u64 && data[TS_PACKET_SIZE * 2u64] != TS_SYNC_BYTE { return false }
+    true
+}
+
+// ISO/IEC 13818-1 Annex A MPEG-2 CRC-32 (poly 0x04c11db7, init 0xffffffff, MSB-first, no final XOR)
+pub fn mpegts_crc32(data: [u8]) -> u32 {
+    let crc: u32 = 0xffffffffu32
+    for i in 0u64..data.len() {
+        crc = crc ^ (data[i].to_u32() << 24u32)
+        for _ in 0u32..8u32 {
+            if (crc & 0x80000000u32) != 0u32 {
+                crc = (crc << 1u32) ^ 0x04c11db7u32
+            } else {
+                crc = crc << 1u32
+            }
+        }
+    }
+    crc
+}
+
+// ---- MPEG-TS Muxer ----
+
+priv fn push_psi_packet(mut out: std.bytes.Bytes, pid: u16, cc: u8, section: [u8]) {
+    let start = out.len()
+    out.push_byte(TS_SYNC_BYTE)
+    out.push_byte(0x40u8 | ((pid >> 8u16) & 0x1fu16).to_u8()) // PUSI=1
+    out.push_byte((pid & 0xffu16).to_u8())
+    out.push_byte(0x10u8 | (cc & 0x0fu8)) // payload only
+    out.push_byte(0x00u8) // pointer_field = 0
+    out.push_bytes(section)
+    let crc = mpegts_crc32(section)
+    out.push_u32_be(crc)
+    while out.len() - start < TS_PACKET_SIZE {
+        out.push_byte(0xffu8)
+    }
+}
+
+priv fn write_pat(mut out: std.bytes.Bytes, cc: u8) {
+    let sec = std.bytes.Bytes.with_capacity(16u64)
+    sec.push_byte(0x00u8) // table_id = PAT
+    // section_syntax_indicator=1, '0', reserved='11', section_length = 13 (0x00d)
+    sec.push_byte(0xb0u8)
+    sec.push_byte(13u8)
+    sec.push_u16_be(0x0001u16) // transport_stream_id
+    sec.push_byte(0xc1u8)      // version=0, current_next=1
+    sec.push_byte(0x00u8)      // section_number
+    sec.push_byte(0x00u8)      // last_section_number
+    sec.push_u16_be(0x0001u16) // program_number = 1
+    sec.push_u16_be(0xe000u16 | PID_PMT) // program_map_PID = 0x1000
+    push_psi_packet(mut out, PID_PAT, cc, sec.view_of())
+}
+
+priv fn write_pmt(mut out: std.bytes.Bytes, cc: u8, has_video: bool, v_type: u8, has_audio: bool, a_type: u8) {
+    let pcr_pid = if has_video { PID_VIDEO } else { PID_AUDIO }
+    let es_bytes: u8 = (if has_video { 5u8 } else { 0u8 }) + (if has_audio { 5u8 } else { 0u8 })
+    let sec_len: u8 = 9u8 + es_bytes + 4u8 // 9 header + ES + 4 CRC
+    let sec = std.bytes.Bytes.with_capacity(32u64)
+    sec.push_byte(0x02u8) // table_id = PMT
+    sec.push_byte(0xb0u8)
+    sec.push_byte(sec_len)
+    sec.push_u16_be(0x0001u16) // program_number = 1
+    sec.push_byte(0xc1u8)      // version=0, current_next=1
+    sec.push_byte(0x00u8)      // section_number
+    sec.push_byte(0x00u8)      // last_section_number
+    sec.push_u16_be(0xe000u16 | pcr_pid)
+    sec.push_u16_be(0xf000u16) // program_info_length = 0
+    if has_video {
+        sec.push_byte(v_type)
+        sec.push_u16_be(0xe000u16 | PID_VIDEO)
+        sec.push_u16_be(0xf000u16) // ES_info_length = 0
+    }
+    if has_audio {
+        sec.push_byte(a_type)
+        sec.push_u16_be(0xe000u16 | PID_AUDIO)
+        sec.push_u16_be(0xf000u16)
+    }
+    push_psi_packet(mut out, PID_PMT, cc, sec.view_of())
+}
+
+priv fn push_pts_5(mut pes: std.bytes.Bytes, pts90k: u64) {
+    let p = pts90k & 0x1ffffffffu64
+    pes.push_byte(0x21u8 | (((p >> 30u64) & 0x07u64) << 1u64).to_u8())
+    pes.push_byte(((p >> 22u64) & 0xffu64).to_u8())
+    pes.push_byte(0x01u8 | (((p >> 15u64) & 0x7fu64) << 1u64).to_u8())
+    pes.push_byte(((p >> 7u64) & 0xffu64).to_u8())
+    pes.push_byte(0x01u8 | ((p & 0x7fu64) << 1u64).to_u8())
+}
+
+priv fn build_pes(stream_id: u8, payload: [u8], pts90k: u64, is_video: bool) -> Vec<u8> {
+    let pes = std.bytes.Bytes.with_capacity(payload.len() + 16u64)
+    pes.push_byte(0x00u8)
+    pes.push_byte(0x00u8)
+    pes.push_byte(0x01u8)
+    pes.push_byte(stream_id)
+    let plen = if is_video { 0u16 } else {
+        let total = payload.len() + 8u64
+        if total > 65535u64 { 0u16 } else { total.to_u16() }
+    }
+    pes.push_u16_be(plen)
+    pes.push_byte(0x80u8) // MPEG-2 PES, no scrambling
+    pes.push_byte(0x80u8) // PTS only (flag = 0b10)
+    pes.push_byte(5u8)    // PES_header_data_length = 5
+    push_pts_5(mut pes, pts90k)
+    pes.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move pes)
+}
+
+priv fn write_pes_packets(mut out: std.bytes.Bytes, pid: u16, mut cc: u8, pes: [u8], emit_pcr: bool, pcr90k: u64) -> u8 {
+    let pos: u64 = 0u64
+    let n = pes.len()
+    let first = true
+    while pos < n {
+        let rem = n - pos
+        let pusi: u8 = if first { 0x40u8 } else { 0x00u8 }
+        let need_pcr = first && emit_pcr
+        let pcr_bytes: u64 = if need_pcr { 8u64 } else { 0u64 } // adapt_len(1) + flags(1) + PCR(6)
+        let max_pay = 184u64 - pcr_bytes
+        if rem >= max_pay && !need_pcr {
+            out.push_byte(TS_SYNC_BYTE)
+            out.push_byte(pusi | ((pid >> 8u16) & 0x1fu16).to_u8())
+            out.push_byte((pid & 0xffu16).to_u8())
+            out.push_byte(0x10u8 | (cc & 0x0fu8)) // payload only
+            out.push_bytes(pes[pos..(pos + 184u64)])
+            pos += 184u64
+        } else {
+            let take = if rem < max_pay { rem } else { max_pay }
+            let adapt_total = 184u64 - take // >= 1
+            out.push_byte(TS_SYNC_BYTE)
+            out.push_byte(pusi | ((pid >> 8u16) & 0x1fu16).to_u8())
+            out.push_byte((pid & 0xffu16).to_u8())
+            out.push_byte(0x30u8 | (cc & 0x0fu8)) // adaptation + payload
+            out.push_byte((adapt_total - 1u64).to_u8()) // adaptation_field_length
+            if adapt_total >= 2u64 {
+                if need_pcr {
+                    out.push_byte(0x50u8) // random_access_indicator + PCR_flag
+                    let b = pcr90k & 0x1ffffffffu64
+                    out.push_byte(((b >> 25u64) & 0xffu64).to_u8())
+                    out.push_byte(((b >> 17u64) & 0xffu64).to_u8())
+                    out.push_byte(((b >> 9u64) & 0xffu64).to_u8())
+                    out.push_byte(((b >> 1u64) & 0xffu64).to_u8())
+                    out.push_byte((((b & 1u64) << 7u64) | 0x7eu64).to_u8())
+                    out.push_byte(0x00u8)
+                    for _ in 8u64..adapt_total { out.push_byte(0xffu8) }
+                } else {
+                    out.push_byte(0x00u8) // flags
+                    for _ in 2u64..adapt_total { out.push_byte(0xffu8) }
+                }
+            }
+            out.push_bytes(pes[pos..(pos + take)])
+            pos += take
+        }
+        cc = (cc + 1u8) & 0x0fu8
+        first = false
+    }
+    cc
+}
+
+pub struct TsPacketInput {
+    pub data: Vec<u8>
+    pub pts90k: u64
+    pub is_video: bool
+}
+
+pub fn mux_mpegts(
+    video_frames: Vec<TsPacketInput>
+    v_type: u8
+    audio_frames: Vec<TsPacketInput>
+    a_type: u8
+) -> Vec<u8> {
+    let has_v = video_frames.len() > 0u64
+    let has_a = audio_frames.len() > 0u64
+    let out = std.bytes.Bytes.with_capacity(65536u64)
+    let cc_pat: u8 = 0u8
+    let cc_pmt: u8 = 0u8
+    let cc_v: u8 = 0u8
+    let cc_a: u8 = 0u8
+
+    // Emit initial PAT + PMT
+    write_pat(mut out, cc_pat); cc_pat = (cc_pat + 1u8) & 0x0fu8
+    write_pmt(mut out, cc_pmt, has_v, v_type, has_a, a_type); cc_pmt = (cc_pmt + 1u8) & 0x0fu8
+
+    // Interleave video and audio packets in PTS order
+    let vi: u64 = 0u64
+    let ai: u64 = 0u64
+    let v_emitted: u64 = 0u64
+    while vi < video_frames.len() || ai < audio_frames.len() {
+        let pick_v = if vi >= video_frames.len() { false }
+            else if ai >= audio_frames.len() { true }
+            else { video_frames[vi].pts90k <= audio_frames[ai].pts90k }
+        if pick_v {
+            if v_emitted > 0u64 && (v_emitted % 10u64) == 0u64 {
+                write_pat(mut out, cc_pat); cc_pat = (cc_pat + 1u8) & 0x0fu8
+                write_pmt(mut out, cc_pmt, has_v, v_type, has_a, a_type); cc_pmt = (cc_pmt + 1u8) & 0x0fu8
+            }
+            let pes = build_pes(0xe0u8, video_frames[vi].data.view_of(), video_frames[vi].pts90k, true)
+            cc_v = write_pes_packets(mut out, PID_VIDEO, mut cc_v, pes.view_of(), true, video_frames[vi].pts90k)
+            vi += 1u64
+            v_emitted += 1u64
+        } else {
+            let pes = build_pes(0xc0u8, audio_frames[ai].data.view_of(), audio_frames[ai].pts90k, false)
+            cc_a = write_pes_packets(mut out, PID_AUDIO, mut cc_a, pes.view_of(), !has_v && ai == 0u64, audio_frames[ai].pts90k)
+            ai += 1u64
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---- MPEG-TS Demuxer ----
+
+pub struct TsDemuxResult {
+    pub has_video: bool
+    pub has_audio: bool
+    pub video_type: u8
+    pub audio_type: u8
+    pub video_pid: u16
+    pub audio_pid: u16
+    pub video_stream: Vec<u8>
+    pub audio_stream: Vec<u8>
+    pub video_pts_list: Vec<u64>
+    pub audio_pts_list: Vec<u64>
+    pub packet_count: u64
+}
+
+priv fn parse_pts_from_pes(pes: [u8]) -> (u64, u64) {
+    if pes.len() < 9u64 || pes[0] != 0u8 || pes[1] != 0u8 || pes[2] != 1u8 {
+        return (0u64, 0u64)
+    }
+    let flags = pes[7]
+    let hdr_len = pes[8].to_u64()
+    let data_off = 9u64 + hdr_len
+    let pts: u64 = 0u64
+    if (flags & 0x80u8) != 0u8 && pes.len() >= 14u64 {
+        let b0 = ((pes[9] >> 1u8) & 0x07u8).to_u64()
+        let b1 = pes[10].to_u64()
+        let b2 = ((pes[11] >> 1u8) & 0x7fu8).to_u64()
+        let b3 = pes[12].to_u64()
+        let b4 = ((pes[13] >> 1u8) & 0x7fu8).to_u64()
+        pts = (b0 << 30u64) | (b1 << 22u64) | (b2 << 15u64) | (b3 << 7u64) | b4
+    }
+    (pts, if data_off <= pes.len() { data_off } else { pes.len() })
+}
+
+pub fn demux_mpegts(data: [u8]) -> TsDemuxResult fails { bffmpeg.avutil.error.AvError } {
+    if data.len() < TS_PACKET_SIZE {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "truncated MPEG-TS stream" }
+    }
+    // Locate first 0x47 sync byte
+    let start: u64 = 0u64
+    while start + TS_PACKET_SIZE <= data.len() && data[start] != TS_SYNC_BYTE { start += 1u64 }
+    if start + TS_PACKET_SIZE > data.len() {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "no MPEG-TS 0x47 sync byte found" }
+    }
+
+    let pmt_pid: u16 = 0xffffu16
+    let video_pid: u16 = 0xffffu16
+    let audio_pid: u16 = 0xffffu16
+    let video_type: u8 = 0u8
+    let audio_type: u8 = 0u8
+
+    let v_stream = std.bytes.Bytes.with_capacity(65536u64)
+    let a_stream = std.bytes.Bytes.with_capacity(65536u64)
+    let v_cur = std.bytes.Bytes.with_capacity(8192u64)
+    let a_cur = std.bytes.Bytes.with_capacity(4096u64)
+    let v_pts: Vec<u64> = []
+    let a_pts: Vec<u64> = []
+    let pkt_cnt: u64 = 0u64
+
+    let pos = start
+    while pos + TS_PACKET_SIZE <= data.len() {
+        if data[pos] != TS_SYNC_BYTE { pos += 1u64; continue }
+        let pkt = data[pos..(pos + TS_PACKET_SIZE)]
+        pos += TS_PACKET_SIZE
+        pkt_cnt += 1u64
+
+        let pusi = (pkt[1] & 0x40u8) != 0u8
+        let pid = ((pkt[1] & 0x1fu8).to_u16() << 8u16) | pkt[2].to_u16()
+        let afc = (pkt[3] >> 4u8) & 0x03u8
+        let off: u64 = 4u64
+        if (afc & 2u8) != 0u8 {
+            let alen = pkt[4].to_u64()
+            off = 5u64 + alen
+        }
+        if (afc & 1u8) == 0u8 || off >= TS_PACKET_SIZE { continue }
+        let payload = pkt[off..TS_PACKET_SIZE]
+
+        if pid == PID_PAT && pusi && payload.len() >= 13u64 {
+            let ptr = payload[0].to_u64()
+            let sec = payload[(1u64 + ptr)..payload.len()]
+            if sec.len() >= 12u64 && sec[0] == 0x00u8 {
+                let slen = (((sec[1] & 0x0fu8).to_u64() << 8u64) | sec[2].to_u64())
+                let end = if 3u64 + slen >= 4u64 && 3u64 + slen <= sec.len() { 3u64 + slen - 4u64 } else { sec.len() }
+                let j: u64 = 8u64
+                while j + 4u64 <= end {
+                    let prog = (sec[j].to_u16() << 8u16) | sec[j + 1u64].to_u16()
+                    let ppid = ((sec[j + 2u64] & 0x1fu8).to_u16() << 8u16) | sec[j + 3u64].to_u16()
+                    if prog != 0u16 { pmt_pid = ppid; break }
+                    j += 4u64
+                }
+            }
+        } else if pid == pmt_pid && pmt_pid != 0xffffu16 && pusi && payload.len() >= 13u64 {
+            let ptr = payload[0].to_u64()
+            let sec = payload[(1u64 + ptr)..payload.len()]
+            if sec.len() >= 12u64 && sec[0] == 0x02u8 {
+                let slen = (((sec[1] & 0x0fu8).to_u64() << 8u64) | sec[2].to_u64())
+                let pil = (((sec[10] & 0x0fu8).to_u64() << 8u64) | sec[11].to_u64())
+                let end = if 3u64 + slen >= 4u64 && 3u64 + slen <= sec.len() { 3u64 + slen - 4u64 } else { sec.len() }
+                let j = 12u64 + pil
+                while j + 5u64 <= end {
+                    let stype = sec[j]
+                    let epid = ((sec[j + 1u64] & 0x1fu8).to_u16() << 8u16) | sec[j + 2u64].to_u16()
+                    let esil = (((sec[j + 3u64] & 0x0fu8).to_u64() << 8u64) | sec[j + 4u64].to_u64())
+                    if stype == STREAM_TYPE_H264 || stype == 0x02u8 || stype == 0x24u8 {
+                        if video_pid == 0xffffu16 { video_pid = epid; video_type = stype }
+                    } else if stype == STREAM_TYPE_AAC || stype == STREAM_TYPE_MP3 || stype == 0x04u8 {
+                        if audio_pid == 0xffffu16 { audio_pid = epid; audio_type = stype }
+                    }
+                    j += 5u64 + esil
+                }
+            }
+        } else if pid == video_pid && video_pid != 0xffffu16 {
+            if pusi && v_cur.len() > 0u64 {
+                let (pts, doff) = parse_pts_from_pes(v_cur.view_of())
+                if doff < v_cur.len() {
+                    let vv = v_cur.view_of()
+                    v_stream.push_bytes(vv[doff..vv.len()])
+                    v_pts.push(pts)
+                }
+                v_cur = std.bytes.Bytes.with_capacity(8192u64)
+            }
+            v_cur.push_bytes(payload)
+        } else if pid == audio_pid && audio_pid != 0xffffu16 {
+            if pusi && a_cur.len() > 0u64 {
+                let (pts, doff) = parse_pts_from_pes(a_cur.view_of())
+                if doff < a_cur.len() {
+                    let av = a_cur.view_of()
+                    a_stream.push_bytes(av[doff..av.len()])
+                    a_pts.push(pts)
+                }
+                a_cur = std.bytes.Bytes.with_capacity(4096u64)
+            }
+            a_cur.push_bytes(payload)
+        }
+    }
+
+    // Flush final PES packets
+    if v_cur.len() > 0u64 {
+        let (pts, doff) = parse_pts_from_pes(v_cur.view_of())
+        let vv = v_cur.view_of()
+        if doff < vv.len() { v_stream.push_bytes(vv[doff..vv.len()]); v_pts.push(pts) }
+    }
+    if a_cur.len() > 0u64 {
+        let (pts, doff) = parse_pts_from_pes(a_cur.view_of())
+        let av = a_cur.view_of()
+        if doff < av.len() { a_stream.push_bytes(av[doff..av.len()]); a_pts.push(pts) }
+    }
+
+    TsDemuxResult {
+        has_video: video_pid != 0xffffu16 && v_stream.len() > 0u64
+        has_audio: audio_pid != 0xffffu16 && a_stream.len() > 0u64
+        video_type
+        audio_type
+        video_pid
+        audio_pid
+        video_stream: std.bytes.Bytes.into_vec(move v_stream)
+        audio_stream: std.bytes.Bytes.into_vec(move a_stream)
+        video_pts_list: v_pts
+        audio_pts_list: a_pts
+        packet_count: pkt_cnt
+    }
+}

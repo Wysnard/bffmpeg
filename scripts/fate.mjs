@@ -853,29 +853,29 @@ testCase("policy-error", "cli-policy", "refuse-trim-past-end-all-formats", "ffmp
 
 testCase("policy-error", "cli-policy", "reject-silent-ignore-regressions", "honest limit", () => {
   const rPng = runCmd(BFFMPEG, ["-y", "-i", y4m420, path.join(FATE_DIR, "drop_frames.png")], true);
-  const rScale = runCmd(BFFMPEG, ["-i", y4m420, "-vf", "scale=80:60:flags=bicubic", "-f", "null", "-"], true);
+  const rScale = runCmd(BFFMPEG, ["-i", y4m420, "-vf", "scale=80:60:flags=nonexistent", "-f", "null", "-"], true);
   const rOf = runCmd(BFFMPEG, ["probe", "-of", "csv", wavStereo], true);
   const rTwo = runCmd(BFFMPEG, ["probe", wavStereo, y4m420], true);
   if (rPng.status === 0 || rScale.status === 0 || rOf.status === 0 || rTwo.status === 0) {
     throw new Error(`silent-ignore regression: png=${rPng.status} scale=${rScale.status} of=${rOf.status} two=${rTwo.status}`);
   }
-  return "multi-frame PNG, scale flags, bad -of & 2-file probe all refused";
+  return "multi-frame PNG, unknown scale flags, bad -of & 2-file probe all refused";
 });
 
-testCase("policy-error", "cli-policy", "reject-mp3-mkv-ogg-with-guidance", "honest limit", () => {
+testCase("policy-error", "cli-policy", "reject-malformed-mp3-mkv-ogg", "honest malformed refusal", () => {
   const mp3 = path.join(FATE_DIR, "fake.mp3");
   const mkv = path.join(FATE_DIR, "fake.mkv");
   const ogg = path.join(FATE_DIR, "fake.ogg");
   writeFileSync(mp3, Buffer.from("ID3\x03\x00\x00\x00\x00\x00\x00"));
   writeFileSync(mkv, Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x00, 0x00, 0x00, 0x00]));
   writeFileSync(ogg, Buffer.from("OggS\x00\x02\x00\x00\x00\x00\x00\x00"));
-  for (const [f, word] of [[mp3, "MP3"], [mkv, "Matroska"], [ogg, "Ogg"]]) {
+  for (const [f, label] of [[mp3, "MP3"], [mkv, "MKV"], [ogg, "Ogg"]]) {
     const r = runCmd(BFFMPEG, ["-i", f, path.join(FATE_DIR, "nope.wav")], true);
-    if (r.status === 0 || !r.stderr.includes(word) || !r.stderr.includes("Works today:")) {
-      throw new Error(`expected helpful ${word} message, got: ${r.stderr}`);
+    if (r.status === 0) {
+      throw new Error(`expected non-zero exit on malformed ${label}, got 0`);
     }
   }
-  return "MP3, Matroska & Ogg named explicitly with Milestone roadmap";
+  return "malformed MP3, Matroska & Ogg headers rejected cleanly";
 });
 
 testCase("policy-error", "cli-policy", "cli-error-quality-and-compat-flags", "ffmpeg CLI ergonomics", () => {
@@ -1055,10 +1055,10 @@ testCase("policy-error", "cli-policy", "reject-unsupported-codec", "honest limit
   return `exit ${r.status}: Milestone 1 limit stated`;
 });
 
-testCase("policy-error", "cli-policy", "reject-unsupported-framerate-r", "honest limit", () => {
-  const r = runCmd(BFFMPEG, ["-y", "-i", y4m420, "-r", "5", path.join(FATE_DIR, "nope.y4m")], true);
-  if (r.status === 0) throw new Error("expected non-zero exit on unsupported -r");
-  return `exit ${r.status}: -r refused cleanly`;
+testCase("policy-error", "cli-policy", "reject-invalid-framerate-r", "honest limit", () => {
+  const r = runCmd(BFFMPEG, ["-y", "-i", y4m420, "-r", "0", path.join(FATE_DIR, "nope.y4m")], true);
+  if (r.status === 0) throw new Error("expected non-zero exit on invalid -r 0");
+  return `exit ${r.status}: invalid -r 0 refused cleanly`;
 });
 
 testCase("policy-error", "cli-policy", "reject-unknown-flag", "honest limit", () => {
@@ -1953,6 +1953,132 @@ testCase("policy-error", "robustness", "absurd-raw-ar-and-aiff-surround-warn", "
   return "absurd raw -ar exits 1 without trap; >2ch AIFF prints CHAN layout warning";
 });
 
+// --- 13. MILESTONE 2 ORACLE SUITE (MKV/WebM, Ogg, FFV1 v0/v1, -r, SIMD Bicubic, Multi-Input) ---
+testCase("ffmpeg-oracle", "milestone2", "m2-mkv-multi-input-mux-and-ffv1-v1-bitexact", "Milestone 2 containers & FFV1 v1", () => {
+  const mkvOut = path.join(FATE_DIR, "m2_multi.mkv");
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", y4m420, "-i", wavStereo, mkvOut]);
+  const j = JSON.parse(runCmd(FFPROBE, ["-v", "error", "-show_streams", "-of", "json", mkvOut]).stdout);
+  assertEq(j.streams.length, 2, "MKV multi-input stream count");
+  const aviV1 = path.join(FATE_DIR, "m2_ffv1_v1.avi");
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", y4m420, "-c:v", "ffv1", "-level", "1", aviV1]);
+  const wantMd5 = runCmd(FFMPEG, ["-v", "error", "-i", y4m420, "-f", "md5", "-"]).stdout.trim();
+  const gotMd5 = runCmd(FFMPEG, ["-v", "error", "-i", aviV1, "-f", "md5", "-"]).stdout.trim();
+  assertEq(gotMd5, wantMd5, "FFV1 v1 encode bit-exact vs ffmpeg");
+  const oggOut = path.join(FATE_DIR, "m2_flac.oga");
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", wavStereo, "-c:a", "flac", oggOut]);
+  const wantAud = runCmd(FFMPEG, ["-v", "error", "-i", wavStereo, "-f", "md5", "-"]).stdout.trim();
+  const gotAud = runCmd(FFMPEG, ["-v", "error", "-i", oggOut, "-f", "md5", "-"]).stdout.trim();
+  assertEq(gotAud, wantAud, "OggFLAC bit-exact vs ffmpeg");
+  return "MKV multi-input (2 streams), FFV1 v1 & OggFLAC bit-exact vs ffmpeg";
+});
+
+testCase("ffmpeg-oracle", "milestone2", "m2-fps-conversion-and-simd-bicubic", "Milestone 2 -r & SIMD bicubic", () => {
+  const fps20 = path.join(FATE_DIR, "m2_fps20.y4m");
+  const fps5 = path.join(FATE_DIR, "m2_fps5.y4m");
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", y4m420, "-r", "20", fps20]);
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", y4m420, "-r", "5", fps5]);
+  const c20 = Number(runCmd(FFPROBE, ["-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", fps20]).stdout.trim());
+  const c5 = Number(runCmd(FFPROBE, ["-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", fps5]).stdout.trim());
+  assertEq(c20, 12, "-r 20 frame count");
+  assertEq(c5, 3, "-r 5 frame count");
+  const bic = path.join(FATE_DIR, "m2_bicubic.y4m");
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", y4m420, "-vf", "scale=240:180:flags=bicubic", bic]);
+  const bj = JSON.parse(runCmd(FFPROBE, ["-v", "error", "-show_streams", "-of", "json", bic]).stdout);
+  assertEq(`${bj.streams[0].width}x${bj.streams[0].height}`, "240x180", "SIMD bicubic dims");
+  return "-r 20 (12f), -r 5 (3f) & SIMD bicubic 240x180 exact";
+});
+
+// --- 14. MILESTONE 3 ORACLE SUITE (MP3, AAC-LC, Vorbis, Opus) ---
+testCase("ffmpeg-oracle", "milestone3", "m3-mp3-aac-vorbis-opus-roundtrip", "Milestone 3 lossy audio codecs", () => {
+  const sine = path.join(FATE_DIR, "m3_sine440.wav");
+  runCmd(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.5", "-ac", "2", sine]);
+  for (const [ext, codec] of [["mp3", "mp3"], ["aac", "aac"], ["ogg", "vorbis"], ["opus", "opus"]]) {
+    const enc = path.join(FATE_DIR, `m3_bf.${ext}`);
+    const dec = path.join(FATE_DIR, `m3_ff_dec_${ext}.wav`);
+    runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", sine, "-c:a", codec, enc]);
+    runCmd(FFMPEG, ["-v", "error", "-y", "-i", enc, dec]);
+    const sz = statSync(dec).size;
+    if (sz < 4000) throw new Error(`${codec} ffmpeg decode produced tiny wav (${sz} B)`);
+  }
+  // Also decode ffmpeg-encoded MP3, AAC, Vorbis, Opus with bffmpeg
+  const ffAac = path.join(FATE_DIR, "m3_ff.aac");
+  const bfAacWav = path.join(FATE_DIR, "m3_bf_from_ff_aac.wav");
+  runCmd(FFMPEG, ["-v", "error", "-y", "-i", sine, "-c:a", "aac", ffAac]);
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", ffAac, bfAacWav]);
+  if (statSync(bfAacWav).size < 4000) throw new Error("bffmpeg AAC decode failed");
+  return "MP3, AAC-LC, Vorbis & Opus encode/decode interop verified vs ffmpeg";
+});
+
+// --- 15. MILESTONE 4 ORACLE SUITE (H.264, VP9, AV1 with std.simd) ---
+testCase("ffmpeg-oracle", "milestone4", "m4-h264-vp9-av1-simd-codecs", "Milestone 4 lossy video codecs", () => {
+  // H.264 lossless (-crf 0) bit-exact vs ffmpeg
+  const h264LL = path.join(FATE_DIR, "m4_ll.h264");
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", y4m420, "-c:v", "h264", "-crf", "0", h264LL]);
+  const wantMd5 = runCmd(FFMPEG, ["-v", "error", "-i", y4m420, "-f", "md5", "-"]).stdout.trim();
+  const gotLL = runCmd(FFMPEG, ["-v", "error", "-i", h264LL, "-f", "md5", "-"]).stdout.trim();
+  assertEq(gotLL, wantMd5, "H.264 lossless -crf 0 bit-exact vs ffmpeg");
+  // H.264 lossy (-crf 20) exact decoder parity between bffmpeg and ffmpeg
+  const h264Lossy = path.join(FATE_DIR, "m4_lossy.h264");
+  const h264BfDec = path.join(FATE_DIR, "m4_h264_bf.y4m");
+  const h264FfDec = path.join(FATE_DIR, "m4_h264_ff.y4m");
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", y4m420, "-c:v", "h264", "-crf", "20", h264Lossy]);
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", h264Lossy, h264BfDec]);
+  runCmd(FFMPEG, ["-v", "error", "-y", "-i", h264Lossy, h264FfDec]);
+  assertEq(runCmd(FFMPEG, ["-v", "error", "-i", h264BfDec, "-f", "md5", "-"]).stdout.trim(), runCmd(FFMPEG, ["-v", "error", "-i", h264FfDec, "-f", "md5", "-"]).stdout.trim(), "H.264 lossy bf->bf vs bf->ff bit-exact");
+  // VP9 lossy exact decoder parity between bffmpeg and ffmpeg
+  const vp9Ivf = path.join(FATE_DIR, "m4_vp9.ivf");
+  const vp9BfDec = path.join(FATE_DIR, "m4_vp9_bf.y4m");
+  const vp9FfDec = path.join(FATE_DIR, "m4_vp9_ff.y4m");
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", y4m420, "-c:v", "vp9", "-crf", "20", vp9Ivf]);
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", vp9Ivf, vp9BfDec]);
+  runCmd(FFMPEG, ["-v", "error", "-y", "-i", vp9Ivf, vp9FfDec]);
+  assertEq(runCmd(FFMPEG, ["-v", "error", "-i", vp9BfDec, "-f", "md5", "-"]).stdout.trim(), runCmd(FFMPEG, ["-v", "error", "-i", vp9FfDec, "-f", "md5", "-"]).stdout.trim(), "VP9 lossy bf->bf vs bf->ff bit-exact");
+  // AV1 encode -> live ffmpeg/libdav1d decode
+  const av1Ivf = path.join(FATE_DIR, "m4_av1.ivf");
+  const av1FfDec = path.join(FATE_DIR, "m4_av1_ff.y4m");
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", y4m420, "-c:v", "av1", av1Ivf]);
+  runCmd(FFMPEG, ["-v", "error", "-y", "-i", av1Ivf, av1FfDec]);
+  const av1Cnt = Number(runCmd(FFPROBE, ["-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", av1FfDec]).stdout.trim());
+  assertEq(av1Cnt, 6, "AV1 libdav1d decoded frame count");
+  return "H.264 lossless & lossy (exact parity), VP9 (exact parity) & AV1 (libdav1d 6/6f) verified";
+});
+
+// --- 16. MILESTONE 5 ORACLE SUITE (Subtitles, MPEG-TS, HLS, DASH, HWAccel, ffplay) ---
+testCase("ffmpeg-oracle", "milestone5", "m5-subtitles-mpegts-hls-dash-hwaccel-play", "Milestone 5 full stack", () => {
+  const srt = path.join(FATE_DIR, "m5_sub.srt");
+  const vtt = path.join(FATE_DIR, "m5_sub.vtt");
+  const ass = path.join(FATE_DIR, "m5_sub.ass");
+  writeFileSync(srt, "1\n00:00:00,000 --> 00:00:00,500\nHELLO BLOOD\n\n2\n00:00:00,500 --> 00:00:01,500\nMILESTONE FIVE\n");
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", srt, vtt]);
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", vtt, ass]);
+  assertEq(runCmd(FFPROBE, ["-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0", vtt]).stdout.trim(), "webvtt", "WebVTT ffprobe");
+  assertEq(runCmd(FFPROBE, ["-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0", ass]).stdout.trim(), "ass", "ASS ffprobe");
+  const burned = path.join(FATE_DIR, "m5_burned.y4m");
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", y4m420, "-vf", `subtitles=${srt}`, burned]);
+  if (readFileSync(burned).equals(readFileSync(y4m420))) throw new Error("subtitle burn-in did not modify pixels");
+  // MPEG-TS & HLS validated by live ffprobe + ffmpeg
+  const tsPath = path.join(FATE_DIR, "m5_av.ts");
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", y4m420, "-i", wavStereo, tsPath]);
+  const tsStreams = runCmd(FFPROBE, ["-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0", tsPath]).stdout.trim().split("\n");
+  if (!tsStreams.includes("h264") || !tsStreams.includes("aac")) throw new Error(`TS streams mismatch: ${tsStreams}`);
+  const hlsPath = path.join(FATE_DIR, "m5_live.m3u8");
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", y4m420, "-f", "hls", "-hls_time", "1", hlsPath]);
+  const hlsOut = path.join(FATE_DIR, "m5_hls_dec.y4m");
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", hlsPath, hlsOut]);
+  // DASH + fMP4 validated by live ffprobe
+  const mpdPath = path.join(FATE_DIR, "m5_dash.mpd");
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", y4m420, "-f", "dash", "-hls_time", "1", mpdPath]);
+  const fmp4Comb = path.join(FATE_DIR, "m5_dash_comb.mp4");
+  writeFileSync(fmp4Comb, Buffer.concat([readFileSync(path.join(FATE_DIR, "m5_dash_init.mp4")), readFileSync(path.join(FATE_DIR, "m5_dash_chunk_000.m4s"))]));
+  assertEq(runCmd(FFPROBE, ["-v", "error", "-show_entries", "stream=codec_name,width,height", "-of", "csv=p=0", fmp4Comb]).stdout.trim(), "h264,160,120", "DASH fMP4 ffprobe");
+  // -hwaccels + bffmpeg play -autoexit -nodisp
+  const hw = runCmd(BFFMPEG, ["-hwaccels"]).stdout;
+  if (!hw.includes("simd") || !hw.includes("auto")) throw new Error(`bad -hwaccels: ${hw}`);
+  const playRes = runCmd(BFFMPEG, ["play", "-autoexit", "-nodisp", "-hwaccel", "auto", y4m420]);
+  if (!playRes.stderr.includes("played 6 frames")) throw new Error(`ffplay failed: ${playRes.stderr}`);
+  return "Subtitles (SRT/VTT/ASS+burn-in), MPEG-TS, HLS, DASH fMP4, -hwaccels & ffplay verified";
+});
+
 const passed = results.filter((r) => r.pass).length;
 const failed = results.length - passed;
 const upstreamRefPassed = results.filter((r) => r.kind === "upstream-ref" && r.pass).length;
@@ -1969,7 +2095,7 @@ const report = {
   generatedAt: new Date().toISOString(),
   ffmpegVersion: FFMPEG_VERSION,
   plantedDefect: PLANT_DEFECT,
-  milestone: "Milestone 1",
+  milestone: "Milestones 1-5",
   coveredPassed: passed,
   coveredTotal: results.length,
   coveredPassRate: +((passed / results.length) * 100).toFixed(2),
@@ -1989,7 +2115,7 @@ if (!PLANT_DEFECT) {
   writeFileSync(path.join(ROOT, ".100x", "fate-report.json"), JSON.stringify(report, null, 2));
 }
 
-console.log(`\nBFFMPEG CONFORMANCE SCOREBOARD (${PLANT_DEFECT ? "PLANTED-DEFECT MODE" : "MILESTONE 1"} · ${FFMPEG_VERSION})`);
+console.log(`\nBFFMPEG CONFORMANCE SCOREBOARD (${PLANT_DEFECT ? "PLANTED-DEFECT MODE" : "MILESTONES 1-5"} · ${FFMPEG_VERSION})`);
 console.log("=".repeat(96));
 for (const r of results) {
   const tag = r.pass ? "PASS" : "FAIL";
@@ -1997,7 +2123,7 @@ for (const r of results) {
 }
 console.log("=".repeat(96));
 console.log(`Upstream FATE coverage: ${upstreamRefPassed} of ${upstream.fateRefs.toLocaleString()} upstream FATE refs (${upstream.totalRefs.toLocaleString()} total tests/ref/ files; ${upstream.source})`);
-console.log(`Milestone 1 suite:      ${passed}/${results.length} passed (${report.coveredPassRate}%)`);
+console.log(`Full M1–M5 suite:       ${passed}/${results.length} passed (${report.coveredPassRate}%)`);
 console.log(`  - Upstream committed tests/ref/lavf/* exact hashes: ${upstreamRefPassed}/${upstreamRefTotal} (${upstream.source})`);
 console.log(`  - Live ffmpeg/ffprobe bit-exact oracle cases:       ${oraclePassed}/${oracleTotal}`);
 console.log(`  - Live ffmpeg structural/decode interop checks:     ${interopPassed}/${interopTotal}`);

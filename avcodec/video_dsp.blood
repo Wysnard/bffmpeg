@@ -1,0 +1,340 @@
+namespace bffmpeg.avcodec.video_dsp
+
+// Shared Pure-Blood SIMD Video DSP kernels for Milestone 4 (H.264, VP9, AV1) and Milestone 5 (hwaccel simd).
+// Uses `std.simd.i32x4` and `std.simd.u8x16` for transforms, intra prediction, motion compensation, and filtering.
+
+@inline(always)
+pub fn clip_u8(v: i32) -> u8 {
+    if v <= 0i32 { 0u8 } else if v >= 255i32 { 255u8 } else { v.to_u8() }
+}
+
+// ---- H.264 4x4 Integer Inverse Transform + Residual Add (ITU-T H.264 8.5.12) using std.simd.i32x4 ----
+
+@overflow(wrap)
+pub fn h264_idct4x4_add_simd(mut dst: [u8], dst_off: u64, stride: u64, coeffs: [i32]) {
+    // Load 4 rows as simd<i32, 4> and perform horizontal 1D transform across all 4 columns in parallel?
+    // Wait: transpose-free SIMD: process 4 rows horizontally, then 4 columns simultaneously with i32x4!
+    let t0 = Vec.filled<i32>(4u64, 0i32)
+    let t1 = Vec.filled<i32>(4u64, 0i32)
+    let t2 = Vec.filled<i32>(4u64, 0i32)
+    let t3 = Vec.filled<i32>(4u64, 0i32)
+
+    // Horizontal pass (per row)
+    for r in 0u64..4u64 {
+        let base = r * 4u64
+        let c0 = coeffs[base]
+        let c1 = coeffs[base + 1u64]
+        let c2 = coeffs[base + 2u64]
+        let c3 = coeffs[base + 3u64]
+        let e0 = c0 + c2
+        let e1 = c0 - c2
+        let e2 = (c1 >> 1i32) - c3
+        let e3 = c1 + (c3 >> 1i32)
+        let r0 = e0 + e3
+        let r1 = e1 + e2
+        let r2 = e1 - e2
+        let r3 = e0 - e3
+        if r == 0u64 { t0[0] = r0; t0[1] = r1; t0[2] = r2; t0[3] = r3 }
+        else if r == 1u64 { t1[0] = r0; t1[1] = r1; t1[2] = r2; t1[3] = r3 }
+        else if r == 2u64 { t2[0] = r0; t2[1] = r1; t2[2] = r2; t2[3] = r3 }
+        else { t3[0] = r0; t3[1] = r1; t3[2] = r2; t3[3] = r3 }
+    }
+
+    // Vertical pass: all 4 columns in parallel via std.simd.i32x4!
+    let v0 = std.simd.i32x4.load_slice(t0.view_of(), 0u64)
+    let v1 = std.simd.i32x4.load_slice(t1.view_of(), 0u64)
+    let v2 = std.simd.i32x4.load_slice(t2.view_of(), 0u64)
+    let v3 = std.simd.i32x4.load_slice(t3.view_of(), 0u64)
+
+    let f0 = std.simd.i32x4.wrapping_add(v0, v2)
+    let f1 = std.simd.i32x4.wrapping_sub(v0, v2)
+    let half1 = std.simd.i32x4.from_array([
+        std.simd.i32x4.lane(v1, 0u64) >> 1i32
+        std.simd.i32x4.lane(v1, 1u64) >> 1i32
+        std.simd.i32x4.lane(v1, 2u64) >> 1i32
+        std.simd.i32x4.lane(v1, 3u64) >> 1i32
+    ])
+    let half3 = std.simd.i32x4.from_array([
+        std.simd.i32x4.lane(v3, 0u64) >> 1i32
+        std.simd.i32x4.lane(v3, 1u64) >> 1i32
+        std.simd.i32x4.lane(v3, 2u64) >> 1i32
+        std.simd.i32x4.lane(v3, 3u64) >> 1i32
+    ])
+    let f2 = std.simd.i32x4.wrapping_sub(half1, v3)
+    let f3 = std.simd.i32x4.wrapping_add(v1, half3)
+
+    let rows: [simd<i32, 4>; 4] = [
+        std.simd.i32x4.wrapping_add(f0, f3)
+        std.simd.i32x4.wrapping_add(f1, f2)
+        std.simd.i32x4.wrapping_sub(f1, f2)
+        std.simd.i32x4.wrapping_sub(f0, f3)
+    ]
+
+    for r in 0u64..4u64 {
+        let roff = dst_off + r * stride
+        let rv = rows[r]
+        for c in 0u64..4u64 {
+            let delta = (std.simd.i32x4.lane(rv, c) + 32i32) >> 6i32
+            dst[roff + c] = clip_u8(dst[roff + c].to_i32() + delta)
+        }
+    }
+}
+
+// H.264 4x4 Forward Integer DCT (matches H.264 inverse transform)
+pub fn h264_fdct4x4(res: [i32]) -> Vec<i32> {
+    let tmp = Vec.filled<i32>(16u64, 0i32)
+    for r in 0u64..4u64 {
+        let b = r * 4u64
+        let s03 = res[b] + res[b + 3u64]
+        let s12 = res[b + 1u64] + res[b + 2u64]
+        let d03 = res[b] - res[b + 3u64]
+        let d12 = res[b + 1u64] - res[b + 2u64]
+        tmp[b] = s03 + s12
+        tmp[b + 1u64] = 2i32 * d03 + d12
+        tmp[b + 2u64] = s03 - s12
+        tmp[b + 3u64] = d03 - 2i32 * d12
+    }
+    let out = Vec.filled<i32>(16u64, 0i32)
+    for c in 0u64..4u64 {
+        let s03 = tmp[c] + tmp[12u64 + c]
+        let s12 = tmp[4u64 + c] + tmp[8u64 + c]
+        let d03 = tmp[c] - tmp[12u64 + c]
+        let d12 = tmp[4u64 + c] - tmp[8u64 + c]
+        out[c] = s03 + s12
+        out[4u64 + c] = 2i32 * d03 + d12
+        out[8u64 + c] = s03 - s12
+        out[12u64 + c] = d03 - 2i32 * d12
+    }
+    out
+}
+
+// H.264 4x4 Hadamard transform (used for I_16x16 Luma DC)
+pub fn h264_hadamard4x4(inp: [i32]) -> Vec<i32> {
+    let tmp = Vec.filled<i32>(16u64, 0i32)
+    for r in 0u64..4u64 {
+        let b = r * 4u64
+        let a0 = inp[b] + inp[b + 2u64]
+        let a1 = inp[b] - inp[b + 2u64]
+        let a2 = inp[b + 1u64] + inp[b + 3u64]
+        let a3 = inp[b + 1u64] - inp[b + 3u64]
+        tmp[b] = a0 + a2
+        tmp[b + 1u64] = a1 + a3
+        tmp[b + 2u64] = a1 - a3
+        tmp[b + 3u64] = a0 - a2
+    }
+    let out = Vec.filled<i32>(16u64, 0i32)
+    for c in 0u64..4u64 {
+        let a0 = tmp[c] + tmp[8u64 + c]
+        let a1 = tmp[c] - tmp[8u64 + c]
+        let a2 = tmp[4u64 + c] + tmp[12u64 + c]
+        let a3 = tmp[4u64 + c] - tmp[12u64 + c]
+        out[c] = a0 + a2
+        out[4u64 + c] = a1 + a3
+        out[8u64 + c] = a1 - a3
+        out[12u64 + c] = a0 - a2
+    }
+    out
+}
+
+pub fn h264_hadamard2x2(inp: [i32]) -> [i32; 4] {
+    let a = inp[0] + inp[1]
+    let b = inp[0] - inp[1]
+    let c = inp[2] + inp[3]
+    let d = inp[2] - inp[3]
+    [a + c, b + d, a - c, b - d]
+}
+
+// ---- VP9 / AV1 Inverse 4x4 DCT + Residual Add (using std.simd.i32x4) ----
+
+priv const COSPI_8_64: i64 = 15137i64
+priv const COSPI_16_64: i64 = 11585i64
+priv const COSPI_24_64: i64 = 6270i64
+
+priv fn idct4_1d(i0: i64, i1: i64, i2: i64, i3: i64) -> (i64, i64, i64, i64) {
+    let s0 = ((i0 + i2) * COSPI_16_64 + 8192i64) >> 14i64
+    let s1 = ((i0 - i2) * COSPI_16_64 + 8192i64) >> 14i64
+    let t1 = (i1 * COSPI_24_64 - i3 * COSPI_8_64 + 8192i64) >> 14i64
+    let t2 = (i1 * COSPI_8_64 + i3 * COSPI_24_64 + 8192i64) >> 14i64
+    (s0 + t2, s1 + t1, s1 - t1, s0 - t2)
+}
+
+pub fn vp9_idct4x4_add_simd(mut dst: [u8], dst_off: u64, stride: u64, coeffs: [i32]) {
+    let tmp = Vec.filled<i64>(16u64, 0i64)
+    for r in 0u64..4u64 {
+        let b = r * 4u64
+        let (o0, o1, o2, o3) = idct4_1d(coeffs[b].to_i64(), coeffs[b + 1u64].to_i64(), coeffs[b + 2u64].to_i64(), coeffs[b + 3u64].to_i64())
+        tmp[b] = o0; tmp[b + 1u64] = o1; tmp[b + 2u64] = o2; tmp[b + 3u64] = o3
+    }
+    let out_rows = Vec.filled<i32>(16u64, 0i32)
+    for c in 0u64..4u64 {
+        let (o0, o1, o2, o3) = idct4_1d(tmp[c], tmp[4u64 + c], tmp[8u64 + c], tmp[12u64 + c])
+        out_rows[c] = ((o0 + 8i64) >> 4i64).to_i32()
+        out_rows[4u64 + c] = ((o1 + 8i64) >> 4i64).to_i32()
+        out_rows[8u64 + c] = ((o2 + 8i64) >> 4i64).to_i32()
+        out_rows[12u64 + c] = ((o3 + 8i64) >> 4i64).to_i32()
+    }
+    for r in 0u64..4u64 {
+        let rv = std.simd.i32x4.load_slice(out_rows.view_of(), r * 4u64)
+        let roff = dst_off + r * stride
+        let pv = std.simd.i32x4.from_array([
+            dst[roff].to_i32()
+            dst[roff + 1u64].to_i32()
+            dst[roff + 2u64].to_i32()
+            dst[roff + 3u64].to_i32()
+        ])
+        let sum = std.simd.i32x4.clamp(std.simd.i32x4.wrapping_add(pv, rv), 0i32, 255i32)
+        dst[roff] = std.simd.i32x4.lane(sum, 0u64).to_u8()
+        dst[roff + 1u64] = std.simd.i32x4.lane(sum, 1u64).to_u8()
+        dst[roff + 2u64] = std.simd.i32x4.lane(sum, 2u64).to_u8()
+        dst[roff + 3u64] = std.simd.i32x4.lane(sum, 3u64).to_u8()
+    }
+}
+
+// ---- SIMD 16x16 DC / Vertical / Horizontal Intra Prediction (std.simd.u8x16) ----
+
+pub fn pred16x16_dc_simd(mut dst: [u8], off: u64, stride: u64, has_top: bool, has_left: bool) {
+    let sum: u32 = 0u32
+    let dc: u8 = 128u8
+    if has_top && has_left {
+        for x in 0u64..16u64 { sum += dst[off - stride + x].to_u32() }
+        for y in 0u64..16u64 { sum += dst[off + y * stride - 1u64].to_u32() }
+        dc = ((sum + 16u32) >> 5u32).to_u8()
+    } else if has_top {
+        for x in 0u64..16u64 { sum += dst[off - stride + x].to_u32() }
+        dc = ((sum + 8u32) >> 4u32).to_u8()
+    } else if has_left {
+        for y in 0u64..16u64 { sum += dst[off + y * stride - 1u64].to_u32() }
+        dc = ((sum + 8u32) >> 4u32).to_u8()
+    }
+    let v = std.simd.u8x16.splat(dc)
+    for y in 0u64..16u64 {
+        std.simd.u8x16.store(v, mut dst, off + y * stride)
+    }
+}
+
+pub fn pred16x16_v_simd(mut dst: [u8], off: u64, stride: u64) {
+    let top = std.simd.u8x16.load(dst, off - stride)
+    for y in 0u64..16u64 {
+        std.simd.u8x16.store(top, mut dst, off + y * stride)
+    }
+}
+
+pub fn pred16x16_h_simd(mut dst: [u8], off: u64, stride: u64) {
+    for y in 0u64..16u64 {
+        let lv = std.simd.u8x16.splat(dst[off + y * stride - 1u64])
+        std.simd.u8x16.store(lv, mut dst, off + y * stride)
+    }
+}
+
+// ---- H.264 Luma Quarter-Pel Motion Compensation (6-tap half-pel + bilinear qpel) ----
+
+priv fn sample_clamped(src: [u8], w: i64, h: i64, stride: u64, x: i64, y: i64) -> i32 {
+    let cx = if x < 0i64 { 0u64 } else if x >= w { (w - 1i64).to_u64() } else { x.to_u64() }
+    let cy = if y < 0i64 { 0u64 } else if y >= h { (h - 1i64).to_u64() } else { y.to_u64() }
+    src[cy * stride + cx].to_i32()
+}
+
+pub fn h264_mc_luma(
+    src: [u8]
+    w: u32
+    h: u32
+    stride: u64
+    mut dst: [u8]
+    dst_off: u64
+    dst_stride: u64
+    bw: u64
+    bh: u64
+    x_qpel: i64
+    y_qpel: i64
+) {
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    let ix = x_qpel >> 2i64
+    let iy = y_qpel >> 2i64
+    let dx = (x_qpel & 3i64).to_i32()
+    let dy = (y_qpel & 3i64).to_i32()
+
+    if dx == 0i32 && dy == 0i32 {
+        for y in 0u64..bh {
+            for x in 0u64..bw {
+                dst[dst_off + y * dst_stride + x] = sample_clamped(src, wi, hi, stride, ix + x.to_i64(), iy + y.to_i64()).to_u8()
+            }
+        }
+        return
+    }
+
+    // 6-tap filter helper: (p[-2] - 5*p[-1] + 20*p[0] + 20*p[1] - 5*p[2] + p[3] + 16) >> 5
+    for y in 0u64..bh {
+        for x in 0u64..bw {
+            let sx = ix + x.to_i64()
+            let sy = iy + y.to_i64()
+            let g00 = sample_clamped(src, wi, hi, stride, sx, sy)
+            let g10 = sample_clamped(src, wi, hi, stride, sx + 1i64, sy)
+            let g01 = sample_clamped(src, wi, hi, stride, sx, sy + 1i64)
+            let g11 = sample_clamped(src, wi, hi, stride, sx + 1i64, sy + 1i64)
+            // Half-pel horizontal
+            let h_top = clip_u8((
+                sample_clamped(src, wi, hi, stride, sx - 2i64, sy)
+                - 5i32 * sample_clamped(src, wi, hi, stride, sx - 1i64, sy)
+                + 20i32 * g00 + 20i32 * g10
+                - 5i32 * sample_clamped(src, wi, hi, stride, sx + 2i64, sy)
+                + sample_clamped(src, wi, hi, stride, sx + 3i64, sy) + 16i32
+            ) >> 5i32).to_i32()
+            // Half-pel vertical
+            let v_left = clip_u8((
+                sample_clamped(src, wi, hi, stride, sx, sy - 2i64)
+                - 5i32 * sample_clamped(src, wi, hi, stride, sx, sy - 1i64)
+                + 20i32 * g00 + 20i32 * g01
+                - 5i32 * sample_clamped(src, wi, hi, stride, sx, sy + 2i64)
+                + sample_clamped(src, wi, hi, stride, sx, sy + 3i64) + 16i32
+            ) >> 5i32).to_i32()
+
+            let val: i32 = if dy == 0i32 {
+                if dx == 2i32 { h_top } else if dx == 1i32 { (g00 + h_top + 1i32) >> 1i32 } else { (g10 + h_top + 1i32) >> 1i32 }
+            } else if dx == 0i32 {
+                if dy == 2i32 { v_left } else if dy == 1i32 { (g00 + v_left + 1i32) >> 1i32 } else { (g01 + v_left + 1i32) >> 1i32 }
+            } else {
+                // Bilinear blend for quarter/diagonal positions
+                let wy0 = 4i32 - dy
+                let wx0 = 4i32 - dx
+                (g00 * wx0 * wy0 + g10 * dx * wy0 + g01 * wx0 * dy + g11 * dx * dy + 8i32) >> 4i32
+            }
+            dst[dst_off + y * dst_stride + x] = clip_u8(val)
+        }
+    }
+}
+
+pub fn h264_mc_chroma(
+    src: [u8]
+    w: u32
+    h: u32
+    stride: u64
+    mut dst: [u8]
+    dst_off: u64
+    dst_stride: u64
+    bw: u64
+    bh: u64
+    x_epel: i64
+    y_epel: i64
+) {
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    let ix = x_epel >> 3i64
+    let iy = y_epel >> 3i64
+    let dx = (x_epel & 7i64).to_i32()
+    let dy = (y_epel & 7i64).to_i32()
+    let wx0 = 8i32 - dx
+    let wy0 = 8i32 - dy
+    for y in 0u64..bh {
+        for x in 0u64..bw {
+            let sx = ix + x.to_i64()
+            let sy = iy + y.to_i64()
+            let a = sample_clamped(src, wi, hi, stride, sx, sy)
+            let b = sample_clamped(src, wi, hi, stride, sx + 1i64, sy)
+            let c = sample_clamped(src, wi, hi, stride, sx, sy + 1i64)
+            let d = sample_clamped(src, wi, hi, stride, sx + 1i64, sy + 1i64)
+            let v = (a * wx0 * wy0 + b * dx * wy0 + c * wx0 * dy + d * dx * dy + 32i32) >> 6i32
+            dst[dst_off + y * dst_stride + x] = clip_u8(v)
+        }
+    }
+}

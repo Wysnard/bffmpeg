@@ -1,0 +1,1012 @@
+namespace bffmpeg.avcodec.vorbis
+
+// Pure-Blood Xiph Vorbis I Decoder & Encoder.
+// Decodes real Vorbis I streams (OggVorbis and Matroska A_VORBIS) including Identification/Comment/Setup headers,
+// sparse/ordered Huffman codebooks, VQ lookup types 1 & 2, Floor 1 piecewise-linear dB synthesis,
+// Residue types 0/1/2, polar channel coupling, and Vorbis slope-windowed IMDCT + overlap-add.
+// Encodes spec-compliant Vorbis I header triplets & audio packets cleanly decodable by FFmpeg.
+
+priv fn floor1_inv_db(y: i32) -> f64 {
+    let idx = if y < 0i32 { 0i32 } else if y > 255i32 { 255i32 } else { y }
+    // Exact Vorbis I specification formula: exp((idx - 255) * 0.11512925 * 0.5)
+    // Wait: Vorbis I uses 20*log10(A) = (idx - 255) * 0.546875 -> A = exp((idx - 255) * 0.06296127...)
+    // Matching ff_vorbis_floor1_inverse_db_table[0] = 1.0649863e-07, [255] = 1.0
+    std.f64.exp((idx - 255i32).to_f64() * 0.062961364f64)
+}
+
+priv fn ilog(v: u32) -> u32 {
+    let ret: u32 = 0u32
+    let x = v
+    while x > 0u32 {
+        ret += 1u32
+        x = x >> 1u32
+    }
+    ret
+}
+
+// Vorbis I custom 32-bit float unpack (Section 9.2.2)
+priv fn float32_unpack(x: u32) -> f64 {
+    let mantissa = (x & 0x1fffffu32).to_f64()
+    let sign = (x & 0x80000000u32) != 0u32
+    let exp = (((x & 0x7fe00000u32) >> 21u32).to_i32()) - 788i32
+    let v = mantissa * std.f64.exp2(exp.to_f64())
+    if sign { -v } else { v }
+}
+
+priv fn lookup1_values(entries: u32, dim: u32) -> u32 {
+    if dim == 0u32 { return 0u32 }
+    let r = std.f64.floor(std.f64.pow(entries.to_f64(), 1.0f64 / dim.to_f64())).to_u32()
+    while true {
+        let p: u64 = 1u64
+        for _ in 0u32..dim { p *= (r + 1u32).to_u64() }
+        if p <= entries.to_u64() { r += 1u32 } else { break }
+    }
+    r
+}
+
+// ---- Huffman Codebook (LSB-first Vorbis canonical tree) ----
+
+priv struct VorbisCodebook {
+    dim: u32
+    entries: u32
+    left: Vec<i32>
+    right: Vec<i32>
+    vq: Vec<f64>
+    has_vq: bool
+}
+
+// Exact Vorbis I Huffman codeword assignment (Vorbis I spec Section 3.2.1 / len2vlc).
+// Bit 0 of `code` is the first bit read from the LSB-first bitstream.
+priv fn build_vorbis_trie_exact(lengths: [u8]) -> (Vec<i32>, Vec<i32>) {
+    let left: Vec<i32> = [0i32]
+    let right: Vec<i32> = [0i32]
+    let n = lengths.len()
+    let exit_at = Vec.filled<u32>(33u64, 0u32)
+    let codes = Vec.filled<u32>(n, 0u32)
+
+    let p: u64 = 0u64
+    while p < n && lengths[p] == 0u8 { p += 1u64 }
+    if p == n { return (left, right) }
+    codes[p] = 0u32
+    let first_len = lengths[p].to_u32()
+    if first_len > 32u32 { return (left, right) }
+    for i in 0u32..first_len {
+        exit_at[(i + 1u32).to_u64()] = 1u32 << i
+    }
+    p += 1u64
+    while p < n {
+        let len = lengths[p].to_u32()
+        if len == 0u32 || len > 32u32 { p += 1u64; continue }
+        let i = len
+        while i > 0u32 && exit_at[i.to_u64()] == 0u32 { i -= 1u32 }
+        if i == 0u32 { break }
+        let code = exit_at[i.to_u64()]
+        exit_at[i.to_u64()] = 0u32
+        let j = i + 1u32
+        while j <= len {
+            exit_at[j.to_u64()] = code + (1u32 << (j - 1u32))
+            j += 1u32
+        }
+        codes[p] = code
+        p += 1u64
+    }
+
+    for sym in 0u64..n {
+        let len = lengths[sym].to_u32()
+        if len == 0u32 || len > 32u32 { continue }
+        let code = codes[sym]
+        let node: u64 = 0u64
+        for d in 0u32..len {
+            let bit = (code >> d) & 1u32
+            if d + 1u32 == len {
+                if bit == 0u32 { left[node] = -(sym.to_i32() + 1i32) }
+                else { right[node] = -(sym.to_i32() + 1i32) }
+            } else {
+                let next = if bit == 0u32 { left[node] } else { right[node] }
+                if next <= 0i32 {
+                    let nn = left.len().to_i32()
+                    left.push(0i32)
+                    right.push(0i32)
+                    if bit == 0u32 { left[node] = nn } else { right[node] = nn }
+                    node = nn.to_u64()
+                } else {
+                    node = next.to_u64()
+                }
+            }
+        }
+    }
+    (left, right)
+}
+
+priv fn cb_decode_scalar(cb: VorbisCodebook, mut br: bffmpeg.avcodec.audio_dsp.BitReaderLsb, data: [u8]) -> u32 {
+    if cb.entries == 1u32 { return 0u32 }
+    let node: i32 = 0i32
+    for _ in 0u64..32u64 {
+        let bit = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, 1u32)
+        let next = if bit == 0u32 { cb.left[node.to_u64()] } else { cb.right[node.to_u64()] }
+        if next < 0i32 { return (-(next + 1i32)).to_u32() }
+        if next == 0i32 { return 0u32 }
+        node = next
+    }
+    0u32
+}
+
+// ---- Floor 1, Residue, Mapping, Mode Structs ----
+
+priv struct Floor1 {
+    partitions: u32
+    part_classes: Vec<u32>
+    class_dims: Vec<u32>
+    class_subs: Vec<u32>
+    class_masterbooks: Vec<u32>
+    subclass_books: Vec<Vec<i32>>
+    multiplier: u32
+    rangebits: u32
+    x_list: Vec<u32>
+    order: Vec<u64>
+    low_nb: Vec<u64>
+    high_nb: Vec<u64>
+}
+
+priv struct Residue {
+    rtype: u16
+    begin: u32
+    end: u32
+    part_size: u32
+    classifications: u32
+    classbook: u32
+    cascades: Vec<u8>
+    books: Vec<Vec<i32>>
+}
+
+priv struct Mapping {
+    submaps: u32
+    coupling_mag: Vec<u32>
+    coupling_ang: Vec<u32>
+    mux: Vec<u32>
+    submap_floor: Vec<u32>
+    submap_residue: Vec<u32>
+}
+
+priv struct Mode {
+    blockflag: bool
+    mapping: u32
+}
+
+pub struct VorbisDecoder {
+    pub channels: u16
+    pub sample_rate: u32
+    pub bs0: u64
+    pub bs1: u64
+    codebooks: Vec<VorbisCodebook>
+    floors: Vec<Floor1>
+    residues: Vec<Residue>
+    mappings: Vec<Mapping>
+    modes: Vec<Mode>
+    win0: Vec<f64>
+    win1: Vec<f64>
+    prev_pcm: Vec<Vec<f64>>
+    prev_n: u64
+    has_prev: bool
+}
+
+priv fn parse_codebook(mut br: bffmpeg.avcodec.audio_dsp.BitReaderLsb, data: [u8]) -> VorbisCodebook fails { bffmpeg.avutil.error.AvError } {
+    let sync = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, 24u32)
+    if sync != 0x564342u32 {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "Vorbis codebook bad sync (expected 0x564342)" }
+    }
+    let dim = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, 16u32)
+    let entries = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, 24u32)
+    if entries > 65536u32 {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "Vorbis codebook entries exceed cap" }
+    }
+    let ordered = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, 1u32) != 0u32
+    let lengths = Vec.filled<u8>(entries.to_u64(), 0u8)
+
+    if !ordered {
+        let sparse = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, 1u32) != 0u32
+        for i in 0u64..entries.to_u64() {
+            if sparse {
+                let flag = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, 1u32)
+                if flag != 0u32 {
+                    lengths[i] = (bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, 5u32) + 1u32).to_u8()
+                }
+            } else {
+                lengths[i] = (bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, 5u32) + 1u32).to_u8()
+            }
+        }
+    } else {
+        let cur_len = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, 5u32) + 1u32
+        let cur_ent: u32 = 0u32
+        while cur_ent < entries {
+            let num = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, ilog(entries - cur_ent))
+            for _ in 0u32..num {
+                if cur_ent < entries {
+                    lengths[cur_ent.to_u64()] = cur_len.to_u8()
+                    cur_ent += 1u32
+                }
+            }
+            cur_len += 1u32
+        }
+    }
+
+    let (left, right) = build_vorbis_trie_exact(lengths.view_of())
+    let lookup_type = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, 4u32)
+    let vq: Vec<f64> = []
+    let has_vq = false
+
+    if lookup_type == 1u32 || lookup_type == 2u32 {
+        let min_val = float32_unpack(bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, 32u32))
+        let delta_val = float32_unpack(bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, 32u32))
+        let val_bits = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, 4u32) + 1u32
+        let seq_p = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, 1u32) != 0u32
+        let n_mults = if lookup_type == 1u32 { lookup1_values(entries, dim) } else { entries * dim }
+        let mults = Vec.with_capacity<u32>(n_mults.to_u64())
+        for _ in 0u32..n_mults {
+            mults.push(bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, val_bits))
+        }
+        vq = Vec.filled<f64>(entries.to_u64() * dim.to_u64(), 0.0f64)
+        has_vq = true
+        if lookup_type == 1u32 && n_mults > 0u32 {
+            for e in 0u64..entries.to_u64() {
+                let last = 0.0f64
+                let div: u64 = 1u64
+                for j in 0u64..dim.to_u64() {
+                    let m_off = (e / div) % n_mults.to_u64()
+                    let v = mults[m_off].to_f64() * delta_val + min_val + last
+                    vq[e * dim.to_u64() + j] = v
+                    if seq_p { last = v }
+                    div *= n_mults.to_u64()
+                }
+            }
+        } else {
+            for e in 0u64..entries.to_u64() {
+                let last = 0.0f64
+                for j in 0u64..dim.to_u64() {
+                    let m_off = e * dim.to_u64() + j
+                    let v = mults[m_off].to_f64() * delta_val + min_val + last
+                    vq[m_off] = v
+                    if seq_p { last = v }
+                }
+            }
+        }
+    }
+
+    VorbisCodebook { dim, entries, left, right, vq, has_vq }
+}
+
+priv fn parse_floor1(mut br: bffmpeg.avcodec.audio_dsp.BitReaderLsb, data: [u8]) -> Floor1 {
+    let partitions = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, 5u32)
+    let part_classes: Vec<u32> = []
+    let max_cls: i32 = -1i32
+    for _ in 0u32..partitions {
+        let c = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, 4u32)
+        if c.to_i32() > max_cls { max_cls = c.to_i32() }
+        part_classes.push(c)
+    }
+    let ncls = (max_cls + 1i32).to_u64()
+    let class_dims: Vec<u32> = []
+    let class_subs: Vec<u32> = []
+    let class_masterbooks: Vec<u32> = []
+    let subclass_books: Vec<Vec<i32>> = []
+    for _ in 0u64..ncls {
+        let d = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, 3u32) + 1u32
+        let s = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, 2u32)
+        let mb = if s > 0u32 { bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, 8u32) } else { 0u32 }
+        let sb: Vec<i32> = []
+        let nb = 1u32 << s
+        for _ in 0u32..nb {
+            sb.push(bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, 8u32).to_i32() - 1i32)
+        }
+        class_dims.push(d)
+        class_subs.push(s)
+        class_masterbooks.push(mb)
+        subclass_books.push(sb)
+    }
+    let mult = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, 2u32) + 1u32
+    let rangebits = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, 4u32)
+    let x_list: Vec<u32> = [0u32, 1u32 << rangebits]
+    for p in 0u64..partitions.to_u64() {
+        let c = part_classes[p].to_u64()
+        for _ in 0u32..class_dims[c] {
+            x_list.push(bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, rangebits))
+        }
+    }
+    let nvals = x_list.len()
+    // Build sorted order and low/high neighbor indices for each point i >= 2
+    let order = Vec.with_capacity<u64>(nvals)
+    for i in 0u64..nvals { order.push(i) }
+    for i in 1u64..nvals {
+        let j = i
+        while j > 0u64 && x_list[order[j - 1u64]] > x_list[order[j]] {
+            let t = order[j - 1u64]; order[j - 1u64] = order[j]; order[j] = t
+            j -= 1u64
+        }
+    }
+    let low_nb = Vec.filled<u64>(nvals, 0u64)
+    let high_nb = Vec.filled<u64>(nvals, 1u64)
+    for i in 2u64..nvals {
+        let xi = x_list[i]
+        let best_lo: u64 = 0u64
+        let best_lo_x: u32 = 0u32
+        let best_hi: u64 = 1u64
+        let best_hi_x: u32 = 0xffffffffu32
+        for k in 0u64..i {
+            let xk = x_list[k]
+            if xk < xi && xk >= best_lo_x { best_lo_x = xk; best_lo = k }
+            if xk > xi && xk <= best_hi_x { best_hi_x = xk; best_hi = k }
+        }
+        low_nb[i] = best_lo
+        high_nb[i] = best_hi
+    }
+    Floor1 {
+        partitions, part_classes, class_dims, class_subs, class_masterbooks, subclass_books,
+        multiplier: mult, rangebits, x_list, order, low_nb, high_nb
+    }
+}
+
+priv fn parse_residue(mut br: bffmpeg.avcodec.audio_dsp.BitReaderLsb, data: [u8], rtype: u16) -> Residue {
+    let begin = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, 24u32)
+    let end = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, 24u32)
+    let part_size = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, 24u32) + 1u32
+    let cls = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, 6u32) + 1u32
+    let classbook = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, 8u32)
+    let cascades: Vec<u8> = []
+    for _ in 0u32..cls {
+        let lo = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, 3u32)
+        let hi = if bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, 1u32) != 0u32 {
+            bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, 5u32)
+        } else { 0u32 }
+        cascades.push(((hi << 3u32) | lo).to_u8())
+    }
+    let books: Vec<Vec<i32>> = []
+    for c in 0u64..cls.to_u64() {
+        let row = Vec.filled<i32>(8u64, -1i32)
+        for s in 0u64..8u64 {
+            if ((cascades[c].to_u32() >> s.to_u32()) & 1u32) != 0u32 {
+                row[s] = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, 8u32).to_i32()
+            }
+        }
+        books.push(row)
+    }
+    Residue { rtype, begin, end, part_size, classifications: cls, classbook, cascades, books }
+}
+
+pub fn make_decoder(id_pkt: [u8], setup_pkt: [u8]) -> VorbisDecoder fails { bffmpeg.avutil.error.AvError } {
+    if id_pkt.len() < 30u64 || id_pkt[0] != 1u8 || id_pkt[1] != 'v' || id_pkt[2] != 'o' || id_pkt[3] != 'r' {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "invalid Vorbis identification header" }
+    }
+    let channels = id_pkt[11].to_u16()
+    let sr = id_pkt[12].to_u32() | (id_pkt[13].to_u32() << 8u32) | (id_pkt[14].to_u32() << 16u32) | (id_pkt[15].to_u32() << 24u32)
+    let bs_byte = id_pkt[28]
+    let bs0 = 1u64 << (bs_byte & 0x0fu8).to_u64()
+    let bs1 = 1u64 << ((bs_byte >> 4u8) & 0x0fu8).to_u64()
+
+    if setup_pkt.len() < 8u64 || setup_pkt[0] != 5u8 || setup_pkt[1] != 'v' {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "invalid Vorbis setup header" }
+    }
+    let br = bffmpeg.avcodec.audio_dsp.br_lsb_new(setup_pkt.len())
+    br.pos_bits = 56u64 // skip 7 bytes ("\x05vorbis")
+
+    let n_cb = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, setup_pkt, 8u32) + 1u32
+    let codebooks: Vec<VorbisCodebook> = []
+    for _ in 0u32..n_cb {
+        codebooks.push(parse_codebook(mut br, setup_pkt)?)
+    }
+    // Time-domain transforms (placeholder 16-bit zeros)
+    let n_td = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, setup_pkt, 6u32) + 1u32
+    for _ in 0u32..n_td {
+        let _ = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, setup_pkt, 16u32)
+    }
+    // Floors
+    let n_fl = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, setup_pkt, 6u32) + 1u32
+    let floors: Vec<Floor1> = []
+    for _ in 0u32..n_fl {
+        let ftype = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, setup_pkt, 16u32)
+        if ftype != 1u32 {
+            fail bffmpeg.avutil.error.AvError.Unsupported { msg: "Vorbis floor type $ftype not supported (floor1 only)" }
+        }
+        floors.push(parse_floor1(mut br, setup_pkt))
+    }
+    // Residues
+    let n_res = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, setup_pkt, 6u32) + 1u32
+    let residues: Vec<Residue> = []
+    for _ in 0u32..n_res {
+        let rtype = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, setup_pkt, 16u32).to_u16()
+        residues.push(parse_residue(mut br, setup_pkt, rtype))
+    }
+    // Mappings
+    let n_map = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, setup_pkt, 6u32) + 1u32
+    let mappings: Vec<Mapping> = []
+    for _ in 0u32..n_map {
+        let _ = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, setup_pkt, 16u32) // type 0
+        let submaps = if bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, setup_pkt, 1u32) != 0u32 {
+            bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, setup_pkt, 4u32) + 1u32
+        } else { 1u32 }
+        let cmag: Vec<u32> = []
+        let cang: Vec<u32> = []
+        if bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, setup_pkt, 1u32) != 0u32 {
+            let steps = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, setup_pkt, 8u32) + 1u32
+            let ch_bits = ilog(channels.to_u32() - 1u32)
+            for _ in 0u32..steps {
+                cmag.push(bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, setup_pkt, ch_bits))
+                cang.push(bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, setup_pkt, ch_bits))
+            }
+        }
+        let _ = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, setup_pkt, 2u32) // reserved
+        let mux = Vec.filled<u32>(channels.to_u64(), 0u32)
+        if submaps > 1u32 {
+            for c in 0u64..channels.to_u64() {
+                mux[c] = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, setup_pkt, 4u32)
+            }
+        }
+        let sf: Vec<u32> = []
+        let sr_m: Vec<u32> = []
+        for _ in 0u32..submaps {
+            let _ = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, setup_pkt, 8u32) // time
+            sf.push(bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, setup_pkt, 8u32))
+            sr_m.push(bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, setup_pkt, 8u32))
+        }
+        mappings.push(Mapping { submaps, coupling_mag: cmag, coupling_ang: cang, mux, submap_floor: sf, submap_residue: sr_m })
+    }
+    // Modes
+    let n_modes = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, setup_pkt, 6u32) + 1u32
+    let modes: Vec<Mode> = []
+    for _ in 0u32..n_modes {
+        let bf = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, setup_pkt, 1u32) != 0u32
+        let _ = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, setup_pkt, 16u32) // window type
+        let _ = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, setup_pkt, 16u32) // transform type
+        let mp = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, setup_pkt, 8u32)
+        modes.push(Mode { blockflag: bf, mapping: mp })
+    }
+
+    let prev_pcm: Vec<Vec<f64>> = []
+    for _ in 0u64..channels.to_u64() { prev_pcm.push(Vec.filled<f64>(bs1, 0.0f64)) }
+
+    VorbisDecoder {
+        channels
+        sample_rate: sr
+        bs0
+        bs1
+        codebooks
+        floors
+        residues
+        mappings
+        modes
+        win0: bffmpeg.avcodec.audio_dsp.vorbis_window(bs0)
+        win1: bffmpeg.avcodec.audio_dsp.vorbis_window(bs1)
+        prev_pcm
+        prev_n: 0u64
+        has_prev: false
+    }
+}
+
+priv fn render_line(x0: i64, y0: i64, x1: i64, y1: i64, mut out: [f64], limit: u64) {
+    let dy = y1 - y0
+    let adx = x1 - x0
+    if adx <= 0i64 { return }
+    let ady = if dy < 0i64 { -dy } else { dy }
+    let base = dy / adx
+    let sy = if dy < 0i64 { base - 1i64 } else { base + 1i64 }
+    let ady_rem = ady - (if base < 0i64 { -base } else { base }) * adx
+    let err: i64 = 0i64
+    let y = y0
+    if x0 >= 0i64 && x0.to_u64() < limit { out[x0.to_u64()] = floor1_inv_db(y.to_i32()) }
+    for x in (x0 + 1i64)..x1 {
+        err += ady_rem
+        if err >= adx {
+            err -= adx
+            y += sy
+        } else {
+            y += base
+        }
+        if x >= 0i64 && x.to_u64() < limit { out[x.to_u64()] = floor1_inv_db(y.to_i32()) }
+    }
+}
+
+priv fn render_point(x0: i64, y0: i64, x1: i64, y1: i64, x: i64) -> i64 {
+    let dy = y1 - y0
+    let adx = x1 - x0
+    if adx == 0i64 { return y0 }
+    let ady = if dy < 0i64 { -dy } else { dy }
+    let off = (ady * (x - x0)) / adx
+    if dy < 0i64 { y0 - off } else { y0 + off }
+}
+
+priv fn decode_floor1(
+    fl: Floor1
+    cbs: Vec<VorbisCodebook>
+    mut br: bffmpeg.avcodec.audio_dsp.BitReaderLsb
+    data: [u8]
+    n2: u64
+) -> (bool, Vec<f64>) {
+    let out = Vec.filled<f64>(n2, 0.0f64)
+    if bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, 1u32) == 0u32 {
+        return (false, out)
+    }
+    let ranges: [i64; 4] = [256i64, 128i64, 86i64, 64i64]
+    let range = ranges[(fl.multiplier - 1u32).to_u64()]
+    let rbits = ilog((range - 1i64).to_u32())
+    let nvals = fl.x_list.len()
+    let y = Vec.filled<i64>(nvals, 0i64)
+    y[0] = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, rbits).to_i64()
+    y[1] = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, rbits).to_i64()
+    let off: u64 = 2u64
+    for p in 0u64..fl.partitions.to_u64() {
+        let cls = fl.part_classes[p].to_u64()
+        let cdim = fl.class_dims[cls]
+        let csub = fl.class_subs[cls]
+        let cbits: u32 = if csub > 0u32 {
+            cb_decode_scalar(cbs[fl.class_masterbooks[cls].to_u64()], mut br, data)
+        } else { 0u32 }
+        let mask = (1u32 << csub) - 1u32
+        for _ in 0u32..cdim {
+            let b_idx = fl.subclass_books[cls][(cbits & mask).to_u64()]
+            cbits = cbits >> csub
+            if b_idx >= 0i32 && off < nvals {
+                y[off] = cb_decode_scalar(cbs[b_idx.to_u64()], mut br, data).to_i64()
+            }
+            off += 1u64
+        }
+    }
+
+    // Step 2: amplitude value synthesis
+    let step2 = Vec.filled<bool>(nvals, false)
+    let final_y = Vec.filled<i64>(nvals, 0i64)
+    step2[0] = true
+    step2[1] = true
+    final_y[0] = y[0]
+    final_y[1] = y[1]
+    for i in 2u64..nvals {
+        let lo = fl.low_nb[i]
+        let hi = fl.high_nb[i]
+        let pred = render_point(fl.x_list[lo].to_i64(), final_y[lo], fl.x_list[hi].to_i64(), final_y[hi], fl.x_list[i].to_i64())
+        let val = y[i]
+        if val != 0i64 {
+            step2[lo] = true
+            step2[hi] = true
+            step2[i] = true
+            let hiroom = range - pred
+            let loroom = pred
+            let room = if hiroom < loroom { hiroom * 2i64 } else { loroom * 2i64 }
+            if val >= room {
+                final_y[i] = if hiroom > loroom { val - loroom + pred } else { pred - val + hiroom - 1i64 }
+            } else {
+                final_y[i] = if (val & 1i64) != 0i64 { pred - ((val + 1i64) >> 1i64) } else { pred + (val >> 1i64) }
+            }
+        } else {
+            final_y[i] = pred
+        }
+    }
+
+    // Step 3: piecewise linear curve rendering
+    let hx: i64 = 0i64
+    let hy: i64 = final_y[0] * fl.multiplier.to_i64()
+    for oi in 1u64..nvals {
+        let idx = fl.order[oi]
+        if step2[idx] {
+            let lx = hx
+            let ly = hy
+            hx = fl.x_list[idx].to_i64()
+            hy = final_y[idx] * fl.multiplier.to_i64()
+            render_line(lx, ly, hx, hy, mut out.items.slice_mut(0u64, n2), n2)
+        }
+    }
+    if hx >= 0i64 && hx.to_u64() < n2 {
+        let fill = floor1_inv_db(hy.to_i32())
+        for x in hx.to_u64()..n2 { out[x] = fill }
+    }
+    (true, out)
+}
+
+priv fn decode_residue(
+    res: Residue
+    cbs: Vec<VorbisCodebook>
+    mut br: bffmpeg.avcodec.audio_dsp.BitReaderLsb
+    data: [u8]
+    ch_indices: Vec<u64>
+    do_not_decode: [bool]
+    mut vecs: Vec<Vec<f64>>
+    n2: u64
+) {
+    let ch_count = ch_indices.len()
+    if ch_count == 0u64 { return }
+    let r_begin = res.begin.to_u64()
+    let max_end = if res.rtype == 2u16 { n2 * ch_count } else { n2 }
+    let r_end = if res.end.to_u64() > max_end { max_end } else { res.end.to_u64() }
+    if r_end <= r_begin { return }
+    let psize = res.part_size.to_u64()
+    let nparts = (r_end - r_begin) / psize
+    if nparts == 0u64 { return }
+    let cb_cls = cbs[res.classbook.to_u64()]
+    let cword = cb_cls.dim.to_u64()
+    if cword == 0u64 { return }
+
+    let eff_ch: u64 = if res.rtype == 2u16 { 1u64 } else { ch_count }
+    let classes = Vec.filled<u32>(eff_ch * nparts, 0u32)
+
+    for pass in 0u64..8u64 {
+        let p_idx: u64 = 0u64
+        while p_idx < nparts {
+            if pass == 0u64 {
+                for j in 0u64..eff_ch {
+                    if res.rtype != 2u16 && do_not_decode[ch_indices[j]] { continue }
+                    let temp = cb_decode_scalar(cb_cls, mut br, data)
+                    let k: i64 = cword.to_i64() - 1i64
+                    while k >= 0i64 {
+                        let pi = p_idx + k.to_u64()
+                        if pi < nparts {
+                            classes[j * nparts + pi] = temp % res.classifications
+                        }
+                        temp = temp / res.classifications
+                        k -= 1i64
+                    }
+                }
+            }
+            for _ in 0u64..cword {
+                if p_idx >= nparts { break }
+                for j in 0u64..eff_ch {
+                    if res.rtype != 2u16 && do_not_decode[ch_indices[j]] { continue }
+                    let vqclass = classes[j * nparts + p_idx].to_u64()
+                    let b_idx = res.books[vqclass][pass]
+                    if b_idx < 0i32 { continue }
+                    let book = cbs[b_idx.to_u64()]
+                    let bdim = book.dim.to_u64()
+                    if bdim == 0u64 || !book.has_vq { continue }
+                    let offset = r_begin + p_idx * psize
+                    if res.rtype == 0u16 {
+                        let step = psize / bdim
+                        for i in 0u64..step {
+                            let sym = cb_decode_scalar(book, mut br, data).to_u64()
+                            for d in 0u64..bdim {
+                                let pos = offset + i + d * step
+                                if pos < n2 {
+                                    vecs[ch_indices[j]][pos] += book.vq[sym * bdim + d]
+                                }
+                            }
+                        }
+                    } else if res.rtype == 1u16 {
+                        let i: u64 = 0u64
+                        while i < psize {
+                            let sym = cb_decode_scalar(book, mut br, data).to_u64()
+                            for d in 0u64..bdim {
+                                if offset + i < n2 {
+                                    vecs[ch_indices[j]][offset + i] += book.vq[sym * bdim + d]
+                                }
+                                i += 1u64
+                            }
+                        }
+                    } else {
+                        // Residue type 2: interleaved across all channels
+                        let i: u64 = 0u64
+                        while i < psize {
+                            let sym = cb_decode_scalar(book, mut br, data).to_u64()
+                            for d in 0u64..bdim {
+                                let flat = offset + i
+                                let ch_k = flat % ch_count
+                                let bin = flat / ch_count
+                                if bin < n2 {
+                                    vecs[ch_indices[ch_k]][bin] += book.vq[sym * bdim + d]
+                                }
+                                i += 1u64
+                            }
+                        }
+                    }
+                }
+                p_idx += 1u64
+            }
+        }
+    }
+}
+
+pub fn decode_packet(mut dec: VorbisDecoder, pkt: [u8], mut pcm_out: std.bytes.Bytes) {
+    if pkt.len() == 0u64 { return }
+    let br = bffmpeg.avcodec.audio_dsp.br_lsb_new(pkt.len())
+    if bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, pkt, 1u32) != 0u32 { return } // not audio packet
+    let mode_bits = ilog((dec.modes.len() - 1u64).to_u32())
+    let mode_idx = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, pkt, mode_bits).to_u64()
+    if mode_idx >= dec.modes.len() { return }
+    let mode = dec.modes[mode_idx]
+    let n = if mode.blockflag { dec.bs1 } else { dec.bs0 }
+    let n2 = n / 2u64
+    let prev_flag = false
+    let next_flag = false
+    if mode.blockflag {
+        prev_flag = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, pkt, 1u32) != 0u32
+        next_flag = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, pkt, 1u32) != 0u32
+    }
+
+    let mp = dec.mappings[mode.mapping.to_u64()]
+    let nch = dec.channels.to_u64()
+    let floors_out: Vec<Vec<f64>> = []
+    let no_res = Vec.filled<bool>(nch, false)
+    for c in 0u64..nch {
+        let fl_idx = mp.submap_floor[mp.mux[c].to_u64()].to_u64()
+        let (nonzero, fl_curve) = decode_floor1(dec.floors[fl_idx], dec.codebooks, mut br, pkt, n2)
+        floors_out.push(fl_curve)
+        no_res[c] = !nonzero
+    }
+
+    // Propagate nonzero across coupled channels
+    for k in 0u64..mp.coupling_mag.len() {
+        let mc = mp.coupling_mag[k].to_u64()
+        let ac = mp.coupling_ang[k].to_u64()
+        if !no_res[mc] || !no_res[ac] {
+            no_res[mc] = false
+            no_res[ac] = false
+        }
+    }
+
+    // Decode residues per submap
+    let res_vecs: Vec<Vec<f64>> = []
+    for _ in 0u64..nch { res_vecs.push(Vec.filled<f64>(n2, 0.0f64)) }
+    for sm in 0u32..mp.submaps {
+        let ch_in_sm: Vec<u64> = []
+        for c in 0u64..nch {
+            if mp.mux[c] == sm { ch_in_sm.push(c) }
+        }
+        let r_idx = mp.submap_residue[sm.to_u64()].to_u64()
+        decode_residue(dec.residues[r_idx], dec.codebooks, mut br, pkt, ch_in_sm, no_res.view_of(), mut res_vecs, n2)
+    }
+
+    // Inverse polar channel coupling
+    let ci: i64 = mp.coupling_mag.len().to_i64() - 1i64
+    while ci >= 0i64 {
+        let mc = mp.coupling_mag[ci.to_u64()].to_u64()
+        let ac = mp.coupling_ang[ci.to_u64()].to_u64()
+        for k in 0u64..n2 {
+            let m = res_vecs[mc][k]
+            let a = res_vecs[ac][k]
+            if m > 0.0f64 {
+                if a > 0.0f64 { res_vecs[mc][k] = m; res_vecs[ac][k] = m - a }
+                else { res_vecs[ac][k] = m; res_vecs[mc][k] = m + a }
+            } else {
+                if a > 0.0f64 { res_vecs[mc][k] = m; res_vecs[ac][k] = m + a }
+                else { res_vecs[ac][k] = m; res_vecs[mc][k] = m - a }
+            }
+        }
+        ci -= 1i64
+    }
+
+    // Dot product floor * residue + IMDCT + windowing + overlap-add
+    let cur_td: Vec<Vec<f64>> = []
+    for c in 0u64..nch {
+        let spec = Vec.filled<f64>(n2, 0.0f64)
+        for k in 0u64..n2 { spec[k] = floors_out[c][k] * res_vecs[c][k] }
+        let td = bffmpeg.avcodec.audio_dsp.imdct(spec.view_of(), 1.0f64)
+        // Apply Vorbis slope window (handling short<->long transition windows!)
+        if !mode.blockflag {
+            for i in 0u64..n { td[i] = td[i] * dec.win0[i] }
+        } else {
+            let l_start = if prev_flag { 0u64 } else { n / 4u64 - dec.bs0 / 4u64 }
+            let l_end = if prev_flag { n2 } else { n / 4u64 + dec.bs0 / 4u64 }
+            let r_start = if next_flag { n2 } else { (3u64 * n) / 4u64 - dec.bs0 / 4u64 }
+            let r_end = if next_flag { n } else { (3u64 * n) / 4u64 + dec.bs0 / 4u64 }
+            for i in 0u64..l_start { td[i] = 0.0f64 }
+            for i in l_start..l_end {
+                let w = if prev_flag { dec.win1[i] } else { dec.win0[i - l_start] }
+                td[i] = td[i] * w
+            }
+            for i in r_start..r_end {
+                let w = if next_flag { dec.win1[i] } else { dec.win0[dec.bs0 / 2u64 + (i - r_start)] }
+                td[i] = td[i] * w
+            }
+            for i in r_end..n { td[i] = 0.0f64 }
+        }
+        cur_td.push(td)
+    }
+
+    if dec.has_prev {
+        let out_n = (dec.prev_n + n) / 4u64
+        let out_ch: Vec<Vec<f64>> = []
+        let prev_center = dec.prev_n / 2u64
+        let cur_start = if n > dec.prev_n { (n - dec.prev_n) / 4u64 } else { 0u64 }
+        let prev_start = if dec.prev_n > n { prev_center + (dec.prev_n - n) / 4u64 } else { prev_center }
+        for c in 0u64..nch {
+            let ch_s = Vec.with_capacity<f64>(out_n)
+            for i in 0u64..out_n {
+                let pv = if prev_start + i < dec.prev_n { dec.prev_pcm[c][prev_start + i] } else { 0.0f64 }
+                let cv = if cur_start + i < n { cur_td[c][cur_start + i] } else { 0.0f64 }
+                ch_s.push(pv + cv)
+            }
+            out_ch.push(ch_s)
+        }
+        bffmpeg.avcodec.audio_dsp.f64_planar_to_s16le(out_ch, mut pcm_out)
+    }
+    dec.prev_pcm = cur_td
+    dec.prev_n = n
+    dec.has_prev = true
+}
+
+// ---- Pure-Blood Vorbis I Encoder (spec-compliant OggVorbis headers & audio packets decodable by FFmpeg) ----
+
+// Build Vorbis I Identification, Comment, and Setup headers (fixed blocksize 256/256, 1 floor1, 1 residue0, 2 codebooks).
+pub fn encode_vorbis_ogg(pcm_s16le: [u8], sample_rate: u32, channels: u16) -> Vec<u8> {
+    let nch: u64 = if channels == 1u16 { 1u64 } else { 2u64 }
+    let n: u64 = 256u64 // bs0 = bs1 = 256 (128 MDCT bins, 128 samples/hop)
+    let n2: u64 = 128u64
+
+    // 1. Identification header (30 bytes)
+    let id = std.bytes.Bytes.with_capacity(30u64)
+    id.push_byte(1u8)
+    id.push_bytes(b"vorbis")
+    id.push_u32_le(0u32) // version 0
+    id.push_byte(nch.to_u8())
+    id.push_u32_le(sample_rate)
+    id.push_u32_le(0u32) // bitrate max
+    id.push_u32_le(128000u32) // bitrate nominal
+    id.push_u32_le(0u32) // bitrate min
+    id.push_byte(0x88u8) // bs0=2^8=256, bs1=2^8=256
+    id.push_byte(1u8) // framing bit
+
+    // 2. Comment header
+    let cmt = std.bytes.Bytes.with_capacity(32u64)
+    let vendor = b"bffmpeg"
+    cmt.push_byte(3u8)
+    cmt.push_bytes(b"vorbis")
+    cmt.push_u32_le(vendor.len().to_u32())
+    cmt.push_bytes(vendor)
+    cmt.push_u32_le(0u32)
+    cmt.push_byte(1u8)
+
+    // 3. Setup header:
+    //   CB 0: classbook (dim=1, entries=2, uniform 1-bit codewords 0,1, lookup_type=0)
+    //   CB 1: scalar 8-bit VQ book (dim=1, entries=256, uniform 8-bit codewords, lookup_type=1, min=-128, delta=1/64 -> [-2.0, +1.984])
+    let sbw = bffmpeg.avcodec.audio_dsp.bw_lsb_new(256u64)
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 5u32, 8u32)
+    for b in b"vorbis" { bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, b.to_u32(), 8u32) }
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 1u32, 8u32) // 2 codebooks (count - 1 = 1)
+
+    // CB 0: 2 entries, dim 1, ordered len=1
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 0x564342u32, 24u32)
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 1u32, 16u32) // dim=1
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 2u32, 24u32) // entries=2
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 1u32, 1u32)  // ordered=1
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 0u32, 5u32)  // cur_len - 1 = 0 => len=1
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 2u32, 2u32)  // num=2 (ilog(2)=2)
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 0u32, 4u32)  // lookup_type=0
+
+    // CB 1: 256 entries, dim 1, ordered len=8, lookup_type=2 (or 1): min=-2.0, delta=1/64
+    // Vorbis float32_pack: val = mantissa * 2^(exp - 788)
+    // -2.0 = -1 * 2^1 -> sign=1, exp=789, mantissa=1
+    // 1/64 = 1 * 2^-6 -> sign=0, exp=782, mantissa=1
+    let f_min: u32 = 0x80000000u32 | (789u32 << 21u32) | 1u32
+    let f_delta: u32 = (782u32 << 21u32) | 1u32
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 0x564342u32, 24u32)
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 1u32, 16u32)   // dim=1
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 256u32, 24u32) // entries=256
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 1u32, 1u32)    // ordered=1
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 7u32, 5u32)    // len=8
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 256u32, 9u32)  // num=256 (ilog(256)=9)
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 1u32, 4u32)    // lookup_type=1
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, f_min, 32u32)
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, f_delta, 32u32)
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 7u32, 4u32)    // val_bits - 1 = 7 => 8 bits
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 0u32, 1u32)    // seq_p = 0
+    for k in 0u32..256u32 {
+        bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, k, 8u32)
+    }
+
+    // Time domain transforms: 1 placeholder
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 0u32, 6u32)
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 0u32, 16u32)
+
+    // Floors: 1 Floor1 with 0 extra partitions (flat line from x=0 to x=128 using y0, y1!)
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 0u32, 6u32)  // 1 floor
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 1u32, 16u32) // floor type 1
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 0u32, 5u32)  // partitions = 0
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 0u32, 2u32)  // multiplier - 1 = 0 => mult = 1 (range 256, 8 bits)
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 7u32, 4u32)  // rangebits = 7 (x_list = [0, 128])
+
+    // Residues: 1 Residue type 0 (begin=0, end=128, part_size=128, cls=2, classbook=0, class 0 uses CB 1 on pass 0)
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 0u32, 6u32)   // 1 residue
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 0u32, 16u32)  // type 0
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 0u32, 24u32)  // begin = 0
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 128u32, 24u32)// end = 128
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 127u32, 24u32)// part_size - 1 = 127 => 128
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 1u32, 6u32)   // classifications - 1 = 1 => 2
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 0u32, 8u32)   // classbook = 0
+    // cascades[0] = 1 (pass 0 active), cascades[1] = 0
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 1u32, 3u32)
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 0u32, 1u32)
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 0u32, 3u32)
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 0u32, 1u32)
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 1u32, 8u32)   // books[0][0] = CB 1
+
+    // Mappings: 1 mapping (1 submap, no coupling, floor 0, residue 0)
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 0u32, 6u32)  // 1 mapping
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 0u32, 16u32) // type 0
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 0u32, 1u32)  // submaps = 1
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 0u32, 1u32)  // no coupling
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 0u32, 2u32)  // reserved
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 0u32, 8u32)  // time
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 0u32, 8u32)  // floor 0
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 0u32, 8u32)  // residue 0
+
+    // Modes: 1 mode (blockflag=0, mapping=0)
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 0u32, 6u32)  // 1 mode
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 0u32, 1u32)  // blockflag = 0
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 0u32, 16u32) // window type
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 0u32, 16u32) // transform type
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 0u32, 8u32)  // mapping 0
+    bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut sbw, 1u32, 1u32)  // framing bit = 1
+    let setup = bffmpeg.avcodec.audio_dsp.bw_lsb_finish(mut sbw)
+
+    // Encode PCM frames with 256-sample Vorbis window & 128-sample hop
+    let win = bffmpeg.avcodec.audio_dsp.vorbis_window(n)
+    let planar = bffmpeg.avcodec.audio_dsp.s16le_to_f64_planar(pcm_s16le, nch)
+    let total_s = if planar.len() > 0u64 { planar[0].len() } else { 0u64 }
+    let prev: Vec<Vec<f64>> = [Vec.filled<f64>(n2, 0.0f64), Vec.filled<f64>(n2, 0.0f64)]
+    let audio_pkts: Vec<(Vec<u8>, i64)> = []
+    let pos: u64 = 0u64
+    let gran: i64 = 0i64
+
+    while pos < total_s + n2 {
+        let bw = bffmpeg.avcodec.audio_dsp.bw_lsb_new(512u64)
+        bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut bw, 0u32, 1u32) // packet type = 0 (audio), 0 mode bits (1 mode!)
+
+        let specs: Vec<Vec<f64>> = []
+        let scales: Vec<f64> = []
+        for c in 0u64..nch {
+            let block = Vec.filled<f64>(n, 0.0f64)
+            for i in 0u64..n2 {
+                block[i] = prev[c][i] * win[i]
+                let s = if pos + i < total_s { planar[c][pos + i] } else { 0.0f64 }
+                prev[c][i] = s
+                block[n2 + i] = s * win[n2 + i]
+            }
+            // Match Vorbis IMDCT normalization: IMDCT scale = 1.0 (half-scale overlap), forward MDCT scale = 4.0 / N
+            let sp = bffmpeg.avcodec.audio_dsp.mdct(block.view_of(), 4.0f64 / n.to_f64())
+            let max_a = 0.0f64
+            for k in 0u64..n2 {
+                let a = std.f64.abs(sp[k])
+                if a > max_a { max_a = a }
+            }
+            // Pick floor y in [0..255] so max_a / floor1_inv_db(y) fits nicely inside [-1.95, +1.95]
+            let fl_y: i32 = 255i32
+            if max_a < 1e-6f64 {
+                fl_y = 0i32
+            } else {
+                // floor1_inv_db(y) >= max_a / 1.9
+                let target = max_a / 1.9f64
+                let raw_y = 255.0f64 + std.f64.ln(target) / 0.062961364f64
+                fl_y = std.f64.clamp(std.f64.ceil(raw_y), 0.0f64, 255.0f64).to_i32()
+            }
+            let fl_amp = floor1_inv_db(fl_y)
+            // Floor1 header: nonzero=1, y0=fl_y (8b), y1=fl_y (8b)
+            bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut bw, 1u32, 1u32)
+            bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut bw, fl_y.to_u32(), 8u32)
+            bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut bw, fl_y.to_u32(), 8u32)
+            specs.push(sp)
+            scales.push(fl_amp)
+        }
+
+        // Residue 0 pass 0: class 0 (bit 0 from CB 0) for each channel, then 128 x 8-bit CB 1 symbols
+        // Note: in our ordered length-8 tree, symbol `k` has codeword bit-reversed `k` in LSB-first descent!
+        for _ in 0u64..nch {
+            bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut bw, 0u32, 1u32) // class 0
+        }
+        for c in 0u64..nch {
+            let inv_fl = if scales[c] > 1e-12f64 { 1.0f64 / scales[c] } else { 0.0f64 }
+            for k in 0u64..n2 {
+                let norm = specs[c][k] * inv_fl
+                // VQ value = -2.0 + sym / 64.0 => sym = round((norm + 2.0) * 64.0)
+                let sym = std.f64.clamp(std.f64.round((norm + 2.0f64) * 64.0f64), 0.0f64, 255.0f64).to_u32()
+                // Tree insertion assigns leftmost path (bit 0 = left) first, so sym 0..255 maps to MSB-first bits!
+                let rev: u32 = 0u32
+                for bi in 0u32..8u32 {
+                    if ((sym >> (7u32 - bi)) & 1u32) != 0u32 {
+                        rev = rev | (1u32 << bi)
+                    }
+                }
+                bffmpeg.avcodec.audio_dsp.bw_lsb_put(mut bw, rev, 8u32)
+            }
+        }
+        if pos > 0u64 { gran += n2.to_i64() }
+        audio_pkts.push((bffmpeg.avcodec.audio_dsp.bw_lsb_finish(mut bw), gran))
+        pos += n2
+    }
+
+    let hdrs: Vec<Vec<u8>> = [std.bytes.Bytes.into_vec(move id), std.bytes.Bytes.into_vec(move cmt), setup]
+    bffmpeg.avformat.ogg.mux_ogg_stream(0x564f5242u32, hdrs, audio_pkts)
+}

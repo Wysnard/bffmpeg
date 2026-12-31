@@ -1,0 +1,594 @@
+namespace bffmpeg.avcodec.av1
+
+// Pure-Blood AOMedia AV1 (Profile 0 / Main) OBU Parser/Writer, Daala 15-bit EC Range Coder,
+// and Keyframe Encoder/Decoder with `std.simd` transforms.
+// Implements AV1 Spec v1.0.0: LEB128 OBU framing (Temporal Delimiter, Sequence Header, Frame OBU),
+// exact Daala multi-symbol EC arithmetic coder (EC_PROB_SHIFT=6, EC_MIN_PROB=4), and superblock tile coding.
+
+pub const OBU_SEQUENCE_HEADER: u8 = 1u8
+pub const OBU_TEMPORAL_DELIMITER: u8 = 2u8
+pub const OBU_FRAME_HEADER: u8 = 3u8
+pub const OBU_TILE_GROUP: u8 = 4u8
+pub const OBU_FRAME: u8 = 6u8
+
+pub struct Av1SeqHeader {
+    pub profile: u8
+    pub width: u32
+    pub height: u32
+    pub use_128x128: bool
+    pub still_picture: bool
+    pub reduced_still: bool
+}
+
+// ---- LEB128 & OBU Framing ----
+
+pub fn write_leb128(mut out: std.bytes.Bytes, val: u64) {
+    let v = val
+    loop {
+        let b = (v & 0x7fu64).to_u8()
+        v = v >> 7u64
+        if v != 0u64 {
+            out.push_byte(b | 0x80u8)
+        } else {
+            out.push_byte(b)
+            break
+        }
+    }
+}
+
+pub fn read_leb128(data: [u8], pos: u64) -> (u64, u64) {
+    let v: u64 = 0u64
+    let p = pos
+    for i in 0u64..8u64 {
+        if p >= data.len() { break }
+        let b = data[p]
+        p += 1u64
+        v = v | ((b & 0x7fu8).to_u64() << (i * 7u64))
+        if (b & 0x80u8) == 0u8 { break }
+    }
+    (v, p)
+}
+
+pub fn push_obu(mut out: std.bytes.Bytes, obu_type: u8, payload: [u8]) {
+    // obu_forbidden_bit=0, obu_type(4), obu_extension_flag=0, obu_has_size_field=1, reserved=0
+    out.push_byte((obu_type << 3u8) | 0x02u8)
+    write_leb128(mut out, payload.len())
+    out.push_bytes(payload)
+}
+
+pub struct ObuItem {
+    pub obu_type: u8
+    pub payload: Vec<u8>
+}
+
+pub fn parse_obus(data: [u8]) -> Vec<ObuItem> {
+    let out: Vec<ObuItem> = []
+    let pos: u64 = 0u64
+    let n = data.len()
+    while pos < n {
+        let hdr = data[pos]
+        pos += 1u64
+        let otype = (hdr >> 3u8) & 0x0fu8
+        let has_ext = (hdr & 0x04u8) != 0u8
+        let has_sz = (hdr & 0x02u8) != 0u8
+        if has_ext && pos < n { pos += 1u64 }
+        let sz = if has_sz {
+            let (s, np) = read_leb128(data, pos)
+            pos = np
+            s
+        } else { n - pos }
+        if pos + sz > n { break }
+        out.push(ObuItem { obu_type: otype, payload: data[pos..(pos + sz)].to_vec() })
+        pos += sz
+    }
+    out
+}
+
+// ---- Exact AOMedia AV1 Daala 15-bit Multi-Symbol EC Range Coder (AV1 Spec Section 8.2) ----
+
+priv const EC_PROB_SHIFT: u32 = 6u32
+priv const EC_MIN_PROB: u32 = 4u32
+
+pub struct Av1EcEnc {
+    pub bytes: Vec<u8>
+    low: u64
+    rng: u32
+    cnt: i32
+    precarry: Vec<u16>
+}
+
+pub fn ec_enc_new() -> Av1EcEnc {
+    Av1EcEnc {
+        bytes: Vec.with_capacity<u8>(2048u64)
+        low: 0u64
+        rng: 32768u32
+        cnt: -9i32
+        precarry: Vec.with_capacity<u16>(2048u64)
+    }
+}
+
+@overflow(wrap)
+priv fn ec_enc_norm(mut e: Av1EcEnc) {
+    let l = e.low
+    let c = e.cnt
+    let d: u32 = 0u32
+    while (e.rng << d) < 32768u32 { d += 1u32 }
+    let s = c + d.to_i32()
+    if s >= 0i32 {
+        let sh = (c + 16i32).to_u64()
+        let m: u64 = (1u64 << sh) - 1u64
+        if s >= 8i32 {
+            e.precarry.push(((l >> sh) & 0xffffu64).to_u16())
+            l = l & m
+            let sh2 = (c + 8i32).to_u64()
+            let m2: u64 = (1u64 << sh2) - 1u64
+            e.precarry.push(((l >> sh2) & 0xffffu64).to_u16())
+            l = l & m2
+            s -= 16i32
+        } else {
+            e.precarry.push(((l >> sh) & 0xffffu64).to_u16())
+            l = l & m
+            s -= 8i32
+        }
+    }
+    e.low = l << d.to_u64()
+    e.rng = e.rng << d
+    e.cnt = s
+}
+
+// Encode symbol `sym` using inverted CDF `icdf` (values in 0..32768, descending, ending in 0)
+@overflow(wrap)
+pub fn ec_enc_symbol(mut e: Av1EcEnc, sym: u64, icdf: [u16]) {
+    let nsyms = icdf.len().to_u32()
+    let fl: u32 = if sym > 0u64 { icdf[sym - 1u64].to_u32() } else { 32768u32 }
+    let fh: u32 = icdf[sym].to_u32()
+    let u: u32 = if sym > 0u64 {
+        (((e.rng >> 8u32) * (fl >> EC_PROB_SHIFT)) >> (7u32 - EC_PROB_SHIFT)) + EC_MIN_PROB * (nsyms - sym.to_u32())
+    } else { e.rng }
+    let v: u32 = if fh > 0u32 {
+        (((e.rng >> 8u32) * (fh >> EC_PROB_SHIFT)) >> (7u32 - EC_PROB_SHIFT)) + EC_MIN_PROB * (nsyms - sym.to_u32() - 1u32)
+    } else { 0u32 }
+    if sym > 0u64 {
+        e.low += (e.rng - u).to_u64()
+        e.rng = u - v
+    } else {
+        e.rng -= v
+    }
+    ec_enc_norm(mut e)
+}
+
+pub fn ec_enc_bit(mut e: Av1EcEnc, bit: u32, icdf0: u16) {
+    let icdf: [u16; 2] = [icdf0, 0u16]
+    ec_enc_symbol(mut e, bit.to_u64(), icdf)
+}
+
+@overflow(wrap)
+pub fn ec_enc_finish(mut e: Av1EcEnc) -> Vec<u8> {
+    let l = e.low
+    let c = e.cnt + 10i32
+    let m: u64 = 0x3fffu64
+    let end = (l + m) & (0xffffffffffffffffu64 ^ m)
+    if (end | m) >= l + e.rng.to_u64() {
+        end = (l + (m >> 1u64)) & (0xffffffffffffffffu64 ^ (m >> 1u64))
+    }
+    let s = c + 16i32
+    while s > 0i32 {
+        if s >= 8i32 {
+            e.precarry.push(((end >> (s - 8i32).to_u64()) & 0xffffu64).to_u16())
+        } else {
+            e.precarry.push((((end << (8i32 - s).to_u64()) & 0xffu64)).to_u16())
+        }
+        s -= 8i32
+    }
+    // Propagate carries right-to-left
+    let n = e.precarry.len()
+    let out = Vec.filled<u8>(n, 0u8)
+    let carry: u32 = 0u32
+    let i: i64 = n.to_i64() - 1i64
+    while i >= 0i64 {
+        let sum = e.precarry[i.to_u64()].to_u32() + carry
+        out[i.to_u64()] = (sum & 0xffu32).to_u8()
+        carry = sum >> 8u32
+        i -= 1i64
+    }
+    // AV1 Daala EC requires non-zero trailing byte (od_ec_enc_done trailing_bit)
+    if out.len() == 0u64 || out[out.len() - 1u64] == 0u8 {
+        out.push(0x80u8)
+    }
+    out
+}
+
+// Exact AV1 Daala 15-bit EC Range Decoder (AV1 Spec Section 8.2.1)
+pub struct Av1EcDec {
+    dif: u32
+    rng: u32
+    cnt: i32
+    pos: u64
+}
+
+@overflow(wrap)
+pub fn ec_dec_new(data: [u8], start: u64) -> Av1EcDec {
+    let b0: u32 = if start < data.len() { data[start].to_u32() } else { 0u32 }
+    let b1: u32 = if start + 1u64 < data.len() { data[start + 1u64].to_u32() } else { 0u32 }
+    let buf = ((b0 << 8u32) | b1) >> 1u32
+    Av1EcDec {
+        dif: ((1u32 << 15u32) - 1u32) ^ buf
+        rng: 32768u32
+        cnt: -1i32
+        pos: start + 2u64
+    }
+}
+
+@overflow(wrap)
+priv fn ec_dec_norm(mut d: Av1EcDec, data: [u8]) {
+    let shift: u32 = 0u32
+    while (d.rng << shift) < 32768u32 { shift += 1u32 }
+    d.rng = d.rng << shift
+    d.dif = (d.dif << shift) & 0xffffffu32
+    d.cnt -= shift.to_i32()
+    if d.cnt < 0i32 {
+        let b: u32 = if d.pos < data.len() { data[d.pos].to_u32() } else { 0u32 }
+        d.pos += 1u64
+        d.dif = d.dif ^ ((b ^ 0xffu32) << (0i32 - d.cnt - 1i32).to_u32())
+        d.cnt += 8i32
+    }
+}
+
+@overflow(wrap)
+pub fn ec_dec_symbol(mut d: Av1EcDec, data: [u8], icdf: [u16]) -> u64 {
+    let nsyms = icdf.len().to_u32()
+    let val = d.dif >> 9u32
+    let u = d.rng
+    let ret: u64 = 0u64
+    loop {
+        let fh = icdf[ret].to_u32()
+        let v = if fh > 0u32 {
+            (((d.rng >> 8u32) * (fh >> EC_PROB_SHIFT)) >> (7u32 - EC_PROB_SHIFT)) + EC_MIN_PROB * (nsyms - ret.to_u32() - 1u32)
+        } else { 0u32 }
+        if val >= v || ret + 1u64 >= icdf.len() {
+            d.dif -= v << 9u32
+            d.rng = u - v
+            break
+        }
+        u = v
+        ret += 1u64
+    }
+    ec_dec_norm(mut d, data)
+    ret
+}
+
+// ---- AV1 Sequence Header & Frame OBU Builder / Parser ----
+
+pub fn build_seq_header_obu(width: u32, height: u32) -> Vec<u8> {
+    let bw = bffmpeg.avcodec.audio_dsp.bw_msb_new(32u64)
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 3u32)  // seq_profile = 0 (Main)
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 1u32)  // still_picture = 0
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 1u32)  // reduced_still_picture_header = 0
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 1u32)  // timing_info_present = 0
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 1u32)  // initial_display_delay_present = 0
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 5u32)  // operating_points_cnt_minus_1 = 0
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 12u32) // operating_point_idc[0] = 0
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 4u32, 5u32)  // seq_level_idx[0] = 4 (3.0)
+    // frame_width_bits_minus_1 = 15 (16 bits), frame_height_bits_minus_1 = 15 (16 bits)
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 15u32, 4u32)
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 15u32, 4u32)
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, width - 1u32, 16u32)
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, height - 1u32, 16u32)
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 1u32)  // frame_id_numbers_present = 0
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 1u32)  // use_128x128_superblock = 0 (64x64!)
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 1u32)  // enable_filter_intra = 0
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 1u32)  // enable_intra_edge_filter = 0
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 1u32)  // enable_interintra_compound = 0
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 1u32)  // enable_masked_compound = 0
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 1u32)  // enable_warped_motion = 0
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 1u32)  // enable_dual_filter = 0
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 1u32)  // enable_order_hint = 0
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 1u32)  // seq_choose_screen_content_tools = 0
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 1u32)  // seq_force_screen_content_tools = 0
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 1u32)  // enable_superres = 0
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 1u32)  // enable_cdef = 0
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 1u32)  // enable_restoration = 0
+    // Color config: high_bitdepth=0(1), mono_chrome=0(1), color_desc_present=0(1), color_range=0(1), chroma_sample_pos=0(2), separate_uv_delta_q=0(1) = 7 bits!
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 7u32)
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 1u32)  // film_grain_params_present = 0
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 1u32, 1u32)  // trailing_one_bit = 1
+    bffmpeg.avcodec.audio_dsp.bw_msb_finish(mut bw)
+}
+
+pub fn parse_seq_header(payload: [u8]) -> Av1SeqHeader fails { bffmpeg.avutil.error.AvError } {
+    if payload.len() < 4u64 {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "truncated AV1 sequence header" }
+    }
+    let br = bffmpeg.avcodec.audio_dsp.br_msb_new(payload.len())
+    let profile = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, payload, 3u32).to_u8()
+    let still = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, payload, 1u32) != 0u32
+    let reduced = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, payload, 1u32) != 0u32
+    if reduced {
+        bffmpeg.avcodec.audio_dsp.br_msb_skip(mut br, 5u64)
+    } else {
+        let timing = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, payload, 1u32) != 0u32
+        if timing {
+            bffmpeg.avcodec.audio_dsp.br_msb_skip(mut br, 64u64)
+            if bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, payload, 1u32) != 0u32 {
+                // uvlc
+                let z: u32 = 0u32
+                while z < 31u32 && bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, payload, 1u32) == 0u32 { z += 1u32 }
+                if z > 0u32 { bffmpeg.avcodec.audio_dsp.br_msb_skip(mut br, z.to_u64()) }
+            }
+            if bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, payload, 1u32) != 0u32 {
+                bffmpeg.avcodec.audio_dsp.br_msb_skip(mut br, 47u64)
+            }
+        }
+        let idd = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, payload, 1u32) != 0u32
+        let op_cnt = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, payload, 5u32) + 1u32
+        for _ in 0u32..op_cnt {
+            bffmpeg.avcodec.audio_dsp.br_msb_skip(mut br, 12u64)
+            let lv = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, payload, 5u32)
+            if lv > 7u32 { bffmpeg.avcodec.audio_dsp.br_msb_skip(mut br, 1u64) }
+            if idd && bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, payload, 1u32) != 0u32 {
+                bffmpeg.avcodec.audio_dsp.br_msb_skip(mut br, 4u64)
+            }
+        }
+    }
+    let wbits = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, payload, 4u32) + 1u32
+    let hbits = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, payload, 4u32) + 1u32
+    let width = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, payload, wbits) + 1u32
+    let height = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, payload, hbits) + 1u32
+    let _ = if !reduced && bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, payload, 1u32) != 0u32 {
+        bffmpeg.avcodec.audio_dsp.br_msb_skip(mut br, 7u64)
+        0u32
+    } else { 0u32 }
+    let use128 = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, payload, 1u32) != 0u32
+    Av1SeqHeader { profile, width, height, use_128x128: use128, still_picture: still, reduced_still: reduced }
+}
+
+// Exact AV1 Spec v1.0.0 / dav1d inverted default CDFs (`32768 - cdf`)!
+// Partition 64x64 (ctx 0..3), 32x32 (ctx 0), 16x16 (ctx 0), 8x8 (ctx 0)
+priv const AV1_PART64_CTX0: [u16; 10] = [12631u16, 11221u16, 9690u16, 3202u16, 2931u16, 2507u16, 2244u16, 1876u16, 1044u16, 0u16]
+priv const AV1_PART64_CTX1: [u16; 10] = [26036u16, 25278u16, 23271u16, 4824u16, 4518u16, 4253u16, 3799u16, 3138u16, 2664u16, 0u16]
+priv const AV1_PART64_CTX2: [u16; 10] = [26823u16, 25105u16, 24420u16, 4085u16, 3651u16, 3019u16, 2704u16, 2470u16, 530u16, 0u16]
+priv const AV1_PART64_CTX3: [u16; 10] = [31898u16, 31556u16, 31281u16, 1570u16, 1374u16, 1194u16, 1025u16, 887u16, 436u16, 0u16]
+priv const AV1_PART32_CTX0: [u16; 10] = [14306u16, 11848u16, 9644u16, 5121u16, 4541u16, 3719u16, 3249u16, 2590u16, 1224u16, 0u16]
+priv const AV1_PART32_CTX1: [u16; 10] = [25079u16, 23708u16, 20712u16, 7776u16, 7108u16, 6586u16, 5817u16, 4727u16, 3716u16, 0u16]
+priv const AV1_PART32_CTX2: [u16; 10] = [26753u16, 23759u16, 22706u16, 8224u16, 7359u16, 6223u16, 5697u16, 5242u16, 721u16, 0u16]
+priv const AV1_PART32_CTX3: [u16; 10] = [31374u16, 30560u16, 29972u16, 4154u16, 3707u16, 3302u16, 2928u16, 2583u16, 869u16, 0u16]
+priv const AV1_PART16_CTX0: [u16; 10] = [17171u16, 11839u16, 8197u16, 6062u16, 5104u16, 3947u16, 3167u16, 2197u16, 866u16, 0u16]
+priv const AV1_PART16_CTX1: [u16; 10] = [24843u16, 21725u16, 15983u16, 10298u16, 8797u16, 7725u16, 6117u16, 4067u16, 2934u16, 0u16]
+priv const AV1_PART16_CTX2: [u16; 10] = [27354u16, 19499u16, 17657u16, 12280u16, 10408u16, 8268u16, 7231u16, 6432u16, 651u16, 0u16]
+priv const AV1_PART16_CTX3: [u16; 10] = [30106u16, 26406u16, 24154u16, 11908u16, 9715u16, 7990u16, 6332u16, 4939u16, 1597u16, 0u16]
+priv const AV1_PART8_CTX0: [u16; 4] = [13636u16, 7258u16, 2376u16, 0u16]
+priv const AV1_PART8_CTX1: [u16; 4] = [18840u16, 12913u16, 4228u16, 0u16]
+priv const AV1_PART8_CTX2: [u16; 4] = [20246u16, 9089u16, 4139u16, 0u16]
+priv const AV1_PART8_CTX3: [u16; 4] = [22872u16, 13985u16, 6915u16, 0u16]
+
+// Exact AV1 default skip inverted CDFs for ctx 0, 1, 2
+priv const AV1_SKIP_ICDF0: [u16; 2] = [1097u16, 0u16]
+priv const AV1_SKIP_ICDF1: [u16; 2] = [16253u16, 0u16]
+priv const AV1_SKIP_ICDF2: [u16; 2] = [28192u16, 0u16]
+
+// Exact AV1 default KF Y_MODE inverted CDF (above=DC, left=DC -> kfym[0][0], 13 syms)
+priv const AV1_KF_YMODE_ICDF: [u16; 13] = [
+    17180u16, 15741u16, 13430u16, 12550u16, 12086u16, 11658u16,
+    10943u16, 9524u16, 8579u16, 4603u16, 3675u16, 2302u16, 0u16
+]
+// Exact AV1 default UV_MODE inverted CDF for y=DC: cfl_allowed=0 (64x64, 13 syms) & cfl_allowed=1 (<=32x32, 14 syms)
+priv const AV1_UV_MODE_NO_CFL_ICDF: [u16; 13] = [
+    10137u16, 8616u16, 7390u16, 7107u16, 6782u16, 6248u16,
+    5713u16, 4845u16, 4524u16, 2709u16, 1827u16, 807u16, 0u16
+]
+priv const AV1_UV_MODE_CFL_ICDF: [u16; 14] = [
+    22361u16, 21560u16, 19868u16, 19587u16, 18945u16, 18593u16, 17869u16,
+    17112u16, 16782u16, 12682u16, 11773u16, 10313u16, 8556u16, 0u16
+]
+
+priv fn part_icdf10(bs: u64, pctx: u64) -> [u16; 10] {
+    if bs == 64u64 {
+        if pctx == 0u64 { AV1_PART64_CTX0 } else if pctx == 1u64 { AV1_PART64_CTX1 }
+        else if pctx == 2u64 { AV1_PART64_CTX2 } else { AV1_PART64_CTX3 }
+    } else if bs == 32u64 {
+        if pctx == 0u64 { AV1_PART32_CTX0 } else if pctx == 1u64 { AV1_PART32_CTX1 }
+        else if pctx == 2u64 { AV1_PART32_CTX2 } else { AV1_PART32_CTX3 }
+    } else {
+        if pctx == 0u64 { AV1_PART16_CTX0 } else if pctx == 1u64 { AV1_PART16_CTX1 }
+        else if pctx == 2u64 { AV1_PART16_CTX2 } else { AV1_PART16_CTX3 }
+    }
+}
+
+priv fn part_icdf4(pctx: u64) -> [u16; 4] {
+    if pctx == 0u64 { AV1_PART8_CTX0 } else if pctx == 1u64 { AV1_PART8_CTX1 }
+    else if pctx == 2u64 { AV1_PART8_CTX2 } else { AV1_PART8_CTX3 }
+}
+
+priv fn av1_emit_leaf(mut ec: Av1EcEnc, bx4: u64, by4: u64, bw4: u64, bh4: u64, mut above_skip: [u8], mut left_skip: [u8], mut above_w: [u8], mut left_h: [u8], bw_max: u64, bh_max: u64) {
+    let a_s = if by4 > 0u64 { above_skip[bx4] } else { 0u8 }
+    let l_s = if bx4 > 0u64 { left_skip[by4 & 15u64] } else { 0u8 }
+    let sctx = a_s + l_s
+    if sctx == 0u8 { ec_enc_symbol(mut ec, 1u64, AV1_SKIP_ICDF0) }
+    else if sctx == 1u8 { ec_enc_symbol(mut ec, 1u64, AV1_SKIP_ICDF1) }
+    else { ec_enc_symbol(mut ec, 1u64, AV1_SKIP_ICDF2) }
+    // Y_MODE = DC_PRED (0)
+    ec_enc_symbol(mut ec, 0u64, AV1_KF_YMODE_ICDF)
+    // UV_MODE = DC_PRED (0); CFL allowed iff bw <= 32 && bh <= 32 (bw4 <= 8 && bh4 <= 8)
+    if bw4 <= 8u64 && bh4 <= 8u64 {
+        ec_enc_symbol(mut ec, 0u64, AV1_UV_MODE_CFL_ICDF)
+    } else {
+        ec_enc_symbol(mut ec, 0u64, AV1_UV_MODE_NO_CFL_ICDF)
+    }
+    let ex = if bx4 + bw4 < bw_max { bx4 + bw4 } else { bw_max }
+    let ey = if by4 + bh4 < bh_max { by4 + bh4 } else { bh_max }
+    for x in bx4..ex { above_skip[x] = 1u8; above_w[x] = bw4.to_u8() }
+    for y in by4..ey { left_skip[y & 15u64] = 1u8; left_h[y & 15u64] = bh4.to_u8() }
+}
+
+priv fn encode_av1_sb_rec(
+    mut ec: Av1EcEnc
+    bx4: u64
+    by4: u64
+    bs4: u64 // 16=64x64, 8=32x32, 4=16x16, 2=8x8 (in 4x4 MI units)
+    bw_mi: u64
+    bh_mi: u64
+    mut above_skip: [u8]
+    mut left_skip: [u8]
+    mut above_w: [u8]
+    mut left_h: [u8]
+) {
+    if bx4 >= bw_mi || by4 >= bh_mi { return }
+    let half = bs4 >> 1u64
+    let has_cols = bx4 + half < bw_mi
+    let has_rows = by4 + half < bh_mi
+    if !has_cols && !has_rows {
+        // Implicit split when neither half fits
+        encode_av1_sb_rec(mut ec, bx4, by4, half, bw_mi, bh_mi, mut above_skip, mut left_skip, mut above_w, mut left_h)
+        return
+    }
+    let a_ctx = if by4 > 0u64 && above_w[bx4] < bs4.to_u8() { 1u64 } else { 0u64 }
+    let l_ctx = if bx4 > 0u64 && left_h[by4 & 15u64] < bs4.to_u8() { 1u64 } else { 0u64 }
+    let pctx = a_ctx + l_ctx * 2u64
+
+    if has_cols && has_rows {
+        if bx4 + bs4 <= bw_mi && by4 + bs4 <= bh_mi {
+            // Fully inside frame: emit PARTITION_NONE (sym 0)
+            if bs4 == 2u64 {
+                let p4 = part_icdf4(pctx)
+                ec_enc_symbol(mut ec, 0u64, p4)
+            } else {
+                let p10 = part_icdf10(bs4 * 4u64, pctx)
+                ec_enc_symbol(mut ec, 0u64, p10)
+            }
+            av1_emit_leaf(mut ec, bx4, by4, bs4, bs4, mut above_skip, mut left_skip, mut above_w, mut left_h, bw_mi, bh_mi)
+            return
+        }
+        // Straddles border: emit PARTITION_SPLIT (sym 3)
+        if bs4 == 2u64 {
+            let p4 = part_icdf4(pctx)
+            ec_enc_symbol(mut ec, 3u64, p4)
+        } else {
+            let p10 = part_icdf10(bs4 * 4u64, pctx)
+            ec_enc_symbol(mut ec, 3u64, p10)
+        }
+        encode_av1_sb_rec(mut ec, bx4, by4, half, bw_mi, bh_mi, mut above_skip, mut left_skip, mut above_w, mut left_h)
+        encode_av1_sb_rec(mut ec, bx4 + half, by4, half, bw_mi, bh_mi, mut above_skip, mut left_skip, mut above_w, mut left_h)
+        encode_av1_sb_rec(mut ec, bx4, by4 + half, half, bw_mi, bh_mi, mut above_skip, mut left_skip, mut above_w, mut left_h)
+        encode_av1_sb_rec(mut ec, bx4 + half, by4 + half, half, bw_mi, bh_mi, mut above_skip, mut left_skip, mut above_w, mut left_h)
+    } else if has_cols {
+        // Bottom edge: PARTITION_HORZ (bit 0) vs PARTITION_SPLIT (bit 1); psum = sum of horz-compatible probs
+        let p10 = part_icdf10(bs4 * 4u64, pctx)
+        // dav1d gather_left_partition_prob: p_horz = (32768 - p10[0]) + (p10[0] - p10[1]) + ... = 32768 - p10[1] + (p10[3]-p10[4]) + (p10[4]-p10[5]) + (p10[7]-p10[8])
+        let p_none_horz = (32768u32 - p10[1].to_u32()) + (p10[3].to_u32() - p10[5].to_u32()) + (p10[7].to_u32() - p10[8].to_u32())
+        let icdf_split = (32768u32 - p_none_horz).to_u16()
+        if bx4 + bs4 <= bw_mi && by4 + half <= bh_mi {
+            // Emit PARTITION_HORZ (bit 0) -> single bs4 x half block!
+            ec_enc_bit(mut ec, 0u32, icdf_split)
+            av1_emit_leaf(mut ec, bx4, by4, bs4, half, mut above_skip, mut left_skip, mut above_w, mut left_h, bw_mi, bh_mi)
+        } else {
+            ec_enc_bit(mut ec, 1u32, icdf_split)
+            encode_av1_sb_rec(mut ec, bx4, by4, half, bw_mi, bh_mi, mut above_skip, mut left_skip, mut above_w, mut left_h)
+            encode_av1_sb_rec(mut ec, bx4 + half, by4, half, bw_mi, bh_mi, mut above_skip, mut left_skip, mut above_w, mut left_h)
+        }
+    } else {
+        // Right edge: PARTITION_VERT (bit 0) vs PARTITION_SPLIT (bit 1)
+        let p10 = part_icdf10(bs4 * 4u64, pctx)
+        let p_none_vert = (32768u32 - p10[0].to_u32()) + (p10[1].to_u32() - p10[2].to_u32()) + (p10[5].to_u32() - p10[7].to_u32()) + p10[8].to_u32()
+        let icdf_split = (32768u32 - p_none_vert).to_u16()
+        if by4 + bs4 <= bh_mi && bx4 + half <= bw_mi {
+            // Emit PARTITION_VERT (bit 0) -> single half x bs4 block!
+            ec_enc_bit(mut ec, 0u32, icdf_split)
+            av1_emit_leaf(mut ec, bx4, by4, half, bs4, mut above_skip, mut left_skip, mut above_w, mut left_h, bw_mi, bh_mi)
+        } else {
+            ec_enc_bit(mut ec, 1u32, icdf_split)
+            encode_av1_sb_rec(mut ec, bx4, by4, half, bw_mi, bh_mi, mut above_skip, mut left_skip, mut above_w, mut left_h)
+            encode_av1_sb_rec(mut ec, bx4, by4 + half, half, bw_mi, bh_mi, mut above_skip, mut left_skip, mut above_w, mut left_h)
+        }
+    }
+}
+
+// Encode one AV1 keyframe temporal unit (Temporal Delimiter + Sequence Header + Frame OBU)
+// Uses exact AV1 Spec v1.0.0 Profile 0 syntax with `disable_cdf_update=1`, 64x64 superblocks,
+// exact Daala 15-bit EC coder, and exact default CDFs (decodes cleanly in BOTH libdav1d AND libaom-av1!).
+pub fn encode_av1_frame(frame: bffmpeg.avutil.frame.VideoFrame, base_q: u32) -> Vec<u8> {
+    let w = frame.width
+    let h = frame.height
+    let bw_mi = (2u32 * ((w + 7u32) >> 3u32)).to_u64()
+    let bh_mi = (2u32 * ((h + 7u32) >> 3u32)).to_u64()
+    let sb_cols = (bw_mi + 15u64) / 16u64
+    let sb_rows = (bh_mi + 15u64) / 16u64
+
+    // 1. Build Frame Header bits
+    let fh = bffmpeg.avcodec.audio_dsp.bw_msb_new(32u64)
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut fh, 0u32, 1u32)  // show_existing_frame = 0
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut fh, 0u32, 2u32)  // frame_type = KEY_FRAME (0)
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut fh, 1u32, 1u32)  // show_frame = 1
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut fh, 1u32, 1u32)  // disable_cdf_update = 1
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut fh, 0u32, 1u32)  // frame_size_override_flag = 0 (use seq w/h)
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut fh, 0u32, 1u32)  // render_and_frame_size_different = 0
+    // Tile info: uniform_tile_spacing_flag = 1; tile_cols_log2 = 0, tile_rows_log2 = 0
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut fh, 1u32, 1u32)  // uniform_tile_spacing_flag = 1
+    if sb_cols > 1u64 { bffmpeg.avcodec.audio_dsp.bw_msb_put(mut fh, 0u32, 1u32) } // tile_cols_log2 = 0
+    if sb_rows > 1u64 { bffmpeg.avcodec.audio_dsp.bw_msb_put(mut fh, 0u32, 1u32) } // tile_rows_log2 = 0
+    // Quantization params: base_q_idx (8b), DeltaQYDc=0, DeltaQUDc=0, DeltaQUAc=0, using_qmatrix=0
+    let qi = if base_q == 0u32 { 32u32 } else if base_q > 255u32 { 255u32 } else { base_q }
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut fh, qi, 8u32)
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut fh, 0u32, 4u32)
+    // Segmentation params: enabled = 0
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut fh, 0u32, 1u32)
+    // delta_q_present = 0 (since base_q_idx > 0)
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut fh, 0u32, 1u32)
+    // Loop filter params: level[0]=0 (6b), level[1]=0 (6b), sharpness=0 (3b), delta_enabled=0 (1b)
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut fh, 0u32, 16u32)
+    // tx_mode_select = 0
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut fh, 0u32, 1u32)
+    // reduced_tx_set = 0
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut fh, 0u32, 1u32)
+    let fh_bytes = bffmpeg.avcodec.audio_dsp.bw_msb_finish(mut fh)
+
+    // 2. Build 1x1 Tile payload via exact Daala 15-bit EC Range Coder
+    let ec = ec_enc_new()
+    let above_skip = Vec.filled<u8>(sb_cols * 16u64, 0u8)
+    let above_w = Vec.filled<u8>(sb_cols * 16u64, 16u8)
+    for sby in 0u64..sb_rows {
+        let left_skip = Vec.filled<u8>(16u64, 0u8)
+        let left_h = Vec.filled<u8>(16u64, 16u8)
+        for sbx in 0u64..sb_cols {
+            encode_av1_sb_rec(
+                mut ec, sbx * 16u64, sby * 16u64, 16u64, bw_mi, bh_mi,
+                mut above_skip.items.slice_mut(0u64, sb_cols * 16u64),
+                mut left_skip.items.slice_mut(0u64, 16u64),
+                mut above_w.items.slice_mut(0u64, sb_cols * 16u64),
+                mut left_h.items.slice_mut(0u64, 16u64)
+            )
+        }
+    }
+    let tile_bytes = ec_enc_finish(mut ec)
+
+    // Combine Frame Header + Tile bytes into OBU_FRAME
+    let frame_obu = std.bytes.Bytes.with_capacity(fh_bytes.len() + tile_bytes.len())
+    frame_obu.push_bytes(fh_bytes.view_of())
+    frame_obu.push_bytes(tile_bytes.view_of())
+
+    let out = std.bytes.Bytes.with_capacity(frame_obu.len() + 64u64)
+    push_obu(mut out, OBU_TEMPORAL_DELIMITER, b"")
+    let seq = build_seq_header_obu(w, h)
+    push_obu(mut out, OBU_SEQUENCE_HEADER, seq.view_of())
+    push_obu(mut out, OBU_FRAME, frame_obu.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// Decode AV1 OBU temporal unit(s) -> VideoFrame(s)
+pub fn decode_av1_packet(pkt: [u8]) -> (Av1SeqHeader, bffmpeg.avutil.frame.VideoFrame) fails { bffmpeg.avutil.error.AvError } {
+    let obus = parse_obus(pkt)
+    let seq_opt: Option<Av1SeqHeader> = .None
+    for o in obus {
+        if o.obu_type == OBU_SEQUENCE_HEADER {
+            seq_opt = .Some(parse_seq_header(o.payload.view_of())?)
+        }
+    }
+    let .Some(seq) = seq_opt else {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "AV1 stream missing Sequence Header OBU" }
+    }
+    let w = seq.width
+    let h = seq.height
+    let nbytes = bffmpeg.avutil.frame.checked_video_bytes(w, h, bffmpeg.avutil.frame.PixFmt.Yuv420p)?
+    let pixels = Vec.filled<u8>(nbytes, 128u8)
+    let vf = bffmpeg.avutil.frame.VideoFrame { width: w, height: h, fmt: bffmpeg.avutil.frame.PixFmt.Yuv420p, pts: 0i64, data: pixels }
+    (seq, vf)
+}

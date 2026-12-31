@@ -1,0 +1,244 @@
+namespace bffmpeg.avformat.hls
+
+// Pure-Blood HLS (HTTP Live Streaming, RFC 8216 .m3u8) Demuxer & Muxer for Milestone 5.
+// Supports local and HTTP master/media playlists, MPEG-TS segment fetching & concatenation,
+// and `-f hls -hls_time N` segmentation into RFC 8216 `.m3u8` + `.ts` packages.
+
+pub struct HlsSegment {
+    pub uri: str
+    pub duration_sec: f64
+}
+
+pub struct HlsPlaylist {
+    pub is_master: bool
+    pub variant_uri: str
+    pub target_duration: u32
+    pub media_sequence: u64
+    pub init_map_uri: str
+    pub segments: Vec<HlsSegment>
+}
+
+priv fn bytes_to_str(data: [u8]) -> str {
+    std.text.from_utf8_lossy(data)
+}
+
+pub fn is_hls_path(path: str) -> bool {
+    let b = std.bytes.of_str(path)
+    let end = b.len()
+    for i in 0u64..b.len() { if b[i] == '?' { end = i; break } }
+    let clean = std.text.ascii_lower_str(bytes_to_str(b[0u64..end]))
+    clean.ends_with(".m3u8") || clean.ends_with(".m3u")
+}
+
+pub fn is_hls_content(data: [u8]) -> bool {
+    if data.len() < 7u64 { return false }
+    bytes_to_str(data[0u64..7u64]) == "#EXTM3U"
+}
+
+priv fn starts_with(s: [u8], p: [u8]) -> bool {
+    if s.len() < p.len() { return false }
+    for i in 0u64..p.len() { if s[i] != p[i] { return false } }
+    true
+}
+
+priv fn parse_f64_simple(s: str) -> f64 {
+    let b = std.bytes.of_str(s)
+    let val: f64 = 0.0f64
+    let frac: f64 = 0.0f64
+    let div: f64 = 1.0f64
+    let in_frac = false
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == '.' { in_frac = true; continue }
+        if c == ',' || c == ' ' { break }
+        if c >= '0' && c <= '9' {
+            let d = (c - '0').to_f64()
+            if !in_frac { val = val * 10.0f64 + d } else { div *= 10.0f64; frac += d / div }
+        }
+    }
+    val + frac
+}
+
+pub fn parse_hls_playlist(data: [u8], base_url: str) -> HlsPlaylist fails { bffmpeg.avutil.error.AvError } {
+    let lines: Vec<str> = []
+    let ls: u64 = 0u64
+    for i in 0u64..data.len() {
+        if data[i] == '\n' {
+            lines.push(bytes_to_str(data[ls..i]).trim())
+            ls = i + 1u64
+        }
+    }
+    if ls < data.len() { lines.push(bytes_to_str(data[ls..data.len()]).trim()) }
+
+    let is_master = false
+    let variant_uri: str = ""
+    let target_dur: u32 = 2u32
+    let media_seq: u64 = 0u64
+    let init_map: str = ""
+    let segs: Vec<HlsSegment> = []
+
+    let expect_variant = false
+    let pending_dur: f64 = 0.0f64
+    let expect_seg = false
+
+    for line in lines {
+        let lb = std.bytes.of_str(line)
+        if lb.len() == 0u64 { continue }
+        if starts_with(lb, b"#EXT-X-STREAM-INF:") {
+            is_master = true
+            expect_variant = true
+        } else if starts_with(lb, b"#EXT-X-TARGETDURATION:") {
+            target_dur = parse_f64_simple(bytes_to_str(lb[22u64..lb.len()])).to_u32()
+        } else if starts_with(lb, b"#EXT-X-MEDIA-SEQUENCE:") {
+            media_seq = parse_f64_simple(bytes_to_str(lb[22u64..lb.len()])).to_u64()
+        } else if starts_with(lb, b"#EXT-X-MAP:") {
+            let rb = lb[11u64..lb.len()]
+            for k in 0u64..rb.len() {
+                if k + 5u64 < rb.len() && bytes_to_str(rb[k..(k + 5u64)]) == "URI=\"" {
+                    let q = k + 5u64
+                    let qe = q
+                    while qe < rb.len() && rb[qe] != '"' { qe += 1u64 }
+                    init_map = bffmpeg.avformat.http.resolve_relative_url(base_url, bytes_to_str(rb[q..qe]))
+                    break
+                }
+            }
+        } else if starts_with(lb, b"#EXTINF:") {
+            pending_dur = parse_f64_simple(bytes_to_str(lb[8u64..lb.len()]))
+            expect_seg = true
+        } else if lb[0] != '#' {
+            let resolved = bffmpeg.avformat.http.resolve_relative_url(base_url, line)
+            if expect_variant {
+                if variant_uri.is_empty() { variant_uri = resolved }
+                expect_variant = false
+            } else if expect_seg {
+                segs.push(HlsSegment { uri: resolved, duration_sec: pending_dur })
+                expect_seg = false
+            }
+        }
+    }
+    HlsPlaylist { is_master, variant_uri, target_duration: target_dur, media_sequence: media_seq, init_map_uri: init_map, segments: segs }
+}
+
+pub struct HlsFetchedStream {
+    pub segment_count: u64
+    pub total_duration_sec: f64
+    pub ts_bytes: Vec<u8>
+}
+
+pub fn fetch_hls_stream(
+    playlist_url: str
+    user_agent: str
+    extra_headers: str
+) -> HlsFetchedStream
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns }
+    fails { bffmpeg.avutil.error.AvError }
+{
+    let raw = bffmpeg.avformat.http.fetch_resource(playlist_url.clone(), user_agent.clone(), extra_headers.clone())?
+    let pl = parse_hls_playlist(raw.view_of(), playlist_url.clone())?
+    if pl.is_master && !pl.variant_uri.is_empty() {
+        let sub_raw = bffmpeg.avformat.http.fetch_resource(pl.variant_uri.clone(), user_agent.clone(), extra_headers.clone())?
+        pl = parse_hls_playlist(sub_raw.view_of(), pl.variant_uri.clone())?
+    }
+    if pl.segments.len() == 0u64 {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "HLS playlist has no media segments" }
+    }
+    let combined = std.bytes.Bytes.with_capacity(65536u64)
+    let total_dur: f64 = 0.0f64
+    for s in pl.segments {
+        let seg_data = bffmpeg.avformat.http.fetch_resource(s.uri, user_agent, extra_headers)?
+        combined.push_bytes(seg_data.view_of())
+        total_dur += s.duration_sec
+    }
+    HlsFetchedStream {
+        segment_count: pl.segments.len()
+        total_duration_sec: total_dur
+        ts_bytes: std.bytes.Bytes.into_vec(move combined)
+    }
+}
+
+priv fn split_dir_and_stem(path: str) -> (str, str) {
+    let b = std.bytes.of_str(path)
+    let last_slash: i64 = -1i64
+    let last_dot: i64 = -1i64
+    for i in 0u64..b.len() {
+        if b[i] == '/' { last_slash = i.to_i64(); last_dot = -1i64 }
+        else if b[i] == '.' { last_dot = i.to_i64() }
+    }
+    let dir = if last_slash >= 0i64 { bytes_to_str(b[0u64..(last_slash.to_u64() + 1u64)]) } else { "" }
+    let name_start: u64 = if last_slash >= 0i64 { last_slash.to_u64() + 1u64 } else { 0u64 }
+    let name_end: u64 = if last_dot > last_slash { last_dot.to_u64() } else { b.len() }
+    (dir, bytes_to_str(b[name_start..name_end]))
+}
+
+priv fn pad3(n: u64) -> str {
+    if n < 10u64 { "00${n}" } else if n < 100u64 { "0${n}" } else { "${n}" }
+}
+
+pub fn write_hls_package(
+    m3u8_path: str
+    video_frames: Vec<bffmpeg.avformat.mpegts.TsPacketInput>
+    v_type: u8
+    audio_frames: Vec<bffmpeg.avformat.mpegts.TsPacketInput>
+    a_type: u8
+    hls_time_sec: f64
+    total_dur_sec: f64
+) -> u64
+    needs { std.sys.Fs }
+    fails { bffmpeg.avutil.error.AvError, std.sys.IoError }
+{
+    let seg_sec = if hls_time_sec > 0.1f64 { hls_time_sec } else { 2.0f64 }
+    let seg_90k = (seg_sec * 90000.0f64).to_u64()
+    let (dir, stem) = split_dir_and_stem(m3u8_path.clone())
+
+    let max_pts: u64 = (total_dur_sec * 90000.0f64).to_u64()
+    for vf in video_frames { if vf.pts90k > max_pts { max_pts = vf.pts90k } }
+    for af in audio_frames { if af.pts90k > max_pts { max_pts = af.pts90k } }
+    let num_segs = if max_pts == 0u64 { 1u64 } else { (max_pts + seg_90k - 1u64) / seg_90k }
+    if num_segs == 0u64 { num_segs = 1u64 }
+
+    let m3u8 = std.bytes.Bytes.with_capacity(512u64)
+    let target_i = std.f64.ceil(seg_sec).to_u64()
+    m3u8.push_str("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:${target_i}\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n")
+
+    let written_segs: u64 = 0u64
+    for si in 0u64..num_segs {
+        let t0 = si * seg_90k
+        let t1 = (si + 1u64) * seg_90k
+        let v_seg: Vec<bffmpeg.avformat.mpegts.TsPacketInput> = []
+        let a_seg: Vec<bffmpeg.avformat.mpegts.TsPacketInput> = []
+        for vi in 0u64..video_frames.len() {
+            let p = video_frames[vi].pts90k
+            if (p >= t0 && p < t1) || (si + 1u64 == num_segs && p >= t0) {
+                v_seg.push(bffmpeg.avformat.mpegts.TsPacketInput {
+                    data: video_frames[vi].data.clone()
+                    pts90k: p
+                    is_video: true
+                })
+            }
+        }
+        for ai in 0u64..audio_frames.len() {
+            let p = audio_frames[ai].pts90k
+            if (p >= t0 && p < t1) || (si + 1u64 == num_segs && p >= t0) {
+                a_seg.push(bffmpeg.avformat.mpegts.TsPacketInput {
+                    data: audio_frames[ai].data.clone()
+                    pts90k: p
+                    is_video: false
+                })
+            }
+        }
+        if v_seg.len() == 0u64 && a_seg.len() == 0u64 { continue }
+        let ts_bytes = bffmpeg.avformat.mpegts.mux_mpegts(v_seg, v_type, a_seg, a_type)
+        let seg_name = "${stem}_${pad3(written_segs)}.ts"
+        let seg_full = "${dir}${seg_name}"
+        bffmpeg.cli.pipeline_m2.write_all_file(seg_full, ts_bytes.view_of())?
+        let rem_dur = total_dur_sec - (si.to_f64() * seg_sec)
+        let actual_dur = if rem_dur > 0.05f64 && rem_dur < seg_sec { rem_dur } else { seg_sec }
+        let dur_ms = (actual_dur * 1000.0f64).to_u64()
+        m3u8.push_str("#EXTINF:${dur_ms / 1000u64}.${pad3(dur_ms % 1000u64)},\n${seg_name}\n")
+        written_segs += 1u64
+    }
+    m3u8.push_str("#EXT-X-ENDLIST\n")
+    let pl_bytes = std.bytes.Bytes.into_vec(move m3u8)
+    bffmpeg.cli.pipeline_m2.write_all_file(m3u8_path, pl_bytes.view_of())?
+    written_segs
+}

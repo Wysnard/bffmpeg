@@ -161,8 +161,71 @@ test "cli parser distinguishes input and output -f flags and rejects unknown fla
     let empty = bffmpeg.cli.args.parse([])?
     std.test.assert_eq("no args mode", empty.mode, bffmpeg.cli.args.CliMode.NoArgs)
 
-    let bad_r = try bffmpeg.cli.args.parse(["-i", "in.y4m", "-r", "5", "out.y4m"])
-    std.test.assert_msg(bad_r.is_err(), "-r rejected honestly")
+    let r_opts = bffmpeg.cli.args.parse(["-i", "in.y4m", "-r", "5", "out.y4m"])?
+    std.test.assert_eq_str("-r parsed", r_opts.out_fps_spec, "5")
+}
+
+test "milestone 2 ogg crc32 and rational fps parser" {
+    let fps = bffmpeg.avfilter.fps.parse_frame_rate("ntsc")?
+    std.test.assert_eq("ntsc num", fps.num, 30000i64)
+    std.test.assert_eq("ntsc den", fps.den, 1001i64)
+    let crc = bffmpeg.avformat.ogg.ogg_crc32(b"OggS")
+    std.test.assert_msg(crc != 0u32, "ogg crc non-zero")
+}
+
+test "milestone 3 audio dsp fft roundtrip" {
+    let re = [1.0f64, 0.0f64, -1.0f64, 0.0f64]
+    let im = [0.0f64, 0.0f64, 0.0f64, 0.0f64]
+    let r = re.to_vec()
+    let i = im.to_vec()
+    bffmpeg.avcodec.audio_dsp.fft_inplace(mut r.items.slice_mut(0u64, 4u64), mut i.items.slice_mut(0u64, 4u64), false)
+    bffmpeg.avcodec.audio_dsp.fft_inplace(mut r.items.slice_mut(0u64, 4u64), mut i.items.slice_mut(0u64, 4u64), true)
+    std.test.assert_msg(std.f64.abs(r[0] - 1.0f64) < 1e-6f64 && std.f64.abs(r[2] + 1.0f64) < 1e-6f64, "FFT/IFFT identity")
+}
+
+test "milestone 4 h264 sps/pps, vp9 bool coder, and av1 leb128" {
+    let sps = bffmpeg.avcodec.h264.build_sps_rbsp(160u32, 120u32)
+    let parsed = bffmpeg.avcodec.h264.parse_sps(sps.view_of())?
+    std.test.assert_eq("sps w", parsed.width, 160u32)
+    std.test.assert_eq("sps h", parsed.height, 120u32)
+
+    let enc = bffmpeg.avcodec.vp9.bool_enc_new()
+    bffmpeg.avcodec.vp9.bool_enc_bit(mut enc, 0u32, 128u8)
+    bffmpeg.avcodec.vp9.bool_enc_bit(mut enc, 1u32, 200u8)
+    bffmpeg.avcodec.vp9.bool_enc_bit(mut enc, 0u32, 64u8)
+    let bytes = bffmpeg.avcodec.vp9.bool_enc_finish(mut enc)
+    let dec = bffmpeg.avcodec.vp9.bool_dec_new(bytes.view_of(), 0u64)
+    std.test.assert_eq("b0", bffmpeg.avcodec.vp9.bool_dec_bit(mut dec, bytes.view_of(), 128u8), 0u32)
+    std.test.assert_eq("b1", bffmpeg.avcodec.vp9.bool_dec_bit(mut dec, bytes.view_of(), 200u8), 1u32)
+    std.test.assert_eq("b2", bffmpeg.avcodec.vp9.bool_dec_bit(mut dec, bytes.view_of(), 64u8), 0u32)
+
+    let b = std.bytes.Bytes.with_capacity(8u64)
+    bffmpeg.avcodec.av1.write_leb128(mut b, 300u64)
+    let (v, _) = bffmpeg.avcodec.av1.read_leb128(b.view_of(), 0u64)
+    std.test.assert_eq("leb128", v, 300u64)
+}
+
+test "milestone 5 subtitles, mpegts, http url, and hwaccel simd" {
+    let srt = b"1\n00:00:00,500 --> 00:00:02,250\nHello Blood\n"
+    let tr = bffmpeg.avformat.subtitles.parse_srt(srt)
+    std.test.assert_eq("cues", tr.cues.len(), 1u64)
+    std.test.assert_eq("start", tr.cues[0].start_ms, 500i64)
+    std.test.assert_eq("end", tr.cues[0].end_ms, 2250i64)
+    let tx = bffmpeg.avformat.subtitles.encode_tx3g_sample("Hello")
+    std.test.assert_eq_str("tx3g", bffmpeg.avformat.subtitles.decode_tx3g_sample(tx.view_of()), "Hello")
+
+    let ts = bffmpeg.avformat.mpegts.mux_mpegts([], bffmpeg.avformat.mpegts.STREAM_TYPE_H264, [], bffmpeg.avformat.mpegts.STREAM_TYPE_AAC)
+    std.test.assert_msg(bffmpeg.avformat.mpegts.is_mpegts(ts.view_of()), "valid 188-byte TS")
+
+    let resolved = bffmpeg.avformat.http.resolve_relative_url("http://127.0.0.1:8080/live/index.m3u8", "seg_000.ts")
+    std.test.assert_eq_str("url resolve", resolved, "http://127.0.0.1:8080/live/seg_000.ts")
+
+    let rgb = [200u8, 100u8, 50u8, 200u8, 100u8, 50u8, 200u8, 100u8, 50u8, 200u8, 100u8, 50u8,
+               200u8, 100u8, 50u8, 200u8, 100u8, 50u8, 200u8, 100u8, 50u8, 200u8, 100u8, 50u8]
+    let yuv = bffmpeg.hwaccel.hwaccel.rgb24_to_yuv420p_simd(rgb, 4u32, 2u32)
+    let f = bffmpeg.avutil.frame.VideoFrame { width: 4u32, height: 2u32, fmt: bffmpeg.avutil.frame.PixFmt.Yuv420p, pts: 0i64, data: yuv }
+    let back = bffmpeg.hwaccel.hwaccel.yuv420p_to_rgb24_simd(f)?
+    std.test.assert_eq("rgb len", back.len(), 24u64)
 }
 
 test "volume_s16le uses IEEE round-ties-to-even matching ffmpeg default" {

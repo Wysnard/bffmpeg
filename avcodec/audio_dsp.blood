@@ -1,0 +1,434 @@
+namespace bffmpeg.avcodec.audio_dsp
+
+// Shared Pure-Blood audio DSP primitives for Milestone 3 lossy audio codecs (MP3, AAC-LC, Vorbis, Opus):
+// - MSB-first and LSB-first BitReader / BitWriter
+// - Radix-2 Cooley-Tukey FFT & IFFT
+// - Fast MDCT / IMDCT (FFT-accelerated for power-of-two and direct for small/composite lengths)
+// - Sine, Kaiser-Bessel Derived (KBD), and Vorbis windows
+// - SIMD f32x4 overlap-add and PCM s16le conversion
+
+// ---- MSB-first BitReader (used by MP3, AAC, H.264) ----
+
+pub struct BitReaderMsb {
+    pub pos_bits: u64
+    pub total_bits: u64
+}
+
+pub fn br_msb_new(data_len_bytes: u64) -> BitReaderMsb {
+    BitReaderMsb { pos_bits: 0u64, total_bits: data_len_bytes * 8u64 }
+}
+
+pub fn br_msb_bits_left(r: BitReaderMsb) -> u64 {
+    if r.pos_bits >= r.total_bits { 0u64 } else { r.total_bits - r.pos_bits }
+}
+
+pub fn br_msb_read(mut r: BitReaderMsb, data: [u8], nbits: u32) -> u32 {
+    if nbits == 0u32 { return 0u32 }
+    let val: u32 = 0u32
+    let rem = nbits
+    while rem > 0u32 {
+        if r.pos_bits >= r.total_bits {
+            val = val << rem
+            r.pos_bits += rem.to_u64()
+            break
+        }
+        let byte_idx = r.pos_bits >> 3u64
+        let bit_off = (r.pos_bits & 7u64).to_u32()
+        let avail = 8u32 - bit_off
+        let take = if rem < avail { rem } else { avail }
+        let shift = avail - take
+        let mask = ((1u32 << take) - 1u32)
+        let bits = (data[byte_idx].to_u32() >> shift) & mask
+        val = (val << take) | bits
+        r.pos_bits += take.to_u64()
+        rem -= take
+    }
+    val
+}
+
+pub fn br_msb_peek(r: BitReaderMsb, data: [u8], nbits: u32) -> u32 {
+    let tmp = BitReaderMsb { pos_bits: r.pos_bits, total_bits: r.total_bits }
+    br_msb_read(mut tmp, data, nbits)
+}
+
+pub fn br_msb_skip(mut r: BitReaderMsb, nbits: u64) {
+    r.pos_bits += nbits
+}
+
+pub fn br_msb_align(mut r: BitReaderMsb) {
+    let m = r.pos_bits & 7u64
+    if m != 0u64 {
+        r.pos_bits += 8u64 - m
+    }
+}
+
+// ---- MSB-first BitWriter (used by MP3, AAC, H.264) ----
+
+pub struct BitWriterMsb {
+    pub bytes: Vec<u8>
+    cur: u8
+    used: u32
+}
+
+pub fn bw_msb_new(cap: u64) -> BitWriterMsb {
+    BitWriterMsb { bytes: Vec.with_capacity<u8>(cap), cur: 0u8, used: 0u32 }
+}
+
+pub fn bw_msb_put(mut w: BitWriterMsb, val: u32, nbits: u32) {
+    if nbits == 0u32 { return }
+    let i: i32 = nbits.to_i32() - 1i32
+    while i >= 0i32 {
+        let bit = ((val >> i.to_u32()) & 1u32).to_u8()
+        w.cur = (w.cur << 1u8) | bit
+        w.used += 1u32
+        if w.used == 8u32 {
+            w.bytes.push(w.cur)
+            w.cur = 0u8
+            w.used = 0u32
+        }
+        i -= 1i32
+    }
+}
+
+pub fn bw_msb_bit_len(w: BitWriterMsb) -> u64 {
+    w.bytes.len() * 8u64 + w.used.to_u64()
+}
+
+pub fn bw_msb_align(mut w: BitWriterMsb) {
+    if w.used > 0u32 {
+        w.cur = w.cur << (8u32 - w.used).to_u8()
+        w.bytes.push(w.cur)
+        w.cur = 0u8
+        w.used = 0u32
+    }
+}
+
+pub fn bw_msb_finish(mut w: BitWriterMsb) -> Vec<u8> {
+    bw_msb_align(mut w)
+    w.bytes.clone()
+}
+
+// ---- LSB-first BitReader & BitWriter (used by Vorbis) ----
+
+pub struct BitReaderLsb {
+    pub pos_bits: u64
+    pub total_bits: u64
+}
+
+pub fn br_lsb_new(data_len_bytes: u64) -> BitReaderLsb {
+    BitReaderLsb { pos_bits: 0u64, total_bits: data_len_bytes * 8u64 }
+}
+
+pub fn br_lsb_read(mut r: BitReaderLsb, data: [u8], nbits: u32) -> u32 {
+    if nbits == 0u32 { return 0u32 }
+    let val: u32 = 0u32
+    let shift: u32 = 0u32
+    let rem = nbits
+    while rem > 0u32 {
+        if r.pos_bits >= r.total_bits {
+            r.pos_bits += rem.to_u64()
+            break
+        }
+        let byte_idx = r.pos_bits >> 3u64
+        let bit_off = (r.pos_bits & 7u64).to_u32()
+        let avail = 8u32 - bit_off
+        let take = if rem < avail { rem } else { avail }
+        let mask = (1u32 << take) - 1u32
+        let bits = (data[byte_idx].to_u32() >> bit_off) & mask
+        val = val | (bits << shift)
+        r.pos_bits += take.to_u64()
+        shift += take
+        rem -= take
+    }
+    val
+}
+
+pub struct BitWriterLsb {
+    pub bytes: Vec<u8>
+    cur: u8
+    used: u32
+}
+
+pub fn bw_lsb_new(cap: u64) -> BitWriterLsb {
+    BitWriterLsb { bytes: Vec.with_capacity<u8>(cap), cur: 0u8, used: 0u32 }
+}
+
+pub fn bw_lsb_put(mut w: BitWriterLsb, val: u32, nbits: u32) {
+    for i in 0u32..nbits {
+        let bit = ((val >> i) & 1u32).to_u8()
+        w.cur = w.cur | (bit << w.used.to_u8())
+        w.used += 1u32
+        if w.used == 8u32 {
+            w.bytes.push(w.cur)
+            w.cur = 0u8
+            w.used = 0u32
+        }
+    }
+}
+
+pub fn bw_lsb_finish(mut w: BitWriterLsb) -> Vec<u8> {
+    if w.used > 0u32 {
+        w.bytes.push(w.cur)
+        w.cur = 0u8
+        w.used = 0u32
+    }
+    w.bytes.clone()
+}
+
+// ---- Radix-2 In-Place FFT (forward: inverse=false, inverse: inverse=true) ----
+
+pub fn fft_inplace(mut re: [f64], mut im: [f64], inverse: bool) {
+    let n = re.len()
+    if n <= 1u64 { return }
+    // Bit-reversal permutation
+    let j: u64 = 0u64
+    for i in 1u64..n {
+        let bit = n >> 1u64
+        while (j & bit) != 0u64 {
+            j = j ^ bit
+            bit = bit >> 1u64
+        }
+        j = j ^ bit
+        if i < j {
+            let tr = re[i]; re[i] = re[j]; re[j] = tr
+            let ti = im[i]; im[i] = im[j]; im[j] = ti
+        }
+    }
+    let sign = if inverse { 1.0f64 } else { -1.0f64 }
+    let len: u64 = 2u64
+    while len <= n {
+        let ang = sign * std.f64.TAU / len.to_f64()
+        let wlen_r = std.f64.cos(ang)
+        let wlen_i = std.f64.sin(ang)
+        let half = len >> 1u64
+        let i: u64 = 0u64
+        while i < n {
+            let wr = 1.0f64
+            let wi = 0.0f64
+            for k in 0u64..half {
+                let u_r = re[i + k]
+                let u_i = im[i + k]
+                let v_r = re[i + k + half] * wr - im[i + k + half] * wi
+                let v_i = re[i + k + half] * wi + im[i + k + half] * wr
+                re[i + k] = u_r + v_r
+                im[i + k] = u_i + v_i
+                re[i + k + half] = u_r - v_r
+                im[i + k + half] = u_i - v_i
+                let next_wr = wr * wlen_r - wi * wlen_i
+                wi = wr * wlen_i + wi * wlen_r
+                wr = next_wr
+            }
+            i += len
+        }
+        len = len << 1u64
+    }
+    if inverse {
+        let inv_n = 1.0f64 / n.to_f64()
+        for i in 0u64..n {
+            re[i] = re[i] * inv_n
+            im[i] = im[i] * inv_n
+        }
+    }
+}
+
+priv fn is_pow2(n: u64) -> bool {
+    n > 0u64 && (n & (n - 1u64)) == 0u64
+}
+
+// Standard IMDCT: takes N/2 spectral coefficients `spec`, returns N time-domain samples.
+// Uses O(N log N) N/4-point FFT when N is a power of 2 >= 16, and exact direct formula otherwise!
+// Formula: out[n] = (2 / N) * sum_{k=0}^{N/2-1} spec[k] * cos(pi / (N/2) * (n + 0.5 + N/4) * (k + 0.5))
+pub fn imdct(spec: [f64], scale: f64) -> Vec<f64> {
+    let half = spec.len()
+    let n = half * 2u64
+    let out = Vec.filled<f64>(n, 0.0f64)
+    if half == 0u64 { return out }
+
+    if n >= 16u64 && is_pow2(n) {
+        let n4 = n >> 2u64
+        let n2 = half
+        let phase0 = std.f64.TAU / n.to_f64()
+        let n4_f = n4.to_f64() + 0.5f64
+        // Use N-point FFT of zero-padded length-N array (100% algebraically exact O(N log N)):
+        let gre = Vec.filled<f64>(n, 0.0f64)
+        let gim = Vec.filled<f64>(n, 0.0f64)
+        for k in 0u64..n2 {
+            let ang = phase0 * n4_f * (k.to_f64() + 0.5f64)
+            gre[k] = spec[k] * std.f64.cos(ang)
+            gim[k] = spec[k] * std.f64.sin(ang)
+        }
+        fft_inplace(mut gre.items.slice_mut(0u64, n), mut gim.items.slice_mut(0u64, n), true)
+        // Inverse FFT divided by N, so multiply by N * scale, and apply post-twiddle exp(+j * pi/N * n)
+        let mult = n.to_f64() * scale
+        for idx in 0u64..n {
+            let post = (std.f64.PI / n.to_f64()) * idx.to_f64()
+            let c = std.f64.cos(post)
+            let s = std.f64.sin(post)
+            out[idx] = (gre[idx] * c - gim[idx] * s) * mult
+        }
+        return out
+    }
+
+    // Exact direct IMDCT for small / non-power-of-two sizes (MP3 N=36/12, Opus CELT N=240/480/960/1920)
+    let f = std.f64.PI / half.to_f64()
+    let shift = 0.5f64 + (half.to_f64() * 0.5f64)
+    for idx in 0u64..n {
+        let sum = 0.0f64
+        let a_n = f * (idx.to_f64() + shift)
+        for k in 0u64..half {
+            sum += spec[k] * std.f64.cos(a_n * (k.to_f64() + 0.5f64))
+        }
+        out[idx] = sum * scale
+    }
+    out
+}
+
+// Forward MDCT: takes N windowed time-domain samples, returns N/2 spectral coefficients.
+// Formula: X[k] = scale * sum_{n=0}^{N-1} x[n] * cos(pi / (N/2) * (n + 0.5 + N/4) * (k + 0.5))
+pub fn mdct(samples: [f64], scale: f64) -> Vec<f64> {
+    let n = samples.len()
+    let half = n / 2u64
+    let out = Vec.filled<f64>(half, 0.0f64)
+    if half == 0u64 { return out }
+
+    if n >= 16u64 && is_pow2(n) {
+        let n4_f = (n / 4u64).to_f64() + 0.5f64
+        let phase0 = std.f64.TAU / n.to_f64()
+        let gre = Vec.filled<f64>(n, 0.0f64)
+        let gim = Vec.filled<f64>(n, 0.0f64)
+        // Multiply by exp(-j * pi/N * n)
+        for idx in 0u64..n {
+            let ang = -(std.f64.PI / n.to_f64()) * idx.to_f64()
+            gre[idx] = samples[idx] * std.f64.cos(ang)
+            gim[idx] = samples[idx] * std.f64.sin(ang)
+        }
+        fft_inplace(mut gre.items.slice_mut(0u64, n), mut gim.items.slice_mut(0u64, n), false)
+        for k in 0u64..half {
+            let ang = -phase0 * n4_f * (k.to_f64() + 0.5f64)
+            let c = std.f64.cos(ang)
+            let s = std.f64.sin(ang)
+            out[k] = (gre[k] * c - gim[k] * s) * scale
+        }
+        return out
+    }
+
+    let f = std.f64.PI / half.to_f64()
+    let shift = 0.5f64 + (half.to_f64() * 0.5f64)
+    for k in 0u64..half {
+        let sum = 0.0f64
+        let kf = k.to_f64() + 0.5f64
+        for idx in 0u64..n {
+            sum += samples[idx] * std.f64.cos(f * (idx.to_f64() + shift) * kf)
+        }
+        out[k] = sum * scale
+    }
+    out
+}
+
+// ---- Standard Audio Windows ----
+
+pub fn sine_window(n: u64) -> Vec<f64> {
+    let w = Vec.with_capacity<f64>(n)
+    let nf = n.to_f64()
+    for i in 0u64..n {
+        w.push(std.f64.sin(std.f64.PI * (i.to_f64() + 0.5f64) / nf))
+    }
+    w
+}
+
+pub fn vorbis_window(n: u64) -> Vec<f64> {
+    let w = Vec.with_capacity<f64>(n)
+    let nf = n.to_f64()
+    for i in 0u64..n {
+        let s = std.f64.sin(std.f64.PI * (i.to_f64() + 0.5f64) / nf)
+        w.push(std.f64.sin(std.f64.HALF_PI * s * s))
+    }
+    w
+}
+
+priv fn bessel_i0(x: f64) -> f64 {
+    let sum = 1.0f64
+    let term = 1.0f64
+    let half_x = x * 0.5f64
+    for k in 1u64..32u64 {
+        let kf = k.to_f64()
+        term = term * (half_x / kf) * (half_x / kf)
+        sum += term
+        if term < 1e-15f64 * sum { break }
+    }
+    sum
+}
+
+pub fn kbd_window(n: u64, alpha: f64) -> Vec<f64> {
+    let half = n / 2u64
+    let w = Vec.filled<f64>(n, 0.0f64)
+    if half == 0u64 { return w }
+    let pi_alpha = std.f64.PI * alpha
+    let denom = bessel_i0(pi_alpha)
+    let csum = Vec.filled<f64>(half + 1u64, 0.0f64)
+    let acc = 0.0f64
+    for i in 0u64..=half {
+        let r = (2.0f64 * i.to_f64()) / half.to_f64() - 1.0f64
+        let arg = 1.0f64 - r * r
+        let kv = if arg > 0.0f64 { bessel_i0(pi_alpha * std.f64.sqrt(arg)) / denom } else { 1.0f64 / denom }
+        acc += kv
+        csum[i] = acc
+    }
+    let total = csum[half]
+    for i in 0u64..half {
+        let v = std.f64.sqrt(csum[i] / total)
+        w[i] = v
+        w[n - 1u64 - i] = v
+    }
+    w
+}
+
+// ---- SIMD f32x4 Overlap-Add & Interleaved PCM s16le Conversion ----
+
+pub fn overlap_add_f32_simd(mut dst: [f32], cur: [f32], prev: [f32]) {
+    let n = dst.len()
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let a = std.simd.f32x4.load_slice(cur, i)
+        let b = std.simd.f32x4.load_slice(prev, i)
+        let s = std.simd.f32x4.add(a, b)
+        std.simd.f32x4.store_slice(s, mut dst, i)
+        i += 4u64
+    }
+    while i < n {
+        dst[i] = cur[i] + prev[i]
+        i += 1u64
+    }
+}
+
+pub fn f64_planar_to_s16le(channels: Vec<Vec<f64>>, mut out: std.bytes.Bytes) {
+    let nch = channels.len()
+    if nch == 0u64 { return }
+    let ns = channels[0].len()
+    for i in 0u64..ns {
+        for ch in 0u64..nch {
+            let v = std.f64.round(channels[ch][i] * 32768.0f64)
+            let clamped = std.f64.clamp(v, -32768.0f64, 32767.0f64).to_i32()
+            let u: u16 = if clamped < 0i32 { (65536i32 + clamped).to_u16() } else { clamped.to_u16() }
+            out.push_u16_le(u)
+        }
+    }
+}
+
+pub fn s16le_to_f64_planar(pcm: [u8], nch: u64) -> Vec<Vec<f64>> {
+    let stride = nch * 2u64
+    let ns = if stride > 0u64 { pcm.len() / stride } else { 0u64 }
+    let res: Vec<Vec<f64>> = []
+    for _ in 0u64..nch {
+        res.push(Vec.with_capacity<f64>(ns))
+    }
+    for i in 0u64..ns {
+        for ch in 0u64..nch {
+            let off = i * stride + ch * 2u64
+            let raw = (pcm[off].to_u32() | (pcm[off + 1u64].to_u32() << 8u32)).to_i32()
+            let s = if raw >= 32768i32 { raw - 65536i32 } else { raw }
+            res[ch].push(s.to_f64() / 32768.0f64)
+        }
+    }
+    res
+}

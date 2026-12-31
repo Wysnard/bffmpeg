@@ -15,7 +15,7 @@ pub struct DimExpr {
 @derive(Copy)
 pub enum VideoFilter {
     Null
-    Scale { w: DimExpr, h: DimExpr }
+    Scale { w: DimExpr, h: DimExpr, algo: bffmpeg.swscale.scale.ScaleAlgo }
     Crop { w: DimExpr, h: DimExpr, x: DimExpr, y: DimExpr, has_x: bool, has_y: bool }
     Hflip
     Vflip
@@ -129,6 +129,7 @@ pub fn parse_chain(spec: str) -> Vec<VideoFilter> fails { bffmpeg.avutil.error.A
             }
             let w_expr = DimExpr { val: 0i32, base: 1u8, mul: 1i32, div: 1i32 }
             let h_expr = DimExpr { val: 0i32, base: 2u8, mul: 1i32, div: 1i32 }
+            let algo = bffmpeg.swscale.scale.ScaleAlgo.Auto
             let got_w = false
             let got_h = false
             for idx in 0u64..dims.len() {
@@ -145,8 +146,13 @@ pub fn parse_chain(spec: str) -> Vec<VideoFilter> fails { bffmpeg.avutil.error.A
                     } else if k == "h" || k == "height" {
                         h_expr = parse_dim_expr(kv[1])?
                         got_h = true
+                    } else if k == "flags" {
+                        let .Some(a) = bffmpeg.swscale.scale.parse_scale_algo(kv[1].trim()) else {
+                            fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "unsupported scale flags '${kv[1]}' (supported: bicubic, bilinear, area, neighbor, auto)" }
+                        }
+                        algo = a
                     } else {
-                        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "scale parameter '$tok' is not supported in Milestone 1 (uses fixed area-box downscale / bilinear upscale)" }
+                        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "unsupported scale parameter '$tok'" }
                     }
                 } else if idx == 0u64 {
                     w_expr = parse_dim_expr(tok)?
@@ -155,13 +161,13 @@ pub fn parse_chain(spec: str) -> Vec<VideoFilter> fails { bffmpeg.avutil.error.A
                     h_expr = parse_dim_expr(tok)?
                     got_h = true
                 } else {
-                    fail bffmpeg.avutil.error.AvError.Unsupported { msg: "scale parameter '$tok' is not supported in Milestone 1 (uses fixed area-box downscale / bilinear upscale)" }
+                    fail bffmpeg.avutil.error.AvError.Unsupported { msg: "unsupported scale parameter '$tok'" }
                 }
             }
             if !got_w || !got_h {
                 fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "scale requires both width and height, got '$rest'" }
             }
-            out.push(VideoFilter.Scale { w: w_expr, h: h_expr })
+            out.push(VideoFilter.Scale { w: w_expr, h: h_expr, algo })
         } else if item.starts_with("crop=") {
             let crop_arg = item[5u64..item.len()].clone()
             let dims = crop_arg.split(":")
@@ -476,7 +482,7 @@ pub fn compute_chain_sar(
                 }
                 // Cropping NEVER changes pixel shape (SAR)!
             }
-            VideoFilter.Scale { w, h } => {
+            VideoFilter.Scale { w, h, .. } => {
                 let (tw, th) = resolve_scale_dims(w, h, cur_w, cur_h)
                 if tw != cur_w || th != cur_h {
                     let sn0 = if sn <= 0i64 { 1i64 } else { sn }
@@ -523,9 +529,9 @@ pub fn apply_chain(
                 let ry = if has_y { eval_dim_expr(y, cur.width, cur.height) } else { -1i32 }
                 apply_crop(cur, cw_i.to_u32(), ch_i.to_u32(), rx, ry)?
             }
-            VideoFilter.Scale { w, h } => {
+            VideoFilter.Scale { w, h, algo } => {
                 let (tw, th) = resolve_scale_dims(w, h, cur.width, cur.height)
-                bffmpeg.swscale.scale.scale_frame(cur, tw, th)?
+                bffmpeg.swscale.scale.scale_frame_with_algo(cur, tw, th, algo)?
             }
         }
     }

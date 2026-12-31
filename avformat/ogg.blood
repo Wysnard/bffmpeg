@@ -1,0 +1,363 @@
+namespace bffmpeg.avformat.ogg
+
+// Pure-Blood Ogg container demuxer & muxer (RFC 3533).
+// Implements exact Ogg CRC-32 (poly 0x04c11db7 MSB-first, init 0, no final XOR),
+// page lacing/reassembly, and logical stream probing for OggFLAC, OggOpus, and OggVorbis.
+
+pub struct OggPacket {
+    pub serial: u32
+    pub granule_pos: i64
+    pub is_bos: bool
+    pub is_eos: bool
+    pub data: Vec<u8>
+}
+
+pub struct OggStream {
+    pub serial: u32
+    pub codec_name: str
+    pub sample_rate: u32
+    pub channels: u16
+    pub bits_per_sample: u16
+    pub pre_skip: u16
+    pub total_granules: i64
+    pub packets: Vec<OggPacket>
+}
+
+pub fn is_ogg(head: [u8]) -> bool {
+    head.len() >= 4u64
+        && head[0] == 'O'
+        && head[1] == 'g'
+        && head[2] == 'g'
+        && head[3] == 'S'
+}
+
+// Exact RFC 3533 Ogg CRC-32 (polynomial 0x04c11db7, MSB-first, direct, init 0, no final XOR).
+@overflow(wrap)
+pub fn ogg_crc32(data: [u8]) -> u32 {
+    let crc: u32 = 0u32
+    for i in 0u64..data.len() {
+        crc = crc ^ (data[i].to_u32() << 24u32)
+        for _ in 0u64..8u64 {
+            if (crc & 0x80000000u32) != 0u32 {
+                crc = (crc << 1u32) ^ 0x04c11db7u32
+            } else {
+                crc = crc << 1u32
+            }
+        }
+    }
+    crc
+}
+
+priv fn u32_le_at(d: [u8], off: u64) -> u32 {
+    d[off].to_u32()
+        | (d[off + 1u64].to_u32() << 8u32)
+        | (d[off + 2u64].to_u32() << 16u32)
+        | (d[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn u16_le_at(d: [u8], off: u64) -> u16 {
+    (d[off].to_u32() | (d[off + 1u64].to_u32() << 8u32)).to_u16()
+}
+
+priv fn i64_le_at(d: [u8], off: u64) -> i64 {
+    let lo = u32_le_at(d, off).to_u64()
+    let hi = u32_le_at(d, off + 4u64).to_u64()
+    ((hi << 32u64) | lo).to_i64()
+}
+
+priv fn identify_stream(mut s: OggStream, pkt: [u8]) {
+    // OggOpus: "OpusHead" (19+ bytes)
+    if pkt.len() >= 19u64
+        && pkt[0] == 'O' && pkt[1] == 'p' && pkt[2] == 'u' && pkt[3] == 's'
+        && pkt[4] == 'H' && pkt[5] == 'e' && pkt[6] == 'a' && pkt[7] == 'd'
+    {
+        s.codec_name = "opus"
+        s.channels = pkt[9].to_u16()
+        s.pre_skip = u16_le_at(pkt, 10u64)
+        let in_sr = u32_le_at(pkt, 12u64)
+        s.sample_rate = if in_sr > 0u32 { in_sr } else { 48000u32 }
+        s.bits_per_sample = 16u16
+        return
+    }
+    // OggVorbis: 0x01 "vorbis" (30 bytes)
+    if pkt.len() >= 30u64
+        && pkt[0] == 1u8 && pkt[1] == 'v' && pkt[2] == 'o' && pkt[3] == 'r'
+        && pkt[4] == 'b' && pkt[5] == 'i' && pkt[6] == 's'
+    {
+        s.codec_name = "vorbis"
+        s.channels = pkt[11].to_u16()
+        s.sample_rate = u32_le_at(pkt, 12u64)
+        s.bits_per_sample = 16u16
+        return
+    }
+    // OggFLAC v1.0: 0x7f "FLAC" ... + 4B block header + 34B STREAMINFO (51 bytes)
+    if pkt.len() >= 51u64
+        && pkt[0] == 0x7fu8 && pkt[1] == 'F' && pkt[2] == 'L' && pkt[3] == 'A' && pkt[4] == 'C'
+        && pkt[9] == 'f' && pkt[10] == 'L' && pkt[11] == 'a' && pkt[12] == 'C'
+    {
+        s.codec_name = "flac"
+        // STREAMINFO starts at offset 17
+        let b10 = pkt[17u64 + 10u64].to_u32()
+        let b11 = pkt[17u64 + 11u64].to_u32()
+        let b12 = pkt[17u64 + 12u64].to_u32()
+        let b13 = pkt[17u64 + 13u64].to_u32()
+        s.sample_rate = (b10 << 12u32) | (b11 << 4u32) | (b12 >> 4u32)
+        s.channels = (((b12 >> 1u32) & 0x07u32) + 1u32).to_u16()
+        s.bits_per_sample = ((((b12 & 0x01u32) << 4u32) | (b13 >> 4u32)) + 1u32).to_u16()
+        return
+    }
+}
+
+pub fn parse_ogg(data: [u8]) -> Vec<OggStream> fails { bffmpeg.avutil.error.AvError } {
+    if !is_ogg(data) {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "not an Ogg stream (missing 'OggS' sync)" }
+    }
+    let streams: Vec<OggStream> = []
+    let partial_bufs: Vec<Vec<u8>> = []
+    let pos: u64 = 0u64
+    let n = data.len()
+
+    while pos + 27u64 <= n {
+        // Resync to 'OggS' if needed
+        if !(data[pos] == 'O' && data[pos + 1u64] == 'g' && data[pos + 2u64] == 'g' && data[pos + 3u64] == 'S') {
+            pos += 1u64
+            continue
+        }
+        let header_type = data[pos + 5u64]
+        let granule = i64_le_at(data, pos + 6u64)
+        let serial = u32_le_at(data, pos + 14u64)
+        let num_segs = data[pos + 26u64].to_u64()
+        let seg_table_off = pos + 27u64
+        if seg_table_off + num_segs > n { break }
+
+        let body_len: u64 = 0u64
+        for s in 0u64..num_segs {
+            body_len += data[seg_table_off + s].to_u64()
+        }
+        let body_off = seg_table_off + num_segs
+        if body_off + body_len > n { break }
+
+        // Find or create stream index for serial
+        let s_idx: i64 = -1i64
+        for k in 0u64..streams.len() {
+            if streams[k].serial == serial {
+                s_idx = k.to_i64()
+                break
+            }
+        }
+        if s_idx < 0i64 {
+            s_idx = streams.len().to_i64()
+            streams.push(OggStream {
+                serial
+                codec_name: "unknown"
+                sample_rate: 0u32
+                channels: 0u16
+                bits_per_sample: 0u16
+                pre_skip: 0u16
+                total_granules: 0i64
+                packets: []
+            })
+            partial_bufs.push([])
+        }
+        let idx = s_idx.to_u64()
+        let is_cont = (header_type & 0x01u8) != 0u8
+        let is_bos = (header_type & 0x02u8) != 0u8
+        let is_eos = (header_type & 0x04u8) != 0u8
+        if granule > streams[idx].total_granules {
+            streams[idx].total_granules = granule
+        }
+        if !is_cont {
+            partial_bufs[idx].clear()
+        }
+
+        // Count completed packets on this page so we assign granule_pos to the last completed packet
+        let completed_on_page: u64 = 0u64
+        for s in 0u64..num_segs {
+            if data[seg_table_off + s] < 255u8 {
+                completed_on_page += 1u64
+            }
+        }
+
+        let cur = body_off
+        let emitted: u64 = 0u64
+        for s in 0u64..num_segs {
+            let slen = data[seg_table_off + s].to_u64()
+            for j in 0u64..slen {
+                partial_bufs[idx].push(data[cur + j])
+            }
+            cur += slen
+            if slen < 255u64 {
+                emitted += 1u64
+                let pkt_bytes = partial_bufs[idx].clone()
+                partial_bufs[idx].clear()
+                if streams[idx].packets.len() == 0u64 {
+                    identify_stream(mut streams[idx], pkt_bytes.view_of())
+                }
+                let pkt_gran = if emitted == completed_on_page { granule } else { -1i64 }
+                streams[idx].packets.push(OggPacket {
+                    serial
+                    granule_pos: pkt_gran
+                    is_bos: is_bos && streams[idx].packets.len() == 0u64
+                    is_eos: is_eos && emitted == completed_on_page
+                    data: pkt_bytes
+                })
+            }
+        }
+        pos = body_off + body_len
+    }
+
+    if streams.len() == 0u64 {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "no valid Ogg pages found" }
+    }
+    streams
+}
+
+// ---- Ogg Page Writer & Muxer ----
+
+pub fn write_ogg_page(
+    mut out: std.bytes.Bytes
+    serial: u32
+    seq: u32
+    header_type: u8
+    granule_pos: i64
+    seg_lens: [u8]
+    body: [u8]
+) {
+    let page_start = out.len()
+    out.push_bytes(b"OggS")
+    out.push_byte(0u8) // version 0
+    out.push_byte(header_type)
+    let g = granule_pos.to_u64()
+    out.push_u32_le((g & 0xffffffffu64).to_u32())
+    out.push_u32_le((g >> 32u64).to_u32())
+    out.push_u32_le(serial)
+    out.push_u32_le(seq)
+    out.push_u32_le(0u32) // CRC placeholder
+    out.push_byte(seg_lens.len().to_u8())
+    out.push_bytes(seg_lens)
+    out.push_bytes(body)
+
+    let page_end = out.len()
+    let crc = ogg_crc32(out.view_of()[page_start..page_end])
+    let patch = out.slice_mut(page_start + 22u64, page_start + 26u64)
+    patch[0] = (crc & 0xffu32).to_u8()
+    patch[1] = ((crc >> 8u32) & 0xffu32).to_u8()
+    patch[2] = ((crc >> 16u32) & 0xffu32).to_u8()
+    patch[3] = ((crc >> 24u32) & 0xffu32).to_u8()
+}
+
+// Write a single logical Ogg packet (splitting across continuation pages if > 65025 bytes).
+pub fn write_ogg_packet(
+    mut out: std.bytes.Bytes
+    serial: u32
+    mut seq: u32
+    is_bos: bool
+    is_eos: bool
+    granule_pos: i64
+    pkt: [u8]
+) {
+    let n = pkt.len()
+    let off: u64 = 0u64
+    let first_page = true
+    let done = false
+
+    while !done {
+        let segs: Vec<u8> = []
+        let body = std.bytes.Bytes.new()
+        while segs.len() < 255u64 {
+            let rem = n - off
+            if rem >= 255u64 {
+                segs.push(255u8)
+                body.push_bytes(pkt[off..(off + 255u64)])
+                off += 255u64
+            } else {
+                segs.push(rem.to_u8())
+                if rem > 0u64 {
+                    body.push_bytes(pkt[off..(off + rem)])
+                }
+                off += rem
+                done = true
+                break
+            }
+        }
+        let htype: u8 = 0u8
+        if !first_page { htype = htype | 0x01u8 }
+        if is_bos && first_page { htype = htype | 0x02u8 }
+        if is_eos && done { htype = htype | 0x04u8 }
+        let g = if done { granule_pos } else { -1i64 }
+        write_ogg_page(mut out, serial, seq, htype, g, segs.view_of(), body.view_of())
+        seq += 1u32
+        first_page = false
+    }
+}
+
+// Build OggFLAC v1.0 BOS packet from raw 34-byte FLAC STREAMINFO payload.
+pub fn build_ogg_flac_bos(streaminfo: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(51u64)
+    b.push_byte(0x7fu8)
+    b.push_bytes(b"FLAC")
+    b.push_byte(1u8) // major version 1
+    b.push_byte(0u8) // minor version 0
+    b.push_u16_be(1u16) // 1 additional header packet (Vorbis comment)
+    b.push_bytes(b"fLaC")
+    b.push_byte(0x00u8) // STREAMINFO block type (not last; Vorbis comment follows)
+    b.push_u24_be(34u32)
+    b.push_bytes(streaminfo)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn build_ogg_flac_comment() -> Vec<u8> {
+    let vendor = b"bffmpeg"
+    let payload_len = 4u32 + vendor.len().to_u32() + 4u32
+    let b = std.bytes.Bytes.with_capacity(4u64 + payload_len.to_u64())
+    b.push_byte(0x84u8) // last metadata block (0x80) | VORBIS_COMMENT (4)
+    b.push_u24_be(payload_len)
+    b.push_u32_le(vendor.len().to_u32())
+    b.push_bytes(vendor)
+    b.push_u32_le(0u32)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn build_opus_head(channels: u8, pre_skip: u16, input_sample_rate: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(19u64)
+    b.push_bytes(b"OpusHead")
+    b.push_byte(1u8) // version
+    b.push_byte(channels)
+    b.push_u16_le(pre_skip)
+    b.push_u32_le(input_sample_rate)
+    b.push_u16_le(0u16) // output gain 0 dB
+    b.push_byte(0u8) // channel mapping family 0
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn build_opus_tags() -> Vec<u8> {
+    let vendor = b"bffmpeg"
+    let b = std.bytes.Bytes.with_capacity(16u64 + vendor.len())
+    b.push_bytes(b"OpusTags")
+    b.push_u32_le(vendor.len().to_u32())
+    b.push_bytes(vendor)
+    b.push_u32_le(0u32)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// Mux an entire Ogg stream given header packets (granule=0) and audio packets with granules.
+pub fn mux_ogg_stream(
+    serial: u32
+    header_packets: Vec<Vec<u8>>
+    audio_packets: Vec<(Vec<u8>, i64)>
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    let seq: u32 = 0u32
+    for hi in 0u64..header_packets.len() {
+        let is_bos = hi == 0u64
+        let is_eos = hi + 1u64 == header_packets.len() && audio_packets.len() == 0u64
+        write_ogg_packet(mut out, serial, mut seq, is_bos, is_eos, 0i64, header_packets[hi].view_of())
+    }
+    let na = audio_packets.len()
+    for ai in 0u64..na {
+        let (pkt, gran) = audio_packets[ai]
+        let is_eos = ai + 1u64 == na
+        write_ogg_packet(mut out, serial, mut seq, false, is_eos, gran, pkt.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

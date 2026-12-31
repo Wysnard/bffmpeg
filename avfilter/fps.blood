@@ -1,0 +1,88 @@
+namespace bffmpeg.avfilter.fps
+
+// Pure-Blood frame-rate parsing and constant-frame-rate (CFR) conversion for `-r` and `-vf fps=...`.
+// Uses exact integer rational arithmetic matching FFmpeg's vsync CFR frame drop/duplication schedule.
+
+pub fn parse_frame_rate(spec: str) -> bffmpeg.avutil.rational.Rational fails { bffmpeg.avutil.error.AvError } {
+    let s = std.text.ascii_lower_str(spec.trim())
+    match s {
+        "ntsc" => return bffmpeg.avutil.rational.make(30000i64, 1001i64)?
+        "pal" => return bffmpeg.avutil.rational.make(25i64, 1i64)?
+        "qntsc" | "sntsc" => return bffmpeg.avutil.rational.make(30000i64, 1001i64)?
+        "qpal" | "spal" => return bffmpeg.avutil.rational.make(25i64, 1i64)?
+        "film" => return bffmpeg.avutil.rational.make(24i64, 1i64)?
+        "ntsc-film" => return bffmpeg.avutil.rational.make(24000i64, 1001i64)?
+        _ => {}
+    }
+
+    // Check "num/den" or "num:den"
+    let slash_pos: i64 = -1i64
+    for i in 0u64..s.len() {
+        let ch = s.byte(i)
+        if ch == '/' || ch == ':' {
+            slash_pos = i.to_i64()
+            break
+        }
+    }
+    if slash_pos >= 0i64 {
+        let sp = slash_pos.to_u64()
+        let num_s = s[0u64..sp].clone()
+        let den_s = s[(sp + 1u64)..s.len()].clone()
+        let num = std.num.parse_i64(num_s) catch {
+            _ => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "invalid frame rate '$spec'" }
+        }
+        let den = std.num.parse_i64(den_s) catch {
+            _ => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "invalid frame rate '$spec'" }
+        }
+        if num <= 0i64 || den <= 0i64 {
+            fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "frame rate must be positive: '$spec'" }
+        }
+        return bffmpeg.avutil.rational.make(num, den)?
+    }
+
+    // Check decimal (e.g. "29.97" or "23.976" or "30")
+    let f = std.num.parse_f64(s) catch {
+        _ => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "invalid frame rate '$spec'" }
+    }
+    if !std.f64.is_finite(f) || f <= 0.0f64 || f > 10000.0f64 {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "frame rate out of range: '$spec'" }
+    }
+    // Check common broadcast decimal shorthands
+    if std.f64.abs(f - 29.97f64) < 0.005f64 {
+        return bffmpeg.avutil.rational.make(30000i64, 1001i64)?
+    }
+    if std.f64.abs(f - 23.976f64) < 0.005f64 {
+        return bffmpeg.avutil.rational.make(24000i64, 1001i64)?
+    }
+    if std.f64.abs(f - 59.94f64) < 0.005f64 {
+        return bffmpeg.avutil.rational.make(60000i64, 1001i64)?
+    }
+    // Convert decimal up to 1000x precision and reduce
+    let num = std.f64.round(f * 1000.0f64).to_i64()
+    bffmpeg.avutil.rational.make(num, 1000i64)?
+}
+
+// Compute how many output frames to emit for input frame `in_idx` (0-based)
+// when converting from `in_fps` to `out_fps` using nearest-neighbor CFR timing.
+// Returns the number of copies (0 = drop, 1 = keep, >=2 = duplicate).
+pub fn cfr_emit_count(
+    in_idx: u64
+    in_fps: bffmpeg.avutil.rational.Rational
+    out_fps: bffmpeg.avutil.rational.Rational
+    emitted_so_far: u64
+) -> u64 {
+    // Next input frame arrives at t_next = (in_idx + 1) * in_fps.den / in_fps.num.
+    // Output frame k has timestamp k * out_fps.den / out_fps.num.
+    // Emit while k / out_fps < (in_idx + 1) / in_fps (with exact integer cross-multiply).
+    // i.e. k * out_fps.den * in_fps.num < (in_idx + 1) * in_fps.den * out_fps.num
+    let lhs_step = out_fps.den.to_u64() * in_fps.num.to_u64()
+    let rhs = (in_idx + 1u64) * in_fps.den.to_u64() * out_fps.num.to_u64()
+    if lhs_step == 0u64 { return 1u64 }
+    // Floor of (rhs - 1) / lhs_step + 1 gives total frames that should exist up to this input frame.
+    let target_total = (rhs + lhs_step - 1u64) / lhs_step
+    if target_total > emitted_so_far {
+        target_total - emitted_so_far
+    } else {
+        0u64
+    }
+}
