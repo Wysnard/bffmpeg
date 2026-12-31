@@ -213,7 +213,9 @@ const fairnessNote =
   "WAV inputs give ffmpeg 64 KB packets (its 4 KB default has its own uncounted row), and scaling uses the same algorithm on both sides. " +
   "CPU time is user+sys over all threads; the 1-core columns pin each process to one core. " +
   "The expanded rows were chosen because ffmpeg could win them. Unstable rows are remeasured and labelled NOISY if they never settle. Rows where bffmpeg fails are listed but not timed, " +
-  "and a faster encode that writes over 25% more bytes than ffmpeg is not counted as a win.";
+  "and a faster encode that writes over 25% more bytes than ffmpeg is not counted as a win. " +
+  "Encoder rows are not matched for quality: bffmpeg's video encoders, and its MP3, AAC and Vorbis encoders, score lower PSNR/SNR than ffmpeg's at these settings (see each row), so their speedups are not like for like. " +
+  "The AV1 encode row also runs an SVT-AV1 build without assembly on arm64.";
 
 // Real FFmpeg FATE sample conformance (primary suite from scripts/fate-samples.mjs)
 const genericFateReason = (w) =>

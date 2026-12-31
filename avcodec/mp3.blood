@@ -69,6 +69,28 @@ priv struct HuffTree {
     // left[node] = child on bit 0, right[node] = child on bit 1; negative = -(sym + 1) leaf!
     left: Vec<i32>
     right: Vec<i32>
+    lut_sym: Vec<u8>
+    lut_len: Vec<u8>
+}
+
+priv fn build_mp3_lut(left: [i32], right: [i32]) -> (Vec<u8>, Vec<u8>) {
+    let lut_sym = Vec.filled<u8>(256u64, 0u8)
+    let lut_len = Vec.filled<u8>(256u64, 0u8)
+    for pat in 0u64..256u64 {
+        let node: i32 = 0i32
+        for d in 0u32..8u32 {
+            let bit = ((pat >> (7u32 - d).to_u64()) & 1u64).to_u32()
+            let next = if bit == 0u32 { left[node.to_u64()] } else { right[node.to_u64()] }
+            if next < 0i32 {
+                lut_sym[pat] = (-(next + 1i32)).to_u8()
+                lut_len[pat] = (d + 1u32).to_u8()
+                break
+            }
+            if next == 0i32 { break }
+            node = next
+        }
+    }
+    (lut_sym, lut_len)
 }
 
 priv fn build_huff_tree(lens: [u8], syms: [u8]) -> HuffTree {
@@ -102,13 +124,14 @@ priv fn build_huff_tree(lens: [u8], syms: [u8]) -> HuffTree {
             b -= 1i32
         }
     }
-    HuffTree { left, right }
+    let (lut_sym, lut_len) = build_mp3_lut(left.view_of(), right.view_of())
+    HuffTree { left, right, lut_sym, lut_len }
 }
 
 priv fn build_all_huff_trees() -> Vec<HuffTree> {
     let trees: Vec<HuffTree> = []
     // Index 0 = dummy
-    trees.push(HuffTree { left: [0i32], right: [0i32] })
+    trees.push(HuffTree { left: [0i32], right: [0i32], lut_sym: Vec.filled<u8>(256u64, 0u8), lut_len: Vec.filled<u8>(256u64, 0u8) })
     let off: u64 = 0u64
     for t in 0u64..15u64 {
         let sz = bffmpeg.avcodec.mp3_tables.MPA_HUFF_SIZES_M1[t].to_u64() + 1u64
@@ -124,7 +147,20 @@ priv fn build_all_huff_trees() -> Vec<HuffTree> {
     trees
 }
 
+@inline(always)
+@overflow(wrap)
 priv fn huff_decode_sym(tree: HuffTree, mut br: bffmpeg.avcodec.audio_dsp.BitReaderMsb, data: [u8]) -> u8 {
+    let pos = br.pos_bits
+    let bi = pos >> 3u64
+    if bi + 4u64 <= data.len() {
+        let bo = (pos & 7u64).to_u32()
+        let p8 = ((std.bytes.load_u32_be(data, bi) << bo) >> 24u32).to_u64()
+        let bl = tree.lut_len[p8]
+        if bl != 0u8 {
+            br.pos_bits = pos + bl.to_u64()
+            return tree.lut_sym[p8]
+        }
+    }
     let node: i32 = 0i32
     for _ in 0u64..24u64 {
         let bit = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32)
@@ -138,18 +174,28 @@ priv fn huff_decode_sym(tree: HuffTree, mut br: bffmpeg.avcodec.audio_dsp.BitRea
     0u8
 }
 
-priv fn decode_quad_a(mut br: bffmpeg.avcodec.audio_dsp.BitReaderMsb, data: [u8]) -> u8 {
-    for bl in 1u32..=6u32 {
-        let peek = bffmpeg.avcodec.audio_dsp.br_msb_peek(br, data, bl)
+priv fn build_quad_a_lut() -> ([u8; 64], [u8; 64]) {
+    let syms: [u8; 64] = [0u8; 64]
+    let lens: [u8; 64] = [1u8; 64]
+    for pat in 0u64..64u64 {
         for s in 0u64..16u64 {
-            if QUAD_BITS_A[s].to_u32() == bl && QUAD_CODES_A[s].to_u32() == peek {
-                bffmpeg.avcodec.audio_dsp.br_msb_skip(mut br, bl.to_u64())
-                return s.to_u8()
+            let bl = QUAD_BITS_A[s].to_u64()
+            if (pat >> (6u64 - bl)) == QUAD_CODES_A[s].to_u64() {
+                syms[pat] = s.to_u8()
+                lens[pat] = bl.to_u8()
+                break
             }
         }
     }
-    bffmpeg.avcodec.audio_dsp.br_msb_skip(mut br, 1u64)
-    0u8
+    (syms, lens)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn decode_quad_a(mut br: bffmpeg.avcodec.audio_dsp.BitReaderMsb, data: [u8], q_syms: [u8; 64], q_lens: [u8; 64]) -> u8 {
+    let p6 = bffmpeg.avcodec.audio_dsp.br_msb_peek(br, data, 6u32).to_u64()
+    bffmpeg.avcodec.audio_dsp.br_msb_skip(mut br, q_lens[p6].to_u64())
+    q_syms[p6]
 }
 
 // ---- Frame Header Parser ----
@@ -323,84 +369,202 @@ priv fn build_synth_window() -> Vec<f64> {
     d
 }
 
-// 32-band polyphase synthesis filterbank: converts 32 subband samples -> 32 PCM samples.
-priv fn synth_subband(
+// Fast precomputed tables for MP3 decoding (IMDCT36, IMDCT12, Lee DCT-II 32-pt, POW43).
+priv struct Mp3DecTables {
+    pow43: Vec<f64>
+    cos36: Vec<f64>
+    win36: Vec<f64>
+    cos12: Vec<f64>
+    dct32_c: [f64; 16]
+    dct16_c: [f64; 8]
+    dct8_c: [f64; 4]
+    dct4_c: [f64; 2]
+    dct2_c: f64
+    quad_syms: [u8; 64]
+    quad_lens: [u8; 64]
+}
+
+priv fn build_mp3_dec_tables() -> Mp3DecTables {
+    let pow43 = Vec.with_capacity<f64>(8207u64)
+    for i in 0u64..8207u64 {
+        pow43.push(std.f64.pow(i.to_f64(), 4.0f64 / 3.0f64))
+    }
+    let cos36 = Vec.with_capacity<f64>(18u64 * 18u64)
+    for r in 0u64..18u64 {
+        let i = if r < 9u64 { r } else { 18u64 + (r - 9u64) }
+        let a = (std.f64.PI / 36.0f64) * (2.0f64 * i.to_f64() + 19.0f64)
+        for k in 0u64..18u64 {
+            cos36.push(std.f64.cos(a * (k.to_f64() + 0.5f64)))
+        }
+    }
+    let win36 = Vec.filled<f64>(4u64 * 36u64, 0.0f64)
+    for i in 0u64..36u64 {
+        let s36 = std.f64.sin((std.f64.PI / 36.0f64) * (i.to_f64() + 0.5f64))
+        win36[i] = s36
+        win36[36u64 + i] = if i < 18u64 { s36 }
+            else if i < 24u64 { 1.0f64 }
+            else if i < 30u64 { std.f64.sin((std.f64.PI / 12.0f64) * ((i - 18u64).to_f64() + 0.5f64)) }
+            else { 0.0f64 }
+        win36[3u64 * 36u64 + i] = if i < 6u64 { 0.0f64 }
+            else if i < 12u64 { std.f64.sin((std.f64.PI / 12.0f64) * ((i - 6u64).to_f64() + 0.5f64)) }
+            else if i < 18u64 { 1.0f64 }
+            else { s36 }
+    }
+    let cos12 = Vec.with_capacity<f64>(12u64 * 6u64)
+    for i in 0u64..12u64 {
+        let a = (std.f64.PI / 12.0f64) * (2.0f64 * i.to_f64() + 7.0f64)
+        let w = std.f64.sin((std.f64.PI / 12.0f64) * (i.to_f64() + 0.5f64))
+        for k in 0u64..6u64 {
+            cos12.push(std.f64.cos(a * (k.to_f64() + 0.5f64)) * w)
+        }
+    }
+    let dct32_c: [f64; 16] = [0.0f64; 16]
+    for i in 0u64..16u64 { dct32_c[i] = 0.5f64 / std.f64.cos((2u64 * i + 1u64).to_f64() * std.f64.PI / 64.0f64) }
+    let dct16_c: [f64; 8] = [0.0f64; 8]
+    for i in 0u64..8u64 { dct16_c[i] = 0.5f64 / std.f64.cos((2u64 * i + 1u64).to_f64() * std.f64.PI / 32.0f64) }
+    let dct8_c: [f64; 4] = [0.0f64; 4]
+    for i in 0u64..4u64 { dct8_c[i] = 0.5f64 / std.f64.cos((2u64 * i + 1u64).to_f64() * std.f64.PI / 16.0f64) }
+    let dct4_c: [f64; 2] = [0.0f64; 2]
+    for i in 0u64..2u64 { dct4_c[i] = 0.5f64 / std.f64.cos((2u64 * i + 1u64).to_f64() * std.f64.PI / 8.0f64) }
+    let dct2_c = 0.5f64 / std.f64.cos(std.f64.PI / 4.0f64)
+    let (quad_syms, quad_lens) = build_quad_a_lut()
+    Mp3DecTables { pow43, cos36, win36, cos12, dct32_c, dct16_c, dct8_c, dct4_c, dct2_c, quad_syms, quad_lens }
+}
+
+@inline(always)
+priv fn lee_dct4(x0: f64, x1: f64, x2: f64, x3: f64, c4: [f64; 2], c2: f64) -> (f64, f64, f64, f64) {
+    let e0 = x0 + x3; let e1 = x1 + x2
+    let o0 = (x0 - x3) * c4[0]; let o1 = (x1 - x2) * c4[1]
+    let y0 = e0 + e1; let y2 = (e0 - e1) * c2
+    let p0 = o0 + o1; let p1 = (o0 - o1) * c2
+    (y0, p0 + p1, y2, p1)
+}
+
+@inline(always)
+priv fn lee_dct8(x: [f64; 8], c8: [f64; 4], c4: [f64; 2], c2: f64) -> [f64; 8] {
+    let (e0, e1, e2, e3) = lee_dct4(x[0] + x[7], x[1] + x[6], x[2] + x[5], x[3] + x[4], c4, c2)
+    let (o0, o1, o2, o3) = lee_dct4(
+        (x[0] - x[7]) * c8[0], (x[1] - x[6]) * c8[1],
+        (x[2] - x[5]) * c8[2], (x[3] - x[4]) * c8[3], c4, c2
+    )
+    [e0, o0 + o1, e1, o1 + o2, e2, o2 + o3, e3, o3]
+}
+
+@inline(always)
+priv fn lee_dct16(x: [f64; 16], c16: [f64; 8], c8: [f64; 4], c4: [f64; 2], c2: f64) -> [f64; 16] {
+    let ev: [f64; 8] = [
+        x[0] + x[15], x[1] + x[14], x[2] + x[13], x[3] + x[12],
+        x[4] + x[11], x[5] + x[10], x[6] + x[9], x[7] + x[8]
+    ]
+    let od: [f64; 8] = [
+        (x[0] - x[15]) * c16[0], (x[1] - x[14]) * c16[1],
+        (x[2] - x[13]) * c16[2], (x[3] - x[12]) * c16[3],
+        (x[4] - x[11]) * c16[4], (x[5] - x[10]) * c16[5],
+        (x[6] - x[9]) * c16[6], (x[7] - x[8]) * c16[7]
+    ]
+    let e = lee_dct8(ev, c8, c4, c2)
+    let o = lee_dct8(od, c8, c4, c2)
+    [
+        e[0], o[0] + o[1], e[1], o[1] + o[2], e[2], o[2] + o[3], e[3], o[3] + o[4],
+        e[4], o[4] + o[5], e[5], o[5] + o[6], e[6], o[6] + o[7], e[7], o[7]
+    ]
+}
+
+// 32-band polyphase synthesis filterbank via fast Lee 32-pt DCT-II (~80 muls vs 2,048!).
+@inline(never)
+@overflow(wrap)
+priv fn synth_subband_fast(
     sb: [f64]
     mut v_buf: [f64]
     mut v_pos: u64
     d_win: [f64]
-    cos_mat: [f64]
-    mut out_pcm: Vec<f64>
+    tabs: Mp3DecTables
+    mut out_pcm: [f64]
+    out_off: u64
 ) {
     v_pos = (v_pos + 960u64) & 1023u64
-    // 64-point matrixing: V[i] = sum_{k=0}^{31} cos((16 + i) * (2k + 1) * pi / 64) * sb[k]
-    for i in 0u64..64u64 {
-        let sum = 0.0f64
-        let row = i * 32u64
-        for k in 0u64..32u64 {
-            sum += cos_mat[row + k] * sb[k]
-        }
-        v_buf[(v_pos + i) & 1023u64] = sum
+    let ev: [f64; 16] = [0.0f64; 16]
+    let od: [f64; 16] = [0.0f64; 16]
+    for i in 0u64..16u64 {
+        let a = sb[i]
+        let b = sb[31u64 - i]
+        ev[i] = a + b
+        od[i] = (a - b) * tabs.dct32_c[i]
     }
-    // Build U vector (512 samples) and window -> 32 PCM output samples
+    let e = lee_dct16(ev, tabs.dct16_c, tabs.dct8_c, tabs.dct4_c, tabs.dct2_c)
+    let o = lee_dct16(od, tabs.dct16_c, tabs.dct8_c, tabs.dct4_c, tabs.dct2_c)
+    let y: [f64; 32] = [0.0f64; 32]
+    for i in 0u64..16u64 { y[2u64 * i] = e[i] }
+    for i in 0u64..15u64 { y[2u64 * i + 1u64] = o[i] + o[i + 1u64] }
+    y[31] = o[15]
+
+    for i in 0u64..16u64 { v_buf[v_pos + i] = y[16u64 + i] }
+    v_buf[v_pos + 16u64] = 0.0f64
+    for i in 17u64..48u64 { v_buf[v_pos + i] = -y[48u64 - i] }
+    v_buf[v_pos + 48u64] = -y[0]
+    for i in 49u64..64u64 { v_buf[v_pos + i] = -y[i - 48u64] }
+
     for j in 0u64..32u64 {
         let sum = 0.0f64
         for i in 0u64..8u64 {
-            let u0 = v_buf[(v_pos + (i * 128u64) + j) & 1023u64]
-            let u1 = v_buf[(v_pos + (i * 128u64) + 96u64 + j) & 1023u64]
-            sum += d_win[i * 64u64 + j] * u0 + d_win[i * 64u64 + 32u64 + j] * u1
+            let p0 = (v_pos + (i << 7u64) + j) & 1023u64
+            let p1 = (v_pos + (i << 7u64) + 96u64 + j) & 1023u64
+            sum += d_win[(i << 6u64) + j] * v_buf[p0] + d_win[(i << 6u64) + 32u64 + j] * v_buf[p1]
         }
-        out_pcm.push(sum)
+        out_pcm[out_off + j] = sum
     }
 }
 
-priv fn imdct_block(
+@inline(never)
+@overflow(wrap)
+priv fn imdct_block_fast(
     inp: [f64]
     block_type: u32
+    tabs: Mp3DecTables
     mut overlap: [f64]
     ov_off: u64
     mut out18: [f64]
 ) {
-    let raw = Vec.filled<f64>(36u64, 0.0f64)
+    let any_nz = false
+    for k in 0u64..18u64 {
+        if inp[k] != 0.0f64 { any_nz = true; break }
+    }
+    if !any_nz {
+        for i in 0u64..18u64 {
+            out18[i] = overlap[ov_off + i]
+            overlap[ov_off + i] = 0.0f64
+        }
+        return
+    }
+    let raw: [f64; 36] = [0.0f64; 36]
     if block_type == 2u32 {
-        // 3 short 12-point IMDCTs
+        let c12 = tabs.cos12.view_of()
         for w in 0u64..3u64 {
-            let s6: [f64; 6] = [
-                inp[w], inp[3u64 + w], inp[6u64 + w], inp[9u64 + w], inp[12u64 + w], inp[15u64 + w]
-            ]
+            let s0 = inp[w]; let s1 = inp[3u64 + w]; let s2 = inp[6u64 + w]
+            let s3 = inp[9u64 + w]; let s4 = inp[12u64 + w]; let s5 = inp[15u64 + w]
+            let dst0 = 6u64 + w * 6u64
             for i in 0u64..12u64 {
-                let sum = 0.0f64
-                let a = (std.f64.PI / 12.0f64) * (2.0f64 * i.to_f64() + 7.0f64)
-                for k in 0u64..6u64 {
-                    sum += s6[k] * std.f64.cos(a * (k.to_f64() + 0.5f64))
-                }
-                let win = std.f64.sin((std.f64.PI / 12.0f64) * (i.to_f64() + 0.5f64))
-                raw[6u64 + w * 6u64 + i] += sum * win
+                let r = i * 6u64
+                raw[dst0 + i] += s0 * c12[r] + s1 * c12[r + 1u64] + s2 * c12[r + 2u64]
+                    + s3 * c12[r + 3u64] + s4 * c12[r + 4u64] + s5 * c12[r + 5u64]
             }
         }
     } else {
-        // 36-point IMDCT
-        for i in 0u64..36u64 {
-            let sum = 0.0f64
-            let a = (std.f64.PI / 36.0f64) * (2.0f64 * i.to_f64() + 19.0f64)
-            for k in 0u64..18u64 {
-                sum += inp[k] * std.f64.cos(a * (k.to_f64() + 0.5f64))
-            }
-            let win: f64 = if block_type == 0u32 {
-                std.f64.sin((std.f64.PI / 36.0f64) * (i.to_f64() + 0.5f64))
-            } else if block_type == 1u32 {
-                if i < 18u64 { std.f64.sin((std.f64.PI / 36.0f64) * (i.to_f64() + 0.5f64)) }
-                else if i < 24u64 { 1.0f64 }
-                else if i < 30u64 { std.f64.sin((std.f64.PI / 12.0f64) * ((i - 18u64).to_f64() + 0.5f64)) }
-                else { 0.0f64 }
-            } else {
-                // block_type == 3 (stop)
-                if i < 6u64 { 0.0f64 }
-                else if i < 12u64 { std.f64.sin((std.f64.PI / 12.0f64) * ((i - 6u64).to_f64() + 0.5f64)) }
-                else if i < 18u64 { 1.0f64 }
-                else { std.f64.sin((std.f64.PI / 36.0f64) * (i.to_f64() + 0.5f64)) }
-            }
-            raw[i] = sum * win
+        let c36 = tabs.cos36.view_of()
+        let wbase = block_type.to_u64() * 36u64
+        let w36 = tabs.win36.view_of()
+        for i in 0u64..9u64 {
+            let row0 = i * 18u64
+            let s0 = 0.0f64
+            for k in 0u64..18u64 { s0 += inp[k] * c36[row0 + k] }
+            raw[i] = s0 * w36[wbase + i]
+            raw[17u64 - i] = -s0 * w36[wbase + 17u64 - i]
+
+            let row1 = (9u64 + i) * 18u64
+            let s1 = 0.0f64
+            for k in 0u64..18u64 { s1 += inp[k] * c36[row1 + k] }
+            raw[18u64 + i] = s1 * w36[wbase + 18u64 + i]
+            raw[35u64 - i] = s1 * w36[wbase + 35u64 - i]
         }
     }
     for i in 0u64..18u64 {
@@ -435,12 +599,7 @@ pub fn decode_mp3_file_f32le(data: [u8]) -> (Vec<u8>, u32, u16) fails { bffmpeg.
 priv fn decode_mp3_file_fmt(data: [u8], as_f32: bool) -> (Vec<u8>, u32, u16) fails { bffmpeg.avutil.error.AvError } {
     let trees = build_all_huff_trees()
     let d_win = build_synth_window()
-    let cos_mat = Vec.with_capacity<f64>(64u64 * 32u64)
-    for i in 0u64..64u64 {
-        for k in 0u64..32u64 {
-            cos_mat.push(std.f64.cos(((16u64 + i).to_f64() * (2u64 * k + 1u64).to_f64() * std.f64.PI) / 64.0f64))
-        }
-    }
+    let tabs = build_mp3_dec_tables()
 
     let reservoir = Vec.with_capacity<u8>(4096u64)
     let ov0 = Vec.filled<f64>(32u64 * 18u64, 0.0f64)
@@ -449,7 +608,18 @@ priv fn decode_mp3_file_fmt(data: [u8], as_f32: bool) -> (Vec<u8>, u32, u16) fai
     let vbuf1 = Vec.filled<f64>(1024u64, 0.0f64)
     let vpos0: u64 = 0u64
     let vpos1: u64 = 0u64
-    let pcm_out = std.bytes.Bytes.new()
+    let pcm_out = std.bytes.Bytes.with_capacity(data.len() * (if as_f32 { 16u64 } else { 8u64 }))
+    let is_vals = Vec.filled<i32>(576u64, 0i32)
+    let xr_ch0 = Vec.filled<f64>(576u64, 0.0f64)
+    let xr_ch1 = Vec.filled<f64>(576u64, 0.0f64)
+    let sb_time = Vec.filled<f64>(32u64 * 18u64, 0.0f64)
+    let out18 = Vec.filled<f64>(18u64, 0.0f64)
+    let sb_vec = Vec.filled<f64>(32u64, 0.0f64)
+    let gr_pcm0 = Vec.filled<f64>(576u64, 0.0f64)
+    let gr_pcm1 = Vec.filled<f64>(576u64, 0.0f64)
+    let sf_long = Vec.filled<u32>(2u64 * 22u64, 0u32)
+    let sf_short = Vec.filled<u32>(2u64 * 39u64, 0u32)
+    let scfsi: [u8; 8] = [0u8; 8]
 
     let out_sr: u32 = 44100u32
     let out_ch: u16 = 2u16
@@ -493,7 +663,7 @@ priv fn decode_mp3_file_fmt(data: [u8], as_f32: bool) -> (Vec<u8>, u32, u16) fai
         }
         bffmpeg.avcodec.audio_dsp.br_msb_skip(mut sbr, priv_bits.to_u64())
 
-        let scfsi = Vec.filled<u8>(8u64, 0u8)
+        for i in 0u64..8u64 { scfsi[i] = 0u8 }
         if hdr.mpeg_version == 1u8 {
             for ch in 0u64..hdr.channels.to_u64() {
                 for band in 0u64..4u64 {
@@ -566,12 +736,11 @@ priv fn decode_mp3_file_fmt(data: [u8], as_f32: bool) -> (Vec<u8>, u32, u16) fai
         let md = reservoir.view_of()
         let mbr = bffmpeg.avcodec.audio_dsp.br_msb_new(md.len())
 
-        let sf_long = Vec.filled<u32>(2u64 * 22u64, 0u32)
-        let sf_short = Vec.filled<u32>(2u64 * 39u64, 0u32)
+        for i in 0u64..(2u64 * 22u64) { sf_long[i] = 0u32 }
+        for i in 0u64..(2u64 * 39u64) { sf_short[i] = 0u32 }
 
         for gr in 0u64..ngr {
-            let xr_ch0 = Vec.filled<f64>(576u64, 0.0f64)
-            let xr_ch1 = Vec.filled<f64>(576u64, 0.0f64)
+            for i in 0u64..576u64 { xr_ch0[i] = 0.0f64; xr_ch1[i] = 0.0f64 }
 
             if bit_offset < 0i64 {
                 for ch in 0u64..hdr.channels.to_u64() {
@@ -634,7 +803,7 @@ priv fn decode_mp3_file_fmt(data: [u8], as_f32: bool) -> (Vec<u8>, u32, u16) fai
                 }
 
                 // 2. Huffman decode 576 spectral lines
-                let is_vals = Vec.filled<i32>(576u64, 0i32)
+                for i in 0u64..576u64 { is_vals[i] = 0i32 }
                 let reg1_start: u64 = if gi.window_switching && gi.block_type == 2u32 {
                     36u64
                 } else {
@@ -682,7 +851,7 @@ priv fn decode_mp3_file_fmt(data: [u8], as_f32: bool) -> (Vec<u8>, u32, u16) fai
                 // Count1 region (quads of -1, 0, +1)
                 while idx + 4u64 <= 576u64 && mbr.pos_bits < end_bit {
                     let q = if gi.count1table == 0u32 {
-                        decode_quad_a(mut mbr, md)
+                        decode_quad_a(mut mbr, md, tabs.quad_syms, tabs.quad_lens)
                     } else {
                         (15u32 - bffmpeg.avcodec.audio_dsp.br_msb_read(mut mbr, md, 4u32)).to_u8()
                     }
@@ -702,10 +871,10 @@ priv fn decode_mp3_file_fmt(data: [u8], as_f32: bool) -> (Vec<u8>, u32, u16) fai
                 }
                 mbr.pos_bits = end_bit
 
-                // 3. Requantization (+ short block reorder)
+                // 3. Requantization (+ short block reorder) using precomputed POW43 table & per-SFB gain!
                 let sf_mult = if gi.scalefac_scale != 0u32 { 1.0f64 } else { 0.5f64 }
                 let gain_base = (gi.global_gain.to_f64() - 210.0f64) * 0.25f64
-                let xr = Vec.filled<f64>(576u64, 0.0f64)
+                let pow43 = tabs.pow43.view_of()
 
                 if gi.window_switching && gi.block_type == 2u32 {
                     let sfb: u64 = 0u64
@@ -718,9 +887,11 @@ priv fn decode_mp3_file_fmt(data: [u8], as_f32: bool) -> (Vec<u8>, u32, u16) fai
                             while line < s_end && line < 36u64 {
                                 let iv = is_vals[line]
                                 if iv != 0i32 {
-                                    let a = if iv < 0i32 { (-iv).to_f64() } else { iv.to_f64() }
-                                    let val = std.f64.pow(a, 4.0f64 / 3.0f64) * g
-                                    xr[line] = if iv < 0i32 { -val } else { val }
+                                    let a = if iv < 0i32 { (-iv).to_u64() } else { iv.to_u64() }
+                                    let p43 = if a < 8207u64 { pow43[a] } else { std.f64.pow(a.to_f64(), 4.0f64 / 3.0f64) }
+                                    let val = p43 * g
+                                    let fv = if iv < 0i32 { -val } else { val }
+                                    if ch == 0u64 { xr_ch0[line] = fv } else { xr_ch1[line] = fv }
                                 }
                                 line += 1u64
                             }
@@ -728,7 +899,6 @@ priv fn decode_mp3_file_fmt(data: [u8], as_f32: bool) -> (Vec<u8>, u32, u16) fai
                         }
                         sfb = 3u64
                     }
-                    // Short blocks: reorder interleaved (sfb, win, bin) -> (sb*18 + bin*3 + win)
                     while sfb < 13u64 && line < 576u64 {
                         let start_w = sfb_short_at(hdr.sr_idx, sfb)
                         let end_w = sfb_short_at(hdr.sr_idx, sfb + 1u64)
@@ -741,10 +911,14 @@ priv fn decode_mp3_file_fmt(data: [u8], as_f32: bool) -> (Vec<u8>, u32, u16) fai
                                 let iv = is_vals[line]
                                 line += 1u64
                                 if iv != 0i32 {
-                                    let a = if iv < 0i32 { (-iv).to_f64() } else { iv.to_f64() }
-                                    let val = std.f64.pow(a, 4.0f64 / 3.0f64) * g
+                                    let a = if iv < 0i32 { (-iv).to_u64() } else { iv.to_u64() }
+                                    let p43 = if a < 8207u64 { pow43[a] } else { std.f64.pow(a.to_f64(), 4.0f64 / 3.0f64) }
+                                    let val = p43 * g
                                     let pos_out = (start_w + bi) * 3u64 + win
-                                    if pos_out < 576u64 { xr[pos_out] = if iv < 0i32 { -val } else { val } }
+                                    if pos_out < 576u64 {
+                                        let fv = if iv < 0i32 { -val } else { val }
+                                        if ch == 0u64 { xr_ch0[pos_out] = fv } else { xr_ch1[pos_out] = fv }
+                                    }
                                 }
                             }
                         }
@@ -752,23 +926,29 @@ priv fn decode_mp3_file_fmt(data: [u8], as_f32: bool) -> (Vec<u8>, u32, u16) fai
                     }
                 } else {
                     let sfb: u64 = 0u64
+                    let s_end = sfb_long_at(hdr.mpeg_version, hdr.sr_idx, 1u64)
+                    let pf0 = if gi.preflag { PRETAB[0] } else { 0u32 }
+                    let g = std.f64.exp2(gain_base - sf_mult * (sf_long[ch * 22u64] + pf0).to_f64())
                     for k in 0u64..576u64 {
-                        while sfb < 21u64 && k >= sfb_long_at(hdr.mpeg_version, hdr.sr_idx, sfb + 1u64) {
-                            sfb += 1u64
+                        if k >= s_end && sfb < 21u64 {
+                            while sfb < 21u64 && k >= sfb_long_at(hdr.mpeg_version, hdr.sr_idx, sfb + 1u64) {
+                                sfb += 1u64
+                            }
+                            s_end = if sfb < 21u64 { sfb_long_at(hdr.mpeg_version, hdr.sr_idx, sfb + 1u64) } else { 576u64 }
+                            let pf = if gi.preflag { PRETAB[sfb] } else { 0u32 }
+                            let sfv = if sfb < 21u64 { sf_long[ch * 22u64 + sfb] } else { 0u32 }
+                            g = std.f64.exp2(gain_base - sf_mult * (sfv + pf).to_f64())
                         }
                         let iv = is_vals[k]
                         if iv != 0i32 {
-                            let pf = if gi.preflag { PRETAB[sfb] } else { 0u32 }
-                            let sfv = if sfb < 21u64 { sf_long[ch * 22u64 + sfb] } else { 0u32 }
-                            let g = std.f64.exp2(gain_base - sf_mult * (sfv + pf).to_f64())
-                            let a = if iv < 0i32 { (-iv).to_f64() } else { iv.to_f64() }
-                            let val = std.f64.pow(a, 4.0f64 / 3.0f64) * g
-                            xr[k] = if iv < 0i32 { -val } else { val }
+                            let a = if iv < 0i32 { (-iv).to_u64() } else { iv.to_u64() }
+                            let p43 = if a < 8207u64 { pow43[a] } else { std.f64.pow(a.to_f64(), 4.0f64 / 3.0f64) }
+                            let val = p43 * g
+                            let fv = if iv < 0i32 { -val } else { val }
+                            if ch == 0u64 { xr_ch0[k] = fv } else { xr_ch1[k] = fv }
                         }
                     }
                 }
-
-                if ch == 0u64 { xr_ch0 = xr } else { xr_ch1 = xr }
             }
             }
 
@@ -784,32 +964,38 @@ priv fn decode_mp3_file_fmt(data: [u8], as_f32: bool) -> (Vec<u8>, u32, u16) fai
             }
 
             // 5. Alias reduction + IMDCT + frequency inversion + 32-band polyphase synthesis
-            let gr_pcm0 = Vec.with_capacity<f64>(576u64)
-            let gr_pcm1 = Vec.with_capacity<f64>(576u64)
             for ch in 0u64..hdr.channels.to_u64() {
                 let gi = grs[gr * hdr.channels.to_u64() + ch]
-                let xr = if ch == 0u64 { xr_ch0.clone() } else { xr_ch1.clone() }
 
-                // Alias reduction (all subbands for long blocks; first 2 subbands for mixed blocks)
                 let sb_lim: u64 = if gi.window_switching && gi.block_type == 2u32 {
                     if gi.mixed_block { 2u64 } else { 0u64 }
                 } else { 32u64 }
                 if sb_lim > 1u64 {
-                    for sb in 0u64..(sb_lim - 1u64) {
-                        for i in 0u64..8u64 {
-                            let idx1 = sb * 18u64 + 17u64 - i
-                            let idx2 = (sb + 1u64) * 18u64 + i
-                            let bu = xr[idx1]
-                            let bd = xr[idx2]
-                            xr[idx1] = bu * ALIAS_CS[i] - bd * ALIAS_CA[i]
-                            xr[idx2] = bd * ALIAS_CS[i] + bu * ALIAS_CA[i]
+                    if ch == 0u64 {
+                        for sb in 0u64..(sb_lim - 1u64) {
+                            for i in 0u64..8u64 {
+                                let idx1 = sb * 18u64 + 17u64 - i
+                                let idx2 = (sb + 1u64) * 18u64 + i
+                                let bu = xr_ch0[idx1]
+                                let bd = xr_ch0[idx2]
+                                xr_ch0[idx1] = bu * ALIAS_CS[i] - bd * ALIAS_CA[i]
+                                xr_ch0[idx2] = bd * ALIAS_CS[i] + bu * ALIAS_CA[i]
+                            }
+                        }
+                    } else {
+                        for sb in 0u64..(sb_lim - 1u64) {
+                            for i in 0u64..8u64 {
+                                let idx1 = sb * 18u64 + 17u64 - i
+                                let idx2 = (sb + 1u64) * 18u64 + i
+                                let bu = xr_ch1[idx1]
+                                let bd = xr_ch1[idx2]
+                                xr_ch1[idx1] = bu * ALIAS_CS[i] - bd * ALIAS_CA[i]
+                                xr_ch1[idx2] = bd * ALIAS_CS[i] + bu * ALIAS_CA[i]
+                            }
                         }
                     }
                 }
 
-                // IMDCT per subband (32 subbands x 18 samples)
-                let sb_time = Vec.filled<f64>(32u64 * 18u64, 0.0f64)
-                let out18 = Vec.filled<f64>(18u64, 0.0f64)
                 for sb in 0u64..32u64 {
                     let bt = if gi.window_switching && gi.mixed_block && sb < 2u64 {
                         0u32
@@ -819,42 +1005,59 @@ priv fn decode_mp3_file_fmt(data: [u8], as_f32: bool) -> (Vec<u8>, u32, u16) fai
                         0u32
                     }
                     if ch == 0u64 {
-                        imdct_block(xr.view_of()[(sb * 18u64)..((sb + 1u64) * 18u64)], bt, mut ov0.items.slice_mut(0u64, 576u64), sb * 18u64, mut out18.items.slice_mut(0u64, 18u64))
+                        imdct_block_fast(xr_ch0.view_of()[(sb * 18u64)..((sb + 1u64) * 18u64)], bt, tabs, mut ov0.items.slice_mut(0u64, 576u64), sb * 18u64, mut out18.items.slice_mut(0u64, 18u64))
                     } else {
-                        imdct_block(xr.view_of()[(sb * 18u64)..((sb + 1u64) * 18u64)], bt, mut ov1.items.slice_mut(0u64, 576u64), sb * 18u64, mut out18.items.slice_mut(0u64, 18u64))
+                        imdct_block_fast(xr_ch1.view_of()[(sb * 18u64)..((sb + 1u64) * 18u64)], bt, tabs, mut ov1.items.slice_mut(0u64, 576u64), sb * 18u64, mut out18.items.slice_mut(0u64, 18u64))
                     }
-                    for i in 0u64..18u64 {
-                        let s = out18[i]
-                        // Frequency inversion on odd subbands & odd time slots
-                        sb_time[sb * 18u64 + i] = if (sb & 1u64) != 0u64 && (i & 1u64) != 0u64 { -s } else { s }
+                    if (sb & 1u64) != 0u64 {
+                        for i in 0u64..18u64 {
+                            let s = out18[i]
+                            sb_time[sb * 18u64 + i] = if (i & 1u64) != 0u64 { -s } else { s }
+                        }
+                    } else {
+                        for i in 0u64..18u64 {
+                            sb_time[sb * 18u64 + i] = out18[i]
+                        }
                     }
                 }
 
-                // 18 calls to 32-band polyphase synthesis -> 576 PCM samples
-                let sb_vec = Vec.filled<f64>(32u64, 0.0f64)
                 for t in 0u64..18u64 {
                     for sb in 0u64..32u64 {
                         sb_vec[sb] = sb_time[sb * 18u64 + t]
                     }
                     if ch == 0u64 {
-                        synth_subband(sb_vec.view_of(), mut vbuf0.items.slice_mut(0u64, 1024u64), mut vpos0, d_win.view_of(), cos_mat.view_of(), mut gr_pcm0)
+                        synth_subband_fast(sb_vec.view_of(), mut vbuf0.items.slice_mut(0u64, 1024u64), mut vpos0, d_win.view_of(), tabs, mut gr_pcm0.items.slice_mut(0u64, 576u64), t * 32u64)
                     } else {
-                        synth_subband(sb_vec.view_of(), mut vbuf1.items.slice_mut(0u64, 1024u64), mut vpos1, d_win.view_of(), cos_mat.view_of(), mut gr_pcm1)
+                        synth_subband_fast(sb_vec.view_of(), mut vbuf1.items.slice_mut(0u64, 1024u64), mut vpos1, d_win.view_of(), tabs, mut gr_pcm1.items.slice_mut(0u64, 576u64), t * 32u64)
                     }
                 }
             }
 
             if as_f32 {
                 if hdr.channels == 1u16 {
-                    bffmpeg.avcodec.audio_dsp.f64_planar_to_f32le([gr_pcm0], mut pcm_out)
+                    for i in 0u64..576u64 { pcm_out.push_u32_le(std.f32.to_bits(gr_pcm0[i].to_f32())) }
                 } else {
-                    bffmpeg.avcodec.audio_dsp.f64_planar_to_f32le([gr_pcm0, gr_pcm1], mut pcm_out)
+                    for i in 0u64..576u64 {
+                        pcm_out.push_u32_le(std.f32.to_bits(gr_pcm0[i].to_f32()))
+                        pcm_out.push_u32_le(std.f32.to_bits(gr_pcm1[i].to_f32()))
+                    }
                 }
             } else {
                 if hdr.channels == 1u16 {
-                    bffmpeg.avcodec.audio_dsp.f64_planar_to_s16le([gr_pcm0], mut pcm_out)
+                    for i in 0u64..576u64 {
+                        let v = std.f64.round(gr_pcm0[i] * 32768.0f64)
+                        let c = std.f64.clamp(v, -32768.0f64, 32767.0f64).to_i32()
+                        pcm_out.push_u16_le(if c < 0i32 { (65536i32 + c).to_u16() } else { c.to_u16() })
+                    }
                 } else {
-                    bffmpeg.avcodec.audio_dsp.f64_planar_to_s16le([gr_pcm0, gr_pcm1], mut pcm_out)
+                    for i in 0u64..576u64 {
+                        let v0 = std.f64.round(gr_pcm0[i] * 32768.0f64)
+                        let c0 = std.f64.clamp(v0, -32768.0f64, 32767.0f64).to_i32()
+                        pcm_out.push_u16_le(if c0 < 0i32 { (65536i32 + c0).to_u16() } else { c0.to_u16() })
+                        let v1 = std.f64.round(gr_pcm1[i] * 32768.0f64)
+                        let c1 = std.f64.clamp(v1, -32768.0f64, 32767.0f64).to_i32()
+                        pcm_out.push_u16_le(if c1 < 0i32 { (65536i32 + c1).to_u16() } else { c1.to_u16() })
+                    }
                 }
             }
         }
@@ -900,13 +1103,78 @@ priv fn build_huff24_codes() -> (Vec<u32>, Vec<u8>) {
     (codes, bits)
 }
 
-pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rate: u32) -> Vec<u8> fails { bffmpeg.avutil.error.AvError } {
+@inline(always)
+priv fn lee_dct3_4(z0: f64, z1: f64, z2: f64, z3: f64, c4: [f64; 2], c2: f64) -> (f64, f64, f64, f64) {
+    let e0 = z0; let e1 = z2
+    let o0 = z1; let o1 = z1 + z3
+    let ev0 = e0 + e1 * c2; let ev1 = e0 - e1 * c2
+    let od0 = o0 + o1 * c2; let od1 = o0 - o1 * c2
+    let t0 = od0 * c4[0]; let t1 = od1 * c4[1]
+    (ev0 + t0, ev1 + t1, ev1 - t1, ev0 - t0)
+}
+
+@inline(always)
+priv fn lee_dct3_8(z: [f64; 8], c8: [f64; 4], c4: [f64; 2], c2: f64) -> [f64; 8] {
+    let (ev0, ev1, ev2, ev3) = lee_dct3_4(z[0], z[2], z[4], z[6], c4, c2)
+    let (od0, od1, od2, od3) = lee_dct3_4(z[1], z[1] + z[3], z[3] + z[5], z[5] + z[7], c4, c2)
+    let t0 = od0 * c8[0]; let t1 = od1 * c8[1]; let t2 = od2 * c8[2]; let t3 = od3 * c8[3]
+    [ev0 + t0, ev1 + t1, ev2 + t2, ev3 + t3, ev3 - t3, ev2 - t2, ev1 - t1, ev0 - t0]
+}
+
+@inline(always)
+priv fn lee_dct3_16(z: [f64; 16], c16: [f64; 8], c8: [f64; 4], c4: [f64; 2], c2: f64) -> [f64; 16] {
+    let ei: [f64; 8] = [z[0], z[2], z[4], z[6], z[8], z[10], z[12], z[14]]
+    let oi: [f64; 8] = [
+        z[1], z[1] + z[3], z[3] + z[5], z[5] + z[7],
+        z[7] + z[9], z[9] + z[11], z[11] + z[13], z[13] + z[15]
+    ]
+    let ev = lee_dct3_8(ei, c8, c4, c2)
+    let od = lee_dct3_8(oi, c8, c4, c2)
+    let out: [f64; 16] = [0.0f64; 16]
+    for i in 0u64..8u64 {
+        let t = od[i] * c16[i]
+        out[i] = ev[i] + t
+        out[15u64 - i] = ev[i] - t
+    }
+    out
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn mp3_analysis_dct32(y64: [f64; 64], tabs: Mp3DecTables, mut sb_samples: [f64], t: u64) {
+    let z: [f64; 32] = [0.0f64; 32]
+    z[0] = y64[16]
+    for m in 1u64..17u64 { z[m] = y64[16u64 + m] + y64[16u64 - m] }
+    for m in 17u64..32u64 { z[m] = y64[16u64 + m] - y64[80u64 - m] }
+
+    let ei: [f64; 16] = [0.0f64; 16]
+    let oi: [f64; 16] = [0.0f64; 16]
+    for i in 0u64..16u64 { ei[i] = z[2u64 * i] }
+    oi[0] = z[1]
+    for i in 1u64..16u64 { oi[i] = z[2u64 * i - 1u64] + z[2u64 * i + 1u64] }
+    let ev = lee_dct3_16(ei, tabs.dct16_c, tabs.dct8_c, tabs.dct4_c, tabs.dct2_c)
+    let od = lee_dct3_16(oi, tabs.dct16_c, tabs.dct8_c, tabs.dct4_c, tabs.dct2_c)
+    let inv32 = 1.0f64 / 32.0f64
+    let flip_odd = (t & 1u64) != 0u64
+    for i in 0u64..16u64 {
+        let d = od[i] * tabs.dct32_c[i]
+        let v_lo = (ev[i] + d) * inv32
+        let v_hi = (ev[i] - d) * inv32
+        let sb_lo = i
+        let sb_hi = 31u64 - i
+        sb_samples[sb_lo * 18u64 + t] = if flip_odd && (sb_lo & 1u64) != 0u64 { -v_lo } else { v_lo }
+        sb_samples[sb_hi * 18u64 + t] = if flip_odd && (sb_hi & 1u64) != 0u64 { -v_hi } else { v_hi }
+    }
+}
+
+@overflow(wrap)
+pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rate: u32) -> Vec<u8> needs { std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError } {
     let nch: u64 = if channels == 1u16 { 1u64 } else { 2u64 }
     let (sr_idx, eff_sr) = pick_mp3_sr_idx(sample_rate)
     let br_idx: u8 = if bit_rate >= 256000u32 { 13u8 }
         else if bit_rate >= 192000u32 { 11u8 }
         else if bit_rate >= 160000u32 { 10u8 }
-        else { 9u8 } // 128 kbps default (or 192/256 kbps for headroom)
+        else { 9u8 }
     let eff_br = BITRATES_V1_L3[br_idx.to_u64()]
     let frame_bytes = (1152u64 * eff_br.to_u64()) / (8u64 * eff_sr.to_u64())
     let side_bytes: u64 = if nch == 1u64 { 17u64 } else { 32u64 }
@@ -916,222 +1184,310 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
     let planar = bffmpeg.avcodec.audio_dsp.s16le_to_f64_planar(pcm_s16le, nch)
     let total_samples = if planar.len() > 0u64 { planar[0].len() } else { 0u64 }
 
-    // Build 32-band analysis filterbank window & cosine matrix
     let c_win = build_synth_window()
-    let ana_cos = Vec.with_capacity<f64>(32u64 * 64u64)
-    for k in 0u64..32u64 {
-        for r in 0u64..64u64 {
-            ana_cos.push(std.f64.cos(((2u64 * k + 1u64).to_f64() * (r.to_i64() - 16i64).to_f64() * std.f64.PI) / 64.0f64))
+    let tabs = build_mp3_dec_tables()
+
+    // Precompute 18x36 forward MDCT matrix (including sin36 window and 1/9 scale -> ZERO trig in loop!)
+    let fwd_mdct = Vec.with_capacity<f64>(18u64 * 36u64)
+    for k in 0u64..18u64 {
+        let kf = k.to_f64() + 0.5f64
+        for i in 0u64..36u64 {
+            let w = std.f64.sin((std.f64.PI / 36.0f64) * (i.to_f64() + 0.5f64))
+            let c = std.f64.cos((std.f64.PI / 36.0f64) * (2.0f64 * i.to_f64() + 19.0f64) * kf)
+            fwd_mdct.push(w * c * (1.0f64 / 9.0f64))
         }
     }
+    let fmdct_v = fwd_mdct.view_of()
+    let cwin_v = c_win.view_of()
+    let h24c_v = h24_codes.view_of()
+    let h24b_v = h24_bits.view_of()
 
-    // Analysis buffers per channel (512-sample FIFO + 18-sample MDCT prev half per subband)
-    let x_fifo0 = Vec.filled<f64>(512u64, 0.0f64)
-    let x_fifo1 = Vec.filled<f64>(512u64, 0.0f64)
-    let mdct_prev0 = Vec.filled<f64>(32u64 * 18u64, 0.0f64)
-    let mdct_prev1 = Vec.filled<f64>(32u64 * 18u64, 0.0f64)
+    let pad_total = total_samples + 1152u64
+    let num_frames = (pad_total + 1151u64) / 1152u64
+    let gr_count = 2u64 * nch
+    let bits_per_gr = (main_bytes * 8u64) / gr_count
+    let out = Vec.filled<u8>(num_frames * frame_bytes, 0u8)
+    let p0_v = planar[0].view_of()
+    let p1_v = if nch >= 2u64 { planar[1].view_of() } else { planar[0].view_of() }
+    let hdr_b2 = (br_idx << 4u8) | (sr_idx << 2u8)
+    let mode_bits: u8 = if nch == 1u64 { 0xc0u8 } else { 0x00u8 }
 
-    let out = std.bytes.Bytes.new()
-    let pos: u64 = 0u64
-    let pad_total = total_samples + 1152u64 // flush encoder delay
+    let chunk_frames: u64 = 160u64
+    let chunk_bytes = chunk_frames * frame_bytes
+    std.tasks.par_for_chunks_mut<u8>(
+        mut out.items.slice_mut(0u64, num_frames * frame_bytes),
+        chunk_bytes,
+        { chunk_idx, mut slice =>
+            let f_start = chunk_idx * chunk_frames
+            let f_cnt = slice.len() / frame_bytes
+            let x_fifo0 = Vec.filled<f64>(512u64, 0.0f64)
+            let x_fifo1 = Vec.filled<f64>(512u64, 0.0f64)
+            let fifo_pos0: u64 = 0u64
+            let fifo_pos1: u64 = 0u64
+            let mdct_prev0 = Vec.filled<f64>(32u64 * 18u64, 0.0f64)
+            let mdct_prev1 = Vec.filled<f64>(32u64 * 18u64, 0.0f64)
+            let sb_samples = Vec.filled<f64>(32u64 * 18u64, 0.0f64)
+            let all_mdct: Vec<Vec<f64>> = []
+            for _ in 0u64..gr_count { all_mdct.push(Vec.filled<f64>(576u64, 0.0f64)) }
+            let abs_p75: [f64; 576] = [0.0f64; 576]
+            let signs_neg: [bool; 576] = [false; 576]
+            let q_buf: [i32; 576] = [0i32; 576]
+            let gr_bit_lens: [u32; 4] = [0u32; 4]
+            let gr_gains: [u32; 4] = [210u32; 4]
+            let gr_bigvals: [u32; 4] = [0u32; 4]
+            let gr_q: Vec<Vec<i32>> = []
+            for _ in 0u64..gr_count { gr_q.push(Vec.filled<i32>(576u64, 0i32)) }
+            let y64: [f64; 64] = [0.0f64; 64]
+            let x36: [f64; 36] = [0.0f64; 36]
 
-    while pos < pad_total {
-        // Compute 2 granules x nch x 576 MDCT lines
-        let all_mdct: Vec<Vec<f64>> = []
-        for gr in 0u64..2u64 {
-            for ch in 0u64..nch {
-                let sb_samples = Vec.filled<f64>(32u64 * 18u64, 0.0f64)
-                for t in 0u64..18u64 {
-                    // Shift FIFO by 32 and insert 32 new PCM samples
-                    let base_s = pos + gr * 576u64 + t * 32u64
-                    if ch == 0u64 {
-                        let k: i64 = 511i64
-                        while k >= 32i64 { x_fifo0[k.to_u64()] = x_fifo0[(k - 32i64).to_u64()]; k -= 1i64 }
-                        for j in 0u64..32u64 {
-                            let si = base_s + j
-                            x_fifo0[31u64 - j] = if si < total_samples { planar[0][si] } else { 0.0f64 }
+            // Prime FIFO and MDCT overlap from the preceding frame so chunk boundaries are bit-exact
+            if f_start > 0u64 {
+                let warm_start = f_start * 1152u64 - 1152u64
+                for ch in 0u64..nch {
+                    for t in 0u64..36u64 {
+                        let base_s = warm_start + t * 32u64
+                        if ch == 0u64 {
+                            fifo_pos0 = (fifo_pos0 + 480u64) & 511u64
+                            for j in 0u64..32u64 {
+                                let si = base_s + j
+                                x_fifo0[(fifo_pos0 + 31u64 - j) & 511u64] = if si < total_samples { p0_v[si] } else { 0.0f64 }
+                            }
+                            if t >= 18u64 {
+                                for r in 0u64..64u64 {
+                                    let s = 0.0f64
+                                    for j in 0u64..8u64 { s += x_fifo0[(fifo_pos0 + r + (j << 6u64)) & 511u64] * cwin_v[r + (j << 6u64)] }
+                                    y64[r] = s
+                                }
+                                mp3_analysis_dct32(y64, tabs, mut mdct_prev0.items.slice_mut(0u64, 576u64), t - 18u64)
+                            }
+                        } else {
+                            fifo_pos1 = (fifo_pos1 + 480u64) & 511u64
+                            for j in 0u64..32u64 {
+                                let si = base_s + j
+                                x_fifo1[(fifo_pos1 + 31u64 - j) & 511u64] = if si < total_samples { p1_v[si] } else { 0.0f64 }
+                            }
+                            if t >= 18u64 {
+                                for r in 0u64..64u64 {
+                                    let s = 0.0f64
+                                    for j in 0u64..8u64 { s += x_fifo1[(fifo_pos1 + r + (j << 6u64)) & 511u64] * cwin_v[r + (j << 6u64)] }
+                                    y64[r] = s
+                                }
+                                mp3_analysis_dct32(y64, tabs, mut mdct_prev1.items.slice_mut(0u64, 576u64), t - 18u64)
+                            }
                         }
-                    } else {
-                        let k: i64 = 511i64
-                        while k >= 32i64 { x_fifo1[k.to_u64()] = x_fifo1[(k - 32i64).to_u64()]; k -= 1i64 }
-                        for j in 0u64..32u64 {
-                            let si = base_s + j
-                            x_fifo1[31u64 - j] = if si < total_samples { planar[1][si] } else { 0.0f64 }
+                    }
+                }
+            }
+
+            for lf in 0u64..f_cnt {
+                let pos = (f_start + lf) * 1152u64
+                for gr in 0u64..2u64 {
+                    for ch in 0u64..nch {
+                        let g_idx = gr * nch + ch
+                        for t in 0u64..18u64 {
+                            let base_s = pos + gr * 576u64 + t * 32u64
+                            if ch == 0u64 {
+                                fifo_pos0 = (fifo_pos0 + 480u64) & 511u64
+                                for j in 0u64..32u64 {
+                                    let si = base_s + j
+                                    x_fifo0[(fifo_pos0 + 31u64 - j) & 511u64] = if si < total_samples { p0_v[si] } else { 0.0f64 }
+                                }
+                                for r in 0u64..64u64 {
+                                    let s = 0.0f64
+                                    for j in 0u64..8u64 {
+                                        s += x_fifo0[(fifo_pos0 + r + (j << 6u64)) & 511u64] * cwin_v[r + (j << 6u64)]
+                                    }
+                                    y64[r] = s
+                                }
+                            } else {
+                                fifo_pos1 = (fifo_pos1 + 480u64) & 511u64
+                                for j in 0u64..32u64 {
+                                    let si = base_s + j
+                                    x_fifo1[(fifo_pos1 + 31u64 - j) & 511u64] = if si < total_samples { p1_v[si] } else { 0.0f64 }
+                                }
+                                for r in 0u64..64u64 {
+                                    let s = 0.0f64
+                                    for j in 0u64..8u64 {
+                                        s += x_fifo1[(fifo_pos1 + r + (j << 6u64)) & 511u64] * cwin_v[r + (j << 6u64)]
+                                    }
+                                    y64[r] = s
+                                }
+                            }
+                            mp3_analysis_dct32(y64, tabs, mut sb_samples.items.slice_mut(0u64, 576u64), t)
+                        }
+
+                        for sb in 0u64..32u64 {
+                            let sbo = sb * 18u64
+                            if ch == 0u64 {
+                                for i in 0u64..18u64 {
+                                    x36[i] = mdct_prev0[sbo + i]
+                                    let cv = sb_samples[sbo + i]
+                                    x36[18u64 + i] = cv
+                                    mdct_prev0[sbo + i] = cv
+                                }
+                            } else {
+                                for i in 0u64..18u64 {
+                                    x36[i] = mdct_prev1[sbo + i]
+                                    let cv = sb_samples[sbo + i]
+                                    x36[18u64 + i] = cv
+                                    mdct_prev1[sbo + i] = cv
+                                }
+                            }
+                            for k in 0u64..18u64 {
+                                let row = k * 36u64
+                                let sum = 0.0f64
+                                for i in 0u64..36u64 { sum += x36[i] * fmdct_v[row + i] }
+                                all_mdct[g_idx][sbo + k] = sum
+                            }
                         }
                     }
-                    // Window & fold 512 -> 64
-                    let y64 = Vec.filled<f64>(64u64, 0.0f64)
-                    for r in 0u64..64u64 {
-                        let s = 0.0f64
-                        for j in 0u64..8u64 {
-                            let xv = if ch == 0u64 { x_fifo0[r + j * 64u64] } else { x_fifo1[r + j * 64u64] }
-                            s += xv * c_win[r + j * 64u64]
+                }
+
+                // Fast binary-search rate control: precompute |spec|^0.75 ONCE per granule!
+                for g in 0u64..gr_count {
+                    let max_abs = 0.0f64
+                    for k in 0u64..576u64 {
+                        let sv = all_mdct[g][k]
+                        let a = if sv < 0.0f64 { -sv } else { sv }
+                        signs_neg[k] = sv < 0.0f64
+                        if a > max_abs { max_abs = a }
+                        abs_p75[k] = if a > 0.0f64 { std.f64.sqrt(a * std.f64.sqrt(a)) } else { 0.0f64 }
+                    }
+                    if max_abs < 1e-9f64 {
+                        gr_bit_lens[g] = 0u32
+                        gr_gains[g] = 210u32
+                        gr_bigvals[g] = 0u32
+                        continue
+                    }
+                    let raw_g = 210.0f64 + 4.0f64 * std.f64.log2(max_abs / std.f64.pow(200.0f64, 4.0f64 / 3.0f64))
+                    let lo: u32 = std.f64.clamp(std.f64.ceil(raw_g), 100.0f64, 254.0f64).to_u32()
+                    let hi: u32 = 254u32
+                    let best_gg = hi
+
+                    while lo <= hi {
+                        let mid = (lo + hi) >> 1u32
+                        let scale_p75 = std.f64.exp2(-(mid.to_f64() - 210.0f64) * 0.1875f64)
+                        let last_nz: u64 = 0u64
+                        for k in 0u64..576u64 {
+                            let iv = (abs_p75[k] * scale_p75 + 0.4054f64).to_i32()
+                            if iv > 8191i32 { iv = 8191i32 }
+                            q_buf[k] = iv
+                            if iv > 0i32 { last_nz = k + 1u64 }
                         }
-                        y64[r] = s
-                    }
-                    // 32 subband outputs
-                    for sb in 0u64..32u64 {
-                        let s = 0.0f64
-                        let row = sb * 64u64
-                        for r in 0u64..64u64 { s += ana_cos[row + r] * y64[r] }
-                        // Match synthesis normalization & odd-subband/odd-sample frequency inversion
-                        let v = s * (1.0f64 / 32.0f64)
-                        sb_samples[sb * 18u64 + t] = if (sb & 1u64) != 0u64 && (t & 1u64) != 0u64 { -v } else { v }
-                    }
-                }
-
-                // 36-point forward MDCT per subband
-                let spec = Vec.filled<f64>(576u64, 0.0f64)
-                for sb in 0u64..32u64 {
-                    let x36 = Vec.filled<f64>(36u64, 0.0f64)
-                    for i in 0u64..18u64 {
-                        x36[i] = if ch == 0u64 { mdct_prev0[sb * 18u64 + i] } else { mdct_prev1[sb * 18u64 + i] }
-                        let cur_v = sb_samples[sb * 18u64 + i]
-                        x36[18u64 + i] = cur_v
-                        if ch == 0u64 { mdct_prev0[sb * 18u64 + i] = cur_v } else { mdct_prev1[sb * 18u64 + i] = cur_v }
-                    }
-                    for i in 0u64..36u64 {
-                        x36[i] = x36[i] * std.f64.sin((std.f64.PI / 36.0f64) * (i.to_f64() + 0.5f64))
-                    }
-                    for k in 0u64..18u64 {
-                        let sum = 0.0f64
-                        let kf = k.to_f64() + 0.5f64
-                        for i in 0u64..36u64 {
-                            sum += x36[i] * std.f64.cos((std.f64.PI / 36.0f64) * (2.0f64 * i.to_f64() + 19.0f64) * kf)
+                        let bv_pairs = (last_nz + 1u64) >> 1u64
+                        let blen: u64 = 0u64
+                        for pi in 0u64..bv_pairs {
+                            let ax = q_buf[pi * 2u64]
+                            let ay = q_buf[pi * 2u64 + 1u64]
+                            let cx = if ax >= 15i32 { 15u64 } else { ax.to_u64() }
+                            let cy = if ay >= 15i32 { 15u64 } else { ay.to_u64() }
+                            blen += h24b_v[(cx << 4u64) | cy].to_u64()
+                            if cx == 15u64 { blen += 13u64 }
+                            if ax > 0i32 { blen += 1u64 }
+                            if cy == 15u64 { blen += 13u64 }
+                            if ay > 0i32 { blen += 1u64 }
                         }
-                        spec[sb * 18u64 + k] = sum * (1.0f64 / 9.0f64)
+                        if blen <= bits_per_gr {
+                            best_gg = mid
+                            if mid == 0u32 { break }
+                            hi = mid - 1u32
+                        } else {
+                            lo = mid + 1u32
+                        }
+                    }
+
+                    let scale_f = std.f64.exp2(-(best_gg.to_f64() - 210.0f64) * 0.1875f64)
+                    let last_nz_f: u64 = 0u64
+                    let blen_f: u64 = 0u64
+                    for k in 0u64..576u64 {
+                        let iv = (abs_p75[k] * scale_f + 0.4054f64).to_i32()
+                        if iv > 8191i32 { iv = 8191i32 }
+                        gr_q[g][k] = if iv > 0i32 && signs_neg[k] { -iv } else { iv }
+                        if iv > 0i32 { last_nz_f = k + 1u64 }
+                    }
+                    let bv_f = (last_nz_f + 1u64) >> 1u64
+                    for pi in 0u64..bv_f {
+                        let x = gr_q[g][pi * 2u64]
+                        let y = gr_q[g][pi * 2u64 + 1u64]
+                        let ax = if x < 0i32 { -x } else { x }
+                        let ay = if y < 0i32 { -y } else { y }
+                        let cx = if ax >= 15i32 { 15u64 } else { ax.to_u64() }
+                        let cy = if ay >= 15i32 { 15u64 } else { ay.to_u64() }
+                        blen_f += h24b_v[(cx << 4u64) | cy].to_u64()
+                        if cx == 15u64 { blen_f += 13u64 }
+                        if ax > 0i32 { blen_f += 1u64 }
+                        if cy == 15u64 { blen_f += 13u64 }
+                        if ay > 0i32 { blen_f += 1u64 }
+                    }
+                    gr_bit_lens[g] = blen_f.to_u32()
+                    gr_gains[g] = best_gg
+                    gr_bigvals[g] = bv_f.to_u32()
+                }
+
+                // Write frame directly into slice[dst_off .. dst_off + frame_bytes]
+                let dst_off = lf * frame_bytes
+                slice[dst_off] = 0xffu8
+                slice[dst_off + 1u64] = 0xfbu8
+                slice[dst_off + 2u64] = hdr_b2
+                slice[dst_off + 3u64] = mode_bits
+
+                let sbw = bffmpeg.avcodec.audio_dsp.bw_msb_new(32u64)
+                bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 0u32, 9u32)
+                bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 0u32, if nch == 1u64 { 5u32 } else { 3u32 })
+                bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 0u32, if nch == 1u64 { 4u32 } else { 8u32 })
+                for g in 0u64..gr_count {
+                    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, gr_bit_lens[g], 12u32)
+                    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, gr_bigvals[g], 9u32)
+                    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, gr_gains[g], 8u32)
+                    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 0u32, 4u32)
+                    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 0u32, 1u32)
+                    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 31u32, 5u32)
+                    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 31u32, 5u32)
+                    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 31u32, 5u32)
+                    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 7u32, 4u32)
+                    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 5u32, 3u32)
+                    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 0u32, 1u32)
+                    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 0u32, 1u32)
+                    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 0u32, 1u32)
+                }
+                let sbytes = bffmpeg.avcodec.audio_dsp.bw_msb_finish(mut sbw)
+                for bi in 0u64..side_bytes {
+                    slice[dst_off + 4u64 + bi] = if bi < sbytes.len() { sbytes[bi] } else { 0u8 }
+                }
+
+                let mbw = bffmpeg.avcodec.audio_dsp.bw_msb_new(main_bytes)
+                for g in 0u64..gr_count {
+                    let bv = gr_bigvals[g].to_u64()
+                    for pi in 0u64..bv {
+                        let x = gr_q[g][pi * 2u64]
+                        let y = gr_q[g][pi * 2u64 + 1u64]
+                        let ax = if x < 0i32 { -x } else { x }
+                        let ay = if y < 0i32 { -y } else { y }
+                        let cx = if ax >= 15i32 { 15u64 } else { ax.to_u64() }
+                        let cy = if ay >= 15i32 { 15u64 } else { ay.to_u64() }
+                        let sym = (cx << 4u64) | cy
+                        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut mbw, h24c_v[sym], h24b_v[sym].to_u32())
+                        if cx == 15u64 {
+                            bffmpeg.avcodec.audio_dsp.bw_msb_put(mut mbw, (ax - 15i32).to_u32(), 13u32)
+                        }
+                        if ax > 0i32 {
+                            bffmpeg.avcodec.audio_dsp.bw_msb_put(mut mbw, if x < 0i32 { 1u32 } else { 0u32 }, 1u32)
+                        }
+                        if cy == 15u64 {
+                            bffmpeg.avcodec.audio_dsp.bw_msb_put(mut mbw, (ay - 15i32).to_u32(), 13u32)
+                        }
+                        if ay > 0i32 {
+                            bffmpeg.avcodec.audio_dsp.bw_msb_put(mut mbw, if y < 0i32 { 1u32 } else { 0u32 }, 1u32)
+                        }
                     }
                 }
-                all_mdct.push(spec)
-            }
-        }
-
-        // Quantize and Huffman-encode each granule/channel within its bit budget
-        let gr_count = 2u64 * nch
-        let bits_per_gr = (main_bytes * 8u64) / gr_count
-        let gr_bitstreams: Vec<Vec<u8>> = []
-        let gr_bit_lens: Vec<u32> = []
-        let gr_gains: Vec<u32> = []
-        let gr_bigvals: Vec<u32> = []
-
-        for g in 0u64..gr_count {
-            let spec = all_mdct[g]
-            let max_abs = 0.0f64
-            for k in 0u64..576u64 {
-                let a = std.f64.abs(spec[k])
-                if a > max_abs { max_abs = a }
-            }
-            // Start with global_gain that maps max_abs to ~500, increase until it fits in bits_per_gr
-            let gg: u32 = if max_abs < 1e-9f64 { 210u32 } else {
-                let raw_g = 210.0f64 + 4.0f64 * std.f64.log2(max_abs / std.f64.pow(200.0f64, 4.0f64 / 3.0f64))
-                std.f64.clamp(std.f64.ceil(raw_g), 100.0f64, 250.0f64).to_u32()
-            }
-
-            let best_bits = Vec.new<u8>()
-            let best_blen: u32 = 0u32
-            let best_bv: u32 = 0u32
-            let best_gg = gg
-
-            for _ in 0u64..40u64 {
-                let inv_step = std.f64.exp2(-(gg.to_f64() - 210.0f64) * 0.25f64)
-                let q = Vec.filled<i32>(576u64, 0i32)
-                let last_nz: u64 = 0u64
-                for k in 0u64..576u64 {
-                    let a = std.f64.abs(spec[k]) * inv_step
-                    let iv = std.f64.floor(std.f64.pow(a, 0.75f64) + 0.4054f64).to_i32()
-                    if iv > 8191i32 { iv = 8191i32 }
-                    if iv > 0i32 {
-                        q[k] = if spec[k] < 0.0f64 { -iv } else { iv }
-                        last_nz = k + 1u64
-                    }
+                let mbytes = bffmpeg.avcodec.audio_dsp.bw_msb_finish(mut mbw)
+                for bi in 0u64..main_bytes {
+                    slice[dst_off + 4u64 + side_bytes + bi] = if bi < mbytes.len() { mbytes[bi] } else { 0u8 }
                 }
-                let bv_pairs = (last_nz + 1u64) / 2u64
-                let bw = bffmpeg.avcodec.audio_dsp.bw_msb_new(256u64)
-                for pi in 0u64..bv_pairs {
-                    let x = q[pi * 2u64]
-                    let y = q[pi * 2u64 + 1u64]
-                    let ax = if x < 0i32 { -x } else { x }
-                    let ay = if y < 0i32 { -y } else { y }
-                    let cx = if ax >= 15i32 { 15u64 } else { ax.to_u64() }
-                    let cy = if ay >= 15i32 { 15u64 } else { ay.to_u64() }
-                    let sym = (cx << 4u64) | cy
-                    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, h24_codes[sym], h24_bits[sym].to_u32())
-                    if cx == 15u64 {
-                        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, (ax - 15i32).to_u32(), 13u32)
-                    }
-                    if ax > 0i32 {
-                        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, if x < 0i32 { 1u32 } else { 0u32 }, 1u32)
-                    }
-                    if cy == 15u64 {
-                        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, (ay - 15i32).to_u32(), 13u32)
-                    }
-                    if ay > 0i32 {
-                        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, if y < 0i32 { 1u32 } else { 0u32 }, 1u32)
-                    }
-                }
-                let blen = bffmpeg.avcodec.audio_dsp.bw_msb_bit_len(bw)
-                if blen <= bits_per_gr || gg >= 254u32 {
-                    best_bits = bffmpeg.avcodec.audio_dsp.bw_msb_finish(mut bw)
-                    best_blen = blen.to_u32()
-                    best_bv = bv_pairs.to_u32()
-                    best_gg = gg
-                    break
-                }
-                gg += 2u32
-            }
-            gr_bitstreams.push(best_bits)
-            gr_bit_lens.push(best_blen)
-            gr_gains.push(best_gg)
-            gr_bigvals.push(best_bv)
-        }
-
-        // Write 4-byte MPEG-1 Layer III header
-        out.push_byte(0xffu8)
-        out.push_byte(0xfbu8) // sync + MPEG1 + Layer III + no CRC
-        out.push_byte((br_idx << 4u8) | (sr_idx << 2u8))
-        let mode_bits: u8 = if nch == 1u64 { 0xc0u8 } else { 0x00u8 }
-        out.push_byte(mode_bits)
-
-        // Write side info
-        let sbw = bffmpeg.avcodec.audio_dsp.bw_msb_new(32u64)
-        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 0u32, 9u32) // main_data_begin = 0
-        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 0u32, if nch == 1u64 { 5u32 } else { 3u32 })
-        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 0u32, if nch == 1u64 { 4u32 } else { 8u32 }) // scfsi = 0
-        for g in 0u64..gr_count {
-            bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, gr_bit_lens[g], 12u32)
-            bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, gr_bigvals[g], 9u32)
-            bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, gr_gains[g], 8u32)
-            bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 0u32, 4u32) // scalefac_compress = 0 (0 bits!)
-            bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 0u32, 1u32) // window_switching = 0
-            bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 31u32, 5u32) // table_select[0] = 31 (huff24 + 13 linbits)
-            bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 31u32, 5u32) // table_select[1] = 31
-            bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 31u32, 5u32) // table_select[2] = 31
-            bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 7u32, 4u32)  // region0_count = 7
-            bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 5u32, 3u32)  // region1_count = 5
-            bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 0u32, 1u32)  // preflag = 0
-            bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 0u32, 1u32)  // scalefac_scale = 0
-            bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 0u32, 1u32)  // count1table = 0
-        }
-        let sbytes = bffmpeg.avcodec.audio_dsp.bw_msb_finish(mut sbw)
-        out.push_bytes(sbytes.view_of())
-
-        // Pack all granule bitstreams back-to-back into main_bytes
-        let mbw = bffmpeg.avcodec.audio_dsp.bw_msb_new(main_bytes)
-        for g in 0u64..gr_count {
-            let bs = gr_bitstreams[g]
-            let bl = gr_bit_lens[g].to_u64()
-            for bi in 0u64..bl {
-                let bit = ((bs[bi >> 3u64] >> (7u64 - (bi & 7u64)).to_u8()) & 1u8).to_u32()
-                bffmpeg.avcodec.audio_dsp.bw_msb_put(mut mbw, bit, 1u32)
             }
         }
-        let mbytes = bffmpeg.avcodec.audio_dsp.bw_msb_finish(mut mbw)
-        for bi in 0u64..main_bytes {
-            out.push_byte(if bi < mbytes.len() { mbytes[bi] } else { 0u8 })
-        }
+    )
 
-        pos += 1152u64
-    }
-
-    std.bytes.Bytes.into_vec(move out)
+    out
 }

@@ -89,6 +89,7 @@ pub fn av1_calc_lf_values(mut out: Vec<u8>, hdr: Av1FrameHdr, lf_delta: [i8; 4])
     }
 }
 
+@overflow(wrap)
 priv fn loop_filter_edge(
     mut plane: Vec<u16>,
     off: u64,
@@ -575,6 +576,7 @@ pub fn av1_apply_loopfilter(
 const CDEF_DIV_TBL: [u32; 7] = [840u32, 420u32, 280u32, 210u32, 168u32, 140u32, 120u32]
 const CDEF_UV_DIR_422: [i32; 8] = [7, 0, 2, 4, 5, 6, 6, 6]
 
+@overflow(wrap)
 priv fn cdef_find_dir(img: Vec<u16>, off: u64, stride: u64, bd8: i32) -> (i32, u32) {
     let hv0: [i32; 8] = [0; 8]
     let hv1: [i32; 8] = [0; 8]
@@ -652,6 +654,7 @@ priv fn cdef_constrain(diff: i32, thresh: i32, shift: i32) -> i32 {
     return av1_apply_sign(av1_imin(ad, av1_imax(0, thresh - (ad >> shift))), diff)
 }
 
+@overflow(wrap)
 priv fn cdef_filter_block(
     mut dst: Vec<u16>,
     src: Vec<u16>,

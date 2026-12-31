@@ -133,7 +133,7 @@ priv fn av1_pic_empty() -> Av1Pic {
     }
 }
 
-priv fn av1_pic_alloc(w: i32, h: i32, layout: u8, bpc: i32, mtrx: u8, seq: Av1SeqHdr, hdr: Av1FrameHdr) -> Av1Pic {
+priv fn av1_pic_alloc(planes: std.sync.Mutex<bffmpeg.avutil.pool.State>, w: i32, h: i32, layout: u8, bpc: i32, mtrx: u8, seq: Av1SeqHdr, hdr: Av1FrameHdr) -> Av1Pic {
     let ss_hor: i32 = if layout != AV1_LAYOUT_I444 { 1 } else { 0 }
     let ss_ver: i32 = if layout == AV1_LAYOUT_I420 { 1 } else { 0 }
     let y_stride = ((w + 127) & -128).to_u64()
@@ -141,9 +141,9 @@ priv fn av1_pic_alloc(w: i32, h: i32, layout: u8, bpc: i32, mtrx: u8, seq: Av1Se
     let uv_stride = y_stride >> ss_hor.to_u64()
     let uv_rows = y_rows >> ss_ver.to_u64()
     let has_chroma = layout != AV1_LAYOUT_I400
-    let y: Vec<u16> = Vec.filled(y_stride * y_rows, 0u16)
-    let u: Vec<u16> = if has_chroma { Vec.filled(uv_stride * uv_rows, 0u16) } else { [] }
-    let v: Vec<u16> = if has_chroma { Vec.filled(uv_stride * uv_rows, 0u16) } else { [] }
+    let y: Vec<u16> = bffmpeg.avutil.pool.zeroed(planes, y_stride * y_rows)
+    let u: Vec<u16> = if has_chroma { bffmpeg.avutil.pool.zeroed(planes, uv_stride * uv_rows) } else { [] }
+    let v: Vec<u16> = if has_chroma { bffmpeg.avutil.pool.zeroed(planes, uv_stride * uv_rows) } else { [] }
     return Av1Pic {
         valid: true,
         w, h, y_stride, uv_stride,
@@ -707,7 +707,7 @@ priv struct Av1FrameCtx {
     ss_ver: i32,
     has_chroma: bool,
     cur: Av1Pic,
-    refp: Vec<Av1Pic>,        // 7 active refs (cloned or empty)
+    ref_slot_ids: [u64; 7],   // indices into all_slots for active refs 0..7
     refpoc: [i32; 7],
     svc_scale_x: [i32; 7],
     svc_scale_y: [i32; 7],
@@ -839,6 +839,7 @@ priv fn get_dc_sign_ctx(tx: u8, a_buf: Vec<u8>, a_off: u64, l_buf: Vec<u8>, l_of
     return (if s != 0 { 1 } else { 0 }) + (if s > 0 { 1 } else { 0 })
 }
 
+@overflow(wrap)
 priv fn get_lo_ctx(
     levels: Vec<u8>,
     lvl_off: u64,
@@ -866,6 +867,9 @@ priv fn get_lo_ctx(
     return (offset + add, hi_mag)
 }
 
+priv const AV1_ZERO_LEVELS: [u8; 1088] = [0u8; 1088]
+
+@overflow(wrap)
 priv fn decode_coefs(
     mut f: Av1FrameCtx,
     mut ts: Av1TileState,
@@ -981,13 +985,11 @@ priv fn decode_coefs(
     let rc: u32 = 0u32
     let dc_tok: u32 = 0u32
 
-    // Clear cf up to (4<<slw)*(4<<slh)
-    let cf_len = ((4 << slw) * (4 << slh)).to_u64()
-    for i in 0..cf_len { f.cf[i] = 0 }
+    // Note: f.cf is already all-zeros (av1_inv_txfm_add zeroes coeff[0..sw*sh] after every call).
 
     if eob > 0 {
         let ctx: i32 = 1 + (if eob > (2 << tx2dszctx) { 1 } else { 0 }) + (if eob > (4 << tx2dszctx) { 1 } else { 0 })
-        let eob_tok = av1_msac_symbol_adapt(mut ts.msac, data, mut ts.cdf, eob_cdf_base + (ctx * 4).to_u64(), 2u64).to_i32()
+        let eob_tok = av1_msac_symbol_adapt_2(mut ts.msac, data, mut ts.cdf, eob_cdf_base + (ctx * 4).to_u64()).to_i32()
         let tok = eob_tok + 1
         let level_tok = tok * 0x41
 
@@ -998,6 +1000,7 @@ priv fn decode_coefs(
         let lo_cdf_base: u64 = 0u64
         let lo_ctx_base: u64 = 0u64
         let scan_base: u64 = 0u64
+        let zlen: u64 = 0u64
 
         if tx_class == TX_CLASS_2D {
             lo_cdf_base = CDF_BASE_TOK_2D + (tx_ctx * 104).to_u64()
@@ -1008,24 +1011,22 @@ priv fn decode_coefs(
             stride = (4 << slh).to_u64()
             shift = slh + 2
             mask = (4 << slh) - 1
-            let zlen = stride * ((4 << slw) + 2).to_u64()
-            for k in 0..zlen { f.levels[k] = 0u8 }
+            zlen = stride * ((4 << slw) + 2).to_u64()
         } else if tx_class == TX_CLASS_H {
             lo_cdf_base = CDF_BASE_TOK_1D + (tx_ctx * 60).to_u64()
             stride = 16u64
             shift = slh + 2
             mask = (4 << slh) - 1
-            let zlen = stride * ((4 << slh) + 2).to_u64()
-            for k in 0..zlen { f.levels[k] = 0u8 }
+            zlen = stride * ((4 << slh) + 2).to_u64()
         } else {
             lo_cdf_base = CDF_BASE_TOK_1D + (tx_ctx * 60).to_u64()
             stride = 16u64
             shift = slw + 2
             shift2 = slh + 2
             mask = (4 << slw) - 1
-            let zlen = stride * ((4 << slw) + 2).to_u64()
-            for k in 0..zlen { f.levels[k] = 0u8 }
+            zlen = stride * ((4 << slw) + 2).to_u64()
         }
+        let _ = std.slice.copy_bytes(mut f.levels.items.slice_mut(0u64, zlen), AV1_ZERO_LEVELS[0u64..zlen])
 
         let x: i32 = 0
         let y: i32 = 0
@@ -1053,42 +1054,75 @@ priv fn decode_coefs(
         f.levels[loff] = (level_tok & 255).to_u8()
 
         let i = eob - 1
-        while i > 0 {
-            let rc_i: u32 = 0u32
-            if tx_class == TX_CLASS_2D {
-                rc_i = AV1_SCANS[scan_base + i.to_u64()].to_u32()
-                x = (rc_i >> shift.to_u32()).to_i32()
+        if tx_class == TX_CLASS_2D {
+            let s2 = stride * 2u64
+            let sh_u = shift.to_u32()
+            while i > 0 {
+                let rc_i = AV1_SCANS[scan_base + i.to_u64()].to_u32()
+                let cur_loff = rc_i.to_u64()
+                x = (rc_i >> sh_u).to_i32()
                 y = rc_i.to_i32() & mask
-            } else if tx_class == TX_CLASS_H {
-                x = i & mask
-                y = i >> shift
-                rc_i = i.to_u32()
-            } else {
-                x = i & mask
-                y = i >> shift
-                rc_i = ((x << shift2) | y).to_u32()
+                let mag = f.levels[cur_loff + 1u64].to_i32()
+                    + f.levels[cur_loff + stride].to_i32()
+                    + f.levels[cur_loff + stride + 1u64].to_i32()
+                let hi_mag = mag
+                mag += f.levels[cur_loff + 2u64].to_i32() + f.levels[cur_loff + s2].to_i32()
+                let ym = if y < 4 { y } else { 4 }
+                let xm = if x < 4 { x } else { 4 }
+                let lctx = AV1_LO_CTX_OFFSETS[lo_ctx_base + (ym * 5 + xm).to_u64()].to_i32()
+                    + (if mag > 512 { 4 } else { (mag + 64) >> 7 })
+                let ltok = av1_msac_symbol_adapt_3(mut ts.msac, data, mut ts.cdf, lo_cdf_base + (lctx * 4).to_u64()).to_i32()
+                if ltok == 3 {
+                    let m63 = hi_mag & 63
+                    let hctx = (if (y | x) > 1 { 14 } else { 7 })
+                        + (if m63 > 12 { 6 } else { (m63 + 1) >> 1 })
+                    let htok = av1_msac_hi_tok(mut ts.msac, data, mut ts.cdf, hi_cdf_base + (hctx * 4).to_u64()).to_i32()
+                    f.levels[cur_loff] = ((htok + (3 << 6)) & 255).to_u8()
+                    f.cf[cur_loff] = (htok << 11) | rc.to_i32()
+                    rc = rc_i
+                } else if ltok > 0 {
+                    f.levels[cur_loff] = (ltok * 0x41).to_u8()
+                    f.cf[cur_loff] = (ltok << 11) | rc.to_i32()
+                    rc = rc_i
+                } else {
+                    f.levels[cur_loff] = 0u8
+                    f.cf[cur_loff] = 0
+                }
+                i -= 1
             }
-            let cur_loff = if tx_class == TX_CLASS_2D { rc_i.to_u64() } else { x.to_u64() * stride + y.to_u64() }
-            let (lctx, mag) = get_lo_ctx(f.levels, cur_loff, tx_class, lo_ctx_base, x, y, stride)
-            let y_chk = if tx_class == TX_CLASS_2D { y | x } else { y }
-            let ltok = av1_msac_symbol_adapt(mut ts.msac, data, mut ts.cdf, lo_cdf_base + (lctx * 4).to_u64(), 3u64).to_i32()
-            if ltok == 3 {
-                let m63 = mag & 63
-                let hctx = (if y_chk > (if tx_class == TX_CLASS_2D { 1 } else { 0 }) { 14 } else { 7 })
-                    + (if m63 > 12 { 6 } else { (m63 + 1) >> 1 })
-                let htok = av1_msac_hi_tok(mut ts.msac, data, mut ts.cdf, hi_cdf_base + (hctx * 4).to_u64()).to_i32()
-                f.levels[cur_loff] = ((htok + (3 << 6)) & 255).to_u8()
-                f.cf[rc_i.to_u64()] = (htok << 11) | rc.to_i32()
-                rc = rc_i
-            } else if ltok > 0 {
-                f.levels[cur_loff] = (ltok * 0x41).to_u8()
-                f.cf[rc_i.to_u64()] = (ltok << 11) | rc.to_i32()
-                rc = rc_i
-            } else {
-                f.levels[cur_loff] = 0u8
-                f.cf[rc_i.to_u64()] = 0
+        } else {
+            while i > 0 {
+                let rc_i: u32 = 0u32
+                if tx_class == TX_CLASS_H {
+                    x = i & mask
+                    y = i >> shift
+                    rc_i = i.to_u32()
+                } else {
+                    x = i & mask
+                    y = i >> shift
+                    rc_i = ((x << shift2) | y).to_u32()
+                }
+                let cur_loff = x.to_u64() * stride + y.to_u64()
+                let (lctx, mag) = get_lo_ctx(f.levels, cur_loff, tx_class, lo_ctx_base, x, y, stride)
+                let ltok = av1_msac_symbol_adapt_3(mut ts.msac, data, mut ts.cdf, lo_cdf_base + (lctx * 4).to_u64()).to_i32()
+                if ltok == 3 {
+                    let m63 = mag & 63
+                    let hctx = (if y > 0 { 14 } else { 7 })
+                        + (if m63 > 12 { 6 } else { (m63 + 1) >> 1 })
+                    let htok = av1_msac_hi_tok(mut ts.msac, data, mut ts.cdf, hi_cdf_base + (hctx * 4).to_u64()).to_i32()
+                    f.levels[cur_loff] = ((htok + (3 << 6)) & 255).to_u8()
+                    f.cf[rc_i.to_u64()] = (htok << 11) | rc.to_i32()
+                    rc = rc_i
+                } else if ltok > 0 {
+                    f.levels[cur_loff] = (ltok * 0x41).to_u8()
+                    f.cf[rc_i.to_u64()] = (ltok << 11) | rc.to_i32()
+                    rc = rc_i
+                } else {
+                    f.levels[cur_loff] = 0u8
+                    f.cf[rc_i.to_u64()] = 0
+                }
+                i -= 1
             }
-            i -= 1
         }
 
         // DC
@@ -1101,7 +1135,7 @@ priv fn decode_coefs(
             dc_ctx = lc
             dc_mag = lm
         }
-        dc_tok = av1_msac_symbol_adapt(mut ts.msac, data, mut ts.cdf, lo_cdf_base + (dc_ctx * 4).to_u64(), 3u64)
+        dc_tok = av1_msac_symbol_adapt_3(mut ts.msac, data, mut ts.cdf, lo_cdf_base + (dc_ctx * 4).to_u64())
         if dc_tok == 3u32 {
             if tx_class == TX_CLASS_2D {
                 dc_mag = f.levels[1u64].to_i32() + f.levels[stride].to_i32() + f.levels[stride + 1u64].to_i32()
@@ -1112,7 +1146,7 @@ priv fn decode_coefs(
         }
     } else {
         // DC-only
-        let tok_br = av1_msac_symbol_adapt(mut ts.msac, data, mut ts.cdf, eob_cdf_base, 2u64)
+        let tok_br = av1_msac_symbol_adapt_2(mut ts.msac, data, mut ts.cdf, eob_cdf_base)
         dc_tok = 1u32 + tok_br
         if tok_br == 2u32 {
             dc_tok = av1_msac_hi_tok(mut ts.msac, data, mut ts.cdf, hi_cdf_base)
@@ -1224,7 +1258,7 @@ priv fn do_mc_put(
     let v_mul = 4 >> ss_ver
     let mvx = m.x.to_i32()
     let mvy = m.y.to_i32()
-    let ref_plane = if pl == 0 { refp.y } else if pl == 1 { refp.u } else { refp.v }
+    let ref_plane: [u16] = if pl == 0 { refp.y.view_of() } else if pl == 1 { refp.u.view_of() } else { refp.v.view_of() }
     let ref_stride = if pl == 0 { refp.y_stride } else { refp.uv_stride }
     let w_px = bw4 * h_mul
     let h_px = bh4 * v_mul
@@ -1303,7 +1337,7 @@ priv fn do_mc_prep(
     let v_mul = 4 >> ss_ver
     let mvx = m.x.to_i32()
     let mvy = m.y.to_i32()
-    let ref_plane = if pl == 0 { refp.y } else if pl == 1 { refp.u } else { refp.v }
+    let ref_plane: [u16] = if pl == 0 { refp.y.view_of() } else if pl == 1 { refp.u.view_of() } else { refp.v.view_of() }
     let ref_stride = if pl == 0 { refp.y_stride } else { refp.uv_stride }
     let w_px = bw4 * h_mul
     let h_px = bh4 * v_mul
@@ -1379,7 +1413,7 @@ priv fn do_warp_put(
     let bh4 = AV1_BLOCK_DIMS[bs.to_u64() * 4u64 + 1u64].to_i32()
     let width = (refp.w + ss_hor) >> ss_hor
     let height = (refp.h + ss_ver) >> ss_ver
-    let ref_plane = if pl == 0 { refp.y } else if pl == 1 { refp.u } else { refp.v }
+    let ref_plane: [u16] = if pl == 0 { refp.y.view_of() } else if pl == 1 { refp.u.view_of() } else { refp.v.view_of() }
     let ref_stride = if pl == 0 { refp.y_stride } else { refp.uv_stride }
 
     let y: i32 = 0
@@ -1430,7 +1464,7 @@ priv fn do_warp_prep(
     let bh4 = AV1_BLOCK_DIMS[bs.to_u64() * 4u64 + 1u64].to_i32()
     let width = (refp.w + ss_hor) >> ss_hor
     let height = (refp.h + ss_ver) >> ss_ver
-    let ref_plane = if pl == 0 { refp.y } else if pl == 1 { refp.u } else { refp.v }
+    let ref_plane: [u16] = if pl == 0 { refp.y.view_of() } else if pl == 1 { refp.u.view_of() } else { refp.v.view_of() }
     let ref_stride = if pl == 0 { refp.y_stride } else { refp.uv_stride }
 
     let y: i32 = 0
@@ -1461,9 +1495,189 @@ priv fn do_warp_prep(
     }
 }
 
+priv fn do_mc_put_s(
+    cur_w: i32, cur_h: i32, layout: u8, bw: i32, bh: i32, bitdepth: i32, bd_max: i32,
+    svc_sx: i32, svc_sy: i32, svc_stx: i32, svc_sty: i32,
+    mut dst: Vec<u16>, dst_off: u64, dst_stride: u64,
+    bw4: i32, bh4: i32, bx: i32, by: i32, pl: i32, m: Av1Mv,
+    all_slots: [Av1RefSlot], slots_sh: [std.sync.Shared<Av1RefSlot>], sid: u64,
+    is_intrabc: bool, filter2d: u8,
+) {
+    if slots_sh.len() > 0u64 {
+        std.sync.Shared.with<Av1RefSlot, ()>(slots_sh[sid], { sl =>
+            do_mc_put(cur_w, cur_h, layout, bw, bh, bitdepth, bd_max, svc_sx, svc_sy, svc_stx, svc_sty, mut dst, dst_off, dst_stride, bw4, bh4, bx, by, pl, m, sl.pic, is_intrabc, filter2d)
+        })
+    } else {
+        do_mc_put(cur_w, cur_h, layout, bw, bh, bitdepth, bd_max, svc_sx, svc_sy, svc_stx, svc_sty, mut dst, dst_off, dst_stride, bw4, bh4, bx, by, pl, m, all_slots[sid].pic, is_intrabc, filter2d)
+    }
+}
+
+priv fn do_mc_prep_s(
+    cur_w: i32, cur_h: i32, layout: u8, bitdepth: i32,
+    svc_sx: i32, svc_sy: i32, svc_stx: i32, svc_sty: i32,
+    mut tmp: Vec<i32>, bw4: i32, bh4: i32, bx: i32, by: i32, pl: i32, m: Av1Mv,
+    all_slots: [Av1RefSlot], slots_sh: [std.sync.Shared<Av1RefSlot>], sid: u64, filter2d: u8,
+) {
+    if slots_sh.len() > 0u64 {
+        std.sync.Shared.with<Av1RefSlot, ()>(slots_sh[sid], { sl =>
+            do_mc_prep(cur_w, cur_h, layout, bitdepth, svc_sx, svc_sy, svc_stx, svc_sty, mut tmp, bw4, bh4, bx, by, pl, m, sl.pic, filter2d)
+        })
+    } else {
+        do_mc_prep(cur_w, cur_h, layout, bitdepth, svc_sx, svc_sy, svc_stx, svc_sty, mut tmp, bw4, bh4, bx, by, pl, m, all_slots[sid].pic, filter2d)
+    }
+}
+
+priv fn do_warp_put_s(
+    bx: i32, by: i32, layout: u8, bitdepth: i32, bd_max: i32,
+    mut dst: Vec<u16>, dst_off: u64, dst_stride: u64, bs: u8, pl: i32,
+    all_slots: [Av1RefSlot], slots_sh: [std.sync.Shared<Av1RefSlot>], sid: u64, wm: Av1WarpedMotionParams,
+) {
+    if slots_sh.len() > 0u64 {
+        std.sync.Shared.with<Av1RefSlot, ()>(slots_sh[sid], { sl =>
+            do_warp_put(bx, by, layout, bitdepth, bd_max, mut dst, dst_off, dst_stride, bs, pl, sl.pic, wm)
+        })
+    } else {
+        do_warp_put(bx, by, layout, bitdepth, bd_max, mut dst, dst_off, dst_stride, bs, pl, all_slots[sid].pic, wm)
+    }
+}
+
+priv fn do_warp_prep_s(
+    bx: i32, by: i32, layout: u8, bitdepth: i32,
+    mut tmp: Vec<i32>, tmp_stride: u64, bs: u8, pl: i32,
+    all_slots: [Av1RefSlot], slots_sh: [std.sync.Shared<Av1RefSlot>], sid: u64, wm: Av1WarpedMotionParams,
+) {
+    if slots_sh.len() > 0u64 {
+        std.sync.Shared.with<Av1RefSlot, ()>(slots_sh[sid], { sl =>
+            do_warp_prep(bx, by, layout, bitdepth, mut tmp, tmp_stride, bs, pl, sl.pic, wm)
+        })
+    } else {
+        do_warp_prep(bx, by, layout, bitdepth, mut tmp, tmp_stride, bs, pl, all_slots[sid].pic, wm)
+    }
+}
+
+priv fn with_ref_slot<R>(
+    all_slots: [Av1RefSlot],
+    slots_sh: [std.sync.Shared<Av1RefSlot>],
+    idx: u64,
+    f: |Av1RefSlot| -> R from { f },
+) -> R {
+    if slots_sh.len() > 0u64 {
+        std.sync.Shared.with<Av1RefSlot, R>(slots_sh[idx], f)
+    } else {
+        f(all_slots[idx])
+    }
+}
+
+priv fn av1_direct_comp_y(
+    all_slots: [Av1RefSlot],
+    slots_sh: [std.sync.Shared<Av1RefSlot>],
+    r0_sid: u64,
+    r1_sid: u64,
+    cur_w: i32,
+    cur_h: i32,
+    dx0: i32,
+    dy0: i32,
+    dx1: i32,
+    dy1: i32,
+    w: i32,
+    h: i32,
+    is_avg: bool,
+    jnt_w: i32,
+    mut dst: Vec<u16>,
+    dst_off: u64,
+    dst_stride: u64,
+) -> bool {
+    if slots_sh.len() > 0u64 {
+        std.sync.Shared.with<Av1RefSlot, bool>(slots_sh[r0_sid], { sl0 =>
+            std.sync.Shared.with<Av1RefSlot, bool>(slots_sh[r1_sid], { sl1 =>
+                if sl0.pic.w == cur_w && sl0.pic.h == cur_h && sl1.pic.w == cur_w && sl1.pic.h == cur_h {
+                    let o0 = dy0.to_u64() * sl0.pic.y_stride + dx0.to_u64()
+                    let o1 = dy1.to_u64() * sl1.pic.y_stride + dx1.to_u64()
+                    if is_avg {
+                        av1_mc_avg_direct(mut dst, dst_off, dst_stride, sl0.pic.y.view_of(), o0, sl0.pic.y_stride, sl1.pic.y.view_of(), o1, sl1.pic.y_stride, w, h)
+                    } else {
+                        av1_mc_w_avg_direct(mut dst, dst_off, dst_stride, sl0.pic.y.view_of(), o0, sl0.pic.y_stride, sl1.pic.y.view_of(), o1, sl1.pic.y_stride, w, h, jnt_w)
+                    }
+                    true
+                } else { false }
+            })
+        })
+    } else {
+        let p0 = all_slots[r0_sid].pic
+        let p1 = all_slots[r1_sid].pic
+        if p0.w == cur_w && p0.h == cur_h && p1.w == cur_w && p1.h == cur_h {
+            let o0 = dy0.to_u64() * p0.y_stride + dx0.to_u64()
+            let o1 = dy1.to_u64() * p1.y_stride + dx1.to_u64()
+            if is_avg {
+                av1_mc_avg_direct(mut dst, dst_off, dst_stride, p0.y.view_of(), o0, p0.y_stride, p1.y.view_of(), o1, p1.y_stride, w, h)
+            } else {
+                av1_mc_w_avg_direct(mut dst, dst_off, dst_stride, p0.y.view_of(), o0, p0.y_stride, p1.y.view_of(), o1, p1.y_stride, w, h, jnt_w)
+            }
+            true
+        } else { false }
+    }
+}
+
+priv fn av1_direct_comp_uv(
+    all_slots: [Av1RefSlot],
+    slots_sh: [std.sync.Shared<Av1RefSlot>],
+    r0_sid: u64,
+    r1_sid: u64,
+    cur_w: i32,
+    cur_h: i32,
+    dx0: i32,
+    dy0: i32,
+    dx1: i32,
+    dy1: i32,
+    w: i32,
+    h: i32,
+    is_avg: bool,
+    jnt_w: i32,
+    mut dst_u: Vec<u16>,
+    mut dst_v: Vec<u16>,
+    dst_off: u64,
+    dst_stride: u64,
+) -> bool {
+    if slots_sh.len() > 0u64 {
+        std.sync.Shared.with<Av1RefSlot, bool>(slots_sh[r0_sid], { sl0 =>
+            std.sync.Shared.with<Av1RefSlot, bool>(slots_sh[r1_sid], { sl1 =>
+                if sl0.pic.w == cur_w && sl0.pic.h == cur_h && sl1.pic.w == cur_w && sl1.pic.h == cur_h {
+                    let o0 = dy0.to_u64() * sl0.pic.uv_stride + dx0.to_u64()
+                    let o1 = dy1.to_u64() * sl1.pic.uv_stride + dx1.to_u64()
+                    if is_avg {
+                        av1_mc_avg_direct(mut dst_u, dst_off, dst_stride, sl0.pic.u.view_of(), o0, sl0.pic.uv_stride, sl1.pic.u.view_of(), o1, sl1.pic.uv_stride, w, h)
+                        av1_mc_avg_direct(mut dst_v, dst_off, dst_stride, sl0.pic.v.view_of(), o0, sl0.pic.uv_stride, sl1.pic.v.view_of(), o1, sl1.pic.uv_stride, w, h)
+                    } else {
+                        av1_mc_w_avg_direct(mut dst_u, dst_off, dst_stride, sl0.pic.u.view_of(), o0, sl0.pic.uv_stride, sl1.pic.u.view_of(), o1, sl1.pic.uv_stride, w, h, jnt_w)
+                        av1_mc_w_avg_direct(mut dst_v, dst_off, dst_stride, sl0.pic.v.view_of(), o0, sl0.pic.uv_stride, sl1.pic.v.view_of(), o1, sl1.pic.uv_stride, w, h, jnt_w)
+                    }
+                    true
+                } else { false }
+            })
+        })
+    } else {
+        let p0 = all_slots[r0_sid].pic
+        let p1 = all_slots[r1_sid].pic
+        if p0.w == cur_w && p0.h == cur_h && p1.w == cur_w && p1.h == cur_h {
+            let o0 = dy0.to_u64() * p0.uv_stride + dx0.to_u64()
+            let o1 = dy1.to_u64() * p1.uv_stride + dx1.to_u64()
+            if is_avg {
+                av1_mc_avg_direct(mut dst_u, dst_off, dst_stride, p0.u.view_of(), o0, p0.uv_stride, p1.u.view_of(), o1, p1.uv_stride, w, h)
+                av1_mc_avg_direct(mut dst_v, dst_off, dst_stride, p0.v.view_of(), o0, p0.uv_stride, p1.v.view_of(), o1, p1.uv_stride, w, h)
+            } else {
+                av1_mc_w_avg_direct(mut dst_u, dst_off, dst_stride, p0.u.view_of(), o0, p0.uv_stride, p1.u.view_of(), o1, p1.uv_stride, w, h, jnt_w)
+                av1_mc_w_avg_direct(mut dst_v, dst_off, dst_stride, p0.v.view_of(), o0, p0.uv_stride, p1.v.view_of(), o1, p1.uv_stride, w, h, jnt_w)
+            }
+            true
+        } else { false }
+    }
+}
+
 priv fn do_obmc(
     mut f: Av1FrameCtx,
     ts: Av1TileState,
+    all_slots: [Av1RefSlot],
+    slots_sh: [std.sync.Shared<Av1RefSlot>],
     dst_off: u64,
     dst_stride: u64,
     bs: u8,
@@ -1497,7 +1711,8 @@ priv fn do_obmc(
                 let ax = (f.bx + x + 1).to_u64()
                 let f2d = AV1_FILTER_2D[(f.a.filter1[ax].to_u64() << 2u64) + f.a.filter0[ax].to_u64()]
                 let ridx = (a_r.ref0 - 1i8).to_u64()
-                do_mc_put(f.cur.w, f.cur.h, f.cur.layout, f.bw, f.bh, f.bitdepth, f.bd_max, f.svc_scale_x[ridx], f.svc_scale_y[ridx], f.svc_step_x[ridx], f.svc_step_y[ridx], mut f.lap_tmp, 0u64, (ow4 * h_mul).to_u64(), ow4, (oh4 * 3 + 3) >> 2, f.bx + x, f.by, pl, a_r.mv0, f.refp[ridx], false, f2d)
+                let rsid = f.ref_slot_ids[ridx]
+                do_mc_put_s(f.cur.w, f.cur.h, f.cur.layout, f.bw, f.bh, f.bitdepth, f.bd_max, f.svc_scale_x[ridx], f.svc_scale_y[ridx], f.svc_step_x[ridx], f.svc_step_y[ridx], mut f.lap_tmp, 0u64, (ow4 * h_mul).to_u64(), ow4, (oh4 * 3 + 3) >> 2, f.bx + x, f.by, pl, a_r.mv0, all_slots, slots_sh, rsid, false, f2d)
                 if pl == 0 { av1_mc_blend_h(mut f.cur.y, dst_off + (x * h_mul).to_u64(), dst_stride, f.lap_tmp, h_mul * ow4, v_mul * oh4) }
                 else if pl == 1 { av1_mc_blend_h(mut f.cur.u, dst_off + (x * h_mul).to_u64(), dst_stride, f.lap_tmp, h_mul * ow4, v_mul * oh4) }
                 else { av1_mc_blend_h(mut f.cur.v, dst_off + (x * h_mul).to_u64(), dst_stride, f.lap_tmp, h_mul * ow4, v_mul * oh4) }
@@ -1520,7 +1735,8 @@ priv fn do_obmc(
                 let ly = (by4 + y + 1).to_u64()
                 let f2d = AV1_FILTER_2D[(f.l.filter1[ly].to_u64() << 2u64) + f.l.filter0[ly].to_u64()]
                 let ridx = (l_r.ref0 - 1i8).to_u64()
-                do_mc_put(f.cur.w, f.cur.h, f.cur.layout, f.bw, f.bh, f.bitdepth, f.bd_max, f.svc_scale_x[ridx], f.svc_scale_y[ridx], f.svc_step_x[ridx], f.svc_step_y[ridx], mut f.lap_tmp, 0u64, (ow4 * h_mul).to_u64(), ow4, oh4, f.bx, f.by + y, pl, l_r.mv0, f.refp[ridx], false, f2d)
+                let rsid = f.ref_slot_ids[ridx]
+                do_mc_put_s(f.cur.w, f.cur.h, f.cur.layout, f.bw, f.bh, f.bitdepth, f.bd_max, f.svc_scale_x[ridx], f.svc_scale_y[ridx], f.svc_step_x[ridx], f.svc_step_y[ridx], mut f.lap_tmp, 0u64, (ow4 * h_mul).to_u64(), ow4, oh4, f.bx, f.by + y, pl, l_r.mv0, all_slots, slots_sh, rsid, false, f2d)
                 if pl == 0 { av1_mc_blend_v(mut f.cur.y, dst_off + (y * v_mul).to_u64() * dst_stride, dst_stride, f.lap_tmp, h_mul * ow4, v_mul * oh4) }
                 else if pl == 1 { av1_mc_blend_v(mut f.cur.u, dst_off + (y * v_mul).to_u64() * dst_stride, dst_stride, f.lap_tmp, h_mul * ow4, v_mul * oh4) }
                 else { av1_mc_blend_v(mut f.cur.v, dst_off + (y * v_mul).to_u64() * dst_stride, dst_stride, f.lap_tmp, h_mul * ow4, v_mul * oh4) }
@@ -1800,6 +2016,8 @@ priv fn recon_b_inter(
     mut f: Av1FrameCtx,
     mut ts: Av1TileState,
     data: [u8],
+    all_slots: [Av1RefSlot],
+    slots_sh: [std.sync.Shared<Av1RefSlot>],
     wm: Av1WedgeMasks,
     bs: u8,
     b: Av1Block,
@@ -1838,15 +2056,16 @@ priv fn recon_b_inter(
         }
     } else if b.comp_type == COMP_INTER_NONE {
         let r0u = b.ref0.to_u64()
+        let r0_sid = f.ref_slot_ids[r0u]
         let f2d = b.filter2d
         let use_warp = av1_imin(bw4, bh4) > 1 && ((b.inter_mode == GLOBALMV && f.gmv_warp_allowed[r0u]) || (b.motion_mode == MM_WARP && f.warpmv.wm_type > AV1_WM_TRANSLATION))
         if use_warp {
             let wmp = if b.motion_mode == MM_WARP { f.warpmv } else { f.hdr.gmv[r0u] }
-            do_warp_put(f.bx, f.by, f.cur.layout, f.bitdepth, f.bd_max, mut f.cur.y, y_dstoff, ys, bs, 0, f.refp[r0u], wmp)
+            do_warp_put_s(f.bx, f.by, f.cur.layout, f.bitdepth, f.bd_max, mut f.cur.y, y_dstoff, ys, bs, 0, all_slots, slots_sh, r0_sid, wmp)
         } else {
-            do_mc_put(f.cur.w, f.cur.h, f.cur.layout, f.bw, f.bh, f.bitdepth, f.bd_max, f.svc_scale_x[r0u], f.svc_scale_y[r0u], f.svc_step_x[r0u], f.svc_step_y[r0u], mut f.cur.y, y_dstoff, ys, bw4, bh4, f.bx, f.by, 0, b.mv0, f.refp[r0u], false, f2d)
+            do_mc_put_s(f.cur.w, f.cur.h, f.cur.layout, f.bw, f.bh, f.bitdepth, f.bd_max, f.svc_scale_x[r0u], f.svc_scale_y[r0u], f.svc_step_x[r0u], f.svc_step_y[r0u], mut f.cur.y, y_dstoff, ys, bw4, bh4, f.bx, f.by, 0, b.mv0, all_slots, slots_sh, r0_sid, false, f2d)
             if b.motion_mode == MM_OBMC {
-                do_obmc(mut f, ts, y_dstoff, ys, bs, 0, by4, w4, h4)
+                do_obmc(mut f, ts, all_slots, slots_sh, y_dstoff, ys, bs, 0, by4, w4, h4)
             }
         }
         if b.interintra_type != II_NONE {
@@ -1873,8 +2092,9 @@ priv fn recon_b_inter(
                 if bw4 == 1 && bh4 == ss_ver {
                     let rr = f.rf.r[rowm1 + (f.bx - 1).to_u64()]
                     let riu = (rr.ref0 - 1i8).to_u64()
-                    do_mc_put(f.cur.w, f.cur.h, f.cur.layout, f.bw, f.bh, f.bitdepth, f.bd_max, f.svc_scale_x[riu], f.svc_scale_y[riu], f.svc_step_x[riu], f.svc_step_y[riu], mut f.cur.u, uv_dstoff, uvs, bw4, bh4, f.bx - 1, f.by - 1, 1, rr.mv0, f.refp[riu], false, f.tl_4x4_filter)
-                    do_mc_put(f.cur.w, f.cur.h, f.cur.layout, f.bw, f.bh, f.bitdepth, f.bd_max, f.svc_scale_x[riu], f.svc_scale_y[riu], f.svc_step_x[riu], f.svc_step_y[riu], mut f.cur.v, uv_dstoff, uvs, bw4, bh4, f.bx - 1, f.by - 1, 2, rr.mv0, f.refp[riu], false, f.tl_4x4_filter)
+                    let rsid = f.ref_slot_ids[riu]
+                    do_mc_put_s(f.cur.w, f.cur.h, f.cur.layout, f.bw, f.bh, f.bitdepth, f.bd_max, f.svc_scale_x[riu], f.svc_scale_y[riu], f.svc_step_x[riu], f.svc_step_y[riu], mut f.cur.u, uv_dstoff, uvs, bw4, bh4, f.bx - 1, f.by - 1, 1, rr.mv0, all_slots, slots_sh, rsid, false, f.tl_4x4_filter)
+                    do_mc_put_s(f.cur.w, f.cur.h, f.cur.layout, f.bw, f.bh, f.bitdepth, f.bd_max, f.svc_scale_x[riu], f.svc_scale_y[riu], f.svc_step_x[riu], f.svc_step_y[riu], mut f.cur.v, uv_dstoff, uvs, bw4, bh4, f.bx - 1, f.by - 1, 2, rr.mv0, all_slots, slots_sh, rsid, false, f.tl_4x4_filter)
                     v_off = 2u64 * uvs
                     h_off = 2u64
                 }
@@ -1882,38 +2102,40 @@ priv fn recon_b_inter(
                     let lf2d = AV1_FILTER_2D[(f.l.filter1[by4.to_u64()].to_u64() << 2u64) + f.l.filter0[by4.to_u64()].to_u64()]
                     let rr = f.rf.r[row0 + (f.bx - 1).to_u64()]
                     let riu = (rr.ref0 - 1i8).to_u64()
-                    do_mc_put(f.cur.w, f.cur.h, f.cur.layout, f.bw, f.bh, f.bitdepth, f.bd_max, f.svc_scale_x[riu], f.svc_scale_y[riu], f.svc_step_x[riu], f.svc_step_y[riu], mut f.cur.u, uv_dstoff + v_off, uvs, bw4, bh4, f.bx - 1, f.by, 1, rr.mv0, f.refp[riu], false, lf2d)
-                    do_mc_put(f.cur.w, f.cur.h, f.cur.layout, f.bw, f.bh, f.bitdepth, f.bd_max, f.svc_scale_x[riu], f.svc_scale_y[riu], f.svc_step_x[riu], f.svc_step_y[riu], mut f.cur.v, uv_dstoff + v_off, uvs, bw4, bh4, f.bx - 1, f.by, 2, rr.mv0, f.refp[riu], false, lf2d)
+                    let rsid = f.ref_slot_ids[riu]
+                    do_mc_put_s(f.cur.w, f.cur.h, f.cur.layout, f.bw, f.bh, f.bitdepth, f.bd_max, f.svc_scale_x[riu], f.svc_scale_y[riu], f.svc_step_x[riu], f.svc_step_y[riu], mut f.cur.u, uv_dstoff + v_off, uvs, bw4, bh4, f.bx - 1, f.by, 1, rr.mv0, all_slots, slots_sh, rsid, false, lf2d)
+                    do_mc_put_s(f.cur.w, f.cur.h, f.cur.layout, f.bw, f.bh, f.bitdepth, f.bd_max, f.svc_scale_x[riu], f.svc_scale_y[riu], f.svc_step_x[riu], f.svc_step_y[riu], mut f.cur.v, uv_dstoff + v_off, uvs, bw4, bh4, f.bx - 1, f.by, 2, rr.mv0, all_slots, slots_sh, rsid, false, lf2d)
                     h_off = 2u64
                 }
                 if bh4 == ss_ver {
                     let tf2d = AV1_FILTER_2D[(f.a.filter1[f.bx.to_u64()].to_u64() << 2u64) + f.a.filter0[f.bx.to_u64()].to_u64()]
                     let rr = f.rf.r[rowm1 + f.bx.to_u64()]
                     let riu = (rr.ref0 - 1i8).to_u64()
-                    do_mc_put(f.cur.w, f.cur.h, f.cur.layout, f.bw, f.bh, f.bitdepth, f.bd_max, f.svc_scale_x[riu], f.svc_scale_y[riu], f.svc_step_x[riu], f.svc_step_y[riu], mut f.cur.u, uv_dstoff + h_off, uvs, bw4, bh4, f.bx, f.by - 1, 1, rr.mv0, f.refp[riu], false, tf2d)
-                    do_mc_put(f.cur.w, f.cur.h, f.cur.layout, f.bw, f.bh, f.bitdepth, f.bd_max, f.svc_scale_x[riu], f.svc_scale_y[riu], f.svc_step_x[riu], f.svc_step_y[riu], mut f.cur.v, uv_dstoff + h_off, uvs, bw4, bh4, f.bx, f.by - 1, 2, rr.mv0, f.refp[riu], false, tf2d)
+                    let rsid = f.ref_slot_ids[riu]
+                    do_mc_put_s(f.cur.w, f.cur.h, f.cur.layout, f.bw, f.bh, f.bitdepth, f.bd_max, f.svc_scale_x[riu], f.svc_scale_y[riu], f.svc_step_x[riu], f.svc_step_y[riu], mut f.cur.u, uv_dstoff + h_off, uvs, bw4, bh4, f.bx, f.by - 1, 1, rr.mv0, all_slots, slots_sh, rsid, false, tf2d)
+                    do_mc_put_s(f.cur.w, f.cur.h, f.cur.layout, f.bw, f.bh, f.bitdepth, f.bd_max, f.svc_scale_x[riu], f.svc_scale_y[riu], f.svc_step_x[riu], f.svc_step_y[riu], mut f.cur.v, uv_dstoff + h_off, uvs, bw4, bh4, f.bx, f.by - 1, 2, rr.mv0, all_slots, slots_sh, rsid, false, tf2d)
                     v_off = 2u64 * uvs
                 }
-                do_mc_put(f.cur.w, f.cur.h, f.cur.layout, f.bw, f.bh, f.bitdepth, f.bd_max, f.svc_scale_x[r0u], f.svc_scale_y[r0u], f.svc_step_x[r0u], f.svc_step_y[r0u], mut f.cur.u, uv_dstoff + h_off + v_off, uvs, bw4, bh4, f.bx, f.by, 1, b.mv0, f.refp[r0u], false, f2d)
-                do_mc_put(f.cur.w, f.cur.h, f.cur.layout, f.bw, f.bh, f.bitdepth, f.bd_max, f.svc_scale_x[r0u], f.svc_scale_y[r0u], f.svc_step_x[r0u], f.svc_step_y[r0u], mut f.cur.v, uv_dstoff + h_off + v_off, uvs, bw4, bh4, f.bx, f.by, 2, b.mv0, f.refp[r0u], false, f2d)
+                do_mc_put_s(f.cur.w, f.cur.h, f.cur.layout, f.bw, f.bh, f.bitdepth, f.bd_max, f.svc_scale_x[r0u], f.svc_scale_y[r0u], f.svc_step_x[r0u], f.svc_step_y[r0u], mut f.cur.u, uv_dstoff + h_off + v_off, uvs, bw4, bh4, f.bx, f.by, 1, b.mv0, all_slots, slots_sh, r0_sid, false, f2d)
+                do_mc_put_s(f.cur.w, f.cur.h, f.cur.layout, f.bw, f.bh, f.bitdepth, f.bd_max, f.svc_scale_x[r0u], f.svc_scale_y[r0u], f.svc_step_x[r0u], f.svc_step_y[r0u], mut f.cur.v, uv_dstoff + h_off + v_off, uvs, bw4, bh4, f.bx, f.by, 2, b.mv0, all_slots, slots_sh, r0_sid, false, f2d)
             } else {
                 let use_c_warp = av1_imin(cbw4, cbh4) > 1 && ((b.inter_mode == GLOBALMV && f.gmv_warp_allowed[r0u]) || (b.motion_mode == MM_WARP && f.warpmv.wm_type > AV1_WM_TRANSLATION))
                 if use_c_warp {
                     let wmp = if b.motion_mode == MM_WARP { f.warpmv } else { f.hdr.gmv[r0u] }
-                    do_warp_put(f.bx, f.by, f.cur.layout, f.bitdepth, f.bd_max, mut f.cur.u, uv_dstoff, uvs, bs, 1, f.refp[r0u], wmp)
-                    do_warp_put(f.bx, f.by, f.cur.layout, f.bitdepth, f.bd_max, mut f.cur.v, uv_dstoff, uvs, bs, 2, f.refp[r0u], wmp)
+                    do_warp_put_s(f.bx, f.by, f.cur.layout, f.bitdepth, f.bd_max, mut f.cur.u, uv_dstoff, uvs, bs, 1, all_slots, slots_sh, r0_sid, wmp)
+                    do_warp_put_s(f.bx, f.by, f.cur.layout, f.bitdepth, f.bd_max, mut f.cur.v, uv_dstoff, uvs, bs, 2, all_slots, slots_sh, r0_sid, wmp)
                 } else {
                     let cbw_in = bw4 << (if bw4 == ss_hor { 1 } else { 0 })
                     let cbh_in = bh4 << (if bh4 == ss_ver { 1 } else { 0 })
                     let cbx_in = f.bx & (-1 - ss_hor)
                     let cby_in = f.by & (-1 - ss_ver)
-                    do_mc_put(f.cur.w, f.cur.h, f.cur.layout, f.bw, f.bh, f.bitdepth, f.bd_max, f.svc_scale_x[r0u], f.svc_scale_y[r0u], f.svc_step_x[r0u], f.svc_step_y[r0u], mut f.cur.u, uv_dstoff, uvs, cbw_in, cbh_in, cbx_in, cby_in, 1, b.mv0, f.refp[r0u], false, f2d)
+                    do_mc_put_s(f.cur.w, f.cur.h, f.cur.layout, f.bw, f.bh, f.bitdepth, f.bd_max, f.svc_scale_x[r0u], f.svc_scale_y[r0u], f.svc_step_x[r0u], f.svc_step_y[r0u], mut f.cur.u, uv_dstoff, uvs, cbw_in, cbh_in, cbx_in, cby_in, 1, b.mv0, all_slots, slots_sh, r0_sid, false, f2d)
                     if b.motion_mode == MM_OBMC {
-                        do_obmc(mut f, ts, uv_dstoff, uvs, bs, 1, by4, w4, h4)
+                        do_obmc(mut f, ts, all_slots, slots_sh, uv_dstoff, uvs, bs, 1, by4, w4, h4)
                     }
-                    do_mc_put(f.cur.w, f.cur.h, f.cur.layout, f.bw, f.bh, f.bitdepth, f.bd_max, f.svc_scale_x[r0u], f.svc_scale_y[r0u], f.svc_step_x[r0u], f.svc_step_y[r0u], mut f.cur.v, uv_dstoff, uvs, cbw_in, cbh_in, cbx_in, cby_in, 2, b.mv0, f.refp[r0u], false, f2d)
+                    do_mc_put_s(f.cur.w, f.cur.h, f.cur.layout, f.bw, f.bh, f.bitdepth, f.bd_max, f.svc_scale_x[r0u], f.svc_scale_y[r0u], f.svc_step_x[r0u], f.svc_step_y[r0u], mut f.cur.v, uv_dstoff, uvs, cbw_in, cbh_in, cbx_in, cby_in, 2, b.mv0, all_slots, slots_sh, r0_sid, false, f2d)
                     if b.motion_mode == MM_OBMC {
-                        do_obmc(mut f, ts, uv_dstoff, uvs, bs, 2, by4, w4, h4)
+                        do_obmc(mut f, ts, all_slots, slots_sh, uv_dstoff, uvs, bs, 2, by4, w4, h4)
                     }
                 }
                 if b.interintra_type != II_NONE {
@@ -1941,83 +2163,134 @@ priv fn recon_b_inter(
         let r1 = b.ref1.to_i32()
         let r0u = r0.to_u64()
         let r1u = r1.to_u64()
-
-        if b.inter_mode == GLOBALMV_GLOBALMV && f.gmv_warp_allowed[r0u] {
-            do_warp_prep(f.bx, f.by, f.cur.layout, f.bitdepth, mut f.comp_tmp0, (bw4 * 4).to_u64(), bs, 0, f.refp[r0u], f.hdr.gmv[r0u])
-        } else {
-            do_mc_prep(f.cur.w, f.cur.h, f.cur.layout, f.bitdepth, f.svc_scale_x[r0u], f.svc_scale_y[r0u], f.svc_step_x[r0u], f.svc_step_y[r0u], mut f.comp_tmp0, bw4, bh4, f.bx, f.by, 0, b.mv0, f.refp[r0u], f2d)
-        }
-        if b.inter_mode == GLOBALMV_GLOBALMV && f.gmv_warp_allowed[r1u] {
-            do_warp_prep(f.bx, f.by, f.cur.layout, f.bitdepth, mut f.comp_tmp1, (bw4 * 4).to_u64(), bs, 0, f.refp[r1u], f.hdr.gmv[r1u])
-        } else {
-            do_mc_prep(f.cur.w, f.cur.h, f.cur.layout, f.bitdepth, f.svc_scale_x[r1u], f.svc_scale_y[r1u], f.svc_step_x[r1u], f.svc_step_y[r1u], mut f.comp_tmp1, bw4, bh4, f.bx, f.by, 0, b.mv1, f.refp[r1u], f2d)
-        }
-
+        let r0_sid = f.ref_slot_ids[r0u]
+        let r1_sid = f.ref_slot_ids[r1u]
         let jnt_w = f.jnt_weights[(r0 * 7 + r1).to_u64()].to_i32()
         let ms = b.mask_sign.to_i32()
         let use_seg_mask = false
         let c_mask_off: u64 = 0u64
+        let is_simple_avg = b.comp_type == COMP_INTER_AVG || b.comp_type == COMP_INTER_WEIGHTED_AVG
+        let no_warp = !(b.inter_mode == GLOBALMV_GLOBALMV && (f.gmv_warp_allowed[r0u] || f.gmv_warp_allowed[r1u]))
 
-        if b.comp_type == COMP_INTER_AVG {
-            av1_mc_avg(mut f.cur.y, y_dstoff, ys, f.comp_tmp0, f.comp_tmp1, bw4 * 4, bh4 * 4, f.bitdepth, f.bd_max)
-        } else if b.comp_type == COMP_INTER_WEIGHTED_AVG {
-            av1_mc_w_avg(mut f.cur.y, y_dstoff, ys, f.comp_tmp0, f.comp_tmp1, bw4 * 4, bh4 * 4, jnt_w, f.bitdepth, f.bd_max)
-        } else if b.comp_type == COMP_INTER_SEG {
-            if ms == 0 {
-                av1_mc_w_mask(mut f.cur.y, y_dstoff, ys, f.comp_tmp0, f.comp_tmp1, bw4 * 4, bh4 * 4, mut f.seg_mask, ms, ss_hor, ss_ver, f.bitdepth, f.bd_max)
-            } else {
-                av1_mc_w_mask(mut f.cur.y, y_dstoff, ys, f.comp_tmp1, f.comp_tmp0, bw4 * 4, bh4 * 4, mut f.seg_mask, ms, ss_hor, ss_ver, f.bitdepth, f.bd_max)
+        let y_direct_done = false
+        if is_simple_avg && no_warp && ((b.mv0.x.to_i32() | b.mv0.y.to_i32() | b.mv1.x.to_i32() | b.mv1.y.to_i32()) & 7) == 0 {
+            let y_wpx = bw4 * 4
+            let y_hpx = bh4 * 4
+            let dx0 = f.bx * 4 + (b.mv0.x.to_i32() >> 3)
+            let dy0 = f.by * 4 + (b.mv0.y.to_i32() >> 3)
+            let dx1 = f.bx * 4 + (b.mv1.x.to_i32() >> 3)
+            let dy1 = f.by * 4 + (b.mv1.y.to_i32() >> 3)
+            if dx0 >= 0 && dx0 + y_wpx <= f.cur.w && dy0 >= 0 && dy0 + y_hpx <= f.cur.h
+                && dx1 >= 0 && dx1 + y_wpx <= f.cur.w && dy1 >= 0 && dy1 + y_hpx <= f.cur.h
+            {
+                y_direct_done = av1_direct_comp_y(
+                    all_slots, slots_sh, r0_sid, r1_sid, f.cur.w, f.cur.h,
+                    dx0, dy0, dx1, dy1, y_wpx, y_hpx,
+                    b.comp_type == COMP_INTER_AVG, jnt_w, mut f.cur.y, y_dstoff, ys
+                )
             }
-            use_seg_mask = true
-        } else {
-            let ymoff = wedge_mask_off(wm, 0, bs, 0, b.wedge_idx.to_i32())
-            if ms == 0 {
-                av1_mc_mask(mut f.cur.y, y_dstoff, ys, f.comp_tmp0, f.comp_tmp1, bw4 * 4, bh4 * 4, wm.data, ymoff, f.bitdepth, f.bd_max)
+        }
+
+        if !y_direct_done {
+            if b.inter_mode == GLOBALMV_GLOBALMV && f.gmv_warp_allowed[r0u] {
+                do_warp_prep_s(f.bx, f.by, f.cur.layout, f.bitdepth, mut f.comp_tmp0, (bw4 * 4).to_u64(), bs, 0, all_slots, slots_sh, r0_sid, f.hdr.gmv[r0u])
             } else {
-                av1_mc_mask(mut f.cur.y, y_dstoff, ys, f.comp_tmp1, f.comp_tmp0, bw4 * 4, bh4 * 4, wm.data, ymoff, f.bitdepth, f.bd_max)
+                do_mc_prep_s(f.cur.w, f.cur.h, f.cur.layout, f.bitdepth, f.svc_scale_x[r0u], f.svc_scale_y[r0u], f.svc_step_x[r0u], f.svc_step_y[r0u], mut f.comp_tmp0, bw4, bh4, f.bx, f.by, 0, b.mv0, all_slots, slots_sh, r0_sid, f2d)
             }
-            if has_chroma {
-                c_mask_off = wedge_mask_off(wm, chr_lay_idx, bs, ms, b.wedge_idx.to_i32())
+            if b.inter_mode == GLOBALMV_GLOBALMV && f.gmv_warp_allowed[r1u] {
+                do_warp_prep_s(f.bx, f.by, f.cur.layout, f.bitdepth, mut f.comp_tmp1, (bw4 * 4).to_u64(), bs, 0, all_slots, slots_sh, r1_sid, f.hdr.gmv[r1u])
+            } else {
+                do_mc_prep_s(f.cur.w, f.cur.h, f.cur.layout, f.bitdepth, f.svc_scale_x[r1u], f.svc_scale_y[r1u], f.svc_step_x[r1u], f.svc_step_y[r1u], mut f.comp_tmp1, bw4, bh4, f.bx, f.by, 0, b.mv1, all_slots, slots_sh, r1_sid, f2d)
+            }
+
+            if b.comp_type == COMP_INTER_AVG {
+                av1_mc_avg(mut f.cur.y, y_dstoff, ys, f.comp_tmp0, f.comp_tmp1, bw4 * 4, bh4 * 4, f.bitdepth, f.bd_max)
+            } else if b.comp_type == COMP_INTER_WEIGHTED_AVG {
+                av1_mc_w_avg(mut f.cur.y, y_dstoff, ys, f.comp_tmp0, f.comp_tmp1, bw4 * 4, bh4 * 4, jnt_w, f.bitdepth, f.bd_max)
+            } else if b.comp_type == COMP_INTER_SEG {
+                if ms == 0 {
+                    av1_mc_w_mask(mut f.cur.y, y_dstoff, ys, f.comp_tmp0, f.comp_tmp1, bw4 * 4, bh4 * 4, mut f.seg_mask, ms, ss_hor, ss_ver, f.bitdepth, f.bd_max)
+                } else {
+                    av1_mc_w_mask(mut f.cur.y, y_dstoff, ys, f.comp_tmp1, f.comp_tmp0, bw4 * 4, bh4 * 4, mut f.seg_mask, ms, ss_hor, ss_ver, f.bitdepth, f.bd_max)
+                }
+                use_seg_mask = true
+            } else {
+                let ymoff = wedge_mask_off(wm, 0, bs, 0, b.wedge_idx.to_i32())
+                if ms == 0 {
+                    av1_mc_mask(mut f.cur.y, y_dstoff, ys, f.comp_tmp0, f.comp_tmp1, bw4 * 4, bh4 * 4, wm.data, ymoff, f.bitdepth, f.bd_max)
+                } else {
+                    av1_mc_mask(mut f.cur.y, y_dstoff, ys, f.comp_tmp1, f.comp_tmp0, bw4 * 4, bh4 * 4, wm.data, ymoff, f.bitdepth, f.bd_max)
+                }
+                if has_chroma {
+                    c_mask_off = wedge_mask_off(wm, chr_lay_idx, bs, ms, b.wedge_idx.to_i32())
+                }
             }
         }
 
         if has_chroma {
             let cw_px = (bw4 * 4) >> ss_hor
             let ch_px = (bh4 * 4) >> ss_ver
-            for pl in 0i32..2i32 {
-                if b.inter_mode == GLOBALMV_GLOBALMV && av1_imin(cbw4, cbh4) > 1 && f.gmv_warp_allowed[r0u] {
-                    do_warp_prep(f.bx, f.by, f.cur.layout, f.bitdepth, mut f.comp_tmp0, cw_px.to_u64(), bs, 1 + pl, f.refp[r0u], f.hdr.gmv[r0u])
-                } else {
-                    do_mc_prep(f.cur.w, f.cur.h, f.cur.layout, f.bitdepth, f.svc_scale_x[r0u], f.svc_scale_y[r0u], f.svc_step_x[r0u], f.svc_step_y[r0u], mut f.comp_tmp0, bw4, bh4, f.bx, f.by, 1 + pl, b.mv0, f.refp[r0u], f2d)
+            let c_direct_done = false
+            let cmx_mask = 15 >> (1 - ss_hor)
+            let cmy_mask = 15 >> (1 - ss_ver)
+            if is_simple_avg && no_warp
+                && ((b.mv0.x.to_i32() | b.mv1.x.to_i32()) & cmx_mask) == 0
+                && ((b.mv0.y.to_i32() | b.mv1.y.to_i32()) & cmy_mask) == 0
+            {
+                let h_mul = 4 >> ss_hor
+                let v_mul = 4 >> ss_ver
+                let ciw = (f.cur.w + ss_hor) >> ss_hor
+                let cih = (f.cur.h + ss_ver) >> ss_ver
+                let dx0 = f.bx * h_mul + (b.mv0.x.to_i32() >> (3 + ss_hor))
+                let dy0 = f.by * v_mul + (b.mv0.y.to_i32() >> (3 + ss_ver))
+                let dx1 = f.bx * h_mul + (b.mv1.x.to_i32() >> (3 + ss_hor))
+                let dy1 = f.by * v_mul + (b.mv1.y.to_i32() >> (3 + ss_ver))
+                if dx0 >= 0 && dx0 + cw_px <= ciw && dy0 >= 0 && dy0 + ch_px <= cih
+                    && dx1 >= 0 && dx1 + cw_px <= ciw && dy1 >= 0 && dy1 + ch_px <= cih
+                {
+                    c_direct_done = av1_direct_comp_uv(
+                        all_slots, slots_sh, r0_sid, r1_sid, f.cur.w, f.cur.h,
+                        dx0, dy0, dx1, dy1, cw_px, ch_px,
+                        b.comp_type == COMP_INTER_AVG, jnt_w, mut f.cur.u, mut f.cur.v, uv_dstoff, uvs
+                    )
                 }
-                if b.inter_mode == GLOBALMV_GLOBALMV && av1_imin(cbw4, cbh4) > 1 && f.gmv_warp_allowed[r1u] {
-                    do_warp_prep(f.bx, f.by, f.cur.layout, f.bitdepth, mut f.comp_tmp1, cw_px.to_u64(), bs, 1 + pl, f.refp[r1u], f.hdr.gmv[r1u])
-                } else {
-                    do_mc_prep(f.cur.w, f.cur.h, f.cur.layout, f.bitdepth, f.svc_scale_x[r1u], f.svc_scale_y[r1u], f.svc_step_x[r1u], f.svc_step_y[r1u], mut f.comp_tmp1, bw4, bh4, f.bx, f.by, 1 + pl, b.mv1, f.refp[r1u], f2d)
-                }
-                if pl == 0 {
-                    if b.comp_type == COMP_INTER_AVG {
-                        av1_mc_avg(mut f.cur.u, uv_dstoff, uvs, f.comp_tmp0, f.comp_tmp1, cw_px, ch_px, f.bitdepth, f.bd_max)
-                    } else if b.comp_type == COMP_INTER_WEIGHTED_AVG {
-                        av1_mc_w_avg(mut f.cur.u, uv_dstoff, uvs, f.comp_tmp0, f.comp_tmp1, cw_px, ch_px, jnt_w, f.bitdepth, f.bd_max)
-                    } else if use_seg_mask {
-                        if ms == 0 { av1_mc_mask(mut f.cur.u, uv_dstoff, uvs, f.comp_tmp0, f.comp_tmp1, cw_px, ch_px, f.seg_mask, 0u64, f.bitdepth, f.bd_max) }
-                        else { av1_mc_mask(mut f.cur.u, uv_dstoff, uvs, f.comp_tmp1, f.comp_tmp0, cw_px, ch_px, f.seg_mask, 0u64, f.bitdepth, f.bd_max) }
+            }
+            if !c_direct_done {
+                for pl in 0i32..2i32 {
+                    if b.inter_mode == GLOBALMV_GLOBALMV && av1_imin(cbw4, cbh4) > 1 && f.gmv_warp_allowed[r0u] {
+                        do_warp_prep_s(f.bx, f.by, f.cur.layout, f.bitdepth, mut f.comp_tmp0, cw_px.to_u64(), bs, 1 + pl, all_slots, slots_sh, r0_sid, f.hdr.gmv[r0u])
                     } else {
-                        if ms == 0 { av1_mc_mask(mut f.cur.u, uv_dstoff, uvs, f.comp_tmp0, f.comp_tmp1, cw_px, ch_px, wm.data, c_mask_off, f.bitdepth, f.bd_max) }
-                        else { av1_mc_mask(mut f.cur.u, uv_dstoff, uvs, f.comp_tmp1, f.comp_tmp0, cw_px, ch_px, wm.data, c_mask_off, f.bitdepth, f.bd_max) }
+                        do_mc_prep_s(f.cur.w, f.cur.h, f.cur.layout, f.bitdepth, f.svc_scale_x[r0u], f.svc_scale_y[r0u], f.svc_step_x[r0u], f.svc_step_y[r0u], mut f.comp_tmp0, bw4, bh4, f.bx, f.by, 1 + pl, b.mv0, all_slots, slots_sh, r0_sid, f2d)
                     }
-                } else {
-                    if b.comp_type == COMP_INTER_AVG {
-                        av1_mc_avg(mut f.cur.v, uv_dstoff, uvs, f.comp_tmp0, f.comp_tmp1, cw_px, ch_px, f.bitdepth, f.bd_max)
-                    } else if b.comp_type == COMP_INTER_WEIGHTED_AVG {
-                        av1_mc_w_avg(mut f.cur.v, uv_dstoff, uvs, f.comp_tmp0, f.comp_tmp1, cw_px, ch_px, jnt_w, f.bitdepth, f.bd_max)
-                    } else if use_seg_mask {
-                        if ms == 0 { av1_mc_mask(mut f.cur.v, uv_dstoff, uvs, f.comp_tmp0, f.comp_tmp1, cw_px, ch_px, f.seg_mask, 0u64, f.bitdepth, f.bd_max) }
-                        else { av1_mc_mask(mut f.cur.v, uv_dstoff, uvs, f.comp_tmp1, f.comp_tmp0, cw_px, ch_px, f.seg_mask, 0u64, f.bitdepth, f.bd_max) }
+                    if b.inter_mode == GLOBALMV_GLOBALMV && av1_imin(cbw4, cbh4) > 1 && f.gmv_warp_allowed[r1u] {
+                        do_warp_prep_s(f.bx, f.by, f.cur.layout, f.bitdepth, mut f.comp_tmp1, cw_px.to_u64(), bs, 1 + pl, all_slots, slots_sh, r1_sid, f.hdr.gmv[r1u])
                     } else {
-                        if ms == 0 { av1_mc_mask(mut f.cur.v, uv_dstoff, uvs, f.comp_tmp0, f.comp_tmp1, cw_px, ch_px, wm.data, c_mask_off, f.bitdepth, f.bd_max) }
-                        else { av1_mc_mask(mut f.cur.v, uv_dstoff, uvs, f.comp_tmp1, f.comp_tmp0, cw_px, ch_px, wm.data, c_mask_off, f.bitdepth, f.bd_max) }
+                        do_mc_prep_s(f.cur.w, f.cur.h, f.cur.layout, f.bitdepth, f.svc_scale_x[r1u], f.svc_scale_y[r1u], f.svc_step_x[r1u], f.svc_step_y[r1u], mut f.comp_tmp1, bw4, bh4, f.bx, f.by, 1 + pl, b.mv1, all_slots, slots_sh, r1_sid, f2d)
+                    }
+                    if pl == 0 {
+                        if b.comp_type == COMP_INTER_AVG {
+                            av1_mc_avg(mut f.cur.u, uv_dstoff, uvs, f.comp_tmp0, f.comp_tmp1, cw_px, ch_px, f.bitdepth, f.bd_max)
+                        } else if b.comp_type == COMP_INTER_WEIGHTED_AVG {
+                            av1_mc_w_avg(mut f.cur.u, uv_dstoff, uvs, f.comp_tmp0, f.comp_tmp1, cw_px, ch_px, jnt_w, f.bitdepth, f.bd_max)
+                        } else if use_seg_mask {
+                            if ms == 0 { av1_mc_mask(mut f.cur.u, uv_dstoff, uvs, f.comp_tmp0, f.comp_tmp1, cw_px, ch_px, f.seg_mask, 0u64, f.bitdepth, f.bd_max) }
+                            else { av1_mc_mask(mut f.cur.u, uv_dstoff, uvs, f.comp_tmp1, f.comp_tmp0, cw_px, ch_px, f.seg_mask, 0u64, f.bitdepth, f.bd_max) }
+                        } else {
+                            if ms == 0 { av1_mc_mask(mut f.cur.u, uv_dstoff, uvs, f.comp_tmp0, f.comp_tmp1, cw_px, ch_px, wm.data, c_mask_off, f.bitdepth, f.bd_max) }
+                            else { av1_mc_mask(mut f.cur.u, uv_dstoff, uvs, f.comp_tmp1, f.comp_tmp0, cw_px, ch_px, wm.data, c_mask_off, f.bitdepth, f.bd_max) }
+                        }
+                    } else {
+                        if b.comp_type == COMP_INTER_AVG {
+                            av1_mc_avg(mut f.cur.v, uv_dstoff, uvs, f.comp_tmp0, f.comp_tmp1, cw_px, ch_px, f.bitdepth, f.bd_max)
+                        } else if b.comp_type == COMP_INTER_WEIGHTED_AVG {
+                            av1_mc_w_avg(mut f.cur.v, uv_dstoff, uvs, f.comp_tmp0, f.comp_tmp1, cw_px, ch_px, jnt_w, f.bitdepth, f.bd_max)
+                        } else if use_seg_mask {
+                            if ms == 0 { av1_mc_mask(mut f.cur.v, uv_dstoff, uvs, f.comp_tmp0, f.comp_tmp1, cw_px, ch_px, f.seg_mask, 0u64, f.bitdepth, f.bd_max) }
+                            else { av1_mc_mask(mut f.cur.v, uv_dstoff, uvs, f.comp_tmp1, f.comp_tmp0, cw_px, ch_px, f.seg_mask, 0u64, f.bitdepth, f.bd_max) }
+                        } else {
+                            if ms == 0 { av1_mc_mask(mut f.cur.v, uv_dstoff, uvs, f.comp_tmp0, f.comp_tmp1, cw_px, ch_px, wm.data, c_mask_off, f.bitdepth, f.bd_max) }
+                            else { av1_mc_mask(mut f.cur.v, uv_dstoff, uvs, f.comp_tmp1, f.comp_tmp0, cw_px, ch_px, wm.data, c_mask_off, f.bitdepth, f.bd_max) }
+                        }
                     }
                 }
             }
@@ -2788,10 +3061,13 @@ priv fn find_odd_zero(buf: Vec<u8>, off: u64, len: i32) -> bool {
     return false
 }
 
+@overflow(wrap)
 priv fn decode_b(
     mut f: Av1FrameCtx,
     mut ts: Av1TileState,
     data: [u8],
+    all_slots: [Av1RefSlot],
+    slots_sh: [std.sync.Shared<Av1RefSlot>],
     wm: Av1WedgeMasks,
     bs: u8,
     intra_edge_flags: u8,
@@ -3240,7 +3516,7 @@ priv fn decode_b(
         b.mv0 = Av1Mv { y: ((src_top - f.by * 4) * 8).to_i16(), x: ((src_left - f.bx * 4) * 8).to_i16() }
 
         b = read_vartx_tree(mut f, mut ts, data, mut b, bs, by4)
-        recon_b_inter(mut f, mut ts, data, wm, bs, b)
+        recon_b_inter(mut f, mut ts, data, all_slots, slots_sh, wm, bs, b)
 
         let rmv = Av1RefMvsBlock { mv0: b.mv0, mv1: av1_mv_zero(), ref0: 0i8, ref1: -1i8, bs, mf: 0u8 }
         av1_refmvs_splat(mut f.rf, rmv, f.bx, f.by, bw4, bh4)
@@ -3543,7 +3819,7 @@ priv fn decode_b(
         b.filter2d = AV1_FILTER_2D[(filt1.to_u64() << 2u64) + filt0.to_u64()]
 
         b = read_vartx_tree(mut f, mut ts, data, mut b, bs, by4)
-        recon_b_inter(mut f, mut ts, data, wm, bs, b)
+        recon_b_inter(mut f, mut ts, data, all_slots, slots_sh, wm, bs, b)
 
         // Loopfilter record (inter)
         if f.hdr.lf_level_y0 != 0 || f.hdr.lf_level_y1 != 0 {
@@ -3644,6 +3920,8 @@ priv fn decode_sb(
     mut f: Av1FrameCtx,
     mut ts: Av1TileState,
     data: [u8],
+    all_slots: [Av1RefSlot],
+    slots_sh: [std.sync.Shared<Av1RefSlot>],
     et: Av1EdgeTree,
     wm: Av1WedgeMasks,
     bl: u8,
@@ -3655,7 +3933,7 @@ priv fn decode_sb(
     let node = et.nodes[node_idx]
 
     if !have_h_split && !have_v_split {
-        return decode_sb(mut f, mut ts, data, et, wm, bl + 1u8, node.child0.to_u64())
+        return decode_sb(mut f, mut ts, data, all_slots, slots_sh, et, wm, bl + 1u8, node.child0.to_u64())
     }
 
     let ax8 = (f.bx >> 1).to_u64()
@@ -3675,98 +3953,98 @@ priv fn decode_sb(
         let b1 = AV1_BLOCK_SIZES[bs_base + 1u64]
 
         if bp == PART_NONE {
-            if !decode_b(mut f, mut ts, data, wm, b0, node.o) { return false }
+            if !decode_b(mut f, mut ts, data, all_slots, slots_sh, wm, b0, node.o) { return false }
         } else if bp == PART_H {
-            if !decode_b(mut f, mut ts, data, wm, b0, node.h0) { return false }
+            if !decode_b(mut f, mut ts, data, all_slots, slots_sh, wm, b0, node.h0) { return false }
             f.by += hsz
-            if !decode_b(mut f, mut ts, data, wm, b0, node.h1) { return false }
+            if !decode_b(mut f, mut ts, data, all_slots, slots_sh, wm, b0, node.h1) { return false }
             f.by -= hsz
         } else if bp == PART_V {
-            if !decode_b(mut f, mut ts, data, wm, b0, node.v0) { return false }
+            if !decode_b(mut f, mut ts, data, all_slots, slots_sh, wm, b0, node.v0) { return false }
             f.bx += hsz
-            if !decode_b(mut f, mut ts, data, wm, b0, node.v1) { return false }
+            if !decode_b(mut f, mut ts, data, all_slots, slots_sh, wm, b0, node.v1) { return false }
             f.bx -= hsz
         } else if bp == PART_SPLIT {
             if bl == BL_8X8 {
-                if !decode_b(mut f, mut ts, data, wm, BS_4x4, EDGE_ALL_TOP_HAS_RIGHT | EDGE_ALL_LEFT_HAS_BOTTOM) { return false }
+                if !decode_b(mut f, mut ts, data, all_slots, slots_sh, wm, BS_4x4, EDGE_ALL_TOP_HAS_RIGHT | EDGE_ALL_LEFT_HAS_BOTTOM) { return false }
                 let tl_f = f.tl_4x4_filter
                 f.bx += 1
-                if !decode_b(mut f, mut ts, data, wm, BS_4x4, node.split0) { return false }
+                if !decode_b(mut f, mut ts, data, all_slots, slots_sh, wm, BS_4x4, node.split0) { return false }
                 f.bx -= 1
                 f.by += 1
-                if !decode_b(mut f, mut ts, data, wm, BS_4x4, node.split1) { return false }
+                if !decode_b(mut f, mut ts, data, all_slots, slots_sh, wm, BS_4x4, node.split1) { return false }
                 f.bx += 1
                 f.tl_4x4_filter = tl_f
-                if !decode_b(mut f, mut ts, data, wm, BS_4x4, node.split2) { return false }
+                if !decode_b(mut f, mut ts, data, all_slots, slots_sh, wm, BS_4x4, node.split2) { return false }
                 f.bx -= 1
                 f.by -= 1
             } else {
-                if !decode_sb(mut f, mut ts, data, et, wm, bl + 1u8, node.child0.to_u64()) { return false }
+                if !decode_sb(mut f, mut ts, data, all_slots, slots_sh, et, wm, bl + 1u8, node.child0.to_u64()) { return false }
                 f.bx += hsz
-                if !decode_sb(mut f, mut ts, data, et, wm, bl + 1u8, node.child1.to_u64()) { return false }
+                if !decode_sb(mut f, mut ts, data, all_slots, slots_sh, et, wm, bl + 1u8, node.child1.to_u64()) { return false }
                 f.bx -= hsz
                 f.by += hsz
-                if !decode_sb(mut f, mut ts, data, et, wm, bl + 1u8, node.child2.to_u64()) { return false }
+                if !decode_sb(mut f, mut ts, data, all_slots, slots_sh, et, wm, bl + 1u8, node.child2.to_u64()) { return false }
                 f.bx += hsz
-                if !decode_sb(mut f, mut ts, data, et, wm, bl + 1u8, node.child3.to_u64()) { return false }
+                if !decode_sb(mut f, mut ts, data, all_slots, slots_sh, et, wm, bl + 1u8, node.child3.to_u64()) { return false }
                 f.bx -= hsz
                 f.by -= hsz
             }
         } else if bp == PART_T_TOP_SPLIT {
-            if !decode_b(mut f, mut ts, data, wm, b0, EDGE_ALL_TOP_HAS_RIGHT | EDGE_ALL_LEFT_HAS_BOTTOM) { return false }
+            if !decode_b(mut f, mut ts, data, all_slots, slots_sh, wm, b0, EDGE_ALL_TOP_HAS_RIGHT | EDGE_ALL_LEFT_HAS_BOTTOM) { return false }
             f.bx += hsz
-            if !decode_b(mut f, mut ts, data, wm, b0, node.v1) { return false }
+            if !decode_b(mut f, mut ts, data, all_slots, slots_sh, wm, b0, node.v1) { return false }
             f.bx -= hsz
             f.by += hsz
-            if !decode_b(mut f, mut ts, data, wm, b1, node.h1) { return false }
+            if !decode_b(mut f, mut ts, data, all_slots, slots_sh, wm, b1, node.h1) { return false }
             f.by -= hsz
         } else if bp == PART_T_BOTTOM_SPLIT {
-            if !decode_b(mut f, mut ts, data, wm, b0, node.h0) { return false }
+            if !decode_b(mut f, mut ts, data, all_slots, slots_sh, wm, b0, node.h0) { return false }
             f.by += hsz
-            if !decode_b(mut f, mut ts, data, wm, b1, node.v0) { return false }
+            if !decode_b(mut f, mut ts, data, all_slots, slots_sh, wm, b1, node.v0) { return false }
             f.bx += hsz
-            if !decode_b(mut f, mut ts, data, wm, b1, 0u8) { return false }
+            if !decode_b(mut f, mut ts, data, all_slots, slots_sh, wm, b1, 0u8) { return false }
             f.bx -= hsz
             f.by -= hsz
         } else if bp == PART_T_LEFT_SPLIT {
-            if !decode_b(mut f, mut ts, data, wm, b0, EDGE_ALL_TOP_HAS_RIGHT | EDGE_ALL_LEFT_HAS_BOTTOM) { return false }
+            if !decode_b(mut f, mut ts, data, all_slots, slots_sh, wm, b0, EDGE_ALL_TOP_HAS_RIGHT | EDGE_ALL_LEFT_HAS_BOTTOM) { return false }
             f.by += hsz
-            if !decode_b(mut f, mut ts, data, wm, b0, node.h1) { return false }
+            if !decode_b(mut f, mut ts, data, all_slots, slots_sh, wm, b0, node.h1) { return false }
             f.by -= hsz
             f.bx += hsz
-            if !decode_b(mut f, mut ts, data, wm, b1, node.v1) { return false }
+            if !decode_b(mut f, mut ts, data, all_slots, slots_sh, wm, b1, node.v1) { return false }
             f.bx -= hsz
         } else if bp == PART_T_RIGHT_SPLIT {
-            if !decode_b(mut f, mut ts, data, wm, b0, node.v0) { return false }
+            if !decode_b(mut f, mut ts, data, all_slots, slots_sh, wm, b0, node.v0) { return false }
             f.bx += hsz
-            if !decode_b(mut f, mut ts, data, wm, b1, node.h0) { return false }
+            if !decode_b(mut f, mut ts, data, all_slots, slots_sh, wm, b1, node.h0) { return false }
             f.by += hsz
-            if !decode_b(mut f, mut ts, data, wm, b1, 0u8) { return false }
+            if !decode_b(mut f, mut ts, data, all_slots, slots_sh, wm, b1, 0u8) { return false }
             f.by -= hsz
             f.bx -= hsz
         } else if bp == PART_H4 {
             let qsz = hsz >> 1
-            if !decode_b(mut f, mut ts, data, wm, b0, node.h0) { return false }
+            if !decode_b(mut f, mut ts, data, all_slots, slots_sh, wm, b0, node.h0) { return false }
             f.by += qsz
-            if !decode_b(mut f, mut ts, data, wm, b0, node.h4) { return false }
+            if !decode_b(mut f, mut ts, data, all_slots, slots_sh, wm, b0, node.h4) { return false }
             f.by += qsz
-            if !decode_b(mut f, mut ts, data, wm, b0, EDGE_ALL_LEFT_HAS_BOTTOM) { return false }
+            if !decode_b(mut f, mut ts, data, all_slots, slots_sh, wm, b0, EDGE_ALL_LEFT_HAS_BOTTOM) { return false }
             f.by += qsz
             if f.by < f.bh {
-                if !decode_b(mut f, mut ts, data, wm, b0, node.h1) { return false }
+                if !decode_b(mut f, mut ts, data, all_slots, slots_sh, wm, b0, node.h1) { return false }
             }
             f.by -= qsz * 3
         } else {
             // PART_V4
             let qsz = hsz >> 1
-            if !decode_b(mut f, mut ts, data, wm, b0, node.v0) { return false }
+            if !decode_b(mut f, mut ts, data, all_slots, slots_sh, wm, b0, node.v0) { return false }
             f.bx += qsz
-            if !decode_b(mut f, mut ts, data, wm, b0, node.v4) { return false }
+            if !decode_b(mut f, mut ts, data, all_slots, slots_sh, wm, b0, node.v4) { return false }
             f.bx += qsz
-            if !decode_b(mut f, mut ts, data, wm, b0, EDGE_ALL_TOP_HAS_RIGHT) { return false }
+            if !decode_b(mut f, mut ts, data, all_slots, slots_sh, wm, b0, EDGE_ALL_TOP_HAS_RIGHT) { return false }
             f.bx += qsz
             if f.bx < f.bw {
-                if !decode_b(mut f, mut ts, data, wm, b0, node.v1) { return false }
+                if !decode_b(mut f, mut ts, data, all_slots, slots_sh, wm, b0, node.v1) { return false }
             }
             f.bx -= qsz * 3
         }
@@ -3774,28 +4052,28 @@ priv fn decode_sb(
         let is_split = av1_msac_bool(mut ts.msac, data, gather_top_partition_prob(ts.cdf, pc_off, bl))
         if is_split != 0u32 {
             bp = PART_SPLIT
-            if !decode_sb(mut f, mut ts, data, et, wm, bl + 1u8, node.child0.to_u64()) { return false }
+            if !decode_sb(mut f, mut ts, data, all_slots, slots_sh, et, wm, bl + 1u8, node.child0.to_u64()) { return false }
             f.bx += hsz
-            if !decode_sb(mut f, mut ts, data, et, wm, bl + 1u8, node.child1.to_u64()) { return false }
+            if !decode_sb(mut f, mut ts, data, all_slots, slots_sh, et, wm, bl + 1u8, node.child1.to_u64()) { return false }
             f.bx -= hsz
         } else {
             bp = PART_H
             let b0 = AV1_BLOCK_SIZES[((bl.to_i32() * 10 + PART_H.to_i32()) * 2).to_u64()]
-            if !decode_b(mut f, mut ts, data, wm, b0, node.h0) { return false }
+            if !decode_b(mut f, mut ts, data, all_slots, slots_sh, wm, b0, node.h0) { return false }
         }
     } else {
         let is_split = av1_msac_bool(mut ts.msac, data, gather_left_partition_prob(ts.cdf, pc_off, bl))
         if f.cur.layout == AV1_LAYOUT_I422 && is_split == 0u32 { return false }
         if is_split != 0u32 {
             bp = PART_SPLIT
-            if !decode_sb(mut f, mut ts, data, et, wm, bl + 1u8, node.child0.to_u64()) { return false }
+            if !decode_sb(mut f, mut ts, data, all_slots, slots_sh, et, wm, bl + 1u8, node.child0.to_u64()) { return false }
             f.by += hsz
-            if !decode_sb(mut f, mut ts, data, et, wm, bl + 1u8, node.child2.to_u64()) { return false }
+            if !decode_sb(mut f, mut ts, data, all_slots, slots_sh, et, wm, bl + 1u8, node.child2.to_u64()) { return false }
             f.by -= hsz
         } else {
             bp = PART_V
             let b0 = AV1_BLOCK_SIZES[((bl.to_i32() * 10 + PART_V.to_i32()) * 2).to_u64()]
-            if !decode_b(mut f, mut ts, data, wm, b0, node.v0) { return false }
+            if !decode_b(mut f, mut ts, data, all_slots, slots_sh, wm, b0, node.v0) { return false }
         }
     }
 
@@ -3834,11 +4112,14 @@ priv fn decode_frame_full(
     seq: Av1SeqHdr,
     hdr: Av1FrameHdr,
     tile_groups: Vec<Av1TileGroupData>,
-    refs: Vec<Av1RefSlot>,
+    all_slots: [Av1RefSlot],
+    slots_sh: [std.sync.Shared<Av1RefSlot>],
+    slot_map: [i32; 8],
     in_cdf: Vec<u16>,
     et: Av1EdgeTree,
     wm: Av1WedgeMasks,
     qm_data: Vec<u8>,
+    planes: std.sync.Mutex<bffmpeg.avutil.pool.State>,
 ) -> Option<(Av1Pic, Vec<u16>, Vec<u8>, bool, u64, Vec<Av1TemporalBlock>, bool, u64, [i32; 7])> {
     let bpc = 8 + 2 * seq.hbd.to_i32()
     let bd_max = (1 << bpc) - 1
@@ -3846,9 +4127,10 @@ priv fn decode_frame_full(
     let ss_ver = if seq.layout == AV1_LAYOUT_I420 { 1 } else { 0 }
     let has_chroma = seq.layout != AV1_LAYOUT_I400
 
-    let refp: Vec<Av1Pic> = []
+    let ref_slot_ids: [u64; 7] = [0u64; 7]
     let refpoc: [i32; 7] = [0; 7]
     let ref_coded_w: [i32; 7] = [0; 7]
+    let ref_h: [i32; 7] = [0; 7]
     let svc_scale_x: [i32; 7] = [0; 7]
     let svc_scale_y: [i32; 7] = [0; 7]
     let svc_step_x: [i32; 7] = [0; 7]
@@ -3858,22 +4140,27 @@ priv fn decode_frame_full(
 
     if av1_is_inter_or_switch(hdr) {
         if hdr.primary_ref_frame != AV1_PRIMARY_REF_NONE {
-            let pr = hdr.refidx[hdr.primary_ref_frame.to_u64()].to_u64()
-            if !refs[pr].pic.valid { return .None }
+            let pr_raw = slot_map[hdr.refidx[hdr.primary_ref_frame.to_u64()].to_u64()]
+            if pr_raw < 0i32 || !with_ref_slot<bool>(all_slots, slots_sh, pr_raw.to_u64(), { sl => sl.pic.valid }) { return .None }
         }
         for i in 0i32..7i32 {
             let iu = i.to_u64()
-            let ridx = hdr.refidx[iu].to_u64()
-            let rp = refs[ridx].pic
-            if !rp.valid { return .None }
-            if hdr.width0 * 2 < rp.w || hdr.height * 2 < rp.h || hdr.width0 > rp.w * 16 || hdr.height > rp.h * 16 { return .None }
-            if seq.layout != rp.layout || bpc != rp.bpc { return .None }
-            refp.push(av1_pic_clone(rp))
-            ref_coded_w[iu] = rp.frame_hdr.width0
-            refpoc[iu] = rp.frame_hdr.frame_offset.to_i32()
-            if hdr.width0 != rp.w || hdr.height != rp.h {
-                svc_scale_x[iu] = scale_fac(rp.w, hdr.width0)
-                svc_scale_y[iu] = scale_fac(rp.h, hdr.height)
+            let ridx_raw = slot_map[hdr.refidx[iu].to_u64()]
+            if ridx_raw < 0i32 { return .None }
+            let ridx = ridx_raw.to_u64()
+            ref_slot_ids[iu] = ridx
+            let (rp_valid, rp_w, rp_h, rp_lay, rp_bpc, rp_cw, rp_fo) = with_ref_slot<(bool, i32, i32, u8, i32, i32, i32)>(all_slots, slots_sh, ridx, { sl =>
+                (sl.pic.valid, sl.pic.w, sl.pic.h, sl.pic.layout, sl.pic.bpc, sl.pic.frame_hdr.width0, sl.pic.frame_hdr.frame_offset.to_i32())
+            })
+            if !rp_valid { return .None }
+            if hdr.width0 * 2 < rp_w || hdr.height * 2 < rp_h || hdr.width0 > rp_w * 16 || hdr.height > rp_h * 16 { return .None }
+            if seq.layout != rp_lay || bpc != rp_bpc { return .None }
+            ref_coded_w[iu] = rp_cw
+            ref_h[iu] = rp_h
+            refpoc[iu] = rp_fo
+            if hdr.width0 != rp_w || hdr.height != rp_h {
+                svc_scale_x[iu] = scale_fac(rp_w, hdr.width0)
+                svc_scale_y[iu] = scale_fac(rp_h, hdr.height)
                 svc_step_x[iu] = (svc_scale_x[iu] + 8) >> 4
                 svc_step_y[iu] = (svc_scale_y[iu] + 8) >> 4
             }
@@ -3887,8 +4174,6 @@ priv fn decode_frame_full(
                 }
             }
         }
-    } else {
-        for _ in 0i32..7i32 { refp.push(av1_pic_empty()) }
     }
 
     let w4 = (hdr.width0 + 3) >> 2
@@ -3905,7 +4190,7 @@ priv fn decode_frame_full(
     let sbh = (bh + sb_step - 1) >> sb_shift
     let b4_stride = ((bw + 31) & -32).to_u64()
 
-    let cur = av1_pic_alloc(hdr.width0, hdr.height, seq.layout, bpc, seq.mtrx, seq, hdr_mut)
+    let cur = av1_pic_alloc(planes, hdr.width0, hdr.height, seq.layout, bpc, seq.mtrx, seq, hdr_mut)
 
     // Dequant, LF levels, jnt weights
     let dq_frame: Vec<u16> = Vec.filled(48u64, 0u16)
@@ -3948,13 +4233,15 @@ priv fn decode_frame_full(
         if hdr_mut.use_ref_frame_mvs {
             for i in 0i32..7i32 {
                 let iu = i.to_u64()
-                let ridx = hdr_mut.refidx[iu].to_u64()
+                let ridx = ref_slot_ids[iu]
                 let rw = ((ref_coded_w[iu] + 7) >> 3) << 1
-                let rh = ((refp[iu].h + 7) >> 3) << 1
-                if refs[ridx].has_refmvs && rw == bw && rh == bh {
-                    ref_has_mvs[iu] = true
-                }
-                for k in 0u64..7u64 { ref_refpoc_u8[iu * 7u64 + k] = refs[ridx].refpoc[k].to_u8() }
+                let rh = ((ref_h[iu] + 7) >> 3) << 1
+                with_ref_slot<()>(all_slots, slots_sh, ridx, { sl =>
+                    if sl.has_refmvs && rw == bw && rh == bh {
+                        ref_has_mvs[iu] = true
+                    }
+                    for k in 0u64..7u64 { ref_refpoc_u8[iu * 7u64 + k] = sl.refpoc[k].to_u8() }
+                })
             }
         }
         rf = av1_refmvs_init_frame(seq, hdr_mut, ref_poc_u8, ref_refpoc_u8, ref_has_mvs)
@@ -3970,12 +4257,16 @@ priv fn decode_frame_full(
         if hdr_mut.seg_temporal || !hdr_mut.seg_update_map {
             let pri = hdr_mut.primary_ref_frame.to_u64()
             let rw = ((ref_coded_w[pri] + 7) >> 3) << 1
-            let rh = ((refp[pri].h + 7) >> 3) << 1
-            let ridx = hdr_mut.refidx[pri].to_u64()
-            if rw == bw && rh == bh && refs[ridx].has_segmap {
-                prev_segmap = refs[ridx].segmap.clone()
-                has_prev_segmap = true
-                prev_segmap_stride = refs[ridx].segmap_stride
+            let rh = ((ref_h[pri] + 7) >> 3) << 1
+            let ridx = ref_slot_ids[pri]
+            if rw == bw && rh == bh {
+                with_ref_slot<()>(all_slots, slots_sh, ridx, { sl =>
+                    if sl.has_segmap {
+                        prev_segmap = sl.segmap.clone()
+                        has_prev_segmap = true
+                        prev_segmap_stride = sl.segmap_stride
+                    }
+                })
             }
         }
         let seg_sz = b4_stride * 32u64 * sb128h.to_u64()
@@ -4006,7 +4297,7 @@ priv fn decode_frame_full(
         seq, hdr: hdr_mut,
         w4, h4, bw, bh, sb128w, sb128h, sr_sb128w, sb64w, sb64h, sb_shift, sb_step, sbh, b4_stride,
         bitdepth: bpc, bd_max, ss_hor, ss_ver, has_chroma,
-        cur, refp, refpoc, svc_scale_x, svc_scale_y, svc_step_x, svc_step_y,
+        cur, ref_slot_ids, refpoc, svc_scale_x, svc_scale_y, svc_step_x, svc_step_y,
         gmv_warp_allowed, jnt_weights, dq_frame, lflvl_frame, qm_data: qm_data.clone(), rf,
         lf_grid: av1_lf_grid_new(w4, h4, ss_hor, ss_ver),
         cdef_idx_grid: Vec.filled((sb64w * sb64h).to_u64(), -1i8),
@@ -4113,13 +4404,15 @@ priv fn decode_frame_full(
                 av1_refmvs_clear_proj(mut f.rf, 0, bw >> 1, f.by >> 1, by_end8)
                 for n in 0..f.rf.n_mfmvs {
                     let r_idx = f.rf.mfmv_ref[n.to_u64()].to_u64()
-                    let rslot = hdr_mut.refidx[r_idx].to_u64()
-                    if refs[rslot].has_refmvs {
-                        av1_refmvs_load_tmvs_one(
-                            mut f.rf, n.to_u64(), refs[rslot].refmvs.view_of(), refs[rslot].refmvs_stride8,
-                            0, bw >> 1, f.by >> 1, by_end8
-                        )
-                    }
+                    let rslot = ref_slot_ids[r_idx]
+                    with_ref_slot<()>(all_slots, slots_sh, rslot, { sl =>
+                        if sl.has_refmvs {
+                            av1_refmvs_load_tmvs_one(
+                                mut f.rf, n.to_u64(), sl.refmvs.view_of(), sl.refmvs_stride8,
+                                0, bw >> 1, f.by >> 1, by_end8
+                            )
+                        }
+                    })
                 }
             }
 
@@ -4176,7 +4469,7 @@ priv fn decode_frame_full(
                         }
                     }
 
-                    if !decode_sb(mut f, mut tile_states[tidx], tg_data, et, wm, root_bl, root_node) {
+                    if !decode_sb(mut f, mut tile_states[tidx], tg_data, all_slots, slots_sh, et, wm, root_bl, root_node) {
                         return .None
                     }
                     bx_cur += sb_step
@@ -4208,9 +4501,9 @@ priv fn decode_frame_full(
 
     // Snapshot post-LPF pixels (used as source for CDEF and as stripe-boundary LPF for LR)
     let need_lpf_snap = f.cdef_planes != 0 || f.restore_planes != 0
-    let lpf_y: Vec<u16> = if need_lpf_snap { f.cur.y.clone() } else { [] }
-    let lpf_u: Vec<u16> = if need_lpf_snap && has_chroma { f.cur.u.clone() } else { [] }
-    let lpf_v: Vec<u16> = if need_lpf_snap && has_chroma { f.cur.v.clone() } else { [] }
+    let lpf_y: Vec<u16> = if need_lpf_snap { bffmpeg.avutil.pool.copy_of(planes, f.cur.y.view_of()) } else { [] }
+    let lpf_u: Vec<u16> = if need_lpf_snap && has_chroma { bffmpeg.avutil.pool.copy_of(planes, f.cur.u.view_of()) } else { [] }
+    let lpf_v: Vec<u16> = if need_lpf_snap && has_chroma { bffmpeg.avutil.pool.copy_of(planes, f.cur.v.view_of()) } else { [] }
 
     // 2. CDEF
     if f.cdef_planes != 0 {
@@ -4229,7 +4522,7 @@ priv fn decode_frame_full(
     let lr_lpf_u = lpf_u
     let lr_lpf_v = lpf_v
     if hdr_mut.width0 != hdr_mut.width1 {
-        let sr = av1_pic_alloc(hdr_mut.width1, hdr_mut.height, seq.layout, bpc, seq.mtrx, seq, hdr_mut)
+        let sr = av1_pic_alloc(planes, hdr_mut.width1, hdr_mut.height, seq.layout, bpc, seq.mtrx, seq, hdr_mut)
         let step_y = scale_fac(hdr_mut.width0, hdr_mut.width1)
         let x0_y = get_upscale_x0(hdr_mut.width0, hdr_mut.width1, step_y)
         let in_cw = (hdr_mut.width0 + ss_hor) >> ss_hor
@@ -4265,22 +4558,27 @@ priv fn decode_frame_full(
     // 4. Loop Restoration
     if f.restore_planes != 0 {
         if (f.restore_planes & 1) != 0 {
-            let pre_y = out_pic.y.clone()
+            let pre_y = bffmpeg.avutil.pool.copy_of(planes, out_pic.y.view_of())
             av1_apply_lr_plane(mut out_pic.y, pre_y, lr_lpf_y, out_pic.y_stride, out_pic.w, out_pic.h, 0, 0, 0, hdr_mut, f.lr_units, sr_sb128w, bpc, bd_max)
+            bffmpeg.avutil.pool.give(planes, [move pre_y])
         }
         if has_chroma && (f.restore_planes & 2) != 0 {
-            let pre_u = out_pic.u.clone()
+            let pre_u = bffmpeg.avutil.pool.copy_of(planes, out_pic.u.view_of())
             let cw = (out_pic.w + ss_hor) >> ss_hor
             let ch = (out_pic.h + ss_ver) >> ss_ver
             av1_apply_lr_plane(mut out_pic.u, pre_u, lr_lpf_u, out_pic.uv_stride, cw, ch, 1, ss_hor, ss_ver, hdr_mut, f.lr_units, sr_sb128w, bpc, bd_max)
+            bffmpeg.avutil.pool.give(planes, [move pre_u])
         }
         if has_chroma && (f.restore_planes & 4) != 0 {
-            let pre_v = out_pic.v.clone()
+            let pre_v = bffmpeg.avutil.pool.copy_of(planes, out_pic.v.view_of())
             let cw = (out_pic.w + ss_hor) >> ss_hor
             let ch = (out_pic.h + ss_ver) >> ss_ver
             av1_apply_lr_plane(mut out_pic.v, pre_v, lr_lpf_v, out_pic.uv_stride, cw, ch, 2, ss_hor, ss_ver, hdr_mut, f.lr_units, sr_sb128w, bpc, bd_max)
+            bffmpeg.avutil.pool.give(planes, [move pre_v])
         }
     }
+
+    bffmpeg.avutil.pool.give(planes, [move lr_lpf_y, move lr_lpf_u, move lr_lpf_v])
 
     let save_refmvs = has_rf && !hdr_mut.allow_intrabc
     return .Some((out_pic, out_cdf, f.cur_segmap, f.has_cur_segmap, f.b4_stride, f.rf.rp, save_refmvs, f.rf.rp_stride, refpoc))
@@ -4296,93 +4594,121 @@ priv fn pic_has_grain(p: Av1Pic) -> bool {
         || (fg.clip_to_restricted_range && fg.chroma_scaling_from_luma))
 }
 
+@overflow(wrap)
+priv fn pack_plane_u16_to_u8(src: [u16], stride: u64, w: u64, h: u64, mut dst: [u8], off_in: u64) -> u64 {
+    let off = off_in
+    for y in 0u64..h {
+        let row = y * stride
+        let x: u64 = 0u64
+        while x + 16u64 <= w {
+            let v = std.simd.u16x16.load_slice(src, row + x)
+            let a = std.simd.u16x16.to_array(v)
+            let b = std.simd.u8x16.from_array([
+                a[0].to_u8(), a[1].to_u8(), a[2].to_u8(), a[3].to_u8(),
+                a[4].to_u8(), a[5].to_u8(), a[6].to_u8(), a[7].to_u8(),
+                a[8].to_u8(), a[9].to_u8(), a[10].to_u8(), a[11].to_u8(),
+                a[12].to_u8(), a[13].to_u8(), a[14].to_u8(), a[15].to_u8(),
+            ])
+            std.simd.u8x16.store_slice(b, mut dst, off)
+            x += 16u64
+            off += 16u64
+        }
+        while x < w {
+            dst[off] = src[row + x].to_u8()
+            x += 1u64
+            off += 1u64
+        }
+    }
+    off
+}
+
+@overflow(wrap)
+priv fn pack_plane_u16_to_u16le(src: [u16], stride: u64, w: u64, h: u64, mut dst: [u8], off_in: u64) -> u64 {
+    let off = off_in
+    for y in 0u64..h {
+        let row = y * stride
+        for x in 0u64..w {
+            let v = src[row + x]
+            dst[off] = (v & 0xffu16).to_u8()
+            dst[off + 1u64] = (v >> 8u16).to_u8()
+            off += 2u64
+        }
+    }
+    off
+}
+
+priv fn pic_to_video_frame_from_planes(
+    py: [u16], pu: [u16], pv: [u16],
+    y_stride: u64, uv_stride: u64,
+    w_i: i32, h_i: i32, layout: u8, mtrx: u8, bpc: i32, pts: i64
+) -> bffmpeg.avutil.frame.VideoFrame {
+    let is_hbd = bpc > 8
+    let is_gbr = layout == AV1_LAYOUT_I444 && mtrx == 0u8
+    let fmt = if layout == AV1_LAYOUT_I400 {
+        if bpc == 8 { bffmpeg.avutil.frame.PixFmt.Gray8 } else if bpc == 10 { bffmpeg.avutil.frame.PixFmt.Gray10le } else { bffmpeg.avutil.frame.PixFmt.Gray12le }
+    } else if is_gbr {
+        if bpc == 8 { bffmpeg.avutil.frame.PixFmt.Gbrp } else if bpc == 10 { bffmpeg.avutil.frame.PixFmt.Gbrp10le } else { bffmpeg.avutil.frame.PixFmt.Gbrp12le }
+    } else if layout == AV1_LAYOUT_I420 {
+        if bpc == 8 { bffmpeg.avutil.frame.PixFmt.Yuv420p } else if bpc == 10 { bffmpeg.avutil.frame.PixFmt.Yuv420p10le } else { bffmpeg.avutil.frame.PixFmt.Yuv420p12le }
+    } else if layout == AV1_LAYOUT_I422 {
+        if bpc == 8 { bffmpeg.avutil.frame.PixFmt.Yuv422p } else if bpc == 10 { bffmpeg.avutil.frame.PixFmt.Yuv422p10le } else { bffmpeg.avutil.frame.PixFmt.Yuv422p12le }
+    } else {
+        if bpc == 8 { bffmpeg.avutil.frame.PixFmt.Yuv444p } else if bpc == 10 { bffmpeg.avutil.frame.PixFmt.Yuv444p10le } else { bffmpeg.avutil.frame.PixFmt.Yuv444p12le }
+    }
+
+    let w = w_i.to_u64()
+    let h = h_i.to_u64()
+    let ss_hor = if layout != AV1_LAYOUT_I444 { 1u64 } else { 0u64 }
+    let ss_ver = if layout == AV1_LAYOUT_I420 { 1u64 } else { 0u64 }
+    let cw = (w + ss_hor) >> ss_hor
+    let ch = (h + ss_ver) >> ss_ver
+    let bpp: u64 = if is_hbd { 2u64 } else { 1u64 }
+    let total = w * h * bpp + (if layout != AV1_LAYOUT_I400 { 2u64 * cw * ch * bpp } else { 0u64 })
+    let out: Vec<u8> = Vec.filled(total, 0u8)
+    let off: u64 = 0u64
+
+    if !is_hbd {
+        off = pack_plane_u16_to_u8(py, y_stride, w, h, mut out.items.slice_mut(0u64, total), off)
+        if layout != AV1_LAYOUT_I400 {
+            off = pack_plane_u16_to_u8(pu, uv_stride, cw, ch, mut out.items.slice_mut(0u64, total), off)
+            off = pack_plane_u16_to_u8(pv, uv_stride, cw, ch, mut out.items.slice_mut(0u64, total), off)
+        }
+    } else {
+        off = pack_plane_u16_to_u16le(py, y_stride, w, h, mut out.items.slice_mut(0u64, total), off)
+        if layout != AV1_LAYOUT_I400 {
+            off = pack_plane_u16_to_u16le(pu, uv_stride, cw, ch, mut out.items.slice_mut(0u64, total), off)
+            off = pack_plane_u16_to_u16le(pv, uv_stride, cw, ch, mut out.items.slice_mut(0u64, total), off)
+        }
+    }
+
+    return bffmpeg.avutil.frame.VideoFrame {
+        width: w_i.to_u32(),
+        height: h_i.to_u32(),
+        fmt,
+        pts,
+        data: out,
+    }
+}
+
 priv fn pic_to_video_frame(p_in: Av1Pic, pts: i64) -> bffmpeg.avutil.frame.VideoFrame {
-    let p = av1_pic_clone(p_in)
-    let bd_max = (1 << p.bpc) - 1
-    if pic_has_grain(p) {
+    if pic_has_grain(p_in) {
+        let p = av1_pic_clone(p_in)
+        let bd_max = (1 << p.bpc) - 1
         av1_apply_film_grain(
             mut p.y, mut p.u, mut p.v,
             p.y_stride, p.uv_stride,
             p.w, p.h, p.layout, p.mtrx,
             p.frame_hdr.fg_data, p.bpc, bd_max
         )
+        return pic_to_video_frame_from_planes(
+            p.y.view_of(), p.u.view_of(), p.v.view_of(),
+            p.y_stride, p.uv_stride, p.w, p.h, p.layout, p.mtrx, p.bpc, pts
+        )
     }
-
-    let is_hbd = p.bpc > 8
-    let is_gbr = p.layout == AV1_LAYOUT_I444 && p.mtrx == 0u8
-    let fmt = if p.layout == AV1_LAYOUT_I400 {
-        if p.bpc == 8 { bffmpeg.avutil.frame.PixFmt.Gray8 } else if p.bpc == 10 { bffmpeg.avutil.frame.PixFmt.Gray10le } else { bffmpeg.avutil.frame.PixFmt.Gray12le }
-    } else if is_gbr {
-        if p.bpc == 8 { bffmpeg.avutil.frame.PixFmt.Gbrp } else if p.bpc == 10 { bffmpeg.avutil.frame.PixFmt.Gbrp10le } else { bffmpeg.avutil.frame.PixFmt.Gbrp12le }
-    } else if p.layout == AV1_LAYOUT_I420 {
-        if p.bpc == 8 { bffmpeg.avutil.frame.PixFmt.Yuv420p } else if p.bpc == 10 { bffmpeg.avutil.frame.PixFmt.Yuv420p10le } else { bffmpeg.avutil.frame.PixFmt.Yuv420p12le }
-    } else if p.layout == AV1_LAYOUT_I422 {
-        if p.bpc == 8 { bffmpeg.avutil.frame.PixFmt.Yuv422p } else if p.bpc == 10 { bffmpeg.avutil.frame.PixFmt.Yuv422p10le } else { bffmpeg.avutil.frame.PixFmt.Yuv422p12le }
-    } else {
-        if p.bpc == 8 { bffmpeg.avutil.frame.PixFmt.Yuv444p } else if p.bpc == 10 { bffmpeg.avutil.frame.PixFmt.Yuv444p10le } else { bffmpeg.avutil.frame.PixFmt.Yuv444p12le }
-    }
-
-    let w = p.w.to_u64()
-    let h = p.h.to_u64()
-    let ss_hor = if p.layout != AV1_LAYOUT_I444 { 1u64 } else { 0u64 }
-    let ss_ver = if p.layout == AV1_LAYOUT_I420 { 1u64 } else { 0u64 }
-    let cw = (w + ss_hor) >> ss_hor
-    let ch = (h + ss_ver) >> ss_ver
-    let bpp: u64 = if is_hbd { 2u64 } else { 1u64 }
-    let total = w * h * bpp + (if p.layout != AV1_LAYOUT_I400 { 2u64 * cw * ch * bpp } else { 0u64 })
-    let out: Vec<u8> = Vec.with_capacity(total)
-
-    if !is_hbd {
-        for y in 0..h {
-            let row = y * p.y_stride
-            for x in 0..w { out.push(p.y[row + x].to_u8()) }
-        }
-        if p.layout != AV1_LAYOUT_I400 {
-            for y in 0..ch {
-                let row = y * p.uv_stride
-                for x in 0..cw { out.push(p.u[row + x].to_u8()) }
-            }
-            for y in 0..ch {
-                let row = y * p.uv_stride
-                for x in 0..cw { out.push(p.v[row + x].to_u8()) }
-            }
-        }
-    } else {
-        for y in 0..h {
-            let row = y * p.y_stride
-            for x in 0..w {
-                let v = p.y[row + x]
-                out.push((v & 0xffu16).to_u8())
-                out.push((v >> 8u16).to_u8())
-            }
-        }
-        if p.layout != AV1_LAYOUT_I400 {
-            for y in 0..ch {
-                let row = y * p.uv_stride
-                for x in 0..cw {
-                    let v = p.u[row + x]
-                    out.push((v & 0xffu16).to_u8())
-                    out.push((v >> 8u16).to_u8())
-                }
-            }
-            for y in 0..ch {
-                let row = y * p.uv_stride
-                for x in 0..cw {
-                    let v = p.v[row + x]
-                    out.push((v & 0xffu16).to_u8())
-                    out.push((v >> 8u16).to_u8())
-                }
-            }
-        }
-    }
-
-    return bffmpeg.avutil.frame.VideoFrame {
-        width: p.w.to_u32(),
-        height: p.h.to_u32(),
-        fmt,
-        pts,
-        data: out,
-    }
+    return pic_to_video_frame_from_planes(
+        p_in.y.view_of(), p_in.u.view_of(), p_in.v.view_of(),
+        p_in.y_stride, p_in.uv_stride, p_in.w, p_in.h, p_in.layout, p_in.mtrx, p_in.bpc, pts
+    )
 }
 
 // ============================================================
@@ -4602,7 +4928,12 @@ priv fn push_obu(mut dec: Av1Decoder, span: Av1ObuSpan, data: [u8], mut out: Vec
             if dec.refs[pri].has_cdf { dec.refs[pri].cdf.clone() } else { av1_cdf_init_static(dec.cdf_defs, fh.q_yac) }
         }
 
-        let res = decode_frame_full(dec.seq_hdr, fh, dec.tile_groups, dec.refs, in_cdf, dec.edge_tree, dec.wedge_masks, dec.qm_data)
+        let seq_map: [i32; 8] = [0i32, 1i32, 2i32, 3i32, 4i32, 5i32, 6i32, 7i32]
+        let empty_sh = Vec.new_linear<std.sync.Shared<Av1RefSlot>>()
+        defer empty_sh.drain_with({ move s => std.sync.Shared.release<Av1RefSlot>(move s) })
+        let planes = std.sync.Mutex.new<bffmpeg.avutil.pool.State>(bffmpeg.avutil.pool.new())
+        defer { let _ = std.sync.Mutex.into_inner<bffmpeg.avutil.pool.State>(move planes) }
+        let res = decode_frame_full(dec.seq_hdr, fh, dec.tile_groups, dec.refs.view_of(), empty_sh.view_linear(), seq_map, in_cdf, dec.edge_tree, dec.wedge_masks, dec.qm_data, planes)
         reset_pending_frame(mut dec)
         let .Some((pic, out_cdf, segmap, has_segmap, seg_stride, refmvs, has_refmvs, rmv_stride8, refpoc)) = res else {
             return
@@ -4647,4 +4978,591 @@ pub fn av1_decoder_flush(mut dec: Av1Decoder, mut out: Vec<bffmpeg.avutil.frame.
         dec.frame_idx += 1i64
         dec.has_cache = false
     }
+}
+
+// ============================================================
+// 12. Topological-Wave Frame-DAG Parallel AV1 IVF -> Y4M Decoder
+// ============================================================
+
+priv struct Av1DagJob {
+    fh: Av1FrameHdr,
+    tile_groups: Vec<Av1TileGroupData>,
+    slot_prod: [i32; 8],
+    level: u32,
+    disp_indices: Vec<u64>,
+    is_ref: bool,
+    last_use_level: u32,
+}
+
+priv fn av1_pic_fmt_for_seq(seq: Av1SeqHdr) -> (bffmpeg.avutil.frame.PixFmt, u64) {
+    let bpc = 8 + 2 * seq.hbd.to_i32()
+    let is_hbd = bpc > 8
+    let is_gbr = seq.layout == AV1_LAYOUT_I444 && seq.mtrx == 0u8
+    let fmt = if seq.layout == AV1_LAYOUT_I400 {
+        if bpc == 8 { bffmpeg.avutil.frame.PixFmt.Gray8 } else if bpc == 10 { bffmpeg.avutil.frame.PixFmt.Gray10le } else { bffmpeg.avutil.frame.PixFmt.Gray12le }
+    } else if is_gbr {
+        if bpc == 8 { bffmpeg.avutil.frame.PixFmt.Gbrp } else if bpc == 10 { bffmpeg.avutil.frame.PixFmt.Gbrp10le } else { bffmpeg.avutil.frame.PixFmt.Gbrp12le }
+    } else if seq.layout == AV1_LAYOUT_I420 {
+        if bpc == 8 { bffmpeg.avutil.frame.PixFmt.Yuv420p } else if bpc == 10 { bffmpeg.avutil.frame.PixFmt.Yuv420p10le } else { bffmpeg.avutil.frame.PixFmt.Yuv420p12le }
+    } else if seq.layout == AV1_LAYOUT_I422 {
+        if bpc == 8 { bffmpeg.avutil.frame.PixFmt.Yuv422p } else if bpc == 10 { bffmpeg.avutil.frame.PixFmt.Yuv422p10le } else { bffmpeg.avutil.frame.PixFmt.Yuv422p12le }
+    } else {
+        if bpc == 8 { bffmpeg.avutil.frame.PixFmt.Yuv444p } else if bpc == 10 { bffmpeg.avutil.frame.PixFmt.Yuv444p10le } else { bffmpeg.avutil.frame.PixFmt.Yuv444p12le }
+    }
+    let w = seq.max_width.to_u64()
+    let h = seq.max_height.to_u64()
+    let ss_hor = if seq.layout != AV1_LAYOUT_I444 { 1u64 } else { 0u64 }
+    let ss_ver = if seq.layout == AV1_LAYOUT_I420 { 1u64 } else { 0u64 }
+    let cw = (w + ss_hor) >> ss_hor
+    let ch = (h + ss_ver) >> ss_ver
+    let bpp: u64 = if is_hbd { 2u64 } else { 1u64 }
+    let frame_bytes = w * h * bpp + (if seq.layout != AV1_LAYOUT_I400 { 2u64 * cw * ch * bpp } else { 0u64 })
+    (fmt, frame_bytes)
+}
+
+priv fn av1_pack_pic_to_y4m_pkt(pic: Av1Pic, mut pkt: Vec<u8>) {
+    let w_u = pic.w.to_u64()
+    let h_u = pic.h.to_u64()
+    let ss_h_u = if pic.layout != AV1_LAYOUT_I444 { 1u64 } else { 0u64 }
+    let ss_v_u = if pic.layout == AV1_LAYOUT_I420 { 1u64 } else { 0u64 }
+    let cw_u = (w_u + ss_h_u) >> ss_h_u
+    let ch_u = (h_u + ss_v_u) >> ss_v_u
+    if pic_has_grain(pic) {
+        let vf = pic_to_video_frame(pic, 0i64)
+        for bi in 0u64..vf.data.len() { pkt[6u64 + bi] = vf.data[bi] }
+    } else if pic.bpc == 8 {
+        let off: u64 = 6u64
+        let plen = pkt.len()
+        off = pack_plane_u16_to_u8(pic.y.view_of(), pic.y_stride, w_u, h_u, mut pkt.items.slice_mut(0u64, plen), off)
+        if pic.layout != AV1_LAYOUT_I400 {
+            off = pack_plane_u16_to_u8(pic.u.view_of(), pic.uv_stride, cw_u, ch_u, mut pkt.items.slice_mut(0u64, plen), off)
+            off = pack_plane_u16_to_u8(pic.v.view_of(), pic.uv_stride, cw_u, ch_u, mut pkt.items.slice_mut(0u64, plen), off)
+        }
+    } else {
+        let off: u64 = 6u64
+        let plen = pkt.len()
+        off = pack_plane_u16_to_u16le(pic.y.view_of(), pic.y_stride, w_u, h_u, mut pkt.items.slice_mut(0u64, plen), off)
+        if pic.layout != AV1_LAYOUT_I400 {
+            off = pack_plane_u16_to_u16le(pic.u.view_of(), pic.uv_stride, cw_u, ch_u, mut pkt.items.slice_mut(0u64, plen), off)
+            off = pack_plane_u16_to_u16le(pic.v.view_of(), pic.uv_stride, cw_u, ch_u, mut pkt.items.slice_mut(0u64, plen), off)
+        }
+    }
+}
+
+priv struct Av1ReadyQ {
+    refs: Vec<u64>,
+    leaves: Vec<u64>,
+    done: bool,
+}
+
+priv fn av1_release_opt_shared(move opt: Option<std.sync.Shared<Av1RefSlot>>) {
+    match move opt {
+        .Some(sh) => std.sync.Shared.release<Av1RefSlot>(move sh)
+        .None => {}
+    }
+}
+
+priv fn av1_recycle_pic(mut pic: Av1Pic, planes: std.sync.Mutex<bffmpeg.avutil.pool.State>) {
+    bffmpeg.avutil.pool.give(planes, [std.mem.take(mut pic.y), std.mem.take(mut pic.u), std.mem.take(mut pic.v)])
+}
+
+// Drops a reference; the last one hands its planes back for reuse.
+priv fn av1_recycle_shared(move sh: std.sync.Shared<Av1RefSlot>, planes: std.sync.Mutex<bffmpeg.avutil.pool.State>) {
+    match std.sync.Shared.try_unwrap<Av1RefSlot>(move sh) {
+        .Ok(slot) => {
+            let pic = slot.pic
+            av1_recycle_pic(mut pic, planes)
+        }
+        .Err(still_used) => std.sync.Shared.release<Av1RefSlot>(move still_used)
+    }
+}
+
+priv fn av1_recycle_opt_shared(move opt: Option<std.sync.Shared<Av1RefSlot>>, planes: std.sync.Mutex<bffmpeg.avutil.pool.State>) {
+    match move opt {
+        .Some(sh) => av1_recycle_shared(move sh, planes)
+        .None => {}
+    }
+}
+
+// Decode an AV1 IVF packet sequence using a single persistent DAG worker pool
+// (`Shared<Av1RefSlot>` + `Latch`, zero wave barriers, zero ref copies),
+// writing packed Y4M frames directly to `out_path` via lock-free `write_at` (`pwrite`).
+// Returns true on success, or false to fall back to sequential decoding.
+pub fn av1_try_decode_ivf_parallel_y4m(
+    packets: Vec<Vec<u8>>,
+    fps_num: i64,
+    fps_den: i64,
+    out_path: str,
+    want_fmt: str, // "" for the stream's own format; any other mismatch falls back
+) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    let n_cpus = std.tasks.Tasks.width()
+    if packets.len() < 4u64 || n_cpus <= 1u64 { return false }
+
+    // Pass 1: parse OBU headers & build exact frame dependency DAG (<0.5ms for 150 frames)
+    let has_seq = false
+    let seq = av1_seq_hdr_empty()
+    let slot_fh: [Av1FrameHdr; 8] = [av1_frame_hdr_empty(); 8]
+    let slot_prod: [i32; 8] = [-1i32; 8]
+    let jobs: Vec<Av1DagJob> = Vec.with_capacity<Av1DagJob>(packets.len())
+    let disp_cnt: u64 = 0u64
+    let max_level: u32 = 0u32
+
+    let has_pending = false
+    let pend_fh = av1_frame_hdr_empty()
+    let pend_tgs: Vec<Av1TileGroupData> = []
+    let pend_ntiles: i32 = 0
+
+    for pi in 0u64..packets.len() {
+        let data = packets[pi].view_of()
+        let spans = av1_split_obus_auto(data)
+        for sp in spans {
+            let otype = sp.obu_type
+            if sp.has_extension && sp.spatial_id > 0u8 { return false }
+            if otype == OBU_SEQ_HDR {
+                let gb = av1_gb_init(sp.payload_start, sp.payload_end)
+                let .Some(sh) = av1_parse_seq_hdr(mut gb, data) else { return false }
+                if has_seq && (sh.max_width != seq.max_width || sh.max_height != seq.max_height || sh.layout != seq.layout || sh.hbd != seq.hbd || sh.mtrx != seq.mtrx) {
+                    return false
+                }
+                if (sh.op_idc[0] >> 8u16) > 1u16 { return false }
+                seq = sh
+                has_seq = true
+                continue
+            }
+            if otype == OBU_REDUNDANT_FRAME_HDR && has_pending { continue }
+            if otype == OBU_FRAME_HDR || otype == OBU_REDUNDANT_FRAME_HDR || otype == OBU_FRAME {
+                if !has_seq { return false }
+                if has_pending { return false }
+                let gb = av1_gb_init(sp.payload_start, sp.payload_end)
+                let .Some(fh) = av1_parse_frame_hdr(seq, slot_fh, sp.temporal_id, sp.spatial_id, mut gb, data) else { return false }
+                if fh.show_existing_frame {
+                    let r = fh.existing_frame_idx.to_u64()
+                    let pr = slot_prod[r]
+                    if pr < 0i32 { return false }
+                    if jobs[pr.to_u64()].fh.frame_type == AV1_FRAME_KEY { return false }
+                    jobs[pr.to_u64()].disp_indices.push(disp_cnt)
+                    disp_cnt += 1u64
+                    continue
+                }
+                if fh.width0 != seq.max_width || fh.height != seq.max_height || fh.width1 != seq.max_width {
+                    return false
+                }
+                pend_fh = fh
+                pend_tgs = []
+                pend_ntiles = 0
+                has_pending = true
+                if otype == OBU_FRAME {
+                    av1_gb_bytealign(mut gb)
+                    let n_tot = fh.tile_cols * fh.tile_rows
+                    let have_pos = if n_tot > 1 { av1_gb_bit(mut gb, data) != 0u32 } else { false }
+                    let tg_start: i32 = 0
+                    let tg_end = n_tot - 1
+                    if have_pos {
+                        let nb = fh.tile_log2_cols + fh.tile_log2_rows
+                        tg_start = av1_gb_bits(mut gb, data, nb).to_i32()
+                        tg_end = av1_gb_bits(mut gb, data, nb).to_i32()
+                    }
+                    av1_gb_bytealign(mut gb)
+                    if gb.error || tg_start > tg_end || tg_start != pend_ntiles || tg_end >= n_tot { return false }
+                    pend_tgs.push(Av1TileGroupData { data: data[gb.ptr..gb.ptr_end].to_vec(), start: tg_start, end: tg_end })
+                    pend_ntiles += 1 + tg_end - tg_start
+                }
+            } else if otype == OBU_TILE_GRP {
+                if !has_pending { return false }
+                let fh = pend_fh
+                let gb = av1_gb_init(sp.payload_start, sp.payload_end)
+                let n_tot = fh.tile_cols * fh.tile_rows
+                let have_pos = if n_tot > 1 { av1_gb_bit(mut gb, data) != 0u32 } else { false }
+                let tg_start: i32 = 0
+                let tg_end = n_tot - 1
+                if have_pos {
+                    let nb = fh.tile_log2_cols + fh.tile_log2_rows
+                    tg_start = av1_gb_bits(mut gb, data, nb).to_i32()
+                    tg_end = av1_gb_bits(mut gb, data, nb).to_i32()
+                }
+                av1_gb_bytealign(mut gb)
+                if gb.error || tg_start > tg_end || tg_start != pend_ntiles || tg_end >= n_tot { return false }
+                pend_tgs.push(Av1TileGroupData { data: data[gb.ptr..gb.ptr_end].to_vec(), start: tg_start, end: tg_end })
+                pend_ntiles += 1 + tg_end - tg_start
+            }
+
+            if has_pending && pend_ntiles == pend_fh.tile_cols * pend_fh.tile_rows {
+                let fh = pend_fh
+                let lv: u32 = 0u32
+                if av1_is_inter_or_switch(fh) {
+                    for r in 0u64..7u64 {
+                        let pr = slot_prod[fh.refidx[r].to_u64()]
+                        if pr < 0i32 { return false }
+                        let pu = pr.to_u64()
+                        let cand = jobs[pu].level + 1u32
+                        if cand > lv { lv = cand }
+                    }
+                    for r in 0u64..7u64 {
+                        let pu = slot_prod[fh.refidx[r].to_u64()].to_u64()
+                        jobs[pu].is_ref = true
+                        if lv > jobs[pu].last_use_level { jobs[pu].last_use_level = lv }
+                    }
+                } else if fh.primary_ref_frame != AV1_PRIMARY_REF_NONE {
+                    let pr = slot_prod[fh.refidx[fh.primary_ref_frame.to_u64()].to_u64()]
+                    if pr >= 0i32 {
+                        let pu = pr.to_u64()
+                        let cand = jobs[pu].level + 1u32
+                        if cand > lv { lv = cand }
+                        jobs[pu].is_ref = true
+                        if lv > jobs[pu].last_use_level { jobs[pu].last_use_level = lv }
+                    }
+                }
+                if lv > max_level { max_level = lv }
+                let disp_list: Vec<u64> = []
+                if fh.show_frame {
+                    disp_list.push(disp_cnt)
+                    disp_cnt += 1u64
+                }
+                let jid = jobs.len().to_i32()
+                let snap = slot_prod
+                jobs.push(Av1DagJob {
+                    fh,
+                    tile_groups: pend_tgs,
+                    slot_prod: snap,
+                    level: lv,
+                    disp_indices: disp_list,
+                    is_ref: false,
+                    last_use_level: lv,
+                })
+                let rff = fh.refresh_frame_flags
+                for i in 0u64..8u64 {
+                    if ((rff.to_u64() >> i) & 1u64) != 0u64 {
+                        slot_prod[i] = jid
+                        slot_fh[i] = fh
+                    }
+                }
+                has_pending = false
+                pend_tgs = []
+                pend_ntiles = 0
+            }
+        }
+    }
+
+    let n_jobs = jobs.len()
+    if !has_seq || n_jobs < 4u64 || disp_cnt == 0u64 || (max_level.to_u64() + 1u64) * 2u64 >= n_jobs {
+        return false
+    }
+
+    // Open output Y4M file and write header
+    let (pix_fmt, frame_bytes) = av1_pic_fmt_for_seq(seq)
+    if !want_fmt.is_empty() && want_fmt != bffmpeg.avutil.frame.pix_fmt_name(pix_fmt) { return false }
+    let hdr_bytes = std.bytes.Bytes.with_capacity(64u64)
+    bffmpeg.avformat.y4m.write_header(
+        mut hdr_bytes,
+        seq.max_width.to_u32(),
+        seq.max_height.to_u32(),
+        if fps_num > 0i64 { fps_num } else { 25i64 },
+        if fps_den > 0i64 { fps_den } else { 1i64 },
+        1i64, 1i64, 'p', pix_fmt
+    )?
+    let hdr_len = hdr_bytes.len()
+    let y4m_stride = 6u64 + frame_bytes
+    let fd = bffmpeg.avformat.frame_writer.open_output(out_path)?
+    defer std.sys.Fs.close_quiet(move fd)
+
+    // Shared immutable decoder lookup tables
+    let cdf_defs = av1_cdf_defaults_new()
+    let edge_tree = av1_edge_tree_new()
+    let wedge_masks = av1_wedge_masks_new()
+    let qm_data = av1_b64_decode_u8(AV1_QM_DATA_B64)
+
+    // Precompute deduplicated parent lists, child adjacency lists & consumer use counts per job
+    let job_parents: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(n_jobs)
+    let job_children: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(n_jobs)
+    for _ in 0u64..n_jobs { job_children.push([]) }
+    let uses_counts = Vec.filled<i32>(n_jobs, 0i32)
+    for ji in 0u64..n_jobs {
+        let fh = jobs[ji].fh
+        let ps: Vec<u64> = []
+        if av1_is_inter_or_switch(fh) {
+            for r in 0u64..7u64 {
+                let pr = jobs[ji].slot_prod[fh.refidx[r].to_u64()]
+                if pr >= 0i32 {
+                    let pu = pr.to_u64()
+                    if !ps.contains(pu) {
+                        ps.push(pu)
+                        job_children[pu].push(ji)
+                        uses_counts[pu] += 1i32
+                    }
+                }
+            }
+        } else if fh.primary_ref_frame != AV1_PRIMARY_REF_NONE {
+            let pr = jobs[ji].slot_prod[fh.refidx[fh.primary_ref_frame.to_u64()].to_u64()]
+            if pr >= 0i32 {
+                let pu = pr.to_u64()
+                if !ps.contains(pu) {
+                    ps.push(pu)
+                    job_children[pu].push(ji)
+                    uses_counts[pu] += 1i32
+                }
+            }
+        }
+        job_parents.push(ps)
+    }
+
+    // Event-driven 2-lane priority DAG scheduler: ref frames always take priority over leaf frames,
+    // and no worker ever sleeps while ANY ref or leaf frame is ready!
+    let deps_left: Vec<std.sync.Atomic<i32>> = Vec.with_capacity<std.sync.Atomic<i32>>(n_jobs)
+    let uses_left: Vec<std.sync.Atomic<i32>> = Vec.with_capacity<std.sync.Atomic<i32>>(n_jobs)
+    let pub_slots = Vec.new_linear<std.sync.Mutex<Option<std.sync.Shared<Av1RefSlot>>>>()
+    defer pub_slots.drain_with({ move m =>
+        let opt = std.sync.Mutex.into_inner<Option<std.sync.Shared<Av1RefSlot>>>(move m)
+        av1_release_opt_shared(move opt)
+    })
+
+    let init_refs: Vec<u64> = []
+    let init_leaves: Vec<u64> = []
+    for ji in 0u64..n_jobs {
+        let nd = job_parents[ji].len().to_i32()
+        deps_left.push(std.sync.Atomic.new<i32>(nd))
+        uses_left.push(std.sync.Atomic.new<i32>(uses_counts[ji] + 1i32))
+        pub_slots.push_linear(std.sync.Mutex.new<Option<std.sync.Shared<Av1RefSlot>>>(.None))
+        if nd == 0i32 {
+            if jobs[ji].is_ref { init_refs.push(ji) } else { init_leaves.push(ji) }
+        }
+    }
+    let init_ready = init_refs.len() + init_leaves.len()
+    let ready_q = std.sync.Mutex.new<Av1ReadyQ>(Av1ReadyQ { refs: init_refs, leaves: init_leaves, done: false })
+    defer { let _ = std.sync.Mutex.into_inner<Av1ReadyQ>(move ready_q) }
+    let ready_sem = std.sync.Semaphore.new(init_ready)
+
+    let rem_jobs = std.sync.Atomic.new<i64>(n_jobs.to_i64())
+    let any_err = std.sync.Atomic.new<u32>(0u32)
+    let n_workers = if n_cpus > 14u64 { 14u64 } else { n_cpus }
+    if n_workers > n_jobs { n_workers = n_jobs }
+
+    let pub_sl = pub_slots.view_linear()
+    let deps_sl = deps_left.view_of()
+    let uses_sl = uses_left.view_of()
+    let empty_ro: Vec<Av1RefSlot> = []
+
+    let writer = std.sync.Mutex.new<bffmpeg.avformat.frame_writer.State>(bffmpeg.avformat.frame_writer.new())
+    defer { let _ = std.sync.Mutex.into_inner<bffmpeg.avformat.frame_writer.State>(move writer) }
+    let planes = std.sync.Mutex.new<bffmpeg.avutil.pool.State>(bffmpeg.avutil.pool.new())
+    defer { let _ = std.sync.Mutex.into_inner<bffmpeg.avutil.pool.State>(move planes) }
+    let writer_ready = std.sync.Latch.new(1u64)
+    std.tasks.parallel_for(n_workers, { wi =>
+        if wi == 0u64 && !bffmpeg.avformat.frame_writer.start(writer, writer_ready, fd, hdr_bytes.view_of()) {
+            std.sync.Atomic.store<u32>(any_err, 1u32, std.sync.Ordering.Release)
+        }
+        // Allocate worker-private Y4M output buffer ONCE per worker!
+        let pkt_buf = Vec.filled<u8>(6u64 + frame_bytes, 0u8)
+        pkt_buf[0] = 'F'; pkt_buf[1] = 'R'; pkt_buf[2] = 'A'; pkt_buf[3] = 'M'; pkt_buf[4] = 'E'; pkt_buf[5] = '\n'
+
+        loop {
+            std.sync.Semaphore.acquire(ready_sem, 1u64)
+            let next_id: i64 = std.sync.Mutex.with<Av1ReadyQ, i64>(ready_q, { mut q =>
+                if q.done {
+                    -1i64
+                } else if q.refs.len() > 0u64 {
+                    // Pop earliest-level ref first (front of small queue, or lowest jid)
+                    let best: u64 = 0u64
+                    let best_lv = jobs[q.refs[0]].level
+                    for k in 1u64..q.refs.len() {
+                        let lv = jobs[q.refs[k]].level
+                        if lv < best_lv { best = k; best_lv = lv }
+                    }
+                    let id = q.refs[best]
+                    let last = q.refs.len() - 1u64
+                    q.refs[best] = q.refs[last]
+                    let _ = q.refs.pop() catch { _ => 0u64 }
+                    id.to_i64()
+                } else if q.leaves.len() > 0u64 {
+                    let id = q.leaves.pop() catch { _ => 0u64 }
+                    id.to_i64()
+                } else {
+                    -1i64
+                }
+            })
+            if next_id < 0i64 { break }
+            if std.sync.Atomic.load<u32>(any_err, std.sync.Ordering.Acquire) != 0u32 { break }
+            let jid = next_id.to_u64()
+            let job = jobs[jid]
+            let fh = job.fh
+            let parents = job_parents[jid]
+
+            // Acquire zero-copy Shared<Av1RefSlot> handles for this frame's unique parents (all already published!)
+            let local_sh = Vec.new_linear<std.sync.Shared<Av1RefSlot>>()
+            let local_pids: Vec<i32> = Vec.with_capacity<i32>(parents.len())
+            let ok_refs = true
+            for p in parents {
+                let got_opt = std.sync.Mutex.with<Option<std.sync.Shared<Av1RefSlot>>, Option<std.sync.Shared<Av1RefSlot>>>(pub_sl[p], { mut cell =>
+                    match cell {
+                        .Some(sh) => .Some(std.sync.Shared.share<Av1RefSlot>(sh))
+                        .None => .None
+                    }
+                })
+                match move got_opt {
+                    .Some(sh) => {
+                        local_sh.push_linear(move sh)
+                        local_pids.push(p.to_i32())
+                    }
+                    .None => {
+                        ok_refs = false
+                    }
+                }
+            }
+            if !ok_refs {
+                local_sh.drain_with({ move s => av1_recycle_shared(move s, planes) })
+                std.sync.Atomic.store<u32>(any_err, 1u32, std.sync.Ordering.Release)
+                std.sync.Mutex.with<Av1ReadyQ, ()>(ready_q, { mut q => q.done = true })
+                std.sync.Semaphore.release(ready_sem, n_workers)
+                break
+            }
+
+            // Build local slot_map[0..8] -> index in local_sh
+            let local_map: [i32; 8] = [-1i32; 8]
+            for s in 0u64..8u64 {
+                let pid = job.slot_prod[s]
+                if pid >= 0i32 {
+                    for li in 0u64..local_pids.len() {
+                        if local_pids[li] == pid {
+                            local_map[s] = li.to_i32()
+                            break
+                        }
+                    }
+                }
+            }
+
+            // Initialize CDFs from primary_ref_frame (zero-copy borrow!)
+            let local_sh_sl = local_sh.view_linear()
+            let in_cdf: Vec<u16> = if fh.primary_ref_frame == AV1_PRIMARY_REF_NONE {
+                av1_cdf_init_static(cdf_defs, fh.q_yac)
+            } else {
+                let lidx = local_map[fh.refidx[fh.primary_ref_frame.to_u64()].to_u64()]
+                if lidx >= 0i32 {
+                    std.sync.Shared.with<Av1RefSlot, Vec<u16>>(local_sh_sl[lidx.to_u64()], { sl =>
+                        if sl.has_cdf { sl.cdf.clone() } else { av1_cdf_init_static(cdf_defs, fh.q_yac) }
+                    })
+                } else {
+                    av1_cdf_init_static(cdf_defs, fh.q_yac)
+                }
+            }
+
+            let res = decode_frame_full(seq, fh, job.tile_groups, empty_ro.view_of(), local_sh_sl, local_map, in_cdf, edge_tree, wedge_masks, qm_data, planes)
+            local_sh.drain_with({ move s => av1_recycle_shared(move s, planes) })
+
+            if res is .Some((pic, out_cdf, segmap, has_segmap, seg_stride, refmvs, has_refmvs, rmv_stride8, refpoc)) {
+                let need_disp = job.disp_indices.len() > 0u64
+                if job.is_ref {
+                    let bw = ((fh.width0 + 7) >> 3) << 1
+                    let bh = ((fh.height + 7) >> 3) << 1
+                    let slot_val = Av1RefSlot {
+                        pic,
+                        cdf: if fh.refresh_context { out_cdf } else { in_cdf },
+                        has_cdf: true,
+                        segmap: if has_segmap { segmap } else { [] },
+                        has_segmap,
+                        segmap_bw: bw, segmap_bh: bh, segmap_stride: seg_stride,
+                        refmvs: if has_refmvs { refmvs } else { [] },
+                        has_refmvs,
+                        refmvs_bw: bw, refmvs_bh: bh, refmvs_stride8: rmv_stride8,
+                        refpoc,
+                    }
+                    let sh = std.sync.Shared.new<Av1RefSlot>(move slot_val)
+                    let disp_sh: Option<std.sync.Shared<Av1RefSlot>> = if need_disp {
+                        .Some(std.sync.Shared.share<Av1RefSlot>(sh))
+                    } else {
+                        .None
+                    }
+                    // Publish slot & unblock children IMMEDIATELY (before Y4M pack/write!)
+                    std.sync.Mutex.with<Option<std.sync.Shared<Av1RefSlot>>, ()>(pub_sl[jid], { mut cell =>
+                        let old = std.mem.replace<Option<std.sync.Shared<Av1RefSlot>>>(mut cell, .Some(move sh))
+                        av1_recycle_opt_shared(move old, planes)
+                    })
+                    let unblocked: Vec<u64> = []
+                    for ch in job_children[jid] {
+                        let prev_d = std.sync.Atomic.fetch_sub<i32>(deps_sl[ch], 1i32, std.sync.Ordering.AcqRel)
+                        if prev_d == 1i32 { unblocked.push(ch) }
+                    }
+                    if unblocked.len() > 0u64 {
+                        let nu = unblocked.len()
+                        std.sync.Mutex.with<Av1ReadyQ, ()>(ready_q, { mut q =>
+                            for ch in unblocked {
+                                if jobs[ch].is_ref { q.refs.push(ch) } else { q.leaves.push(ch) }
+                            }
+                        })
+                        std.sync.Semaphore.release(ready_sem, nu)
+                    }
+                    let prev_self = std.sync.Atomic.fetch_sub<i32>(uses_sl[jid], 1i32, std.sync.Ordering.AcqRel)
+                    if prev_self == 1i32 {
+                        std.sync.Mutex.with<Option<std.sync.Shared<Av1RefSlot>>, ()>(pub_sl[jid], { mut cell =>
+                            let old = std.mem.replace<Option<std.sync.Shared<Av1RefSlot>>>(mut cell, .None)
+                            av1_recycle_opt_shared(move old, planes)
+                        })
+                    }
+                    match move disp_sh {
+                        .Some(dsh) => {
+                            std.sync.Shared.with<Av1RefSlot, ()>(dsh, { sl =>
+                                av1_pack_pic_to_y4m_pkt(sl.pic, mut pkt_buf)
+                            })
+                            av1_recycle_shared(move dsh, planes)
+                            for dk in 0u64..job.disp_indices.len() {
+                                let file_off = hdr_len + job.disp_indices[dk] * y4m_stride
+                                // `put` takes the buffer contents, so all but the last copy of a repeated frame are cloned.
+                                let ok = if dk + 1u64 < job.disp_indices.len() {
+                                    let dup = pkt_buf.clone()
+                                    bffmpeg.avformat.frame_writer.put(writer, writer_ready, fd, file_off, mut dup, 6u64)
+                                } else {
+                                    bffmpeg.avformat.frame_writer.put(writer, writer_ready, fd, file_off, mut pkt_buf, 6u64)
+                                }
+                                if !ok {
+                                    std.sync.Atomic.store<u32>(any_err, 1u32, std.sync.Ordering.Release)
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                } else {
+                    if need_disp {
+                        av1_pack_pic_to_y4m_pkt(pic, mut pkt_buf)
+                        for dk in 0u64..job.disp_indices.len() {
+                            let file_off = hdr_len + job.disp_indices[dk] * y4m_stride
+                            // `put` takes the buffer contents, so all but the last copy of a repeated frame are cloned.
+                            let ok = if dk + 1u64 < job.disp_indices.len() {
+                                let dup = pkt_buf.clone()
+                                bffmpeg.avformat.frame_writer.put(writer, writer_ready, fd, file_off, mut dup, 6u64)
+                            } else {
+                                bffmpeg.avformat.frame_writer.put(writer, writer_ready, fd, file_off, mut pkt_buf, 6u64)
+                            }
+                            if !ok {
+                                std.sync.Atomic.store<u32>(any_err, 1u32, std.sync.Ordering.Release)
+                            }
+                        }
+                    }
+                    let done_pic = pic
+                    av1_recycle_pic(mut done_pic, planes)
+                }
+            } else {
+                std.sync.Atomic.store<u32>(any_err, 1u32, std.sync.Ordering.Release)
+                std.sync.Mutex.with<Av1ReadyQ, ()>(ready_q, { mut q => q.done = true })
+                std.sync.Semaphore.release(ready_sem, n_workers)
+                break
+            }
+
+            // Reclaim parent slots whose last consumer just finished!
+            for p in parents {
+                let prev_u = std.sync.Atomic.fetch_sub<i32>(uses_sl[p], 1i32, std.sync.Ordering.AcqRel)
+                if prev_u == 1i32 {
+                    std.sync.Mutex.with<Option<std.sync.Shared<Av1RefSlot>>, ()>(pub_sl[p], { mut cell =>
+                        let old = std.mem.replace<Option<std.sync.Shared<Av1RefSlot>>>(mut cell, .None)
+                        av1_recycle_opt_shared(move old, planes)
+                    })
+                }
+            }
+
+            let prev_rem = std.sync.Atomic.fetch_sub<i64>(rem_jobs, 1i64, std.sync.Ordering.AcqRel)
+            if prev_rem == 1i64 {
+                std.sync.Mutex.with<Av1ReadyQ, ()>(ready_q, { mut q => q.done = true })
+                std.sync.Semaphore.release(ready_sem, n_workers)
+            }
+        }
+    })
+
+    std.sync.Atomic.load<u32>(any_err, std.sync.Ordering.Acquire) == 0u32
 }

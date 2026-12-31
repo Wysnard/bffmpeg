@@ -1,0 +1,62 @@
+namespace bffmpeg.avutil.pool
+
+// Recycles pixel buffers between decode workers.
+//
+// Buffers of this size go back to the kernel when freed, so allocating them per frame means faulting in
+// and zeroing the same pages over and over. A decoder only ever needs a few distinct lengths, so buffers
+// are matched by exact length.
+
+pub struct State {
+    priv free: Vec<Vec<u16>>
+}
+
+pub fn new() -> State {
+    State { free: [] }
+}
+
+priv fn take(p: std.sync.Mutex<State>, len: u64) -> Option<Vec<u16>> {
+    std.sync.Mutex.with<State, Option<Vec<u16>>>(p, { mut s =>
+        let found: Option<Vec<u16>> = .None
+        let i = s.free.len()
+        while i > 0u64 {
+            i -= 1u64
+            if s.free[i].len() == len {
+                found = .Some(s.free.swap_remove(i) catch { std.NotFound { .. } => [] })
+                break
+            }
+        }
+        found
+    })
+}
+
+pub fn copy_of(p: std.sync.Mutex<State>, src: [u16]) -> Vec<u16> {
+    let n = src.len()
+    match move take(p, n) {
+        .Some(v) => {
+            let out = v
+            let _ = std.slice.copy_from<u16>(mut out.items.slice_mut(0u64, n), src)
+            out
+        }
+        .None => src.to_vec()
+    }
+}
+
+pub fn zeroed(p: std.sync.Mutex<State>, len: u64) -> Vec<u16> {
+    match move take(p, len) {
+        .Some(v) => {
+            let out = v
+            std.slice.fill<u16>(mut out.items.slice_mut(0u64, len), 0u16)
+            out
+        }
+        .None => Vec.filled(len, 0u16)
+    }
+}
+
+pub fn give(p: std.sync.Mutex<State>, move buffers: Vec<Vec<u16>>) {
+    std.sync.Mutex.with<State, ()>(p, { mut s =>
+        while buffers.len() > 0u64 {
+            let b: Vec<u16> = buffers.pop() catch { std.NotFound { .. } => [] }
+            if b.len() > 0u64 { s.free.push(move b) }
+        }
+    })
+}

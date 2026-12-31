@@ -101,6 +101,7 @@ pub fn h264_pic_work_empty() -> H264PicWork {
     }
 }
 
+@overflow(wrap)
 pub fn h264_pic_work_reset(mut pw: H264PicWork, mb_w: i32, mb_h: i32, clear_all: bool, field_parity: u8) {
     let mbn = (mb_w * mb_h).to_u64()
     if pw.mb_w != mb_w || pw.mb_h != mb_h || pw.slice_table.len() != mbn {
@@ -116,16 +117,15 @@ pub fn h264_pic_work_reset(mut pw: H264PicWork, mb_w: i32, mb_h: i32, clear_all:
         pw.mvd1 = Vec.filled(mbn * 16u64, 0u8)
         pw.direct_table = Vec.filled(mbn * 4u64, 0u8)
     } else if clear_all {
-        for i in 0u64..mbn {
-            pw.slice_table[i] = -1
-            pw.qscale_table[i] = 0u8
-            pw.cbp_table[i] = 0u16
-            pw.chroma_pred_mode[i] = 0u8
-        }
-        for i in 0u64..(mbn * 48u64) { pw.non_zero_count[i] = 0u8 }
-        for i in 0u64..(mbn * 8u64) { pw.intra4x4_pred_mode[i] = 0i8 }
-        for i in 0u64..(mbn * 16u64) { pw.mvd0[i] = 0u8; pw.mvd1[i] = 0u8 }
-        for i in 0u64..(mbn * 4u64) { pw.direct_table[i] = 0u8 }
+        std.slice.fill<i32>(mut pw.slice_table.items.slice_mut(0u64, mbn), -1)
+        std.slice.fill<u8>(mut pw.qscale_table.items.slice_mut(0u64, mbn), 0u8)
+        std.slice.fill<u16>(mut pw.cbp_table.items.slice_mut(0u64, mbn), 0u16)
+        std.slice.fill<u8>(mut pw.chroma_pred_mode.items.slice_mut(0u64, mbn), 0u8)
+        std.slice.fill<u8>(mut pw.non_zero_count.items.slice_mut(0u64, mbn * 48u64), 0u8)
+        std.slice.fill<i8>(mut pw.intra4x4_pred_mode.items.slice_mut(0u64, mbn * 8u64), 0i8)
+        std.slice.fill<u8>(mut pw.mvd0.items.slice_mut(0u64, mbn * 16u64), 0u8)
+        std.slice.fill<u8>(mut pw.mvd1.items.slice_mut(0u64, mbn * 16u64), 0u8)
+        std.slice.fill<u8>(mut pw.direct_table.items.slice_mut(0u64, mbn * 4u64), 0u8)
     } else {
         // Second field of a field pair: clear only rows belonging to this field
         let start_y: i32 = if field_parity == PICT_BOTTOM_FIELD { 1 } else { 0 }
@@ -173,19 +173,19 @@ pub fn h264_pic_work_add_slice(
 }
 
 pub struct H264MbCache {
-    pub nnz: Vec<u8>,              // 120
-    pub i4x4_mode: Vec<i8>,        // 48
-    pub ref0: Vec<i8>,             // 48
-    pub ref1: Vec<i8>,             // 48
-    pub mv0_x: Vec<i16>,           // 48
-    pub mv0_y: Vec<i16>,           // 48
-    pub mv1_x: Vec<i16>,           // 48
-    pub mv1_y: Vec<i16>,           // 48
-    pub mvd0_x: Vec<u8>,           // 48
-    pub mvd0_y: Vec<u8>,           // 48
-    pub mvd1_x: Vec<u8>,           // 48
-    pub mvd1_y: Vec<u8>,           // 48
-    pub direct: Vec<u8>,           // 48
+    pub nnz: [u8; 120],
+    pub i4x4_mode: [i8; 48],
+    pub ref0: [i8; 48],
+    pub ref1: [i8; 48],
+    pub mv0_x: [i16; 48],
+    pub mv0_y: [i16; 48],
+    pub mv1_x: [i16; 48],
+    pub mv1_y: [i16; 48],
+    pub mvd0_x: [u8; 48],
+    pub mvd0_y: [u8; 48],
+    pub mvd1_x: [u8; 48],
+    pub mvd1_y: [u8; 48],
+    pub direct: [u8; 48],
     pub sub_mb_type: [u32; 4],
 
     // Neighbors
@@ -212,19 +212,19 @@ pub struct H264MbCache {
 
 pub fn h264_mb_cache_new() -> H264MbCache {
     return H264MbCache {
-        nnz: Vec.filled(120u64, 0u8),
-        i4x4_mode: Vec.filled(48u64, 0i8),
-        ref0: Vec.filled(48u64, H264_PART_NOT_AVAILABLE),
-        ref1: Vec.filled(48u64, H264_PART_NOT_AVAILABLE),
-        mv0_x: Vec.filled(48u64, 0i16),
-        mv0_y: Vec.filled(48u64, 0i16),
-        mv1_x: Vec.filled(48u64, 0i16),
-        mv1_y: Vec.filled(48u64, 0i16),
-        mvd0_x: Vec.filled(48u64, 0u8),
-        mvd0_y: Vec.filled(48u64, 0u8),
-        mvd1_x: Vec.filled(48u64, 0u8),
-        mvd1_y: Vec.filled(48u64, 0u8),
-        direct: Vec.filled(48u64, 0u8),
+        nnz: [0u8; 120],
+        i4x4_mode: [0i8; 48],
+        ref0: [H264_PART_NOT_AVAILABLE; 48],
+        ref1: [H264_PART_NOT_AVAILABLE; 48],
+        mv0_x: [0i16; 48],
+        mv0_y: [0i16; 48],
+        mv1_x: [0i16; 48],
+        mv1_y: [0i16; 48],
+        mvd0_x: [0u8; 48],
+        mvd0_y: [0u8; 48],
+        mvd1_x: [0u8; 48],
+        mvd1_y: [0u8; 48],
+        direct: [0u8; 48],
         sub_mb_type: [0u32; 4],
         topleft_xy: -1,
         top_xy: -1,
@@ -269,6 +269,7 @@ pub fn h264_direct_state_new() -> H264DirectState {
 }
 
 // Rectangle fill helpers on 8-wide scan8 cache arrays
+@overflow(wrap)
 pub fn h264_fill_ref(mut c: H264MbCache, list: i32, idx: u64, w: i32, h: i32, val: i8) {
     for y in 0..h {
         let base = idx + (y * 8).to_u64()
@@ -279,6 +280,7 @@ pub fn h264_fill_ref(mut c: H264MbCache, list: i32, idx: u64, w: i32, h: i32, va
     }
 }
 
+@overflow(wrap)
 pub fn h264_fill_mv(mut c: H264MbCache, list: i32, idx: u64, w: i32, h: i32, mx: i16, my: i16) {
     for y in 0..h {
         let base = idx + (y * 8).to_u64()
@@ -294,6 +296,7 @@ pub fn h264_fill_mv(mut c: H264MbCache, list: i32, idx: u64, w: i32, h: i32, mx:
     }
 }
 
+@overflow(wrap)
 pub fn h264_fill_mvd(mut c: H264MbCache, list: i32, idx: u64, w: i32, h: i32, mx: u8, my: u8) {
     for y in 0..h {
         let base = idx + (y * 8).to_u64()
@@ -331,6 +334,7 @@ priv fn safe_slice_eq(pw: H264PicWork, xy: i32, slice_num: i32) -> bool {
     return pw.slice_table[xy.to_u64()] == slice_num
 }
 
+@overflow(wrap)
 pub fn h264_fill_decode_neighbors(
     mut c: H264MbCache,
     pic: H264Pic,
@@ -412,6 +416,7 @@ pub fn h264_fill_decode_neighbors(
     }
 }
 
+@overflow(wrap)
 pub fn h264_fill_decode_caches(
     mut c: H264MbCache,
     pic: H264Pic,
@@ -837,6 +842,7 @@ pub fn h264_write_back_intra_pred_mode(mut pw: H264PicWork, c: H264MbCache, mb_x
     pw.intra4x4_pred_mode[b + 6u64] = c.i4x4_mode[15u64]
 }
 
+@overflow(wrap)
 pub fn h264_write_back_non_zero_count(mut pw: H264PicWork, c: H264MbCache, mb_xy: i32, chroma_y_shift: bool) {
     let b = mb_xy.to_u64() * 48u64
     for r in 0u64..4u64 {
@@ -860,6 +866,8 @@ pub fn h264_write_back_non_zero_count(mut pw: H264PicWork, c: H264MbCache, mb_xy
     }
 }
 
+@inline(always)
+@overflow(wrap)
 priv fn write_back_motion_list(
     mut pic: H264Pic,
     mut pw: H264PicWork,
@@ -874,16 +882,14 @@ priv fn write_back_motion_list(
     let b4s = pic.b4_stride
     let b_xy = (mb_x * 4).to_u64() + (mb_y * 4).to_u64() * b4s
     for r in 0u64..4u64 {
-        for x in 0u64..4u64 {
-            let src = 12u64 + r * 8u64 + x
-            let dst = b_xy + r * b4s + x
-            if list == 0 {
-                pic.mv0_x[dst] = c.mv0_x[src]
-                pic.mv0_y[dst] = c.mv0_y[src]
-            } else {
-                pic.mv1_x[dst] = c.mv1_x[src]
-                pic.mv1_y[dst] = c.mv1_y[src]
-            }
+        let src = 12u64 + r * 8u64
+        let dst = b_xy + r * b4s
+        if list == 0 {
+            let _ = std.slice.copy_from<i16>(mut pic.mv0_x.items.slice_mut(dst, dst + 4u64), c.mv0_x[src..(src + 4u64)])
+            let _ = std.slice.copy_from<i16>(mut pic.mv0_y.items.slice_mut(dst, dst + 4u64), c.mv0_y[src..(src + 4u64)])
+        } else {
+            let _ = std.slice.copy_from<i16>(mut pic.mv1_x.items.slice_mut(dst, dst + 4u64), c.mv1_x[src..(src + 4u64)])
+            let _ = std.slice.copy_from<i16>(mut pic.mv1_y.items.slice_mut(dst, dst + 4u64), c.mv1_y[src..(src + 4u64)])
         }
     }
     let r_xy = (mb_xy * 4).to_u64()
@@ -921,6 +927,7 @@ priv fn write_back_motion_list(
     }
 }
 
+@overflow(wrap)
 pub fn h264_write_back_motion(
     mut pic: H264Pic,
     mut pw: H264PicWork,
@@ -1039,6 +1046,7 @@ priv fn fetch_diagonal_mv(
     return (c.ref1[tl_idx].to_i32(), c.mv1_x[tl_idx].to_i32(), c.mv1_y[tl_idx].to_i32())
 }
 
+@overflow(wrap)
 pub fn h264_pred_motion(
     c: H264MbCache,
     pic: H264Pic,
@@ -1081,6 +1089,7 @@ pub fn h264_pred_motion(
     return (h264_mid_pred(ax, bx, cx), h264_mid_pred(ay, by, cy))
 }
 
+@overflow(wrap)
 pub fn h264_pred_16x8_motion(
     c: H264MbCache,
     pic: H264Pic,
@@ -1107,6 +1116,7 @@ pub fn h264_pred_16x8_motion(
     return h264_pred_motion(c, pic, n, 4, list, ref_idx, mb_y, frame_mbaff, mb_field)
 }
 
+@overflow(wrap)
 pub fn h264_pred_8x16_motion(
     c: H264MbCache,
     pic: H264Pic,
@@ -1130,6 +1140,7 @@ pub fn h264_pred_8x16_motion(
     return h264_pred_motion(c, pic, n, 2, list, ref_idx, mb_y, frame_mbaff, mb_field)
 }
 
+@overflow(wrap)
 pub fn h264_pred_pskip_motion(
     mut c: H264MbCache,
     pic: H264Pic,
@@ -1395,12 +1406,13 @@ priv fn umin3(a: i32, b: i32, c: i32) -> i32 {
     return m2.to_i32()
 }
 
+@overflow(wrap)
 pub fn h264_pred_spatial_direct_motion(
     mut c: H264MbCache,
     ds: H264DirectState,
-    dpb: H264Dpb,
+    ref1: H264Pic,
+    col_long_ref: bool,
     sps: H264Sps,
-    ref_list1: Vec<H264RefEntry>,
     mb_x: i32,
     mb_y: i32,
     mb_xy: i32,
@@ -1409,8 +1421,6 @@ pub fn h264_pred_spatial_direct_motion(
     let mb_type = mb_type_in
     let is_b8x8 = (mb_type & MB_TYPE_8x8) != 0u32
     let sub_mb_type = MB_TYPE_L0L1
-    let r10 = ref_list1[0u64]
-    let ref1 = dpb.pool[r10.slot.to_u64()]
     let mb_w = ref1.mb_w
     let b4_stride = ref1.b4_stride.to_i32()
 
@@ -1555,7 +1565,7 @@ pub fn h264_pred_spatial_direct_motion(
             let xy8 = (mut_ref_base + x8 + y8 * b8_stride).to_u64()
             let xy4 = (mut_mv_base + x8 * 3 + y8 * col_b4_stride).to_u64()
             let cmt = if y8 == 0 { col_mt0 } else { col_mt1 }
-            let col_zero = !h264_is_intra(cmt) && !ref1.long_ref
+            let col_zero = !h264_is_intra(cmt) && !col_long_ref
                 && ((ref1.ref_idx0[xy8] == 0i8 && h264_iabs(ref1.mv0_x[xy4].to_i32()) <= 1 && h264_iabs(ref1.mv0_y[xy4].to_i32()) <= 1)
                     || (ref1.ref_idx0[xy8] < 0i8 && ref1.ref_idx1[xy8] == 0i8 && h264_iabs(ref1.mv1_x[xy4].to_i32()) <= 1 && h264_iabs(ref1.mv1_y[xy4].to_i32()) <= 1))
             if col_zero {
@@ -1575,7 +1585,7 @@ pub fn h264_pred_spatial_direct_motion(
         h264_fill_ref(mut c, 1, 12u64, 4, 4, r1.to_i8())
         let rb = mut_ref_base.to_u64()
         let mb = mut_mv_base.to_u64()
-        let col_zero = !h264_is_intra(col_mt0) && !ref1.long_ref
+        let col_zero = !h264_is_intra(col_mt0) && !col_long_ref
             && ((ref1.ref_idx0[rb] == 0i8 && h264_iabs(ref1.mv0_x[mb].to_i32()) <= 1 && h264_iabs(ref1.mv0_y[mb].to_i32()) <= 1)
                 || (ref1.ref_idx0[rb] < 0i8 && ref1.ref_idx1[rb] == 0i8 && h264_iabs(ref1.mv1_x[mb].to_i32()) <= 1 && h264_iabs(ref1.mv1_y[mb].to_i32()) <= 1))
         if col_zero {
@@ -1601,7 +1611,7 @@ pub fn h264_pred_spatial_direct_motion(
             let ridx = (mut_ref_base + i8).to_u64()
             let cr0 = ref1.ref_idx0[ridx]
             let cr1 = ref1.ref_idx1[ridx]
-            if !h264_is_intra(col_mt0) && !ref1.long_ref && (cr0 == 0i8 || (cr0 < 0i8 && cr1 == 0i8)) {
+            if !h264_is_intra(col_mt0) && !col_long_ref && (cr0 == 0i8 || (cr0 < 0i8 && cr1 == 0i8)) {
                 let use_l0 = cr0 == 0i8
                 if (sub_mb_type & MB_TYPE_16x16) != 0u32 {
                     let mxy = (mut_mv_base + x8 * 3 + y8 * 3 * b4_stride).to_u64()
@@ -1639,13 +1649,13 @@ pub fn h264_pred_spatial_direct_motion(
     return mb_type
 }
 
+@overflow(wrap)
 pub fn h264_pred_temp_direct_motion(
     mut c: H264MbCache,
     ds: H264DirectState,
-    dpb: H264Dpb,
+    ref1: H264Pic,
     sps: H264Sps,
     sh: H264SliceHdr,
-    ref_list1: Vec<H264RefEntry>,
     mb_x: i32,
     mb_y: i32,
     mb_xy: i32,
@@ -1653,8 +1663,6 @@ pub fn h264_pred_temp_direct_motion(
 ) -> u32 {
     let mb_type = mb_type_in
     let is_b8x8 = (mb_type & MB_TYPE_8x8) != 0u32
-    let r10 = ref_list1[0u64]
-    let ref1 = dpb.pool[r10.slot.to_u64()]
     let mb_w = ref1.mb_w
     let b4_stride = ref1.b4_stride.to_i32()
     let mt_16x16_or_intra = MB_TYPE_16x16 | MB_TYPE_INTRA4x4 | MB_TYPE_INTRA16x16 | MB_TYPE_INTRA_PCM
@@ -1851,6 +1859,7 @@ pub fn h264_pred_direct_motion(
     mut c: H264MbCache,
     ds: H264DirectState,
     dpb: H264Dpb,
+    done_refs: [std.sync.Shared<H264Pic>],
     sps: H264Sps,
     sh: H264SliceHdr,
     ref_list1: Vec<H264RefEntry>,
@@ -1859,23 +1868,37 @@ pub fn h264_pred_direct_motion(
     mb_xy: i32,
     mb_type: u32,
 ) -> u32 {
-    if ref_list1[0u64].slot < 0 {
+    let r10 = ref_list1[0u64]
+    if r10.slot < 0 {
         h264_fill_ref(mut c, 0, 12u64, 4, 4, 0i8)
         h264_fill_ref(mut c, 1, 12u64, 4, 4, 0i8)
         h264_fill_mv(mut c, 0, 12u64, 4, 4, 0i16, 0i16)
         h264_fill_mv(mut c, 1, 12u64, 4, 4, 0i16, 0i16)
         return (mb_type & ~(MB_TYPE_8x8 | MB_TYPE_16x8 | MB_TYPE_8x16 | MB_TYPE_P1L0 | MB_TYPE_P1L1)) | MB_TYPE_16x16 | MB_TYPE_DIRECT2
     }
-    if sh.direct_spatial_mv_pred {
-        return h264_pred_spatial_direct_motion(mut c, ds, dpb, sps, ref_list1, mb_x, mb_y, mb_xy, mb_type)
+    if r10.slot >= 100 {
+        let sh_idx = (r10.slot - 100).to_u64()
+        return std.sync.Shared.with<H264Pic, u32>(done_refs[sh_idx], { ref1 =>
+            if sh.direct_spatial_mv_pred {
+                h264_pred_spatial_direct_motion(mut c, ds, ref1, r10.long_ref, sps, mb_x, mb_y, mb_xy, mb_type)
+            } else {
+                h264_pred_temp_direct_motion(mut c, ds, ref1, sps, sh, mb_x, mb_y, mb_xy, mb_type)
+            }
+        })
     }
-    return h264_pred_temp_direct_motion(mut c, ds, dpb, sps, sh, ref_list1, mb_x, mb_y, mb_xy, mb_type)
+    let ref1 = dpb.pool[r10.slot.to_u64()]
+    if sh.direct_spatial_mv_pred {
+        return h264_pred_spatial_direct_motion(mut c, ds, ref1, ref1.long_ref, sps, mb_x, mb_y, mb_xy, mb_type)
+    }
+    return h264_pred_temp_direct_motion(mut c, ds, ref1, sps, sh, mb_x, mb_y, mb_xy, mb_type)
 }
 
 // ============================================================
 // 6. Full In-Loop Deblocking Filter (FFmpeg h264_loopfilter.c)
 // ============================================================
 
+@inline(always)
+@overflow(wrap)
 priv fn lf_ref2frm(pw: H264PicWork, snum: i32, list: i32, raw_ref: i8, mb_mbaff: bool, mb_y: i32) -> i32 {
     if raw_ref < 0i8 || snum < 0 || snum >= pw.num_slices { return -1 }
     let r = raw_ref.to_i32()
@@ -1884,6 +1907,25 @@ priv fn lf_ref2frm(pw: H264PicWork, snum: i32, list: i32, raw_ref: i8, mb_mbaff:
     return pw.slice_ref2frm[((snum * 2 + list) * 48 + idx).to_u64()]
 }
 
+// Loads the current MB's 4x4 grid of references and motion vectors into the filter cache. References are
+// per 8x8 block, so `frm` holds four.
+@overflow(wrap)
+priv fn lf_fill_current(
+    mut rf: [i32], mut cx: [i16], mut cy: [i16],
+    mvx: [i16], mvy: [i16], b_xy: u64, b4_stride: u64, frm: [i32; 4],
+) {
+    for r in 0u64..4u64 {
+        let ci = 12u64 + r * 8u64
+        let bi = b_xy + r * b4_stride
+        let fa = frm[(r >> 1u64) * 2u64]
+        let fb = frm[(r >> 1u64) * 2u64 + 1u64]
+        std.simd.i32x4.store_slice(std.simd.i32x4.from_array([fa, fa, fb, fb]), mut rf, ci)
+        let _ = std.slice.copy_from<i16>(mut cx[ci..(ci + 4u64)], mvx[bi..(bi + 4u64)])
+        let _ = std.slice.copy_from<i16>(mut cy[ci..(ci + 4u64)], mvy[bi..(bi + 4u64)])
+    }
+}
+
+@overflow(wrap)
 priv fn lf_check_mv(
     rf0: Vec<i32>,
     rf1: Vec<i32>,
@@ -1921,6 +1963,7 @@ priv fn lf_check_mv(
     return if v { 1 } else { 0 }
 }
 
+@overflow(wrap)
 priv fn lf_edge_luma(
     mut plane: Vec<u16>,
     off: u64,
@@ -1953,6 +1996,7 @@ priv fn lf_edge_luma(
     }
 }
 
+@overflow(wrap)
 priv fn lf_edge_chroma(
     mut plane: Vec<u16>,
     off: u64,
@@ -1985,6 +2029,7 @@ priv fn lf_edge_chroma(
     }
 }
 
+@overflow(wrap)
 priv fn lf_filter_mb(
     mut pic: H264Pic,
     pw: H264PicWork,
@@ -2146,16 +2191,16 @@ priv fn lf_filter_mb(
             } else {
                 let r_xy = (mb_xy * 4).to_u64()
                 let b_xy = (mb_x * 4 + mb_y * 4 * b4s).to_u64()
-                for r in 0u64..4u64 {
-                    for x in 0u64..4u64 {
-                        let ci = 12u64 + r * 8u64 + x
-                        let p8 = (r >> 1u64) * 2u64 + (x >> 1u64)
-                        let raw_r = if list == 0 { pic.ref_idx0[r_xy + p8] } else { pic.ref_idx1[r_xy + p8] }
-                        let fid = lf_ref2frm(pw, snum, list, raw_r, mb_mbaff, mb_y)
-                        let bi = b_xy + r * pic.b4_stride + x
-                        if list == 0 { rf0[ci] = fid; mv0_x[ci] = pic.mv0_x[bi]; mv0_y[ci] = pic.mv0_y[bi] }
-                        else { rf1[ci] = fid; mv1_x[ci] = pic.mv1_x[bi]; mv1_y[ci] = pic.mv1_y[bi] }
-                    }
+                if list == 0 {
+                    lf_fill_current(mut rf0.items.slice_mut(0u64, 48u64), mut mv0_x.items.slice_mut(0u64, 48u64), mut mv0_y.items.slice_mut(0u64, 48u64), pic.mv0_x.view_of(), pic.mv0_y.view_of(), b_xy, pic.b4_stride, [
+                        lf_ref2frm(pw, snum, 0, pic.ref_idx0[r_xy], mb_mbaff, mb_y), lf_ref2frm(pw, snum, 0, pic.ref_idx0[r_xy + 1u64], mb_mbaff, mb_y),
+                        lf_ref2frm(pw, snum, 0, pic.ref_idx0[r_xy + 2u64], mb_mbaff, mb_y), lf_ref2frm(pw, snum, 0, pic.ref_idx0[r_xy + 3u64], mb_mbaff, mb_y),
+                    ])
+                } else {
+                    lf_fill_current(mut rf1.items.slice_mut(0u64, 48u64), mut mv1_x.items.slice_mut(0u64, 48u64), mut mv1_y.items.slice_mut(0u64, 48u64), pic.mv1_x.view_of(), pic.mv1_y.view_of(), b_xy, pic.b4_stride, [
+                        lf_ref2frm(pw, snum, 1, pic.ref_idx1[r_xy], mb_mbaff, mb_y), lf_ref2frm(pw, snum, 1, pic.ref_idx1[r_xy + 1u64], mb_mbaff, mb_y),
+                        lf_ref2frm(pw, snum, 1, pic.ref_idx1[r_xy + 2u64], mb_mbaff, mb_y), lf_ref2frm(pw, snum, 1, pic.ref_idx1[r_xy + 3u64], mb_mbaff, mb_y),
+                    ])
                 }
             }
         }
@@ -2480,6 +2525,27 @@ priv fn lf_filter_mb(
                 }
             }
         }
+    }
+}
+
+@overflow(wrap)
+pub fn h264_filter_mb_row(
+    mut pic: H264Pic,
+    pw: H264PicWork,
+    sps: H264Sps,
+    pps: H264Pps,
+    mb_y: i32,
+    mut rf0: Vec<i32>,
+    mut rf1: Vec<i32>,
+    mut mv0_x: Vec<i16>,
+    mut mv0_y: Vec<i16>,
+    mut mv1_x: Vec<i16>,
+    mut mv1_y: Vec<i16>,
+    mut nnz_c: Vec<u8>,
+) {
+    let mb_w = pic.mb_w
+    for mb_x in 0..mb_w {
+        lf_filter_mb(mut pic, pw, sps, pps, PICT_FRAME, false, mb_x, mb_y, mut rf0, mut rf1, mut mv0_x, mut mv0_y, mut mv1_x, mut mv1_y, mut nnz_c)
     }
 }
 

@@ -146,6 +146,7 @@ pub fn h264_gb_more_rbsp_data(gb: H264Gb) -> bool {
 }
 
 @inline(always)
+@overflow(wrap)
 pub fn h264_gb_u1(mut gb: H264Gb, data: [u8]) -> u32 {
     if gb.bit_pos >= gb.bit_len {
         gb.error = true
@@ -158,8 +159,33 @@ pub fn h264_gb_u1(mut gb: H264Gb, data: [u8]) -> u32 {
     return ((b >> sh) & 1u8).to_u32()
 }
 
+@inline(always)
+@overflow(wrap)
+pub fn h264_gb_peek16(gb: H264Gb, data: [u8]) -> u32 {
+    let byte_idx = gb.bit_pos >> 3u64
+    let bit_off = (gb.bit_pos & 7u64).to_u32()
+    let n = data.len()
+    if byte_idx + 3u64 <= n {
+        let w = (data[byte_idx].to_u32() << 16u32)
+            | (data[byte_idx + 1u64].to_u32() << 8u32)
+            | data[byte_idx + 2u64].to_u32()
+        return (w >> (8u32 - bit_off)) & 0xffffu32
+    }
+    let b0 = if byte_idx < n { data[byte_idx].to_u32() } else { 0u32 }
+    let b1 = if byte_idx + 1u64 < n { data[byte_idx + 1u64].to_u32() } else { 0u32 }
+    let b2 = if byte_idx + 2u64 < n { data[byte_idx + 2u64].to_u32() } else { 0u32 }
+    let w = (b0 << 16u32) | (b1 << 8u32) | b2
+    return (w >> (8u32 - bit_off)) & 0xffffu32
+}
+
+@overflow(wrap)
 pub fn h264_gb_bits(mut gb: H264Gb, data: [u8], n: u32) -> u32 {
     if n == 0u32 { return 0u32 }
+    if n <= 16u32 && gb.bit_pos + n.to_u64() <= gb.bit_len {
+        let p = h264_gb_peek16(gb, data)
+        gb.bit_pos += n.to_u64()
+        return p >> (16u32 - n)
+    }
     let val: u32 = 0u32
     let rem = n
     while rem > 0u32 {
@@ -182,18 +208,26 @@ pub fn h264_gb_bits(mut gb: H264Gb, data: [u8], n: u32) -> u32 {
     return val
 }
 
+@inline(always)
+@overflow(wrap)
 pub fn h264_gb_peek(gb: H264Gb, data: [u8], n: u32) -> u32 {
+    if n == 0u32 { return 0u32 }
+    if n <= 16u32 {
+        return h264_gb_peek16(gb, data) >> (16u32 - n)
+    }
     let tmp = gb
     return h264_gb_bits(mut tmp, data, n)
 }
 
 @inline(always)
+@overflow(wrap)
 pub fn h264_gb_skip(mut gb: H264Gb, n: u64) {
     gb.bit_pos += n
     if gb.bit_pos > gb.bit_len { gb.error = true }
 }
 
 @inline(always)
+@overflow(wrap)
 pub fn h264_gb_align(mut gb: H264Gb) {
     let rem = gb.bit_pos & 7u64
     if rem != 0u64 {
@@ -201,7 +235,18 @@ pub fn h264_gb_align(mut gb: H264Gb) {
     }
 }
 
+@overflow(wrap)
 pub fn h264_gb_ue(mut gb: H264Gb, data: [u8]) -> u32 {
+    if gb.bit_pos + 16u64 <= gb.bit_len {
+        let p = h264_gb_peek16(gb, data)
+        if p >= 256u32 {
+            let lz = std.u32.leading_zeros(p << 16u32)
+            let code_len = 2u32 * lz + 1u32
+            let val = p >> (16u32 - code_len)
+            gb.bit_pos += code_len.to_u64()
+            return val - 1u32
+        }
+    }
     let zeros: u32 = 0u32
     while zeros < 32u32 && h264_gb_u1(mut gb, data) == 0u32 {
         zeros += 1u32
@@ -215,6 +260,7 @@ pub fn h264_gb_ue(mut gb: H264Gb, data: [u8]) -> u32 {
     return ((1u32 << zeros) - 1u32) + rem
 }
 
+@overflow(wrap)
 pub fn h264_gb_se(mut gb: H264Gb, data: [u8]) -> i32 {
     let u = h264_gb_ue(mut gb, data)
     if u == 0u32 { return 0 }

@@ -60,7 +60,7 @@ test "fate-milestone3 mp3, aac-lc, vorbis, and opus encode/decode interop vs liv
         let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.5", "-ac", "2", "$sine"])?
 
         // bffmpeg encode -> live ffmpeg decode + bffmpeg self-decode
-        for spec in [("mp3", "mp3"), ("aac", "aac"), ("ogg", "vorbis")] {
+        for spec in [("mp3", "mp3"), ("aac", "aac"), ("ogg", "vorbis"), ("opus", "opus")] {
             let (ext, codec) = spec
             let enc = "$dir/bf.$ext"
             let dec_ff = "$dir/ff_dec_$ext.wav"
@@ -72,7 +72,7 @@ test "fate-milestone3 mp3, aac-lc, vorbis, and opus encode/decode interop vs liv
             std.test.assert_msg(bffmpeg.fate.harness.file_size(dec_bf)? >= 4000u64, "$codec bffmpeg decode >= 4000B")
         }
 
-        // OggOpus probe, -c copy, and decode work; Opus encode honestly fails while unimplemented
+        // OggOpus probe, -c copy, and decode of a libopus stream
         let ff_opus = "$dir/ff.opus"
         let bf_opus_copy = "$dir/bf_copy.opus"
         let bf_from_opus = "$dir/bf_from_ff_opus.wav"
@@ -81,8 +81,6 @@ test "fate-milestone3 mp3, aac-lc, vorbis, and opus encode/decode interop vs liv
         let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$ff_opus", "-c", "copy", "$bf_opus_copy"])?
         let _ = bffmpeg.fate.harness.run_bffmpeg(["-y", "-loglevel", "error", "-i", "$ff_opus", "$bf_from_opus"])?
         std.test.assert_msg(bffmpeg.fate.harness.file_size(bf_from_opus)? >= 4000u64, "bffmpeg decodes ffmpeg Opus")
-        let opus_enc = bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-y", "-i", "$sine", "-c:a", "opus", "$dir/nope.opus"])?
-        std.test.assert_msg(opus_enc.exit_code != 0i32, "Opus encode fails honestly while unimplemented")
 
         // live ffmpeg encode -> bffmpeg decode (AAC, MP3, Vorbis, Opus)
         let ff_aac = "$dir/ff.aac"

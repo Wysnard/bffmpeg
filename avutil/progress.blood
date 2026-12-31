@@ -1,0 +1,16 @@
+namespace bffmpeg.avutil.progress
+
+// How long to poll before parking. A row-pipelined decoder is usually only a row or two behind its
+// reference, so most waits end sooner than the two context switches that parking would cost.
+const SPIN_LOADS: u64 = 6000u64
+
+// Waits until `prog` reaches `need`, or until `latch` opens (which also happens when the producer gives
+// up). Returns the progress seen last, so callers must still compare it with `need`.
+pub fn wait_for(prog: std.sync.Atomic<i32>, latch: std.sync.Latch, need: i32) -> i32 {
+    for _ in 0u64..SPIN_LOADS {
+        let v = std.sync.Atomic.load<i32>(prog, std.sync.Ordering.Acquire)
+        if v >= need || v == -2i32 { return v }
+    }
+    std.sync.Latch.wait(latch)
+    std.sync.Atomic.load<i32>(prog, std.sync.Ordering.Acquire)
+}

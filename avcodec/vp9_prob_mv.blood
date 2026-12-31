@@ -46,70 +46,71 @@ priv const VPX_NORM_SHIFT: [u8; 256] = [
     0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8
 ]
 
+// Boolean decoder. `value` holds the unread bits left-aligned, so a decision compares its top byte and a
+// refill is needed only once every several symbols.
 @derive(Copy)
 pub struct VpxRac {
     pub high: i32
-    pub bits: i32
+    pub count: i32 // unread bits in `value`; reaches 0 or less once the data has run out
     pub pos: u64
     pub end: u64
-    pub code_word: u32
+    pub value: u64
     pub end_reached: i32
 }
 
 pub fn rac_init(data: [u8], start: u64, size: u64) -> VpxRac {
     let end = if start + size <= data.len() { start + size } else { data.len() }
-    let b0: u32 = if start < end { data[start].to_u32() } else { 0u32 }
-    let b1: u32 = if start + 1u64 < end { data[start + 1u64].to_u32() } else { 0u32 }
-    let b2: u32 = if start + 2u64 < end { data[start + 2u64].to_u32() } else { 0u32 }
-    let cw = (b0 << 16u32) | (b1 << 8u32) | b2
-    let p = if start + 3u64 <= end { start + 3u64 } else { end }
-    VpxRac { high: 255i32, bits: -16i32, pos: p, end, code_word: cw, end_reached: 0i32 }
+    let c = VpxRac { high: 255i32, count: 0i32, pos: if start < end { start } else { end }, end, value: 0u64, end_reached: 0i32 }
+    rac_refill(mut c, data)
+    c
 }
 
 pub fn rac_is_end(mut c: VpxRac) -> bool {
-    if c.end <= c.pos && c.bits >= 0i32 {
+    if c.end <= c.pos && c.count <= 0i32 {
         c.end_reached += 1i32
     }
     c.end_reached > 10i32
 }
 
-@inline(always)
 @overflow(wrap)
-priv fn rac_renorm(mut c: VpxRac, data: [u8]) -> u32 {
-    let shift = VPX_NORM_SHIFT[(c.high & 0xffi32).to_u64()].to_i32()
-    let bits = c.bits
-    let cw = c.code_word
-    c.high = c.high << shift
-    cw = cw << shift.to_u32()
-    bits += shift
-    if bits >= 0i32 && c.pos < c.end {
-        let b0: u32 = data[c.pos].to_u32()
-        let b1: u32 = if c.pos + 1u64 < c.end { data[c.pos + 1u64].to_u32() } else { 0u32 }
-        c.pos += if c.pos + 2u64 <= c.end { 2u64 } else { 1u64 }
-        cw = cw | (((b0 << 8u32) | b1) << bits.to_u32())
-        bits -= 16i32
+priv fn rac_refill(mut c: VpxRac, data: [u8]) {
+    if c.pos + 8u64 <= c.end {
+        // Bits below the last whole byte are loaded too; the next refill ORs in the same ones again.
+        c.value = c.value | (std.bytes.load_u64_be(data, c.pos) >> c.count.to_u64())
+        let n = (64i32 - c.count) >> 3i32
+        c.pos += n.to_u64()
+        c.count += n << 3i32
+        return
     }
-    c.bits = bits
-    cw
+    while c.pos < c.end && c.count <= 56i32 {
+        c.value = c.value | (data[c.pos].to_u64() << (56i32 - c.count).to_u64())
+        c.pos += 1u64
+        c.count += 8i32
+    }
 }
 
 @inline(always)
+@overflow(wrap)
 pub fn rac_get_prob(mut c: VpxRac, data: [u8], prob: u8) -> u32 {
-    let cw = rac_renorm(mut c, data)
+    let shift = std.u32.leading_zeros(c.high.to_u32()) - 24u32
+    c.high = c.high << shift.to_i32()
+    c.value = c.value << shift.to_u64()
+    c.count -= shift.to_i32()
+    if c.count < 8i32 { rac_refill(mut c, data) }
     let low = 1u32 + ((((c.high - 1i32).to_u32()) * prob.to_u32()) >> 8u32)
-    let low_shift = low << 16u32
-    if cw >= low_shift {
+    let split = low.to_u64() << 56u64
+    if c.value >= split {
         c.high -= low.to_i32()
-        c.code_word = cw - low_shift
+        c.value -= split
         1u32
     } else {
         c.high = low.to_i32()
-        c.code_word = cw
         0u32
     }
 }
 
 @inline(always)
+@overflow(wrap)
 pub fn rac_get(mut c: VpxRac, data: [u8]) -> u32 {
     rac_get_prob(mut c, data, 128u8)
 }
@@ -300,6 +301,35 @@ pub fn reset_tile_counts(mut tc: TileCounts, kf_or_intra: bool) {
     for i in 0u64..4u64 { tc.mvc_class0_hp[i] = 0u32 }
     for i in 0u64..4u64 { tc.mvc_hp[i] = 0u32 }
     for i in 0u64..64u64 { tc.partition[i] = 0u32 }
+}
+
+@overflow(wrap)
+pub fn merge_tile_counts(mut dst: TileCounts, src: TileCounts, kf_or_intra: bool) {
+    for i in 0u64..1728u64 { dst.coef[i] += src.coef[i] }
+    for i in 0u64..1152u64 { dst.eob[i] += src.eob[i] }
+    if kf_or_intra { return }
+    for i in 0u64..40u64 { dst.y_mode[i] += src.y_mode[i] }
+    for i in 0u64..100u64 { dst.uv_mode[i] += src.uv_mode[i] }
+    for i in 0u64..12u64 { dst.filter[i] += src.filter[i] }
+    for i in 0u64..28u64 { dst.mv_mode[i] += src.mv_mode[i] }
+    for i in 0u64..8u64 { dst.intra[i] += src.intra[i] }
+    for i in 0u64..10u64 { dst.comp[i] += src.comp[i] }
+    for i in 0u64..20u64 { dst.single_ref[i] += src.single_ref[i] }
+    for i in 0u64..10u64 { dst.comp_ref[i] += src.comp_ref[i] }
+    for i in 0u64..8u64 { dst.tx32p[i] += src.tx32p[i] }
+    for i in 0u64..6u64 { dst.tx16p[i] += src.tx16p[i] }
+    for i in 0u64..4u64 { dst.tx8p[i] += src.tx8p[i] }
+    for i in 0u64..6u64 { dst.skip[i] += src.skip[i] }
+    for i in 0u64..4u64 { dst.mv_joint[i] += src.mv_joint[i] }
+    for i in 0u64..4u64 { dst.mvc_sign[i] += src.mvc_sign[i] }
+    for i in 0u64..22u64 { dst.mvc_classes[i] += src.mvc_classes[i] }
+    for i in 0u64..4u64 { dst.mvc_class0[i] += src.mvc_class0[i] }
+    for i in 0u64..40u64 { dst.mvc_bits[i] += src.mvc_bits[i] }
+    for i in 0u64..16u64 { dst.mvc_class0_fp[i] += src.mvc_class0_fp[i] }
+    for i in 0u64..8u64 { dst.mvc_fp[i] += src.mvc_fp[i] }
+    for i in 0u64..4u64 { dst.mvc_class0_hp[i] += src.mvc_class0_hp[i] }
+    for i in 0u64..4u64 { dst.mvc_hp[i] += src.mvc_hp[i] }
+    for i in 0u64..64u64 { dst.partition[i] += src.partition[i] }
 }
 
 // ---- Probability Adaptation (exact port of FFmpeg vp9prob.c) ----

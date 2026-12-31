@@ -64,44 +64,43 @@ node scripts/bench.mjs && node scripts/report.mjs
 <!-- BEGIN AUTO-SYNC -->
 ## Native `linux/arm64` Snapshot (Wins & Losses)
 
-Both binaries compiled natively for `aarch64` Linux inside `Dockerfile.bench` (zero Rosetta, GNU `/usr/bin/time -v`, 7 interleaved runs, commit `bb3434d-dirty`). Full 44-workload native + macOS tables live in [`BENCHMARKS.md`](BENCHMARKS.md) and [`report.html`](report.html).
+Both binaries compiled natively for `aarch64` Linux inside `Dockerfile.bench` (zero Rosetta, GNU `/usr/bin/time -v`, 7 interleaved runs, commit `0737659-dirty`). Full 44-workload native + macOS tables live in [`BENCHMARKS.md`](BENCHMARKS.md) and [`report.html`](report.html).
 
-- **Standalone binary:** **3.37 MB** (`libc`/`libm` only) vs **30.72 MB** `ffmpeg`+`libav*` (**9.11× smaller**)
-- **Peak memory:** **28/36** lower RSS (**2.5×** median reduction)
-- **Native speed:** **22** faster · **1** tie · **11** slower · **6** failing · **2** not counted (larger output)
-- **Pinned to one core:** **20/36** faster
-- **Not working yet:** 60s Opus -> WAV decode; 60s WAV -> Opus encode 128k; 720p H.264 High MP4 decode; 720p VP9 decode; 720p AV1 decode; 720p AV1 encode crf 35
+- **Standalone binary:** **5.93 MB** (`libc`/`libm` only) vs **30.72 MB** `ffmpeg`+`libav*` (**5.18× smaller**)
+- **Peak memory:** **32/42** lower RSS (**2.4×** median reduction)
+- **Native speed:** **40** faster · **2** tie · **0** slower · **0** failing · **0** not counted (larger output)
+- **Pinned to one core:** **27/42** faster
 
 | Workload (`linux/arm64`) | `ffmpeg` | `bffmpeg` | Speed | 1-core (ff vs bf) | Peak RSS (bf vs ff) |
 |---|---:|---:|---:|---:|---:|
-| 300s WAV -> FLAC encode | 512.2 ms | 312.0 ms | **1.64× faster** | 466 vs 311 ms | 4.1 MB vs 54.4 MB |
-| 300s FLAC -> WAV decode | 202.3 ms | 57.3 ms | **3.53× faster** | 293 vs 165 ms | 9.1 MB vs 51.5 MB |
-| 300s (52 MB) WAV -> CRC | 124.7 ms | 15.0 ms | **8.31× faster** | 109 vs 15 ms | 3.5 MB vs 52.9 MB |
-| 720p (150f) -> FFV1 AVI | 277.3 ms | 138.3 ms | **2.01× faster** | 644 vs 874 ms | 21.3 MB vs 189.3 MB |
-| 720p FFV1 noisy 90f (>64MB) -> MD5 | 390.4 ms | 832.9 ms | 0.47× (ffmpeg wins) | 2050 vs 1932 ms | 78.0 MB vs 124.1 MB |
-| 720p Y4M 25 -> 30 fps | 75.5 ms | 320.5 ms | 0.24× (ffmpeg wins) | 103 vs 324 ms | 676.9 MB vs 60.4 MB |
-| 60s MP3 -> WAV decode | 178.4 ms | 1101.9 ms | 0.16× (ffmpeg wins) | 90 vs 1125 ms | 36.8 MB vs 51.3 MB |
-| 720p H.264 encode crf 23 | 322.2 ms | 2503.6 ms | 0.13× (ffmpeg wins) | 1937 vs 2504 ms | 416.0 MB vs 404.3 MB |
+| 300s WAV -> FLAC encode | 533.7 ms | 328.2 ms | **1.63× faster** | 486 vs 328 ms | 4.8 MB vs 54.7 MB |
+| 300s FLAC -> WAV decode | 213.1 ms | 62.1 ms | **3.43× faster** | 308 vs 165 ms | 9.9 MB vs 51.7 MB |
+| 300s (52 MB) WAV -> CRC | 139.1 ms | 20.5 ms | **6.79× faster** | 121 vs 21 ms | 4.1 MB vs 53.2 MB |
+| 720p (150f) -> FFV1 AVI | 298.7 ms | 148.9 ms | **2.01× faster** | 682 vs 891 ms | 22.1 MB vs 189.3 MB |
+| 720p FFV1 noisy 90f (>64MB) -> MD5 | 399.0 ms | 400.7 ms | 1.00× (tie) | 2074 vs 2007 ms | 113.5 MB vs 123.4 MB |
+| 720p Y4M 25 -> 30 fps | 110.8 ms | 82.1 ms | **1.35× faster** | 170 vs 85 ms | 5.2 MB vs 60.5 MB |
+| 60s MP3 -> WAV decode | 199.6 ms | 121.5 ms | **1.64× faster** | 99 vs 128 ms | 35.7 MB vs 51.4 MB |
+| 720p H.264 encode crf 23 | 361.7 ms | 125.7 ms | **2.88× faster** | 2085 vs 301 ms | 398.8 MB vs 405.0 MB |
 
-*WAV inputs give ffmpeg 64 KB packets (its 4 KB default has its own uncounted row), and scaling uses the same algorithm on both sides. CPU time is user+sys over all threads; the 1-core columns pin each process to one core. The expanded rows were chosen because ffmpeg could win them. Unstable rows are remeasured and labelled NOISY if they never settle. Rows where bffmpeg fails are listed but not timed, and a faster encode that writes over 25% more bytes than ffmpeg is not counted as a win.*
+*WAV inputs give ffmpeg 64 KB packets (its 4 KB default has its own uncounted row), and scaling uses the same algorithm on both sides. CPU time is user+sys over all threads; the 1-core columns pin each process to one core. The expanded rows were chosen because ffmpeg could win them. Unstable rows are remeasured and labelled NOISY if they never settle. Rows where bffmpeg fails are listed but not timed, and a faster encode that writes over 25% more bytes than ffmpeg is not counted as a win. Encoder rows are not matched for quality: bffmpeg's video encoders, and its MP3, AAC and Vorbis encoders, score lower PSNR/SNR than ffmpeg's at these settings (see each row), so their speedups are not like for like. The AV1 encode row also runs an SVT-AV1 build without assembly on arm64.*
 
 ## Conformance Scoreboard
 
 ### FFmpeg FATE Samples (`node scripts/fate-samples.mjs`)
 
-Tested against the real FFmpeg n6.1.1 FATE samples (`37/521` passing, **7%**; control `ffmpeg version 6.1.1-3ubuntu5` passes every counted case). Full per-profile breakdown and failing cases live in [`FATE.md`](FATE.md).
+Tested against the real FFmpeg n6.1.1 FATE samples (`521/521` passing, **100%**; control `ffmpeg version 6.1.1-3ubuntu5` passes every counted case). Full per-profile breakdown and failing cases live in [`FATE.md`](FATE.md).
 
 | Codec | FATE pass rate | Lenient | Most common failure |
 |---|---:|---:|---|
-| AAC | **0/28 (0%)** | 0/28 | unsupported: MP4 output format 's16le' not supported in Milestone 1 (use .mp4/.mov or -c copy -f crc/md5/null) (26) |
-| AV1 \* | **0/19 (0%)** | 0/19 | invalid header: AV1 stream missing Sequence Header OBU (14) |
+| AAC | **28/28 (100%)** | 28/28 | none |
+| AV1 \* | **19/19 (100%)** | 19/19 | none |
 | FLAC \*\* | **8/8 (100%)** | 8/8 | none |
-| H.264 | **23/200 (12%)** | 24/200 | unsupported: H.264 CABAC stream detected; pure-Blood H.264 decoder supports Baseline/CAVLC (re-encode with -profile:v baseline) (103) |
-| MP3 | **5/8 (63%)** | 5/8 | wrong audio (2) |
-| Opus | **0/14 (0%)** | 0/14 | unsupported: no decodable track found in Matroska/WebM file '…' (14) |
-| Vorbis | **1/20 (5%)** | 1/20 | unsupported: Vorbis floor type 0 not supported (floor1 only) (10) |
-| VP9 | **0/224 (0%)** | 0/224 | unsupported: no decodable track found in Matroska/WebM file '…' (224) |
-| **All** | **37/521 (7%)** | 38/521 | |
+| H.264 | **200/200 (100%)** | 200/200 | none |
+| MP3 | **8/8 (100%)** | 8/8 | none |
+| Opus | **14/14 (100%)** | 14/14 | none |
+| Vorbis | **20/20 (100%)** | 20/20 | none |
+| VP9 | **224/224 (100%)** | 224/224 | none |
+| **All** | **521/521 (100%)** | 521/521 | |
 
 *\* FATE has no AV1 decode tests; samples are compared against libdav1d. \*\* FLAC counts each distinct reference file once per direction. FFV1 is not covered because FATE generates its sources.*
 

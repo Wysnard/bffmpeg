@@ -258,3 +258,39 @@ test "avi magic detection" {
     std.test.assert_msg(bffmpeg.avformat.avi.is_avi(b"RIFF\x24\x00\x00\x00AVI LIST"), "valid AVI magic")
     std.test.assert_msg(!bffmpeg.avformat.avi.is_avi(b"RIFF\x24\x00\x00\x00WAVEfmt "), "WAV is not AVI")
 }
+
+test "h264 unescape drops emulation bytes and Annex B splitting finds every NAL" {
+    let plain = bffmpeg.avcodec.h264.rbsp_unescape(b"\x01\x02\x00\x04\x00\x00\x05")
+    std.test.assert_msg(std.slice.eq(plain.view_of(), b"\x01\x02\x00\x04\x00\x00\x05"), "nothing to drop")
+    let esc = bffmpeg.avcodec.h264.rbsp_unescape(b"\x00\x00\x03\x01\x00\x00\x00\x03\x00\x00\x03")
+    std.test.assert_msg(std.slice.eq(esc.view_of(), b"\x00\x00\x01\x00\x00\x00\x00\x00"), "three escapes")
+    std.test.assert_eq("empty", bffmpeg.avcodec.h264.rbsp_unescape(b"").len(), 0u64)
+
+    let nals = bffmpeg.avcodec.h264.split_annexb_nalus(b"\x00\x00\x00\x01\x67\x00\x09\x00\x00\x01\x68\x07\x00\x00\x00\x01\x65")
+    std.test.assert_eq("count", nals.len(), 3u64)
+    std.test.assert_msg(std.slice.eq(nals[0].view_of(), b"\x67\x00\x09"), "sps")
+    std.test.assert_msg(std.slice.eq(nals[1].view_of(), b"\x68\x07"), "pps")
+    std.test.assert_msg(std.slice.eq(nals[2].view_of(), b"\x65"), "slice")
+}
+
+test "pixel vector helpers read and write exactly their lanes" {
+    let src: Vec<u16> = []
+    for i in 0u64..12u64 { src.push((i * 100u64).to_u16()) }
+    let dst: Vec<u16> = Vec.filled(12u64, 7u16)
+    bffmpeg.avutil.simd.store_i16x8(bffmpeg.avutil.simd.load_i16x8(src.view_of(), 3u64), mut dst.items.slice_mut(0u64, 12u64), 2u64)
+    std.test.assert_eq("before", dst[1], 7u16)
+    for i in 0u64..8u64 { std.test.assert_eq("lane", dst[2u64 + i], src[3u64 + i]) }
+    std.test.assert_eq("after", dst[10], 7u16)
+    bffmpeg.avutil.simd.store_i32x4(bffmpeg.avutil.simd.load_i32x4(src.view_of(), 8u64), mut dst.items.slice_mut(0u64, 12u64), 8u64)
+    std.test.assert_eq("last lane", dst[11], 1100u16)
+}
+
+test "pixel pool hands back buffers of the exact length asked for" {
+    let p = std.sync.Mutex.new<bffmpeg.avutil.pool.State>(bffmpeg.avutil.pool.new())
+    defer { let _ = std.sync.Mutex.into_inner<bffmpeg.avutil.pool.State>(move p) }
+    bffmpeg.avutil.pool.give(p, [[1u16, 2u16, 3u16], [9u16, 9u16]])
+    let z = bffmpeg.avutil.pool.zeroed(p, 3u64)
+    std.test.assert_msg(std.slice.eq(z.view_of(), [0u16, 0u16, 0u16]), "recycled buffer is cleared")
+    let c = bffmpeg.avutil.pool.copy_of(p, [4u16, 5u16])
+    std.test.assert_msg(std.slice.eq(c.view_of(), [4u16, 5u16]), "copy")
+}

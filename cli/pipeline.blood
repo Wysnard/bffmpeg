@@ -1242,7 +1242,9 @@ pub fn run_transcode(opts: bffmpeg.cli.args.CliOptions) needs { std.sys.Fs, std.
         }
         InputKind.Y4m => {
             validate_single_stream_map(opts.map_specs, true)?
-            if out_fmt == "mkv" || out_fmt == "matroska" || out_fmt == "webm" || out_fmt == "h264" || out_fmt == "264" || out_fmt == "ivf" || out_fmt == "vp9" || out_fmt == "av1" || !opts.out_fps_spec.is_empty() || !opts.in_fps_spec.is_empty() || opts.ffv1_level == 0i32 || opts.ffv1_level == 1i32 {
+            let can_stream_fps = out_fmt == "y4m" || out_fmt == "yuv4mpegpipe" || out_fmt == "rawvideo"
+            let need_m2_fps = (!opts.out_fps_spec.is_empty() || !opts.in_fps_spec.is_empty()) && !can_stream_fps
+            if out_fmt == "mkv" || out_fmt == "matroska" || out_fmt == "webm" || out_fmt == "h264" || out_fmt == "264" || out_fmt == "ivf" || out_fmt == "vp9" || out_fmt == "av1" || need_m2_fps || opts.ffv1_level == 0i32 || opts.ffv1_level == 1i32 {
                 let (frames, fnum, fden) = bffmpeg.cli.pipeline_m2.read_all_y4m_frames(opts.input_path)?
                 bffmpeg.cli.pipeline_m2.emit_video_frames(frames, fnum, fden, out_fmt, opts)?
             } else {
@@ -3876,15 +3878,12 @@ priv fn run_mp4_source(
     file_size: u64
     opts: bffmpeg.cli.args.CliOptions
     sig_w: std.sys.SignalWatcher
-) needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
     if !opts.video_filter.is_empty() {
         fail bffmpeg.avutil.error.AvError.Unsupported { msg: "video filters (-vf '${opts.video_filter}') cannot be applied to compressed MP4 streams in Milestone 1 (only lossless stream-copy `-c copy` is supported on MP4)" }
     }
     if !opts.audio_filter.is_empty() {
         fail bffmpeg.avutil.error.AvError.Unsupported { msg: "audio filters (-af '${opts.audio_filter}') cannot be applied to compressed MP4 streams in Milestone 1 (only lossless stream-copy `-c copy` is supported on MP4)" }
-    }
-    if !opts.pix_fmt.is_empty() {
-        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "-pix_fmt '${opts.pix_fmt}' cannot be applied to compressed MP4 streams in Milestone 1 (stream-copy only)" }
     }
     if opts.sample_rate > 0u32 || opts.channels > 0u16 {
         fail bffmpeg.avutil.error.AvError.Unsupported { msg: "audio resampling/remix (-ar/-ac) cannot be applied to compressed MP4 streams in Milestone 1 (stream-copy only)" }
@@ -3904,6 +3903,12 @@ priv fn run_mp4_source(
     let mp4 = bffmpeg.avformat.mp4.parse_from_fd(fd, file_size)?
     let selected = resolve_mp4_map_tracks(mp4, opts.map_specs, opts.disable_audio, opts.disable_video, opts.disable_subtitles, opts.disable_data)?
     let out_fmt_str = resolve_output_fmt(opts)
+    let copies_packets = opts.codec_all == "copy" || opts.codec_video == "copy"
+        || out_fmt_str == "mp4" || out_fmt_str == "mov" || out_fmt_str == "m4a" || out_fmt_str == "m4v"
+        || out_fmt_str == "crc" || out_fmt_str == "md5" || out_fmt_str == "null"
+    if copies_packets && !opts.pix_fmt.is_empty() {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "-pix_fmt '${opts.pix_fmt}' cannot be applied when MP4 packets are stream-copied; choose a decoded output such as .y4m" }
+    }
 
     if out_fmt_str == "mp4" || out_fmt_str == "mov" || out_fmt_str == "m4a" || out_fmt_str == "m4v" {
         if is_stdout_path(opts.output_path) {
@@ -4029,10 +4034,95 @@ priv fn run_mp4_source(
                 let dec = bffmpeg.avcodec.h264_dec.h264_decoder_new()
                 dec.container_w = tr.width.to_i32()
                 dec.container_h = tr.height.to_i32()
-                let frames: Vec<bffmpeg.avutil.frame.VideoFrame> = []
+                let (fn_r, fd_r) = mp4_video_fps(tr)
                 let sbuf = std.bytes.Bytes.with_capacity(65536u64)
                 let active_sdi: u32 = 0u32
                 let nal_len_size: u64 = entries[0u64].nal_len_size
+                if bffmpeg.cli.pipeline_m2.can_stream_video_sink(out_fmt_str, opts) {
+                    let to_stdout = opts.output_path == "-" || opts.output_path == "pipe:" || opts.output_path == "pipe:1" || opts.output_path == "/dev/stdout" || opts.output_path.is_empty()
+                    let is_y4m_file = (out_fmt_str == "y4m" || out_fmt_str == "yuv4mpegpipe") && !to_stdout && opts.max_frames < 0i64
+                    if is_y4m_file && tr.samples.len() >= 6u64 {
+                        let all_nalus: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(tr.samples.len() + 8u64)
+                        let sdi_cur: u32 = 0u32
+                        let nls: u64 = entries[0u64].nal_len_size
+                        for si in 0u64..tr.samples.len() {
+                            let smp = tr.samples[si]
+                            let sdi = if smp.sdi > 0u32 && smp.sdi.to_u64() <= entries.len() { smp.sdi } else { 1u32 }
+                            if sdi != sdi_cur {
+                                sdi_cur = sdi
+                                let ent = entries[(sdi - 1u32).to_u64()]
+                                nls = ent.nal_len_size
+                                for k in 0u64..ent.nalus.len() { all_nalus.push(ent.nalus[k].clone()) }
+                            }
+                            sbuf.clear()
+                            let _ = std.sys.Fs.read_at(fd, smp.offset, smp.size.to_u64(), mut sbuf)?
+                            bffmpeg.avcodec.h264.append_avcc_sample_nalus(sbuf.view_of(), nls, mut all_nalus)
+                        }
+                        if bffmpeg.avcodec.h264_dec.h264_try_decode_rowpipe_y4m(
+                            all_nalus, tr.width.to_i32(), tr.height.to_i32(), fn_r.to_i64(), fd_r.to_i64(), opts.output_path, opts.pix_fmt
+                        )? {
+                            return
+                        }
+                        let sink = bffmpeg.cli.pipeline_m2.video_sink_new(out_fmt_str, fn_r.to_i64(), fd_r.to_i64(), opts)?
+                        let fd_opt = bffmpeg.cli.pipeline_m2.video_sink_open_fd(sink)?
+                        defer bffmpeg.cli.pipeline_m2.video_sink_close_fd(move fd_opt)
+                        let batch: Vec<bffmpeg.avutil.frame.VideoFrame> = []
+                        for k in 0u64..all_nalus.len() {
+                            bffmpeg.avcodec.h264_dec.h264_feed_nalu(mut dec, all_nalus[k])
+                            bffmpeg.avcodec.h264_dec.h264_take_frames(mut dec, mut batch)
+                            for bi in 0u64..batch.len() {
+                                bffmpeg.cli.pipeline_m2.video_sink_push(mut sink, fd_opt, batch[bi])?
+                            }
+                            batch.clear()
+                        }
+                        let tail = bffmpeg.avcodec.h264_dec.h264_decoder_flush(mut dec)
+                        for bi in 0u64..tail.len() {
+                            bffmpeg.cli.pipeline_m2.video_sink_push(mut sink, fd_opt, tail[bi])?
+                        }
+                        bffmpeg.cli.pipeline_m2.video_sink_finish(mut sink)?
+                        return
+                    }
+                    let sink = bffmpeg.cli.pipeline_m2.video_sink_new(out_fmt_str, fn_r.to_i64(), fd_r.to_i64(), opts)?
+                    let fd_opt = bffmpeg.cli.pipeline_m2.video_sink_open_fd(sink)?
+                    defer bffmpeg.cli.pipeline_m2.video_sink_close_fd(move fd_opt)
+                    let batch: Vec<bffmpeg.avutil.frame.VideoFrame> = []
+                    for si in 0u64..tr.samples.len() {
+                        let smp = tr.samples[si]
+                        let sdi = if smp.sdi > 0u32 && smp.sdi.to_u64() <= entries.len() { smp.sdi } else { 1u32 }
+                        if sdi != active_sdi {
+                            active_sdi = sdi
+                            let ent = entries[(sdi - 1u32).to_u64()]
+                            nal_len_size = ent.nal_len_size
+                            for k in 0u64..ent.nalus.len() {
+                                bffmpeg.avcodec.h264_dec.h264_feed_nalu(mut dec, ent.nalus[k])
+                            }
+                        }
+                        sbuf.clear()
+                        let _ = std.sys.Fs.read_at(fd, smp.offset, smp.size.to_u64(), mut sbuf)?
+                        let pkt_nalus: Vec<Vec<u8>> = []
+                        bffmpeg.avcodec.h264.append_avcc_sample_nalus(sbuf.view_of(), nal_len_size, mut pkt_nalus)
+                        for k in 0u64..pkt_nalus.len() {
+                            bffmpeg.avcodec.h264_dec.h264_feed_nalu(mut dec, pkt_nalus[k])
+                        }
+                        bffmpeg.avcodec.h264_dec.h264_take_frames(mut dec, mut batch)
+                        for bi in 0u64..batch.len() {
+                            if opts.max_frames >= 0i64 && sink.emitted.to_i64() >= opts.max_frames { break }
+                            bffmpeg.cli.pipeline_m2.video_sink_push(mut sink, fd_opt, batch[bi])?
+                        }
+                        batch.clear()
+                        if opts.max_frames >= 0i64 && sink.emitted.to_i64() >= opts.max_frames { break }
+                    }
+                    if opts.max_frames < 0i64 || sink.emitted.to_i64() < opts.max_frames {
+                        let tail = bffmpeg.avcodec.h264_dec.h264_decoder_flush(mut dec)
+                        for bi in 0u64..tail.len() {
+                            if opts.max_frames >= 0i64 && sink.emitted.to_i64() >= opts.max_frames { break }
+                            bffmpeg.cli.pipeline_m2.video_sink_push(mut sink, fd_opt, tail[bi])?
+                        }
+                    }
+                    bffmpeg.cli.pipeline_m2.video_sink_finish(mut sink)?
+                    return
+                }
+                let frames: Vec<bffmpeg.avutil.frame.VideoFrame> = []
                 for si in 0u64..tr.samples.len() {
                     let smp = tr.samples[si]
                     let sdi = if smp.sdi > 0u32 && smp.sdi.to_u64() <= entries.len() { smp.sdi } else { 1u32 }
@@ -4063,7 +4153,6 @@ priv fn run_mp4_source(
                     for k in 0u64..opts.max_frames.to_u64() { trimmed.push(frames[k].clone()) }
                     frames = trimmed
                 }
-                let (fn_r, fd_r) = mp4_video_fps(tr)
                 bffmpeg.cli.pipeline_m2.emit_video_frames(frames, fn_r.to_i64(), fd_r.to_i64(), out_fmt_str, opts)?
                 return
             }
@@ -4314,6 +4403,16 @@ priv fn run_y4m_source(
         fail bffmpeg.avutil.error.AvError.Unsupported { msg: "video output format '$out_fmt_str' is not implemented in Milestone 1 (supported: y4m, avi/FFV1, rawvideo, png/ppm/pgm/bmp/jpg/webp/qoi/tga/tiff, crc, md5, framecrc, framemd5, null)" }
     }
 
+    let in_fps = if !opts.in_fps_spec.is_empty() {
+        bffmpeg.avfilter.fps.parse_frame_rate(opts.in_fps_spec)?
+    } else {
+        bffmpeg.avutil.rational.make(if hdr.fps_num > 0i64 { hdr.fps_num } else { 25i64 }, if hdr.fps_den > 0i64 { hdr.fps_den } else { 1i64 })?
+    }
+    let out_fps = if !opts.out_fps_spec.is_empty() {
+        bffmpeg.avfilter.fps.parse_frame_rate(opts.out_fps_spec)?
+    } else {
+        in_fps
+    }
     let (start_frame, emit_limit, first_out_pts) = compute_video_trim(hdr.fps_num, hdr.fps_den, opts)
     if start_frame > 0i64 || emit_limit == 0i64 || is_image_ext(out_fmt_str) {
         let total_frames = count_y4m_frames(fd, file_size, hdr)?
@@ -4336,7 +4435,7 @@ priv fn run_y4m_source(
             if out_fmt_str == "avi" {
                 fail bffmpeg.avutil.error.AvError.Unsupported { msg: "AVI muxer does not support non-seekable stdout output ('${opts.output_path}')" }
             }
-            stream_y4m_to_stdout(fd, file_size, hdr, filters, target_pix, out_fmt_str, start_frame, emit_limit)?
+            stream_y4m_to_stdout(fd, file_size, hdr, in_fps, out_fps, filters, target_pix, out_fmt_str, start_frame, emit_limit)?
             return
         }
         let use_tmp = should_use_atomic_tmp(opts.output_path)
@@ -4352,7 +4451,7 @@ priv fn run_y4m_source(
                 std.sys.IoError { kind: io_kind, .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "cannot write output '${opts.output_path}': $io_kind" }
             }
             defer std.sys.Fs.close_quiet(move out_fd)
-            stream_y4m_to_fd(fd, file_size, hdr, filters, target_pix, out_fmt_str, start_frame, emit_limit, out_fd, opts.log_level, parse_threads_cap(opts), sig_w)?
+            stream_y4m_to_fd(fd, file_size, hdr, in_fps, out_fps, filters, target_pix, out_fmt_str, start_frame, emit_limit, out_fd, opts.log_level, parse_threads_cap(opts), sig_w)?
         }
         if use_tmp {
             std.sys.Fs.rename(write_path, opts.output_path)?
@@ -4728,18 +4827,22 @@ priv fn stream_y4m_to_stdout(
     fd: std.os.Fd
     file_size: u64
     hdr: bffmpeg.avformat.y4m.Y4mHeader
+    in_fps: bffmpeg.avutil.rational.Rational
+    out_fps: bffmpeg.avutil.rational.Rational
     filters: Vec<bffmpeg.avfilter.video.VideoFilter>
     target_pix: Option<bffmpeg.avutil.frame.PixFmt>
     out_fmt_str: str
     start_frame: i64
     emit_limit: i64
 ) needs { std.sys.Fs, std.sys.Stdio } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    let do_fps = out_fps.num != in_fps.num || out_fps.den != in_fps.den
     let wrote_hdr = false
     let pos = hdr.header_end
     let in_frame_idx: i64 = 0i64
+    let active_in_idx: u64 = 0u64
     let emitted: i64 = 0i64
     let line_buf = std.bytes.Bytes.with_capacity(64u64)
-    let frame_bytes_buf = std.bytes.Bytes.with_capacity(hdr.frame_bytes)
+    let frame_bytes_buf = std.bytes.Bytes.with_capacity(hdr.frame_bytes + 64u64)
 
     while pos + 6u64 <= file_size {
         if emit_limit >= 0i64 && emitted >= emit_limit { break }
@@ -4752,6 +4855,17 @@ priv fn stream_y4m_to_stdout(
         let payload_start = pos + nl + 1u64
         if payload_start + hdr.frame_bytes > file_size { break }
         if in_frame_idx < start_frame {
+            in_frame_idx += 1i64
+            pos = payload_start + hdr.frame_bytes
+            continue
+        }
+        let copies = if do_fps {
+            bffmpeg.avfilter.fps.cfr_emit_count(active_in_idx, in_fps, out_fps, emitted.to_u64())
+        } else {
+            1u64
+        }
+        active_in_idx += 1u64
+        if copies == 0u64 {
             in_frame_idx += 1i64
             pos = payload_start + hdr.frame_bytes
             continue
@@ -4784,21 +4898,26 @@ priv fn stream_y4m_to_stdout(
         } else {
             filtered
         }
-        if out_fmt_str == "y4m" || out_fmt_str == "yuv4mpegpipe" {
-            if !wrote_hdr {
-                let (out_sn, out_sd) = bffmpeg.avfilter.video.compute_chain_sar(filters, hdr.width, hdr.height, hdr.pix_fmt, hdr.sar_num, hdr.sar_den)
-                let y4m_hdr = std.bytes.Bytes.with_capacity(64u64)
-                bffmpeg.avformat.y4m.write_header(mut y4m_hdr, final_frame.width, final_frame.height, hdr.fps_num, hdr.fps_den, out_sn, out_sd, hdr.interlace, final_frame.fmt)?
-                std.sys.Stdio.write_out(y4m_hdr.view_of())?
-                wrote_hdr = true
+        let hdr_fnum = if do_fps { out_fps.num } else { hdr.fps_num }
+        let hdr_fden = if do_fps { out_fps.den } else { hdr.fps_den }
+        for _ in 0u64..copies {
+            if emit_limit >= 0i64 && emitted >= emit_limit { break }
+            if out_fmt_str == "y4m" || out_fmt_str == "yuv4mpegpipe" {
+                if !wrote_hdr {
+                    let (out_sn, out_sd) = bffmpeg.avfilter.video.compute_chain_sar(filters, hdr.width, hdr.height, hdr.pix_fmt, hdr.sar_num, hdr.sar_den)
+                    let y4m_hdr = std.bytes.Bytes.with_capacity(64u64)
+                    bffmpeg.avformat.y4m.write_header(mut y4m_hdr, final_frame.width, final_frame.height, hdr_fnum, hdr_fden, out_sn, out_sd, hdr.interlace, final_frame.fmt)?
+                    std.sys.Stdio.write_out(y4m_hdr.view_of())?
+                    wrote_hdr = true
+                }
+                std.sys.Stdio.write_out(b"FRAME\n")?
+                std.sys.Stdio.write_out(final_frame.data.view_of())?
+            } else if out_fmt_str == "rawvideo" {
+                std.sys.Stdio.write_out(final_frame.data.view_of())?
             }
-            std.sys.Stdio.write_out(b"FRAME\n")?
-            std.sys.Stdio.write_out(final_frame.data.view_of())?
-        } else if out_fmt_str == "rawvideo" {
-            std.sys.Stdio.write_out(final_frame.data.view_of())?
+            emitted += 1i64
         }
         in_frame_idx += 1i64
-        emitted += 1i64
         pos = payload_start + hdr.frame_bytes
     }
 }
@@ -4829,6 +4948,8 @@ priv fn stream_y4m_to_fd(
     fd: std.os.Fd
     file_size: u64
     hdr: bffmpeg.avformat.y4m.Y4mHeader
+    in_fps: bffmpeg.avutil.rational.Rational
+    out_fps: bffmpeg.avutil.rational.Rational
     filters: Vec<bffmpeg.avfilter.video.VideoFilter>
     target_pix: Option<bffmpeg.avutil.frame.PixFmt>
     out_fmt_str: str
@@ -4839,6 +4960,7 @@ priv fn stream_y4m_to_fd(
     max_threads: u64
     sig_w: std.sys.SignalWatcher
 ) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    let do_fps = out_fps.num != in_fps.num || out_fps.den != in_fps.den
     let t_start = std.sys.Clock.now()
     let t_last_prog = t_start
     let wrote_hdr = false
@@ -4854,9 +4976,94 @@ priv fn stream_y4m_to_fd(
     let avi_sar_den: i64 = hdr.sar_den
     let pos = hdr.header_end
     let in_frame_idx: i64 = 0i64
+    let active_in_idx: u64 = 0u64
     let emitted: i64 = 0i64
     let line_buf = std.bytes.Bytes.with_capacity(64u64)
     let frame_bytes_buf = std.bytes.Bytes.with_capacity(hdr.frame_bytes + 64u64)
+
+    // Zero-allocation streaming fast path for Y4M/rawvideo copy & CFR `-r` fps conversion!
+    if filters.len() == 0u64 && target_pix is .None && (out_fmt_str == "y4m" || out_fmt_str == "yuv4mpegpipe" || out_fmt_str == "rawvideo") {
+        let is_y4m_out = out_fmt_str == "y4m" || out_fmt_str == "yuv4mpegpipe"
+        let fb = hdr.frame_bytes
+        let hdr_fnum = if do_fps { out_fps.num } else { hdr.fps_num }
+        let hdr_fden = if do_fps { out_fps.den } else { hdr.fps_den }
+        let out_chunk = std.bytes.Bytes.with_capacity(fb + 64u64)
+        while pos + 6u64 <= file_size {
+            check_signal_interrupted(sig_w)?
+            if emit_limit >= 0i64 && emitted >= emit_limit { break }
+            if in_frame_idx < start_frame {
+                line_buf.clear()
+                let take_l = if file_size - pos < 64u64 { file_size - pos } else { 64u64 }
+                let nl_read = std.sys.Fs.read_at(fd, pos, take_l, mut line_buf)?
+                if nl_read < 6u64 { break }
+                let nl = std.bytes.find_byte(line_buf.view_of(), 0u64, nl_read, '\n')
+                if nl == nl_read { break }
+                let payload_start = pos + nl + 1u64
+                if payload_start + fb > file_size { break }
+                in_frame_idx += 1i64
+                pos = payload_start + fb
+                continue
+            }
+            let copies = if do_fps {
+                bffmpeg.avfilter.fps.cfr_emit_count(active_in_idx, in_fps, out_fps, emitted.to_u64())
+            } else {
+                1u64
+            }
+            active_in_idx += 1u64
+            if copies == 0u64 {
+                line_buf.clear()
+                let take_l = if file_size - pos < 64u64 { file_size - pos } else { 64u64 }
+                let nl_read = std.sys.Fs.read_at(fd, pos, take_l, mut line_buf)?
+                if nl_read < 6u64 { break }
+                let nl = std.bytes.find_byte(line_buf.view_of(), 0u64, nl_read, '\n')
+                if nl == nl_read { break }
+                let payload_start = pos + nl + 1u64
+                if payload_start + fb > file_size { break }
+                in_frame_idx += 1i64
+                pos = payload_start + fb
+                continue
+            }
+            let .Some((pay_off, next_pos)) = read_y4m_frame_into(fd, file_size, pos, fb, mut frame_bytes_buf)? else {
+                break
+            }
+            if is_y4m_out && !wrote_hdr {
+                let y4m_hdr = std.bytes.Bytes.with_capacity(64u64)
+                bffmpeg.avformat.y4m.write_header(mut y4m_hdr, hdr.width, hdr.height, hdr_fnum, hdr_fden, hdr.sar_num, hdr.sar_den, hdr.interlace, hdr.pix_fmt)?
+                std.sys.Fs.write_all(out_fd, y4m_hdr.view_of())?
+                wrote_hdr = true
+            }
+            if is_y4m_out {
+                // Fast check: when the frame header is already plain "FRAME\n" (6 bytes), write directly in ONE syscall!
+                if pay_off == 6u64 {
+                    let slice = frame_bytes_buf.view_of()[0u64..(6u64 + fb)]
+                    for _ in 0u64..copies {
+                        if emit_limit >= 0i64 && emitted >= emit_limit { break }
+                        std.sys.Fs.write_all(out_fd, slice)?
+                        emitted += 1i64
+                    }
+                } else {
+                    out_chunk.clear()
+                    out_chunk.push_bytes(b"FRAME\n")
+                    out_chunk.push_bytes(frame_bytes_buf.view_of()[pay_off..(pay_off + fb)])
+                    for _ in 0u64..copies {
+                        if emit_limit >= 0i64 && emitted >= emit_limit { break }
+                        std.sys.Fs.write_all(out_fd, out_chunk.view_of())?
+                        emitted += 1i64
+                    }
+                }
+            } else {
+                let slice = frame_bytes_buf.view_of()[pay_off..(pay_off + fb)]
+                for _ in 0u64..copies {
+                    if emit_limit >= 0i64 && emitted >= emit_limit { break }
+                    std.sys.Fs.write_all(out_fd, slice)?
+                    emitted += 1i64
+                }
+            }
+            in_frame_idx += 1i64
+            pos = next_pos
+        }
+        return
+    }
 
     // Batched multi-core parallel FFV1 v3 encoding fast path (gop=1 intra-only: every frame is independent!).
     if max_threads != 1u64 && out_fmt_str == "avi" && filters.len() == 0u64 && target_pix is .None && (emit_limit < 0i64 || emit_limit > 1i64) {
@@ -4980,6 +5187,17 @@ priv fn stream_y4m_to_fd(
             pos = payload_start + hdr.frame_bytes
             continue
         }
+        let copies = if do_fps {
+            bffmpeg.avfilter.fps.cfr_emit_count(active_in_idx, in_fps, out_fps, emitted.to_u64())
+        } else {
+            1u64
+        }
+        active_in_idx += 1u64
+        if copies == 0u64 {
+            in_frame_idx += 1i64
+            pos = payload_start + hdr.frame_bytes
+            continue
+        }
 
         frame_bytes_buf.clear()
         let f_off = payload_start
@@ -5010,60 +5228,65 @@ priv fn stream_y4m_to_fd(
         } else {
             filtered
         }
+        let hdr_fnum = if do_fps { out_fps.num } else { hdr.fps_num }
+        let hdr_fden = if do_fps { out_fps.den } else { hdr.fps_den }
 
-        if out_fmt_str == "y4m" || out_fmt_str == "yuv4mpegpipe" {
-            if !wrote_hdr {
-                let (out_sn, out_sd) = bffmpeg.avfilter.video.compute_chain_sar(filters, hdr.width, hdr.height, hdr.pix_fmt, hdr.sar_num, hdr.sar_den)
-                let y4m_hdr = std.bytes.Bytes.with_capacity(64u64)
-                bffmpeg.avformat.y4m.write_header(mut y4m_hdr, final_frame.width, final_frame.height, hdr.fps_num, hdr.fps_den, out_sn, out_sd, hdr.interlace, final_frame.fmt)?
-                std.sys.Fs.write_all(out_fd, y4m_hdr.view_of())?
-                wrote_hdr = true
-            }
-            std.sys.Fs.write_all(out_fd, b"FRAME\n")?
-            std.sys.Fs.write_all(out_fd, final_frame.data.view_of())?
-        } else if out_fmt_str == "avi" {
-            if !wrote_hdr {
-                let enc = bffmpeg.avcodec.ffv1_codec.make_encoder(final_frame.width, final_frame.height, final_frame.fmt)?
-                avi_extradata = enc.configuration()
-                avi_w = final_frame.width
-                avi_h = final_frame.height
-                let (osn, osd) = bffmpeg.avfilter.video.compute_chain_sar(filters, hdr.width, hdr.height, hdr.pix_fmt, hdr.sar_num, hdr.sar_den)
-                avi_sar_num = osn
-                avi_sar_den = osd
-                let top = bffmpeg.avformat.avi.build_ffv1_avi_header(
-                    avi_w
-                    avi_h
-                    hdr.fps_num.to_u32()
-                    hdr.fps_den.to_u32()
-                    avi_sar_num
-                    avi_sar_den
-                    avi_extradata.view_of()
-                    0u32
-                    0u32
-                    4u64
-                    0u64
-                )
-                std.sys.Fs.write_all(out_fd, top.view_of())?
-                ffv1_enc_opt = .Some(move enc)
-                wrote_hdr = true
-            }
-            ffv1_enc_opt = match move ffv1_enc_opt {
-                .Some(enc) => {
-                    avi_pkt_buf.clear()
-                    enc.encode_into(final_frame.data.view_of(), mut avi_pkt_buf) catch {
-                        e => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "FFV1 encode frame: $e" }
-                    }
-                    bffmpeg.avformat.avi.write_streaming_packet(out_fd, avi_pkt_buf.view_of(), mut avi_rel_off, mut avi_max_pkt, mut avi_idx1)?
-                    .Some(move enc)
+        for _ in 0u64..copies {
+            if emit_limit >= 0i64 && emitted >= emit_limit { break }
+            if out_fmt_str == "y4m" || out_fmt_str == "yuv4mpegpipe" {
+                if !wrote_hdr {
+                    let (out_sn, out_sd) = bffmpeg.avfilter.video.compute_chain_sar(filters, hdr.width, hdr.height, hdr.pix_fmt, hdr.sar_num, hdr.sar_den)
+                    let y4m_hdr = std.bytes.Bytes.with_capacity(64u64)
+                    bffmpeg.avformat.y4m.write_header(mut y4m_hdr, final_frame.width, final_frame.height, hdr_fnum, hdr_fden, out_sn, out_sd, hdr.interlace, final_frame.fmt)?
+                    std.sys.Fs.write_all(out_fd, y4m_hdr.view_of())?
+                    wrote_hdr = true
                 }
-                .None => .None
+                std.sys.Fs.write_all(out_fd, b"FRAME\n")?
+                std.sys.Fs.write_all(out_fd, final_frame.data.view_of())?
+            } else if out_fmt_str == "avi" {
+                if !wrote_hdr {
+                    let enc = bffmpeg.avcodec.ffv1_codec.make_encoder(final_frame.width, final_frame.height, final_frame.fmt)?
+                    avi_extradata = enc.configuration()
+                    avi_w = final_frame.width
+                    avi_h = final_frame.height
+                    let (osn, osd) = bffmpeg.avfilter.video.compute_chain_sar(filters, hdr.width, hdr.height, hdr.pix_fmt, hdr.sar_num, hdr.sar_den)
+                    avi_sar_num = osn
+                    avi_sar_den = osd
+                    let top = bffmpeg.avformat.avi.build_ffv1_avi_header(
+                        avi_w
+                        avi_h
+                        hdr_fnum.to_u32()
+                        hdr_fden.to_u32()
+                        avi_sar_num
+                        avi_sar_den
+                        avi_extradata.view_of()
+                        0u32
+                        0u32
+                        4u64
+                        0u64
+                    )
+                    std.sys.Fs.write_all(out_fd, top.view_of())?
+                    ffv1_enc_opt = .Some(move enc)
+                    wrote_hdr = true
+                }
+                ffv1_enc_opt = match move ffv1_enc_opt {
+                    .Some(enc) => {
+                        avi_pkt_buf.clear()
+                        enc.encode_into(final_frame.data.view_of(), mut avi_pkt_buf) catch {
+                            e => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "FFV1 encode frame: $e" }
+                        }
+                        bffmpeg.avformat.avi.write_streaming_packet(out_fd, avi_pkt_buf.view_of(), mut avi_rel_off, mut avi_max_pkt, mut avi_idx1)?
+                        .Some(move enc)
+                    }
+                    .None => .None
+                }
+            } else if out_fmt_str == "rawvideo" {
+                std.sys.Fs.write_all(out_fd, final_frame.data.view_of())?
             }
-        } else if out_fmt_str == "rawvideo" {
-            std.sys.Fs.write_all(out_fd, final_frame.data.view_of())?
+            emitted += 1i64
         }
 
         in_frame_idx += 1i64
-        emitted += 1i64
         if log_level >= 32i32 && (emitted % 10i64) == 0i64 {
             let now = std.sys.Clock.now()
             if now - t_last_prog >= 1000000000u64 {
@@ -5206,9 +5429,31 @@ priv fn try_ffv1_decode_par(
         }
     }
     let num_gops = active_starts.len()
-    if num_gops < 2u64 { return false }
+    if num_gops < 2u64 {
+        // Single-GOP FFV1 v3 stream (e.g. `-g 300`): parallelize across RFC 9043 slices!
+        if out_fmt_str == "md5" || out_fmt_str == "crc" || out_fmt_str == "null" {
+            let is_md5 = out_fmt_str == "md5"
+            let is_crc = out_fmt_str == "crc"
+            if bffmpeg.avcodec.ffv1_v3_par.try_decode_avi_slice_par_hash(
+                fd, info.frame_offsets.view_of(), info.width.to_u64(), info.height.to_u64(),
+                info.extradata.view_of(), fbytes, sf, ef, is_md5, is_crc, max_threads
+            )? is .Some((crc_val, dig)) {
+                if is_md5 {
+                    let line = std.bytes.Bytes.with_capacity(40u64)
+                    bffmpeg.avformat.hash_muxer.format_md5_line(mut line, dig)
+                    write_text_output(opts.output_path, line.view_of())?
+                } else if is_crc {
+                    let line = std.bytes.Bytes.with_capacity(16u64)
+                    bffmpeg.avformat.hash_muxer.format_crc_line(mut line, crc_val)
+                    write_text_output(opts.output_path, line.view_of())?
+                }
+                return true
+            }
+        }
+        return false
+    }
 
-    let worker_cap: u64 = if max_threads > 0u64 && max_threads < 8u64 { max_threads } else { 8u64 }
+    let worker_cap: u64 = if max_threads > 0u64 && max_threads < 12u64 { max_threads } else { 12u64 }
     let max_batch_pkt_bytes: u64 = 41943040u64 // 40 MB compressed slab cap per batch
     let extra_v = info.extradata.view_of()
     let sz = ffv1.Size { width: info.width.to_u64(), height: info.height.to_u64() }
@@ -5436,12 +5681,14 @@ priv fn try_ffv1_decode_par(
     }
 
     if out_fmt_str == "md5" {
-        // Bounded sliding window keeps peak RSS strictly bounded across arbitrary file sizes
-        // while overlapping concurrent FFV1 GOP decode threads with a dedicated MD5 consumer thread!
-        let max_buf_bytes: u64 = 36000000u64
-        let raw_win = if fbytes > 0u64 { max_buf_bytes / fbytes } else { 16u64 }
-        let window: u64 = if raw_win < 4u64 { 4u64 } else if raw_win > 24u64 { 24u64 } else { raw_win }
-        let pool_n = window + 4u64
+        // Lock-free per-worker `read_at` eliminates the 40 MB compressed slab and batch stalls,
+        // freeing RAM for a wider sliding reorder window so 6-10 GOP workers stay saturated!
+        let max_buf_bytes: u64 = 96000000u64
+        let raw_win = if fbytes > 0u64 { max_buf_bytes / fbytes } else { 32u64 }
+        let window: u64 = if raw_win < 12u64 { 12u64 } else if raw_win > 72u64 { 72u64 } else { raw_win }
+        let dec_cap = if worker_cap > 10u64 { 10u64 } else { worker_cap }
+        let dec_workers = if num_gops > dec_cap { dec_cap } else { num_gops }
+        let pool_n = window + dec_workers
         let free_ch = std.sync.Channel.new<Vec<u8>>(pool_n + 2u64)
         defer std.sync.Channel.release(move free_ch)
         let done_ch = std.sync.Channel.new<DecodedFrame>(pool_n + 2u64)
@@ -5454,148 +5701,117 @@ priv fn try_ffv1_decode_par(
             let _ = free_ch.send(Vec.zeroed_u8(fbytes))
         }
         let md5_st = bffmpeg.avutil.md5.new()
-        let ok_all = true
-        let b_start: u64 = 0u64
-        while b_start < num_gops && ok_all {
-            let b_end = b_start + 1u64
-            let b_bytes = active_bytes[b_start]
-            while b_end < num_gops && b_bytes + active_bytes[b_end] <= max_batch_pkt_bytes {
-                b_bytes += active_bytes[b_end]
-                b_end += 1u64
-            }
-            let b_gops = b_end - b_start
-            let fi0 = active_starts[b_start]
-            let fi1 = active_ends[b_end - 1u64]
-            let b_sf = if fi0 > sf { fi0 } else { sf }
-            let b_ef = if fi1 < ef { fi1 } else { ef }
+        let gs_v = active_starts.view_of()
+        let ge_v = active_ends.view_of()
+        let offs_v = info.frame_offsets.view_of()
+        let consumer_pos = std.sync.Atomic.new<u64>(sf)
+        let next_gop = std.sync.Atomic.new<u64>(0u64)
+        let err_flag = std.sync.Atomic.new<u32>(0u32)
+        let _ = md5_in_ch.send(move md5_st)
 
-            if b_gops == 1u64 {
-                let dec_r = try ffv1.Decoder.new(sz, extra_v)
-                let .Ok(dec) = dec_r else { ok_all = false; break }
-                let px = Vec.zeroed_u8(fbytes)
-                let pbuf = std.bytes.Bytes.with_capacity(65536u64)
-                for fi in fi0..fi1 {
-                    let (off, psz) = info.frame_offsets[fi]
-                    pbuf.clear()
-                    let _ = std.sys.Fs.read_at(fd, off, psz.to_u64(), mut pbuf)?
-                    let dr = try dec.decode_into(pbuf.view_of(), mut px.view_of_mut())
-                    if dr is .Err(_) { ok_all = false; break }
-                    if fi >= b_sf && fi < b_ef {
-                        bffmpeg.avutil.md5.update(mut md5_st, px.view_of())
+        std.tasks.parallel_for(dec_workers + 1u64) { wid =>
+            if wid == 0u64 {
+                let st_r = try md5_in_ch.recv()
+                let .Ok(st) = st_r else {
+                    err_flag.store(1u32, std.sync.Ordering.Release)
+                    return
+                }
+                let pending = Map.new<u64, Vec<u8>>()
+                let want = sf
+                while want < ef {
+                    if pending.contains(want) {
+                        if pending.remove(want) is .Some(buf) {
+                            bffmpeg.avutil.md5.update(mut st, buf.view_of())
+                            want += 1u64
+                            consumer_pos.store(want, std.sync.Ordering.Release)
+                            let _ = free_ch.send(move buf)
+                        }
+                        continue
+                    }
+                    let msg_r = try done_ch.recv()
+                    let .Ok(df) = msg_r else {
+                        err_flag.store(1u32, std.sync.Ordering.Release)
+                        break
+                    }
+                    if df.idx == want {
+                        bffmpeg.avutil.md5.update(mut st, df.data.view_of())
+                        want += 1u64
+                        consumer_pos.store(want, std.sync.Ordering.Release)
+                        let _ = free_ch.send(move df.data)
+                    } else {
+                        pending.insert(df.idx, move df.data)
                     }
                 }
-            } else {
-                load_ffv1_gop_batch(fd, info, fi0, fi1, mut pkt_slab, mut pkt_starts, mut pkt_ends)?
-                let slab_v = pkt_slab.view_of()
-                let ps_v = pkt_starts.view_of()
-                let pe_v = pkt_ends.view_of()
-                let gs_v = active_starts.view_of()[b_start..b_end]
-                let ge_v = active_ends.view_of()[b_start..b_end]
+                let _ = md5_out_ch.send(move st)
+                return
+            }
 
-                let consumer_pos = std.sync.Atomic.new<u64>(b_sf)
-                let next_gop = std.sync.Atomic.new<u64>(0u64)
-                let err_flag = std.sync.Atomic.new<u32>(0u32)
-                let dec_cap = if worker_cap > 6u64 { 6u64 } else { worker_cap }
-                let dec_workers = if b_gops > dec_cap { dec_cap } else { b_gops }
-                let _ = md5_in_ch.send(move md5_st)
-
-                std.tasks.parallel_for(dec_workers + 1u64) { wid =>
-                    if wid == 0u64 {
-                        let st_r = try md5_in_ch.recv()
-                        let .Ok(st) = st_r else {
-                            err_flag.store(1u32, std.sync.Ordering.Release)
-                            return
+            let dec_r = try ffv1.Decoder.new(sz, extra_v)
+            let .Ok(dec) = dec_r else {
+                err_flag.store(1u32, std.sync.Ordering.Release)
+                done_ch.close()
+                free_ch.close()
+                return
+            }
+            let pbuf = std.bytes.Bytes.with_capacity(262144u64)
+            loop {
+                if err_flag.load(std.sync.Ordering.Acquire) != 0u32 { break }
+                let g = next_gop.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                if g >= num_gops { break }
+                dec.reset()
+                let failed = false
+                for fi in gs_v[g]..ge_v[g] {
+                    while fi >= consumer_pos.load(std.sync.Ordering.Acquire) + window {
+                        if err_flag.load(std.sync.Ordering.Acquire) != 0u32 {
+                            failed = true
+                            break
                         }
-                        let pending = Map.new<u64, Vec<u8>>()
-                        let want = b_sf
-                        while want < b_ef {
-                            if pending.contains(want) {
-                                if pending.remove(want) is .Some(buf) {
-                                    bffmpeg.avutil.md5.update(mut st, buf.view_of())
-                                    want += 1u64
-                                    consumer_pos.store(want, std.sync.Ordering.Release)
-                                    let _ = free_ch.send(move buf)
-                                }
-                                continue
-                            }
-                            let msg_r = try done_ch.recv()
-                            let .Ok(df) = msg_r else {
-                                err_flag.store(1u32, std.sync.Ordering.Release)
+                        std.tasks.sleep(std.time.Duration { ns: 20000i64 }) catch {
+                            std.tasks.Cancelled => {
+                                failed = true
                                 break
                             }
-                            if df.idx == want {
-                                bffmpeg.avutil.md5.update(mut st, df.data.view_of())
-                                want += 1u64
-                                consumer_pos.store(want, std.sync.Ordering.Release)
-                                let _ = free_ch.send(move df.data)
-                            } else {
-                                pending.insert(df.idx, move df.data)
-                            }
                         }
-                        let _ = md5_out_ch.send(move st)
-                        return
                     }
-
-                    let dec_r = try ffv1.Decoder.new(sz, extra_v)
-                    let .Ok(dec) = dec_r else {
+                    if failed { break }
+                    let buf_r = try free_ch.recv()
+                    let .Ok(buf) = buf_r else {
+                        failed = true
+                        break
+                    }
+                    let (poff, psz) = offs_v[fi]
+                    pbuf.clear()
+                    let rr = try std.sys.Fs.read_at(fd, poff, psz.to_u64(), mut pbuf)
+                    if rr is .Err(_) {
                         err_flag.store(1u32, std.sync.Ordering.Release)
                         done_ch.close()
                         free_ch.close()
-                        return
+                        failed = true
+                        break
                     }
-                    loop {
-                        if err_flag.load(std.sync.Ordering.Acquire) != 0u32 { break }
-                        let g = next_gop.fetch_add(1u64, std.sync.Ordering.AcqRel)
-                        if g >= b_gops { break }
-                        dec.reset()
-                        let failed = false
-                        for fi in gs_v[g]..ge_v[g] {
-                            while fi >= consumer_pos.load(std.sync.Ordering.Acquire) + window {
-                                if err_flag.load(std.sync.Ordering.Acquire) != 0u32 {
-                                    failed = true
-                                    break
-                                }
-                                std.tasks.sleep(std.time.Duration { ns: 50000i64 }) catch {
-                                    std.tasks.Cancelled => {
-                                        failed = true
-                                        break
-                                    }
-                                }
-                            }
-                            if failed { break }
-                            let buf_r = try free_ch.recv()
-                            let .Ok(buf) = buf_r else {
-                                failed = true
-                                break
-                            }
-                            let rel = fi - fi0
-                            let pkt = slab_v[ps_v[rel]..pe_v[rel]]
-                            let dr = try dec.decode_into(pkt, mut buf.view_of_mut())
-                            if dr is .Err(_) {
-                                err_flag.store(1u32, std.sync.Ordering.Release)
-                                done_ch.close()
-                                free_ch.close()
-                                failed = true
-                                break
-                            }
-                            if fi >= b_sf && fi < b_ef {
-                                let sr = done_ch.send(DecodedFrame { idx: fi, data: move buf })
-                                if sr is .Err(_) { failed = true; break }
-                            } else {
-                                let _ = free_ch.send(move buf)
-                            }
-                        }
-                        if failed { break }
+                    let dr = try dec.decode_into(pbuf.view_of(), mut buf.view_of_mut())
+                    if dr is .Err(_) {
+                        err_flag.store(1u32, std.sync.Ordering.Release)
+                        done_ch.close()
+                        free_ch.close()
+                        failed = true
+                        break
+                    }
+                    if fi >= sf && fi < ef {
+                        let sr = done_ch.send(DecodedFrame { idx: fi, data: move buf })
+                        if sr is .Err(_) { failed = true; break }
+                    } else {
+                        let _ = free_ch.send(move buf)
                     }
                 }
-                let ret_r = try md5_out_ch.recv()
-                match ret_r {
-                    .Ok(st) => { md5_st = move st }
-                    .Err(_) => { md5_st = bffmpeg.avutil.md5.new(); ok_all = false }
-                }
-                if err_flag.load(std.sync.Ordering.Acquire) != 0u32 { ok_all = false }
+                if failed { break }
             }
-            b_start = b_end
+        }
+        let ok_all = err_flag.load(std.sync.Ordering.Acquire) == 0u32
+        let ret_r = try md5_out_ch.recv()
+        match ret_r {
+            .Ok(st) => { md5_st = move st }
+            .Err(_) => { md5_st = bffmpeg.avutil.md5.new(); ok_all = false }
         }
         if !ok_all { return false }
 
@@ -5610,6 +5826,88 @@ priv fn try_ffv1_decode_par(
         let to_stdout = is_stdout_path(opts.output_path)
         let hdr_prefix: u64 = if is_y4m { 6u64 } else { 0u64 }
         let slot_len = hdr_prefix + fbytes
+
+        // Direct lock-free parallel `pwrite` (`write_at`) for seekable Y4M/rawvideo file outputs!
+        // Zero reorder map, zero channels, zero batch barriers, O(workers) RSS (~18 MB for 12 workers).
+        if !to_stdout {
+            let use_tmp = should_use_atomic_tmp(opts.output_path)
+            let write_target = if use_tmp { "${opts.output_path}.bffmpeg.tmp" } else { opts.output_path.clone() }
+            let committed = !use_tmp
+            defer {
+                if !committed { let _ = remove_tmp_quiet(write_target) }
+            }
+            let ok_all = true
+            {
+                let out_fd = std.sys.Fs.open(write_target, std.sys.OpenHow.Truncate) catch {
+                    std.sys.IoError { kind: io_kind, .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "cannot write output '${opts.output_path}': $io_kind" }
+                }
+                defer std.sys.Fs.close_quiet(move out_fd)
+
+                let hdr_len: u64 = 0u64
+                if is_y4m {
+                    let .Some(pf) = pix_fmt_opt else { return false }
+                    let y4m_hdr = std.bytes.Bytes.with_capacity(64u64)
+                    bffmpeg.avformat.y4m.write_header(mut y4m_hdr, info.width, info.height, info.fps_num.to_i64(), info.fps_den.to_i64(), info.sar_num, info.sar_den, 'p', pf)?
+                    std.sys.Fs.write_all(out_fd, y4m_hdr.view_of())?
+                    hdr_len = y4m_hdr.len()
+                }
+                let gs_v = active_starts.view_of()
+                let ge_v = active_ends.view_of()
+                let offs_v = info.frame_offsets.view_of()
+                let next_gop = std.sync.Atomic.new<u64>(0u64)
+                let err_flag = std.sync.Atomic.new<u32>(0u32)
+                let workers = if num_gops > worker_cap { worker_cap } else { num_gops }
+
+                std.tasks.parallel_for(workers) { _ =>
+                    let dec_r = try ffv1.Decoder.new(sz, extra_v)
+                    let .Ok(dec) = dec_r else {
+                        err_flag.store(1u32, std.sync.Ordering.Release)
+                        return
+                    }
+                    let px = Vec.zeroed_u8(slot_len)
+                    if is_y4m {
+                        px[0] = 'F'; px[1] = 'R'; px[2] = 'A'; px[3] = 'M'; px[4] = 'E'; px[5] = '\n'
+                    }
+                    let pbuf = std.bytes.Bytes.with_capacity(131072u64)
+                    loop {
+                        if err_flag.load(std.sync.Ordering.Acquire) != 0u32 { break }
+                        let g = next_gop.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                        if g >= num_gops { break }
+                        dec.reset()
+                        for fi in gs_v[g]..ge_v[g] {
+                            let (poff, psz) = offs_v[fi]
+                            pbuf.clear()
+                            let rr = try std.sys.Fs.read_at(fd, poff, psz.to_u64(), mut pbuf)
+                            if rr is .Err(_) {
+                                err_flag.store(1u32, std.sync.Ordering.Release)
+                                break
+                            }
+                            let dr = try dec.decode_into(pbuf.view_of(), mut px.items.slice_mut(hdr_prefix, slot_len))
+                            if dr is .Err(_) {
+                                err_flag.store(1u32, std.sync.Ordering.Release)
+                                break
+                            }
+                            if fi >= sf && fi < ef {
+                                let out_off = hdr_len + (fi - sf) * slot_len
+                                let wr = try std.sys.Fs.write_at(out_fd, out_off, px.view_of())
+                                if wr is .Err(_) {
+                                    err_flag.store(1u32, std.sync.Ordering.Release)
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+                if err_flag.load(std.sync.Ordering.Acquire) != 0u32 { ok_all = false }
+            }
+            if !ok_all { return false }
+            if use_tmp {
+                std.sys.Fs.rename(write_target, opts.output_path)?
+                committed = true
+            }
+            return true
+        }
+
         let raw_cap = if slot_len > 0u64 { 36000000u64 / slot_len } else { 16u64 }
         let max_batch_frames: u64 = if raw_cap < 4u64 { 4u64 } else if raw_cap > 28u64 { 28u64 } else { raw_cap }
         let pool_n = max_batch_frames + worker_cap

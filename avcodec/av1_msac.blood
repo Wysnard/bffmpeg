@@ -36,27 +36,14 @@ pub fn av1_apply_sign64(v: i32, s: i64) -> i32 { if s < 0i64 { -v } else { v } }
 @inline(always)
 pub fn av1_apply_sign_bool(v: i32, s: i32) -> i32 { if s != 0 { -v } else { v } }
 
+@inline(always)
 pub fn av1_ulog2(v: u32) -> i32 {
-    let x = v
-    let r: i32 = 0
-    if x >= 65536u32 { x = x >> 16u32; r += 16 }
-    if x >= 256u32 { x = x >> 8u32; r += 8 }
-    if x >= 16u32 { x = x >> 4u32; r += 4 }
-    if x >= 4u32 { x = x >> 2u32; r += 2 }
-    if x >= 2u32 { r += 1 }
-    return r
+    if v == 0u32 { 0i32 } else { (31u32 - std.u32.leading_zeros(v)).to_i32() }
 }
 
+@inline(always)
 pub fn av1_u64log2(v: u64) -> i32 {
-    let x = v
-    let r: i32 = 0
-    if x >= 4294967296u64 { x = x >> 32u64; r += 32 }
-    if x >= 65536u64 { x = x >> 16u64; r += 16 }
-    if x >= 256u64 { x = x >> 8u64; r += 8 }
-    if x >= 16u64 { x = x >> 4u64; r += 4 }
-    if x >= 4u64 { x = x >> 2u64; r += 2 }
-    if x >= 2u64 { r += 1 }
-    return r
+    if v == 0u64 { 0i32 } else { (63u64 - std.u64.leading_zeros(v)).to_i32() }
 }
 
 @inline(always)
@@ -81,6 +68,7 @@ pub struct Av1Msac {
     pub allow_update_cdf: bool,
 }
 
+@overflow(wrap)
 priv fn msac_refill(mut s: Av1Msac, data: [u8]) {
     let c: i32 = 40 - s.cnt
     let dif: u64 = s.dif
@@ -100,18 +88,15 @@ priv fn msac_refill(mut s: Av1Msac, data: [u8]) {
 }
 
 @inline(always)
+@overflow(wrap)
 priv fn msac_norm(mut s: Av1Msac, data: [u8], dif: u64, rng: u32) {
-    let d: i32 = 0
-    let r = rng
-    while r < 0x8000u32 {
-        r = r << 1u32
-        d += 1
-    }
+    let lz = std.u32.leading_zeros(rng)
+    let d: u32 = if lz > 16u32 { lz - 16u32 } else { 0u32 }
     let cnt = s.cnt
     s.dif = dif << d.to_u64()
-    s.rng = r
-    s.cnt = cnt - d
-    if cnt >= 0 && cnt < d {
+    s.rng = rng << d
+    s.cnt = cnt - d.to_i32()
+    if cnt >= 0 && cnt < d.to_i32() {
         msac_refill(mut s, data)
     }
 }
@@ -130,6 +115,7 @@ pub fn av1_msac_init(data: [u8], start: u64, end: u64, disable_cdf_update: bool)
 }
 
 @inline(always)
+@overflow(wrap)
 pub fn av1_msac_bool_equi(mut s: Av1Msac, data: [u8]) -> u32 {
     let r = s.rng
     let dif = s.dif
@@ -145,6 +131,7 @@ pub fn av1_msac_bool_equi(mut s: Av1Msac, data: [u8]) -> u32 {
 }
 
 @inline(always)
+@overflow(wrap)
 pub fn av1_msac_bool(mut s: Av1Msac, data: [u8], f: u32) -> u32 {
     let r = s.rng
     let dif = s.dif
@@ -196,6 +183,7 @@ pub fn av1_msac_subexp(mut s: Av1Msac, data: [u8], ref_val: i32, n: i32, k_in: u
 }
 
 @inline(always)
+@overflow(wrap)
 pub fn av1_msac_bool_adapt(mut s: Av1Msac, data: [u8], mut cdf: Vec<u16>, off: u64) -> u32 {
     let c0 = cdf[off].to_u32()
     let bit = av1_msac_bool(mut s, data, c0)
@@ -213,6 +201,7 @@ pub fn av1_msac_bool_adapt(mut s: Av1Msac, data: [u8], mut cdf: Vec<u16>, off: u
 }
 
 @inline(always)
+@overflow(wrap)
 pub fn av1_msac_symbol_adapt(
     mut s: Av1Msac,
     data: [u8],
@@ -254,17 +243,96 @@ pub fn av1_msac_symbol_adapt(
     return val.to_u32()
 }
 
+@inline(always)
+@overflow(wrap)
+pub fn av1_msac_symbol_adapt_3(
+    mut s: Av1Msac,
+    data: [u8],
+    mut cdf: Vec<u16>,
+    off: u64,
+) -> u32 {
+    let c = (s.dif >> 48u64).to_u32()
+    let r = s.rng >> 8u32
+    let p0 = cdf[off].to_u32()
+    let p1 = cdf[off + 1u64].to_u32()
+    let p2 = cdf[off + 2u64].to_u32()
+    let v0 = ((r * (p0 >> 6u32)) >> 1u32) + 12u32
+    let val: u32 = 0u32
+    let u: u32 = s.rng
+    let v: u32 = v0
+    if c < v0 {
+        let v1 = ((r * (p1 >> 6u32)) >> 1u32) + 8u32
+        if c >= v1 {
+            val = 1u32; u = v0; v = v1
+        } else {
+            let v2 = ((r * (p2 >> 6u32)) >> 1u32) + 4u32
+            if c >= v2 {
+                val = 2u32; u = v1; v = v2
+            } else {
+                val = 3u32; u = v2; v = 0u32
+            }
+        }
+    }
+    msac_norm(mut s, data, s.dif - (v.to_u64() << 48u64), u - v)
+    if s.allow_update_cdf {
+        let count = cdf[off + 3u64].to_u32()
+        let rate = 5u32 + (count >> 4u32)
+        cdf[off]        = (if 0u32 < val { p0 + ((32768u32 - p0) >> rate) } else { p0 - (p0 >> rate) }).to_u16()
+        cdf[off + 1u64] = (if 1u32 < val { p1 + ((32768u32 - p1) >> rate) } else { p1 - (p1 >> rate) }).to_u16()
+        cdf[off + 2u64] = (if 2u32 < val { p2 + ((32768u32 - p2) >> rate) } else { p2 - (p2 >> rate) }).to_u16()
+        cdf[off + 3u64] = (count + if count < 32u32 { 1u32 } else { 0u32 }).to_u16()
+    }
+    return val
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn av1_msac_symbol_adapt_2(
+    mut s: Av1Msac,
+    data: [u8],
+    mut cdf: Vec<u16>,
+    off: u64,
+) -> u32 {
+    let c = (s.dif >> 48u64).to_u32()
+    let r = s.rng >> 8u32
+    let p0 = cdf[off].to_u32()
+    let p1 = cdf[off + 1u64].to_u32()
+    let v0 = ((r * (p0 >> 6u32)) >> 1u32) + 8u32
+    let val: u32 = 0u32
+    let u: u32 = s.rng
+    let v: u32 = v0
+    if c < v0 {
+        let v1 = ((r * (p1 >> 6u32)) >> 1u32) + 4u32
+        if c >= v1 {
+            val = 1u32; u = v0; v = v1
+        } else {
+            val = 2u32; u = v1; v = 0u32
+        }
+    }
+    msac_norm(mut s, data, s.dif - (v.to_u64() << 48u64), u - v)
+    if s.allow_update_cdf {
+        let count = cdf[off + 2u64].to_u32()
+        let rate = 4u32 + (count >> 4u32)
+        cdf[off]        = (if 0u32 < val { p0 + ((32768u32 - p0) >> rate) } else { p0 - (p0 >> rate) }).to_u16()
+        cdf[off + 1u64] = (if 1u32 < val { p1 + ((32768u32 - p1) >> rate) } else { p1 - (p1 >> rate) }).to_u16()
+        cdf[off + 2u64] = (count + if count < 32u32 { 1u32 } else { 0u32 }).to_u16()
+    }
+    return val
+}
+
+@inline(always)
+@overflow(wrap)
 pub fn av1_msac_hi_tok(mut s: Av1Msac, data: [u8], mut cdf: Vec<u16>, off: u64) -> u32 {
-    let tok_br = av1_msac_symbol_adapt(mut s, data, mut cdf, off, 3u64)
+    let tok_br = av1_msac_symbol_adapt_3(mut s, data, mut cdf, off)
     let tok = 3u32 + tok_br
     if tok_br == 3u32 {
-        tok_br = av1_msac_symbol_adapt(mut s, data, mut cdf, off, 3u64)
+        tok_br = av1_msac_symbol_adapt_3(mut s, data, mut cdf, off)
         tok = 6u32 + tok_br
         if tok_br == 3u32 {
-            tok_br = av1_msac_symbol_adapt(mut s, data, mut cdf, off, 3u64)
+            tok_br = av1_msac_symbol_adapt_3(mut s, data, mut cdf, off)
             tok = 9u32 + tok_br
             if tok_br == 3u32 {
-                tok = 12u32 + av1_msac_symbol_adapt(mut s, data, mut cdf, off, 3u64)
+                tok = 12u32 + av1_msac_symbol_adapt_3(mut s, data, mut cdf, off)
             }
         }
     }

@@ -139,49 +139,75 @@ priv fn clone_buf(b: Vp9Buf) -> Vp9Buf {
     }
 }
 
+@overflow(wrap)
+priv fn vp9_pack_plane_8(src: [u16], stride: u64, w: u64, h: u64, mut dst: [u8], off_in: u64) -> u64 {
+    let off = off_in
+    for r in 0u64..h {
+        let srow = r * stride
+        let c: u64 = 0u64
+        while c + 16u64 <= w {
+            let v = std.simd.u16x16.load_slice(src, srow + c)
+            let a = std.simd.u16x16.to_array(v)
+            let b = std.simd.u8x16.from_array([
+                a[0].to_u8(), a[1].to_u8(), a[2].to_u8(), a[3].to_u8(),
+                a[4].to_u8(), a[5].to_u8(), a[6].to_u8(), a[7].to_u8(),
+                a[8].to_u8(), a[9].to_u8(), a[10].to_u8(), a[11].to_u8(),
+                a[12].to_u8(), a[13].to_u8(), a[14].to_u8(), a[15].to_u8(),
+            ])
+            std.simd.u8x16.store_slice(b, mut dst, off)
+            c += 16u64
+            off += 16u64
+        }
+        while c < w {
+            dst[off] = src[srow + c].to_u8()
+            c += 1u64
+            off += 1u64
+        }
+    }
+    off
+}
+
+@overflow(wrap)
 priv fn buf_to_video_frame(b: Vp9Buf) -> bffmpeg.avutil.frame.VideoFrame {
     let w = b.w.to_u64()
     let h = b.h.to_u64()
     let cw = (w + b.ss_h.to_u64()) >> b.ss_h.to_u64()
     let ch = (h + b.ss_v.to_u64()) >> b.ss_v.to_u64()
     let bpc: u64 = if b.bpp > 8u32 { 2u64 } else { 1u64 }
-    let out = Vec.with_capacity<u8>((w * h + 2u64 * cw * ch) * bpc)
+    let total = (w * h + 2u64 * cw * ch) * bpc
+    let out = Vec.filled<u8>(total, 0u8)
     if b.bpp == 8u32 {
-        for r in 0u64..h {
-            let off = r * b.y_stride
-            for c in 0u64..w { out.push(b.y[off + c].to_u8()) }
-        }
-        for r in 0u64..ch {
-            let off = r * b.uv_stride
-            for c in 0u64..cw { out.push(b.u[off + c].to_u8()) }
-        }
-        for r in 0u64..ch {
-            let off = r * b.uv_stride
-            for c in 0u64..cw { out.push(b.v[off + c].to_u8()) }
-        }
+        let off: u64 = 0u64
+        off = vp9_pack_plane_8(b.y.view_of(), b.y_stride, w, h, mut out.items.slice_mut(0u64, total), off)
+        off = vp9_pack_plane_8(b.u.view_of(), b.uv_stride, cw, ch, mut out.items.slice_mut(0u64, total), off)
+        off = vp9_pack_plane_8(b.v.view_of(), b.uv_stride, cw, ch, mut out.items.slice_mut(0u64, total), off)
     } else {
+        let off: u64 = 0u64
         for r in 0u64..h {
-            let off = r * b.y_stride
+            let srow = r * b.y_stride
             for c in 0u64..w {
-                let px = b.y[off + c]
-                out.push((px & 0xffu16).to_u8())
-                out.push((px >> 8u16).to_u8())
+                let px = b.y[srow + c]
+                out[off] = (px & 0xffu16).to_u8()
+                out[off + 1u64] = (px >> 8u16).to_u8()
+                off += 2u64
             }
         }
         for r in 0u64..ch {
-            let off = r * b.uv_stride
+            let srow = r * b.uv_stride
             for c in 0u64..cw {
-                let px = b.u[off + c]
-                out.push((px & 0xffu16).to_u8())
-                out.push((px >> 8u16).to_u8())
+                let px = b.u[srow + c]
+                out[off] = (px & 0xffu16).to_u8()
+                out[off + 1u64] = (px >> 8u16).to_u8()
+                off += 2u64
             }
         }
         for r in 0u64..ch {
-            let off = r * b.uv_stride
+            let srow = r * b.uv_stride
             for c in 0u64..cw {
-                let px = b.v[off + c]
-                out.push((px & 0xffu16).to_u8())
-                out.push((px >> 8u16).to_u8())
+                let px = b.v[srow + c]
+                out[off] = (px & 0xffu16).to_u8()
+                out[off + 1u64] = (px >> 8u16).to_u8()
+                off += 2u64
             }
         }
     }
@@ -1032,6 +1058,7 @@ priv fn decode_frame_header(mut dec: Vp9Decoder, data: [u8], mut show_ref: u64) 
 
 // ---- Block Mode Decoding (exact port of vp9block.c decode_mode) ----
 
+@overflow(wrap)
 priv fn decode_mode(mut dec: Vp9Decoder, mut rac: bffmpeg.avcodec.vp9_prob_mv.VpxRac, data: [u8], row: i32, col: i32, mut b: Vp9Block) {
     let row7 = (row & 7i32).to_u64()
     let colu = col.to_u64()
@@ -1715,33 +1742,34 @@ priv fn nb_at(sid: u32, i: u64) -> u64 {
     }
 }
 
-priv fn decode_coeffs_b(
+@overflow(wrap)
+priv fn decode_coeffs_b_inner(
     mut rac: bffmpeg.avcodec.vp9_prob_mv.VpxRac
     data: [u8]
     mut coef: [i32]
     coef_off: u64
     n_coeffs: u64
     tx: u32
-    is_uv: u64
-    is_inter: u64
+    base_idx: u64
     bpp: u32
     prob_coef: [u8]
     mut cnt: [u32]
     mut eob_cnt: [u32]
+    track_counts: bool
     init_nnz: u64
-    sid: u32
+    scan: [u16]
+    nb: [u16]
+    mut cache: [u8]
     qmul_dc: i32
     qmul_ac: i32
 ) -> u16 {
     let is_tx32 = tx == bffmpeg.avcodec.vp9_dsp.TX_32X32
-    let base_idx = ((tx.to_u64() * 2u64 + is_uv) * 2u64 + is_inter) * 36u64
     let band_base = tx.to_u64() * 6u64
     let band: u64 = 0u64
     let band_left = BAND_COUNTS[band_base]
     let nnz = init_nnz
-    let cache = [0u8; 1024]
     let i: u64 = 0u64
-    let prev_zero = false
+    let prev_zero = true
 
     while i < n_coeffs {
         let cell = base_idx + band * 6u64 + nnz
@@ -1751,33 +1779,33 @@ priv fn decode_coeffs_b(
 
         if !prev_zero {
             let eob_bit = bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, prob_coef[tp])
-            eob_cnt[e_off + eob_bit.to_u64()] += 1u32
+            if track_counts { eob_cnt[e_off + eob_bit.to_u64()] += 1u32 }
             if eob_bit == 0u32 { break }
         }
         prev_zero = false
 
+        let rc = scan[i].to_u64()
         if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, prob_coef[tp + 1u64]) == 0u32 {
-            cnt[c_off] += 1u32
+            if track_counts { cnt[c_off] += 1u32 }
             band_left -= 1i32
             if band_left == 0i32 && band < 5u64 {
                 band += 1u64
                 band_left = BAND_COUNTS[band_base + band]
             }
-            cache[scan_at(sid, i)] = 0u8
-            nnz = (1u64 + cache[nb_at(sid, i * 2u64)].to_u64() + cache[nb_at(sid, i * 2u64 + 1u64)].to_u64()) >> 1u64
+            cache[rc] = 0u8
+            nnz = (1u64 + cache[nb[i * 2u64].to_u64()].to_u64() + cache[nb[i * 2u64 + 1u64].to_u64()].to_u64()) >> 1u64
             i += 1u64
             prev_zero = true
             continue
         }
 
-        let rc = scan_at(sid, i)
         let val: i32 = 0i32
         if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, prob_coef[tp + 2u64]) == 0u32 {
-            cnt[c_off + 1u64] += 1u32
+            if track_counts { cnt[c_off + 1u64] += 1u32 }
             val = 1i32
             cache[rc] = 1u8
         } else {
-            cnt[c_off + 2u64] += 1u32
+            if track_counts { cnt[c_off + 2u64] += 1u32 }
             if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, prob_coef[tp + 3u64]) == 0u32 {
                 if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, prob_coef[tp + 4u64]) == 0u32 {
                     val = 2i32
@@ -1855,10 +1883,225 @@ priv fn decode_coeffs_b(
         } else {
             dq.to_i32()
         }
-        nnz = (1u64 + cache[nb_at(sid, i * 2u64)].to_u64() + cache[nb_at(sid, i * 2u64 + 1u64)].to_u64()) >> 1u64
+        nnz = (1u64 + cache[nb[i * 2u64].to_u64()].to_u64() + cache[nb[i * 2u64 + 1u64].to_u64()].to_u64()) >> 1u64
         i += 1u64
     }
     i.to_u16()
+}
+
+@overflow(wrap)
+priv fn decode_coeffs_b_fast8(
+    mut rac: bffmpeg.avcodec.vp9_prob_mv.VpxRac
+    data: [u8]
+    mut coef: [i32]
+    coef_off: u64
+    n_coeffs: u64
+    tx: u32
+    base_idx: u64
+    prob_coef: [u8]
+    init_nnz: u64
+    scan: [u16]
+    nb: [u16]
+    mut cache: [u8]
+    qmul_dc: i32
+    qmul_ac: i32
+) -> u16 {
+    let lr = rac
+    let is_tx32 = tx == bffmpeg.avcodec.vp9_dsp.TX_32X32
+    let band_base = tx.to_u64() * 6u64
+    let band: u64 = 0u64
+    let band_left = BAND_COUNTS[band_base]
+    let nnz = init_nnz
+    let i: u64 = 0u64
+    let prev_zero = true
+
+    while i < n_coeffs {
+        let tp = (base_idx + band * 6u64 + nnz) * 11u64
+        if !prev_zero {
+            if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut lr, data, prob_coef[tp]) == 0u32 { break }
+        }
+        prev_zero = false
+
+        let rc = scan[i].to_u64()
+        if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut lr, data, prob_coef[tp + 1u64]) == 0u32 {
+            band_left -= 1i32
+            if band_left == 0i32 && band < 5u64 {
+                band += 1u64
+                band_left = BAND_COUNTS[band_base + band]
+            }
+            cache[rc] = 0u8
+            nnz = (1u64 + cache[nb[i * 2u64].to_u64()].to_u64() + cache[nb[i * 2u64 + 1u64].to_u64()].to_u64()) >> 1u64
+            i += 1u64
+            prev_zero = true
+            continue
+        }
+
+        let val: i32 = 0i32
+        if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut lr, data, prob_coef[tp + 2u64]) == 0u32 {
+            val = 1i32
+            cache[rc] = 1u8
+        } else if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut lr, data, prob_coef[tp + 3u64]) == 0u32 {
+            if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut lr, data, prob_coef[tp + 4u64]) == 0u32 {
+                val = 2i32
+                cache[rc] = 2u8
+            } else {
+                val = 3i32 + bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut lr, data, prob_coef[tp + 5u64]).to_i32()
+                cache[rc] = 3u8
+            }
+        } else if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut lr, data, prob_coef[tp + 6u64]) == 0u32 {
+            cache[rc] = 4u8
+            if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut lr, data, prob_coef[tp + 7u64]) == 0u32 {
+                val = 5i32 + bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut lr, data, 159u8).to_i32()
+            } else {
+                val = 7i32 + (bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut lr, data, 165u8).to_i32() << 1i32)
+                    + bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut lr, data, 145u8).to_i32()
+            }
+        } else {
+            cache[rc] = 5u8
+            if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut lr, data, prob_coef[tp + 8u64]) == 0u32 {
+                if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut lr, data, prob_coef[tp + 9u64]) == 0u32 {
+                    val = 11i32 + (bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut lr, data, 173u8).to_i32() << 2i32)
+                        + (bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut lr, data, 148u8).to_i32() << 1i32)
+                        + bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut lr, data, 140u8).to_i32()
+                } else {
+                    val = 19i32 + (bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut lr, data, 176u8).to_i32() << 3i32)
+                        + (bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut lr, data, 155u8).to_i32() << 2i32)
+                        + (bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut lr, data, 140u8).to_i32() << 1i32)
+                        + bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut lr, data, 135u8).to_i32()
+                }
+            } else if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut lr, data, prob_coef[tp + 10u64]) == 0u32 {
+                val = 35i32 + (bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut lr, data, 180u8).to_i32() << 4i32)
+                    + (bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut lr, data, 157u8).to_i32() << 3i32)
+                    + (bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut lr, data, 141u8).to_i32() << 2i32)
+                    + (bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut lr, data, 134u8).to_i32() << 1i32)
+                    + bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut lr, data, 130u8).to_i32()
+            } else {
+                val = 67i32
+                val += bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut lr, data, 254u8).to_i32() << 13i32
+                val += bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut lr, data, 254u8).to_i32() << 12i32
+                val += bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut lr, data, 254u8).to_i32() << 11i32
+                val += bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut lr, data, 252u8).to_i32() << 10i32
+                val += bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut lr, data, 249u8).to_i32() << 9i32
+                val += bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut lr, data, 243u8).to_i32() << 8i32
+                val += bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut lr, data, 230u8).to_i32() << 7i32
+                val += bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut lr, data, 196u8).to_i32() << 6i32
+                val += bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut lr, data, 177u8).to_i32() << 5i32
+                val += bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut lr, data, 153u8).to_i32() << 4i32
+                val += bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut lr, data, 140u8).to_i32() << 3i32
+                val += bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut lr, data, 133u8).to_i32() << 2i32
+                val += bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut lr, data, 130u8).to_i32() << 1i32
+                val += bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut lr, data, 129u8).to_i32()
+            }
+        }
+        band_left -= 1i32
+        if band_left == 0i32 && band < 5u64 {
+            band += 1u64
+            band_left = BAND_COUNTS[band_base + band]
+        }
+        let sgn = bffmpeg.avcodec.vp9_prob_mv.rac_get(mut lr, data)
+        let qm = if i == 0u64 { qmul_dc } else { qmul_ac }
+        let prod = val * qm
+        let mag = if is_tx32 { prod >> 1i32 } else { prod }
+        let dq = if sgn != 0u32 { -mag } else { mag }
+        coef[coef_off + rc] = (dq.to_u32() & 0xffffu32).to_u16().to_i16().to_i32()
+        nnz = (1u64 + cache[nb[i * 2u64].to_u64()].to_u64() + cache[nb[i * 2u64 + 1u64].to_u64()].to_u64()) >> 1u64
+        i += 1u64
+    }
+    rac = lr
+    i.to_u16()
+}
+
+@overflow(wrap)
+priv fn decode_coeffs_b(
+    mut rac: bffmpeg.avcodec.vp9_prob_mv.VpxRac
+    data: [u8]
+    mut coef: [i32]
+    coef_off: u64
+    n_coeffs: u64
+    tx: u32
+    is_uv: u64
+    is_inter: u64
+    bpp: u32
+    prob_coef: [u8]
+    mut cnt: [u32]
+    mut eob_cnt: [u32]
+    track_counts: bool
+    init_nnz: u64
+    sid: u32
+    qmul_dc: i32
+    qmul_ac: i32
+) -> u16 {
+    let base_idx = ((tx.to_u64() * 2u64 + is_uv) * 2u64 + is_inter) * 36u64
+    let cell0 = base_idx + init_nnz
+    let eob0 = bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, prob_coef[cell0 * 11u64])
+    if track_counts { eob_cnt[cell0 * 2u64 + eob0.to_u64()] += 1u32 }
+    if eob0 == 0u32 { return 0u16 }
+
+    if !track_counts && bpp == 8u32 {
+        if sid <= 2u32 {
+            let cache = [0u8; 16]
+            if sid == 0u32 {
+                return decode_coeffs_b_fast8(mut rac, data, mut coef, coef_off, n_coeffs, tx, base_idx, prob_coef, init_nnz, bffmpeg.avcodec.vp9_data.DEFAULT_SCAN_4X4, bffmpeg.avcodec.vp9_data.DEFAULT_SCAN_4X4_NB, mut cache, qmul_dc, qmul_ac)
+            } else if sid == 1u32 {
+                return decode_coeffs_b_fast8(mut rac, data, mut coef, coef_off, n_coeffs, tx, base_idx, prob_coef, init_nnz, bffmpeg.avcodec.vp9_data.COL_SCAN_4X4, bffmpeg.avcodec.vp9_data.COL_SCAN_4X4_NB, mut cache, qmul_dc, qmul_ac)
+            } else {
+                return decode_coeffs_b_fast8(mut rac, data, mut coef, coef_off, n_coeffs, tx, base_idx, prob_coef, init_nnz, bffmpeg.avcodec.vp9_data.ROW_SCAN_4X4, bffmpeg.avcodec.vp9_data.ROW_SCAN_4X4_NB, mut cache, qmul_dc, qmul_ac)
+            }
+        } else if sid <= 5u32 {
+            let cache = [0u8; 64]
+            if sid == 3u32 {
+                return decode_coeffs_b_fast8(mut rac, data, mut coef, coef_off, n_coeffs, tx, base_idx, prob_coef, init_nnz, bffmpeg.avcodec.vp9_data.DEFAULT_SCAN_8X8, bffmpeg.avcodec.vp9_data.DEFAULT_SCAN_8X8_NB, mut cache, qmul_dc, qmul_ac)
+            } else if sid == 4u32 {
+                return decode_coeffs_b_fast8(mut rac, data, mut coef, coef_off, n_coeffs, tx, base_idx, prob_coef, init_nnz, bffmpeg.avcodec.vp9_data.COL_SCAN_8X8, bffmpeg.avcodec.vp9_data.COL_SCAN_8X8_NB, mut cache, qmul_dc, qmul_ac)
+            } else {
+                return decode_coeffs_b_fast8(mut rac, data, mut coef, coef_off, n_coeffs, tx, base_idx, prob_coef, init_nnz, bffmpeg.avcodec.vp9_data.ROW_SCAN_8X8, bffmpeg.avcodec.vp9_data.ROW_SCAN_8X8_NB, mut cache, qmul_dc, qmul_ac)
+            }
+        } else if sid <= 8u32 {
+            let cache = [0u8; 256]
+            if sid == 6u32 {
+                return decode_coeffs_b_fast8(mut rac, data, mut coef, coef_off, n_coeffs, tx, base_idx, prob_coef, init_nnz, bffmpeg.avcodec.vp9_data.DEFAULT_SCAN_16X16, bffmpeg.avcodec.vp9_data.DEFAULT_SCAN_16X16_NB, mut cache, qmul_dc, qmul_ac)
+            } else if sid == 7u32 {
+                return decode_coeffs_b_fast8(mut rac, data, mut coef, coef_off, n_coeffs, tx, base_idx, prob_coef, init_nnz, bffmpeg.avcodec.vp9_data.COL_SCAN_16X16, bffmpeg.avcodec.vp9_data.COL_SCAN_16X16_NB, mut cache, qmul_dc, qmul_ac)
+            } else {
+                return decode_coeffs_b_fast8(mut rac, data, mut coef, coef_off, n_coeffs, tx, base_idx, prob_coef, init_nnz, bffmpeg.avcodec.vp9_data.ROW_SCAN_16X16, bffmpeg.avcodec.vp9_data.ROW_SCAN_16X16_NB, mut cache, qmul_dc, qmul_ac)
+            }
+        } else {
+            let cache = [0u8; 1024]
+            return decode_coeffs_b_fast8(mut rac, data, mut coef, coef_off, n_coeffs, tx, base_idx, prob_coef, init_nnz, bffmpeg.avcodec.vp9_data.DEFAULT_SCAN_32X32, bffmpeg.avcodec.vp9_data.DEFAULT_SCAN_32X32_NB, mut cache, qmul_dc, qmul_ac)
+        }
+    }
+
+    if sid <= 2u32 {
+        let cache = [0u8; 16]
+        if sid == 0u32 {
+            decode_coeffs_b_inner(mut rac, data, mut coef, coef_off, n_coeffs, tx, base_idx, bpp, prob_coef, mut cnt, mut eob_cnt, track_counts, init_nnz, bffmpeg.avcodec.vp9_data.DEFAULT_SCAN_4X4, bffmpeg.avcodec.vp9_data.DEFAULT_SCAN_4X4_NB, mut cache, qmul_dc, qmul_ac)
+        } else if sid == 1u32 {
+            decode_coeffs_b_inner(mut rac, data, mut coef, coef_off, n_coeffs, tx, base_idx, bpp, prob_coef, mut cnt, mut eob_cnt, track_counts, init_nnz, bffmpeg.avcodec.vp9_data.COL_SCAN_4X4, bffmpeg.avcodec.vp9_data.COL_SCAN_4X4_NB, mut cache, qmul_dc, qmul_ac)
+        } else {
+            decode_coeffs_b_inner(mut rac, data, mut coef, coef_off, n_coeffs, tx, base_idx, bpp, prob_coef, mut cnt, mut eob_cnt, track_counts, init_nnz, bffmpeg.avcodec.vp9_data.ROW_SCAN_4X4, bffmpeg.avcodec.vp9_data.ROW_SCAN_4X4_NB, mut cache, qmul_dc, qmul_ac)
+        }
+    } else if sid <= 5u32 {
+        let cache = [0u8; 64]
+        if sid == 3u32 {
+            decode_coeffs_b_inner(mut rac, data, mut coef, coef_off, n_coeffs, tx, base_idx, bpp, prob_coef, mut cnt, mut eob_cnt, track_counts, init_nnz, bffmpeg.avcodec.vp9_data.DEFAULT_SCAN_8X8, bffmpeg.avcodec.vp9_data.DEFAULT_SCAN_8X8_NB, mut cache, qmul_dc, qmul_ac)
+        } else if sid == 4u32 {
+            decode_coeffs_b_inner(mut rac, data, mut coef, coef_off, n_coeffs, tx, base_idx, bpp, prob_coef, mut cnt, mut eob_cnt, track_counts, init_nnz, bffmpeg.avcodec.vp9_data.COL_SCAN_8X8, bffmpeg.avcodec.vp9_data.COL_SCAN_8X8_NB, mut cache, qmul_dc, qmul_ac)
+        } else {
+            decode_coeffs_b_inner(mut rac, data, mut coef, coef_off, n_coeffs, tx, base_idx, bpp, prob_coef, mut cnt, mut eob_cnt, track_counts, init_nnz, bffmpeg.avcodec.vp9_data.ROW_SCAN_8X8, bffmpeg.avcodec.vp9_data.ROW_SCAN_8X8_NB, mut cache, qmul_dc, qmul_ac)
+        }
+    } else if sid <= 8u32 {
+        let cache = [0u8; 256]
+        if sid == 6u32 {
+            decode_coeffs_b_inner(mut rac, data, mut coef, coef_off, n_coeffs, tx, base_idx, bpp, prob_coef, mut cnt, mut eob_cnt, track_counts, init_nnz, bffmpeg.avcodec.vp9_data.DEFAULT_SCAN_16X16, bffmpeg.avcodec.vp9_data.DEFAULT_SCAN_16X16_NB, mut cache, qmul_dc, qmul_ac)
+        } else if sid == 7u32 {
+            decode_coeffs_b_inner(mut rac, data, mut coef, coef_off, n_coeffs, tx, base_idx, bpp, prob_coef, mut cnt, mut eob_cnt, track_counts, init_nnz, bffmpeg.avcodec.vp9_data.COL_SCAN_16X16, bffmpeg.avcodec.vp9_data.COL_SCAN_16X16_NB, mut cache, qmul_dc, qmul_ac)
+        } else {
+            decode_coeffs_b_inner(mut rac, data, mut coef, coef_off, n_coeffs, tx, base_idx, bpp, prob_coef, mut cnt, mut eob_cnt, track_counts, init_nnz, bffmpeg.avcodec.vp9_data.ROW_SCAN_16X16, bffmpeg.avcodec.vp9_data.ROW_SCAN_16X16_NB, mut cache, qmul_dc, qmul_ac)
+        }
+    } else {
+        let cache = [0u8; 1024]
+        decode_coeffs_b_inner(mut rac, data, mut coef, coef_off, n_coeffs, tx, base_idx, bpp, prob_coef, mut cnt, mut eob_cnt, track_counts, init_nnz, bffmpeg.avcodec.vp9_data.DEFAULT_SCAN_32X32, bffmpeg.avcodec.vp9_data.DEFAULT_SCAN_32X32_NB, mut cache, qmul_dc, qmul_ac)
+    }
 }
 
 @inline(always)
@@ -1891,6 +2134,7 @@ priv fn splat_nnz(mut arr: [u8], off: u64, end_n: u64, step: u64) {
     }
 }
 
+@overflow(wrap)
 priv fn decode_coeffs(mut dec: Vp9Decoder, mut rac: bffmpeg.avcodec.vp9_prob_mv.VpxRac, data: [u8], row: i32, col: i32, b: Vp9Block) -> bool {
     let bw4 = bffmpeg.avcodec.vp9_data.BWH_TAB[26u64 + b.bs.to_u64() * 2u64].to_i32()
     let bh4 = bffmpeg.avcodec.vp9_data.BWH_TAB[26u64 + b.bs.to_u64() * 2u64 + 1u64].to_i32()
@@ -1905,6 +2149,7 @@ priv fn decode_coeffs(mut dec: Vp9Decoder, mut rac: bffmpeg.avcodec.vp9_prob_mv.
     let l_off = ((row & 7i32) << 1i32).to_u64()
     let step: u64 = 1u64 << b.tx.to_u64()
     let n_coeffs = 16u64 * step * step
+    let track_counts = dec.refreshctx && !dec.parallelmode
     let total_coeff = false
 
     merge_nnz(mut dec.above_y_nnz_ctx.items.slice_mut(0u64, dec.above_y_nnz_ctx.len()), a_off, end_x, step)
@@ -1925,7 +2170,7 @@ priv fn decode_coeffs(mut dec: Vp9Decoder, mut rac: bffmpeg.avcodec.vp9_prob_mv.
                 b.tx, 0u64, is_inter, dec.bpp, dec.prob_coef.view_of(),
                 mut dec.counts.coef.items.slice_mut(0u64, 1728u64),
                 mut dec.counts.eob.items.slice_mut(0u64, 1152u64),
-                nnz, sid, sf.qmul[0].to_i32(), sf.qmul[1].to_i32()
+                track_counts, nnz, sid, sf.qmul[0].to_i32(), sf.qmul[1].to_i32()
             )
             let nz_u8: u8 = if ret != 0u16 { 1u8 } else { 0u8 }
             dec.above_y_nnz_ctx[a_off + x] = nz_u8
@@ -1964,7 +2209,7 @@ priv fn decode_coeffs(mut dec: Vp9Decoder, mut rac: bffmpeg.avcodec.vp9_prob_mv.
                 b.uvtx, 1u64, is_inter, dec.bpp, dec.prob_coef.view_of(),
                 mut dec.counts.coef.items.slice_mut(0u64, 1728u64),
                 mut dec.counts.eob.items.slice_mut(0u64, 1152u64),
-                nnz, uv_sid, sf.qmul[2].to_i32(), sf.qmul[3].to_i32()
+                track_counts, nnz, uv_sid, sf.qmul[2].to_i32(), sf.qmul[3].to_i32()
             )
             let nz_u8: u8 = if ret != 0u16 { 1u8 } else { 0u8 }
             dec.above_uv_nnz_u[ua_off + x] = nz_u8
@@ -1994,7 +2239,7 @@ priv fn decode_coeffs(mut dec: Vp9Decoder, mut rac: bffmpeg.avcodec.vp9_prob_mv.
                 b.uvtx, 1u64, is_inter, dec.bpp, dec.prob_coef.view_of(),
                 mut dec.counts.coef.items.slice_mut(0u64, 1728u64),
                 mut dec.counts.eob.items.slice_mut(0u64, 1152u64),
-                nnz, uv_sid, sf.qmul[2].to_i32(), sf.qmul[3].to_i32()
+                track_counts, nnz, uv_sid, sf.qmul[2].to_i32(), sf.qmul[3].to_i32()
             )
             let nz_u8: u8 = if ret != 0u16 { 1u8 } else { 0u8 }
             dec.above_uv_nnz_v[ua_off + x] = nz_u8
@@ -2034,6 +2279,7 @@ priv fn prepare_intra_edges(
     rows: i32
     tile_col_start: i32
     bpp: u32
+    deferred_lf: bool
     mut a_buf: [u16] // a_buf[1..] is top[0..], a_buf[0] is top[-1]
     mut l_buf: [u16]
 ) -> u32 {
@@ -2054,7 +2300,7 @@ priv fn prepare_intra_edges(
 
     if needs_top {
         let n_px_have = (((cols - col) << (if ss_h == 0u32 { 1i32 } else { 0i32 })) - x) * 4i32
-        let use_saved = (row & 7i32) == 0i32 && y == 0i32
+        let use_saved = !deferred_lf && (row & 7i32) == 0i32 && y == 0i32
         let saved_off = (col * (8i32 >> ss_h.to_i32()) + x * 4i32).to_u64()
         if have_top {
             let cp = if n_px_need <= n_px_have { n_px_need } else { n_px_have }
@@ -2118,7 +2364,8 @@ priv fn prepare_intra_edges(
     mode
 }
 
-priv fn intra_recon(mut dec: Vp9Decoder, row: i32, col: i32, yoff: u64, uvoff: u64, b: Vp9Block) {
+@overflow(wrap)
+priv fn intra_recon(mut dec: Vp9Decoder, row: i32, col: i32, yoff: u64, uvoff: u64, b: Vp9Block, deferred_lf: bool) {
     let bw4 = bffmpeg.avcodec.vp9_data.BWH_TAB[26u64 + b.bs.to_u64() * 2u64].to_i32()
     let bh4 = bffmpeg.avcodec.vp9_data.BWH_TAB[26u64 + b.bs.to_u64() * 2u64 + 1u64].to_i32()
     let w4 = bw4 << 1i32
@@ -2147,7 +2394,7 @@ priv fn intra_recon(mut dec: Vp9Decoder, row: i32, col: i32, yoff: u64, uvoff: u
             let mode = prepare_intra_edges(
                 dec.cur_frame.y.view_of(), doff, ys, dec.intra_pred_y.view_of(),
                 raw_mode, col, x, w4, row, y, b.tx, 0u32, 0u32, dec.cols, dec.rows,
-                dec.tile_col_start, dec.bpp, mut a_buf, mut l_buf
+                dec.tile_col_start, dec.bpp, deferred_lf, mut a_buf, mut l_buf
             )
             bffmpeg.avcodec.vp9_dsp.intra_pred(
                 b.tx, mode, dec.bpp, mut dec.cur_frame.y.items.slice_mut(0u64, dec.cur_frame.y.len()),
@@ -2185,7 +2432,7 @@ priv fn intra_recon(mut dec: Vp9Decoder, row: i32, col: i32, yoff: u64, uvoff: u
             let mode = prepare_intra_edges(
                 dec.cur_frame.u.view_of(), doff, uvs, dec.intra_pred_u.view_of(),
                 raw_uvm, col, x, uv_w4, row, y, b.uvtx, dec.ss_h, dec.ss_v, dec.cols, dec.rows,
-                dec.tile_col_start, dec.bpp, mut a_buf, mut l_buf
+                dec.tile_col_start, dec.bpp, deferred_lf, mut a_buf, mut l_buf
             )
             bffmpeg.avcodec.vp9_dsp.intra_pred(
                 b.uvtx, mode, dec.bpp, mut dec.cur_frame.u.items.slice_mut(0u64, dec.cur_frame.u.len()),
@@ -2215,7 +2462,7 @@ priv fn intra_recon(mut dec: Vp9Decoder, row: i32, col: i32, yoff: u64, uvoff: u
             let mode = prepare_intra_edges(
                 dec.cur_frame.v.view_of(), doff, uvs, dec.intra_pred_v.view_of(),
                 raw_uvm, col, x, uv_w4, row, y, b.uvtx, dec.ss_h, dec.ss_v, dec.cols, dec.rows,
-                dec.tile_col_start, dec.bpp, mut a_buf, mut l_buf
+                dec.tile_col_start, dec.bpp, deferred_lf, mut a_buf, mut l_buf
             )
             bffmpeg.avcodec.vp9_dsp.intra_pred(
                 b.uvtx, mode, dec.bpp, mut dec.cur_frame.v.items.slice_mut(0u64, dec.cur_frame.v.len()),
@@ -2267,8 +2514,83 @@ priv fn clip_i32(v: i32, lo: i32, hi: i32) -> i32 {
     if v < lo { lo } else if v > hi { hi } else { v }
 }
 
+priv struct Vp9PubFrame {
+    y_bands: Vec<Vec<u16>>
+    u_bands: Vec<Vec<u16>>
+    v_bands: Vec<Vec<u16>>
+    mv_bands: Vec<Vec<bffmpeg.avcodec.vp9_prob_mv.Vp9MvRefPair>>
+    seg_bands: Vec<Vec<u8>>
+}
+
+priv fn empty_pub_frame() -> Vp9PubFrame {
+    Vp9PubFrame { y_bands: [], u_bands: [], v_bands: [], mv_bands: [], seg_bands: [] }
+}
+
+@overflow(wrap)
+priv fn vp9_await_ref_sb(
+    ref_k: u64
+    need_sb: i32
+    sb_rows: u64
+    mut refs: [Vp9Buf]
+    mut pipe_state: [i32]
+    px_prog: [std.sync.Atomic<i32>]
+    px_latch: [std.sync.Latch]
+    pub_frames: [std.sync.Mutex<Vp9PubFrame>]
+) {
+    let prod_i = pipe_state[ref_k]
+    if prod_i < 0i32 { return }
+    let prod = prod_i.to_u64()
+    let avail = std.sync.Atomic.load<i32>(px_prog[prod], std.sync.Ordering.Acquire)
+    if avail < need_sb {
+        if avail == -2i32 { return }
+        avail = bffmpeg.avutil.progress.wait_for(px_prog[prod], px_latch[prod * sb_rows + need_sb.to_u64()], need_sb)
+        if avail < need_sb { return }
+    }
+    let from_sb = pipe_state[3u64 + ref_k] + 1i32
+    if from_sb > avail { return }
+    let ys = refs[ref_k].y_stride
+    let uvs = refs[ref_k].uv_stride
+    let ssv_u = refs[ref_k].ss_v.to_u64()
+    let sb_h_y = 64u64
+    let sb_h_uv = 64u64 >> ssv_u
+    let lpf_m_y = 8u64
+    let lpf_m_uv = 8u64
+    let r_y_len = refs[ref_k].y.len()
+    let r_uv_len = refs[ref_k].u.len()
+    std.sync.Mutex.with<Vp9PubFrame, ()>(pub_frames[prod], { mut pf =>
+        let sb = from_sb
+        while sb <= avail {
+            let sbu = sb.to_u64()
+            if sbu < pf.y_bands.len() && pf.y_bands[sbu].len() > 0u64 {
+                let y_row0 = if sbu == 0u64 { 0u64 } else { sbu * sb_h_y - lpf_m_y }
+                let y0 = y_row0 * ys
+                let ylen = pf.y_bands[sbu].len()
+                if y0 + ylen <= r_y_len {
+                    let _ = std.slice.copy_from<u16>(mut refs[ref_k].y.items.slice_mut(y0, y0 + ylen), pf.y_bands[sbu].view_of())
+                }
+                let uv_row0 = if sbu == 0u64 { 0u64 } else { sbu * sb_h_uv - lpf_m_uv }
+                let uv0 = uv_row0 * uvs
+                let uvlen = pf.u_bands[sbu].len()
+                if uv0 + uvlen <= r_uv_len {
+                    let _ = std.slice.copy_from<u16>(mut refs[ref_k].u.items.slice_mut(uv0, uv0 + uvlen), pf.u_bands[sbu].view_of())
+                    let _ = std.slice.copy_from<u16>(mut refs[ref_k].v.items.slice_mut(uv0, uv0 + uvlen), pf.v_bands[sbu].view_of())
+                }
+            }
+            sb += 1i32
+        }
+    })
+    pipe_state[3u64 + ref_k] = avail
+}
+
 priv fn do_mc_luma(
     mut dec: Vp9Decoder
+    refs_ro: [Vp9Buf]
+    mut local_refs: [Vp9Buf]
+    done_refs: [std.sync.Shared<Vp9Buf>]
+    mut pipe_state: [i32]
+    px_prog: [std.sync.Atomic<i32>]
+    px_latch: [std.sync.Latch]
+    pub_frames: [std.sync.Mutex<Vp9PubFrame>]
     dst_off: u64
     ref_slot: u64
     ref_k: u64
@@ -2284,21 +2606,48 @@ priv fn do_mc_luma(
     filter: u32
     avg: bool
 ) {
-    let rf = dec.refs[ref_slot]
-    let rw = rf.w.to_i32()
-    let rh = rf.h.to_i32()
+    let use_pipe = pipe_state.len() >= 9u64
+    let r_w = if use_pipe { dec.w } else { refs_ro[ref_slot].w }
+    let r_h = if use_pipe { dec.h } else { refs_ro[ref_slot].h }
+    let rw = r_w.to_i32()
+    let rh = r_h.to_i32()
     let ys = dec.cur_frame.y_stride
-    if dec.w == rf.w && dec.h == rf.h {
+    if dec.w == r_w && dec.h == r_h {
         let mx = mv.x.to_i32()
         let my = mv.y.to_i32()
         let x0 = x_in + (mx >> 3i32)
         let y0 = y_in + (my >> 3i32)
         let fmx = ((mx & 7i32) << 1i32).to_u32()
         let fmy = ((my & 7i32) << 1i32).to_u32()
-        bffmpeg.avcodec.vp9_dsp.mc_unscaled(
-            mut dec.cur_frame.y.items.slice_mut(0u64, dec.cur_frame.y.len()), dst_off, ys,
-            rf.y.view_of(), rf.y_stride, rw, rh, x0, y0, bw, bh, fmx, fmy, filter, avg, dec.bpp
-        )
+        if use_pipe {
+            let sh_idx = pipe_state[6u64 + ref_k]
+            if sh_idx >= 0i32 {
+                std.sync.Shared.with<Vp9Buf, ()>(done_refs[sh_idx.to_u64()], { rbuf =>
+                    bffmpeg.avcodec.vp9_dsp.mc_unscaled(
+                        mut dec.cur_frame.y.items.slice_mut(0u64, dec.cur_frame.y.len()), dst_off, ys,
+                        rbuf.y.view_of(), rbuf.y_stride, rw, rh, x0, y0, bw, bh, fmx, fmy, filter, avg, dec.bpp
+                    )
+                })
+                return
+            }
+            let pad_y: i32 = if fmy != 0u32 { 4i32 } else { -1i32 }
+            let max_y = clip_i32(y0 + bh.to_i32() + pad_y, 0i32, rh - 1i32)
+            let last_sb = dec.sb_rows.to_i32() - 1i32
+            let raw_sb = (max_y + 8i32) >> 6i32
+            let need_sb = if raw_sb > last_sb { last_sb } else { raw_sb }
+            if need_sb > pipe_state[3u64 + ref_k] {
+                vp9_await_ref_sb(ref_k, need_sb, dec.sb_rows, mut local_refs, mut pipe_state, px_prog, px_latch, pub_frames)
+            }
+            bffmpeg.avcodec.vp9_dsp.mc_unscaled(
+                mut dec.cur_frame.y.items.slice_mut(0u64, dec.cur_frame.y.len()), dst_off, ys,
+                local_refs[ref_slot].y.view_of(), local_refs[ref_slot].y_stride, rw, rh, x0, y0, bw, bh, fmx, fmy, filter, avg, dec.bpp
+            )
+        } else {
+            bffmpeg.avcodec.vp9_dsp.mc_unscaled(
+                mut dec.cur_frame.y.items.slice_mut(0u64, dec.cur_frame.y.len()), dst_off, ys,
+                refs_ro[ref_slot].y.view_of(), refs_ro[ref_slot].y_stride, rw, rh, x0, y0, bw, bh, fmx, fmy, filter, avg, dec.bpp
+            )
+        }
     } else {
         let scx = dec.mvscale[ref_k * 2u64].to_i64()
         let scy = dec.mvscale[ref_k * 2u64 + 1u64].to_i64()
@@ -2310,7 +2659,7 @@ priv fn do_mc_luma(
         let my = (((mvy * 2i32).to_i64() * scy) >> 14i64).to_i32() + (((y_in * 16i32).to_i64() * scy) >> 14i64).to_i32()
         bffmpeg.avcodec.vp9_dsp.mc_scaled(
             mut dec.cur_frame.y.items.slice_mut(0u64, dec.cur_frame.y.len()), dst_off, ys,
-            rf.y.view_of(), rf.y_stride, rw, rh, mx >> 4i32, my >> 4i32, bw, bh,
+            refs_ro[ref_slot].y.view_of(), refs_ro[ref_slot].y_stride, rw, rh, mx >> 4i32, my >> 4i32, bw, bh,
             mx & 15i32, my & 15i32, stx, sty, filter, avg, dec.bpp
         )
     }
@@ -2318,6 +2667,13 @@ priv fn do_mc_luma(
 
 priv fn do_mc_chroma(
     mut dec: Vp9Decoder
+    refs_ro: [Vp9Buf]
+    mut local_refs: [Vp9Buf]
+    done_refs: [std.sync.Shared<Vp9Buf>]
+    mut pipe_state: [i32]
+    px_prog: [std.sync.Atomic<i32>]
+    px_latch: [std.sync.Latch]
+    pub_frames: [std.sync.Mutex<Vp9PubFrame>]
     dst_off: u64
     ref_slot: u64
     ref_k: u64
@@ -2333,25 +2689,60 @@ priv fn do_mc_chroma(
     filter: u32
     avg: bool
 ) {
-    let rf = dec.refs[ref_slot]
-    let rw = ((rf.w + dec.ss_h) >> dec.ss_h).to_i32()
-    let rh = ((rf.h + dec.ss_v) >> dec.ss_v).to_i32()
+    let use_pipe = pipe_state.len() >= 9u64
+    let r_w = if use_pipe { dec.w } else { refs_ro[ref_slot].w }
+    let r_h = if use_pipe { dec.h } else { refs_ro[ref_slot].h }
+    let rw = ((r_w + dec.ss_h) >> dec.ss_h).to_i32()
+    let rh = ((r_h + dec.ss_v) >> dec.ss_v).to_i32()
     let uvs = dec.cur_frame.uv_stride
-    if dec.w == rf.w && dec.h == rf.h {
+    if dec.w == r_w && dec.h == r_h {
         let mx = mv.x.to_i32() * (if dec.ss_h == 0u32 { 2i32 } else { 1i32 })
         let my = mv.y.to_i32() * (if dec.ss_v == 0u32 { 2i32 } else { 1i32 })
         let x0 = x_in + (mx >> 4i32)
         let y0 = y_in + (my >> 4i32)
         let fmx = (mx & 15i32).to_u32()
         let fmy = (my & 15i32).to_u32()
-        bffmpeg.avcodec.vp9_dsp.mc_unscaled(
-            mut dec.cur_frame.u.items.slice_mut(0u64, dec.cur_frame.u.len()), dst_off, uvs,
-            rf.u.view_of(), rf.uv_stride, rw, rh, x0, y0, bw, bh, fmx, fmy, filter, avg, dec.bpp
-        )
-        bffmpeg.avcodec.vp9_dsp.mc_unscaled(
-            mut dec.cur_frame.v.items.slice_mut(0u64, dec.cur_frame.v.len()), dst_off, uvs,
-            rf.v.view_of(), rf.uv_stride, rw, rh, x0, y0, bw, bh, fmx, fmy, filter, avg, dec.bpp
-        )
+        if use_pipe {
+            let sh_idx = pipe_state[6u64 + ref_k]
+            if sh_idx >= 0i32 {
+                std.sync.Shared.with<Vp9Buf, ()>(done_refs[sh_idx.to_u64()], { rbuf =>
+                    bffmpeg.avcodec.vp9_dsp.mc_unscaled(
+                        mut dec.cur_frame.u.items.slice_mut(0u64, dec.cur_frame.u.len()), dst_off, uvs,
+                        rbuf.u.view_of(), rbuf.uv_stride, rw, rh, x0, y0, bw, bh, fmx, fmy, filter, avg, dec.bpp
+                    )
+                    bffmpeg.avcodec.vp9_dsp.mc_unscaled(
+                        mut dec.cur_frame.v.items.slice_mut(0u64, dec.cur_frame.v.len()), dst_off, uvs,
+                        rbuf.v.view_of(), rbuf.uv_stride, rw, rh, x0, y0, bw, bh, fmx, fmy, filter, avg, dec.bpp
+                    )
+                })
+                return
+            }
+            let pad_y: i32 = if fmy != 0u32 { 4i32 } else { -1i32 }
+            let max_y = clip_i32(y0 + bh.to_i32() + pad_y, 0i32, rh - 1i32)
+            let last_sb = dec.sb_rows.to_i32() - 1i32
+            let raw_sb = (max_y + 8i32) >> (6i32 - dec.ss_v.to_i32())
+            let need_sb = if raw_sb > last_sb { last_sb } else { raw_sb }
+            if need_sb > pipe_state[3u64 + ref_k] {
+                vp9_await_ref_sb(ref_k, need_sb, dec.sb_rows, mut local_refs, mut pipe_state, px_prog, px_latch, pub_frames)
+            }
+            bffmpeg.avcodec.vp9_dsp.mc_unscaled(
+                mut dec.cur_frame.u.items.slice_mut(0u64, dec.cur_frame.u.len()), dst_off, uvs,
+                local_refs[ref_slot].u.view_of(), local_refs[ref_slot].uv_stride, rw, rh, x0, y0, bw, bh, fmx, fmy, filter, avg, dec.bpp
+            )
+            bffmpeg.avcodec.vp9_dsp.mc_unscaled(
+                mut dec.cur_frame.v.items.slice_mut(0u64, dec.cur_frame.v.len()), dst_off, uvs,
+                local_refs[ref_slot].v.view_of(), local_refs[ref_slot].uv_stride, rw, rh, x0, y0, bw, bh, fmx, fmy, filter, avg, dec.bpp
+            )
+        } else {
+            bffmpeg.avcodec.vp9_dsp.mc_unscaled(
+                mut dec.cur_frame.u.items.slice_mut(0u64, dec.cur_frame.u.len()), dst_off, uvs,
+                refs_ro[ref_slot].u.view_of(), refs_ro[ref_slot].uv_stride, rw, rh, x0, y0, bw, bh, fmx, fmy, filter, avg, dec.bpp
+            )
+            bffmpeg.avcodec.vp9_dsp.mc_unscaled(
+                mut dec.cur_frame.v.items.slice_mut(0u64, dec.cur_frame.v.len()), dst_off, uvs,
+                refs_ro[ref_slot].v.view_of(), refs_ro[ref_slot].uv_stride, rw, rh, x0, y0, bw, bh, fmx, fmy, filter, avg, dec.bpp
+            )
+        }
     } else {
         let scx = dec.mvscale[ref_k * 2u64].to_i64()
         let scy = dec.mvscale[ref_k * 2u64 + 1u64].to_i64()
@@ -2379,18 +2770,18 @@ priv fn do_mc_chroma(
         }
         bffmpeg.avcodec.vp9_dsp.mc_scaled(
             mut dec.cur_frame.u.items.slice_mut(0u64, dec.cur_frame.u.len()), dst_off, uvs,
-            rf.u.view_of(), rf.uv_stride, rw, rh, mx >> 4i32, my >> 4i32, bw, bh,
+            refs_ro[ref_slot].u.view_of(), refs_ro[ref_slot].uv_stride, rw, rh, mx >> 4i32, my >> 4i32, bw, bh,
             mx & 15i32, my & 15i32, stx, sty, filter, avg, dec.bpp
         )
         bffmpeg.avcodec.vp9_dsp.mc_scaled(
             mut dec.cur_frame.v.items.slice_mut(0u64, dec.cur_frame.v.len()), dst_off, uvs,
-            rf.v.view_of(), rf.uv_stride, rw, rh, mx >> 4i32, my >> 4i32, bw, bh,
+            refs_ro[ref_slot].v.view_of(), refs_ro[ref_slot].uv_stride, rw, rh, mx >> 4i32, my >> 4i32, bw, bh,
             mx & 15i32, my & 15i32, stx, sty, filter, avg, dec.bpp
         )
     }
 }
 
-priv fn inter_pred_pass(mut dec: Vp9Decoder, row: i32, col: i32, yoff: u64, uvoff: u64, b: Vp9Block, ri: u64, scaled: bool) {
+priv fn inter_pred_pass(mut dec: Vp9Decoder, refs_ro: [Vp9Buf], mut local_refs: [Vp9Buf], done_refs: [std.sync.Shared<Vp9Buf>], mut pipe_state: [i32], px_prog: [std.sync.Atomic<i32>], px_latch: [std.sync.Latch], pub_frames: [std.sync.Mutex<Vp9PubFrame>], row: i32, col: i32, yoff: u64, uvoff: u64, b: Vp9Block, ri: u64, scaled: bool) {
     let ref_k = if ri == 0u64 { b.ref0.to_u64() } else { b.ref1.to_u64() }
     let ref_slot = dec.refidx[ref_k].to_u64()
     let avg = ri == 1u64
@@ -2402,54 +2793,54 @@ priv fn inter_pred_pass(mut dec: Vp9Decoder, row: i32, col: i32, yoff: u64, uvof
 
     if b.bs > bffmpeg.avcodec.vp9_prob_mv.BS_8x8 {
         if !scaled && b.bs == bffmpeg.avcodec.vp9_prob_mv.BS_8x4 {
-            do_mc_luma(mut dec, yoff, ref_slot, ref_k, row << 3i32, col << 3i32, b.mv[ri], 0i32, 0i32, 8i32, 4i32, 8u64, 4u64, flt, avg)
-            do_mc_luma(mut dec, yoff + 4u64 * ys, ref_slot, ref_k, (row << 3i32) + 4i32, col << 3i32, b.mv[4u64 + ri], 0i32, 0i32, 8i32, 4i32, 8u64, 4u64, flt, avg)
+            do_mc_luma(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, yoff, ref_slot, ref_k, row << 3i32, col << 3i32, b.mv[ri], 0i32, 0i32, 8i32, 4i32, 8u64, 4u64, flt, avg)
+            do_mc_luma(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, yoff + 4u64 * ys, ref_slot, ref_k, (row << 3i32) + 4i32, col << 3i32, b.mv[4u64 + ri], 0i32, 0i32, 8i32, 4i32, 8u64, 4u64, flt, avg)
             if ssv != 0u32 {
                 let uvmv = mv_avg2(b.mv[ri], b.mv[4u64 + ri])
-                do_mc_chroma(mut dec, uvoff, ref_slot, ref_k, row << 2i32, col << (3i32 - ssh.to_i32()), uvmv, 0i32, 0i32, 8i32 >> ssh.to_i32(), 4i32, 8u64 >> ssh.to_u64(), 4u64, flt, avg)
+                do_mc_chroma(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, uvoff, ref_slot, ref_k, row << 2i32, col << (3i32 - ssh.to_i32()), uvmv, 0i32, 0i32, 8i32 >> ssh.to_i32(), 4i32, 8u64 >> ssh.to_u64(), 4u64, flt, avg)
             } else {
-                do_mc_chroma(mut dec, uvoff, ref_slot, ref_k, row << 3i32, col << (3i32 - ssh.to_i32()), b.mv[ri], 0i32, 0i32, 8i32 >> ssh.to_i32(), 4i32, 8u64 >> ssh.to_u64(), 4u64, flt, avg)
+                do_mc_chroma(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, uvoff, ref_slot, ref_k, row << 3i32, col << (3i32 - ssh.to_i32()), b.mv[ri], 0i32, 0i32, 8i32 >> ssh.to_i32(), 4i32, 8u64 >> ssh.to_u64(), 4u64, flt, avg)
                 let uvmv = if ssh == 0u32 { b.mv[4u64 + ri] } else { mv_avg2(b.mv[ri], b.mv[4u64 + ri]) }
-                do_mc_chroma(mut dec, uvoff + 4u64 * uvs, ref_slot, ref_k, (row << 3i32) + 4i32, col << (3i32 - ssh.to_i32()), uvmv, 0i32, 0i32, 8i32 >> ssh.to_i32(), 4i32, 8u64 >> ssh.to_u64(), 4u64, flt, avg)
+                do_mc_chroma(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, uvoff + 4u64 * uvs, ref_slot, ref_k, (row << 3i32) + 4i32, col << (3i32 - ssh.to_i32()), uvmv, 0i32, 0i32, 8i32 >> ssh.to_i32(), 4i32, 8u64 >> ssh.to_u64(), 4u64, flt, avg)
             }
         } else if !scaled && b.bs == bffmpeg.avcodec.vp9_prob_mv.BS_4x8 {
-            do_mc_luma(mut dec, yoff, ref_slot, ref_k, row << 3i32, col << 3i32, b.mv[ri], 0i32, 0i32, 4i32, 8i32, 4u64, 8u64, flt, avg)
-            do_mc_luma(mut dec, yoff + 4u64, ref_slot, ref_k, row << 3i32, (col << 3i32) + 4i32, b.mv[2u64 + ri], 0i32, 0i32, 4i32, 8i32, 4u64, 8u64, flt, avg)
+            do_mc_luma(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, yoff, ref_slot, ref_k, row << 3i32, col << 3i32, b.mv[ri], 0i32, 0i32, 4i32, 8i32, 4u64, 8u64, flt, avg)
+            do_mc_luma(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, yoff + 4u64, ref_slot, ref_k, row << 3i32, (col << 3i32) + 4i32, b.mv[2u64 + ri], 0i32, 0i32, 4i32, 8i32, 4u64, 8u64, flt, avg)
             if ssh != 0u32 {
                 let uvmv = mv_avg2(b.mv[ri], b.mv[2u64 + ri])
-                do_mc_chroma(mut dec, uvoff, ref_slot, ref_k, row << (3i32 - ssv.to_i32()), col << 2i32, uvmv, 0i32, 0i32, 4i32, 8i32 >> ssv.to_i32(), 4u64, 8u64 >> ssv.to_u64(), flt, avg)
+                do_mc_chroma(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, uvoff, ref_slot, ref_k, row << (3i32 - ssv.to_i32()), col << 2i32, uvmv, 0i32, 0i32, 4i32, 8i32 >> ssv.to_i32(), 4u64, 8u64 >> ssv.to_u64(), flt, avg)
             } else {
-                do_mc_chroma(mut dec, uvoff, ref_slot, ref_k, row << (3i32 - ssv.to_i32()), col << 3i32, b.mv[ri], 0i32, 0i32, 4i32, 8i32 >> ssv.to_i32(), 4u64, 8u64 >> ssv.to_u64(), flt, avg)
-                do_mc_chroma(mut dec, uvoff + 4u64, ref_slot, ref_k, row << (3i32 - ssv.to_i32()), (col << 3i32) + 4i32, b.mv[2u64 + ri], 0i32, 0i32, 4i32, 8i32 >> ssv.to_i32(), 4u64, 8u64 >> ssv.to_u64(), flt, avg)
+                do_mc_chroma(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, uvoff, ref_slot, ref_k, row << (3i32 - ssv.to_i32()), col << 3i32, b.mv[ri], 0i32, 0i32, 4i32, 8i32 >> ssv.to_i32(), 4u64, 8u64 >> ssv.to_u64(), flt, avg)
+                do_mc_chroma(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, uvoff + 4u64, ref_slot, ref_k, row << (3i32 - ssv.to_i32()), (col << 3i32) + 4i32, b.mv[2u64 + ri], 0i32, 0i32, 4i32, 8i32 >> ssv.to_i32(), 4u64, 8u64 >> ssv.to_u64(), flt, avg)
             }
         } else {
             // 4x4 (or any sub-8x8 when scaled)
-            do_mc_luma(mut dec, yoff, ref_slot, ref_k, row << 3i32, col << 3i32, b.mv[ri], 0i32, 0i32, 8i32, 8i32, 4u64, 4u64, flt, avg)
-            do_mc_luma(mut dec, yoff + 4u64, ref_slot, ref_k, row << 3i32, (col << 3i32) + 4i32, b.mv[2u64 + ri], 4i32, 0i32, 8i32, 8i32, 4u64, 4u64, flt, avg)
-            do_mc_luma(mut dec, yoff + 4u64 * ys, ref_slot, ref_k, (row << 3i32) + 4i32, col << 3i32, b.mv[4u64 + ri], 0i32, 4i32, 8i32, 8i32, 4u64, 4u64, flt, avg)
-            do_mc_luma(mut dec, yoff + 4u64 * ys + 4u64, ref_slot, ref_k, (row << 3i32) + 4i32, (col << 3i32) + 4i32, b.mv[6u64 + ri], 4i32, 4i32, 8i32, 8i32, 4u64, 4u64, flt, avg)
+            do_mc_luma(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, yoff, ref_slot, ref_k, row << 3i32, col << 3i32, b.mv[ri], 0i32, 0i32, 8i32, 8i32, 4u64, 4u64, flt, avg)
+            do_mc_luma(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, yoff + 4u64, ref_slot, ref_k, row << 3i32, (col << 3i32) + 4i32, b.mv[2u64 + ri], 4i32, 0i32, 8i32, 8i32, 4u64, 4u64, flt, avg)
+            do_mc_luma(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, yoff + 4u64 * ys, ref_slot, ref_k, (row << 3i32) + 4i32, col << 3i32, b.mv[4u64 + ri], 0i32, 4i32, 8i32, 8i32, 4u64, 4u64, flt, avg)
+            do_mc_luma(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, yoff + 4u64 * ys + 4u64, ref_slot, ref_k, (row << 3i32) + 4i32, (col << 3i32) + 4i32, b.mv[6u64 + ri], 4i32, 4i32, 8i32, 8i32, 4u64, 4u64, flt, avg)
             if ssv != 0u32 {
                 if ssh != 0u32 {
                     let uvmv = mv_avg4(b.mv[ri], b.mv[2u64 + ri], b.mv[4u64 + ri], b.mv[6u64 + ri])
-                    do_mc_chroma(mut dec, uvoff, ref_slot, ref_k, row << 2i32, col << 2i32, uvmv, 0i32, 0i32, 4i32, 4i32, 4u64, 4u64, flt, avg)
+                    do_mc_chroma(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, uvoff, ref_slot, ref_k, row << 2i32, col << 2i32, uvmv, 0i32, 0i32, 4i32, 4i32, 4u64, 4u64, flt, avg)
                 } else {
                     let uvmv0 = mv_avg2(b.mv[ri], b.mv[4u64 + ri])
-                    do_mc_chroma(mut dec, uvoff, ref_slot, ref_k, row << 2i32, col << 3i32, uvmv0, 0i32, 0i32, 8i32, 4i32, 4u64, 4u64, flt, avg)
+                    do_mc_chroma(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, uvoff, ref_slot, ref_k, row << 2i32, col << 3i32, uvmv0, 0i32, 0i32, 8i32, 4i32, 4u64, 4u64, flt, avg)
                     let uvmv1 = mv_avg2(b.mv[2u64 + ri], b.mv[6u64 + ri])
-                    do_mc_chroma(mut dec, uvoff + 4u64, ref_slot, ref_k, row << 2i32, (col << 3i32) + 4i32, uvmv1, 4i32, 0i32, 8i32, 4i32, 4u64, 4u64, flt, avg)
+                    do_mc_chroma(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, uvoff + 4u64, ref_slot, ref_k, row << 2i32, (col << 3i32) + 4i32, uvmv1, 4i32, 0i32, 8i32, 4i32, 4u64, 4u64, flt, avg)
                 }
             } else {
                 if ssh != 0u32 {
                     let uvmv0 = mv_avg2(b.mv[ri], b.mv[2u64 + ri])
-                    do_mc_chroma(mut dec, uvoff, ref_slot, ref_k, row << 3i32, col << 2i32, uvmv0, 0i32, 0i32, 4i32, 8i32, 4u64, 4u64, flt, avg)
+                    do_mc_chroma(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, uvoff, ref_slot, ref_k, row << 3i32, col << 2i32, uvmv0, 0i32, 0i32, 4i32, 8i32, 4u64, 4u64, flt, avg)
                     // Exact libvpx/FFmpeg bug compatibility for 4:2:2 bs=4x4 bottom block: mv[1] & mv[2]
                     let uvmv1 = mv_avg2(b.mv[2u64 + ri], b.mv[4u64 + ri])
-                    do_mc_chroma(mut dec, uvoff + 4u64 * uvs, ref_slot, ref_k, (row << 3i32) + 4i32, col << 2i32, uvmv1, 0i32, 4i32, 4i32, 8i32, 4u64, 4u64, flt, avg)
+                    do_mc_chroma(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, uvoff + 4u64 * uvs, ref_slot, ref_k, (row << 3i32) + 4i32, col << 2i32, uvmv1, 0i32, 4i32, 4i32, 8i32, 4u64, 4u64, flt, avg)
                 } else {
-                    do_mc_chroma(mut dec, uvoff, ref_slot, ref_k, row << 3i32, col << 3i32, b.mv[ri], 0i32, 0i32, 8i32, 8i32, 4u64, 4u64, flt, avg)
-                    do_mc_chroma(mut dec, uvoff + 4u64, ref_slot, ref_k, row << 3i32, (col << 3i32) + 4i32, b.mv[2u64 + ri], 4i32, 0i32, 8i32, 8i32, 4u64, 4u64, flt, avg)
-                    do_mc_chroma(mut dec, uvoff + 4u64 * uvs, ref_slot, ref_k, (row << 3i32) + 4i32, col << 3i32, b.mv[4u64 + ri], 0i32, 4i32, 8i32, 8i32, 4u64, 4u64, flt, avg)
-                    do_mc_chroma(mut dec, uvoff + 4u64 * uvs + 4u64, ref_slot, ref_k, (row << 3i32) + 4i32, (col << 3i32) + 4i32, b.mv[6u64 + ri], 4i32, 4i32, 8i32, 8i32, 4u64, 4u64, flt, avg)
+                    do_mc_chroma(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, uvoff, ref_slot, ref_k, row << 3i32, col << 3i32, b.mv[ri], 0i32, 0i32, 8i32, 8i32, 4u64, 4u64, flt, avg)
+                    do_mc_chroma(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, uvoff + 4u64, ref_slot, ref_k, row << 3i32, (col << 3i32) + 4i32, b.mv[2u64 + ri], 4i32, 0i32, 8i32, 8i32, 4u64, 4u64, flt, avg)
+                    do_mc_chroma(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, uvoff + 4u64 * uvs, ref_slot, ref_k, (row << 3i32) + 4i32, col << 3i32, b.mv[4u64 + ri], 0i32, 4i32, 8i32, 8i32, 4u64, 4u64, flt, avg)
+                    do_mc_chroma(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, uvoff + 4u64 * uvs + 4u64, ref_slot, ref_k, (row << 3i32) + 4i32, (col << 3i32) + 4i32, b.mv[6u64 + ri], 4i32, 4i32, 8i32, 8i32, 4u64, 4u64, flt, avg)
                 }
             }
         }
@@ -2458,19 +2849,20 @@ priv fn inter_pred_pass(mut dec: Vp9Decoder, row: i32, col: i32, yoff: u64, uvof
         let bh = bffmpeg.avcodec.vp9_data.BWH_TAB[b.bs.to_u64() * 2u64 + 1u64].to_u64() * 4u64
         let uvbw = bffmpeg.avcodec.vp9_data.BWH_TAB[ssh.to_u64() * 26u64 + b.bs.to_u64() * 2u64].to_u64() * 4u64
         let uvbh = bffmpeg.avcodec.vp9_data.BWH_TAB[ssv.to_u64() * 26u64 + b.bs.to_u64() * 2u64 + 1u64].to_u64() * 4u64
-        do_mc_luma(mut dec, yoff, ref_slot, ref_k, row << 3i32, col << 3i32, b.mv[ri], 0i32, 0i32, bw.to_i32(), bh.to_i32(), bw, bh, flt, avg)
-        do_mc_chroma(mut dec, uvoff, ref_slot, ref_k, row << (3i32 - ssv.to_i32()), col << (3i32 - ssh.to_i32()), b.mv[ri], 0i32, 0i32, uvbw.to_i32(), uvbh.to_i32(), uvbw, uvbh, flt, avg)
+        do_mc_luma(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, yoff, ref_slot, ref_k, row << 3i32, col << 3i32, b.mv[ri], 0i32, 0i32, bw.to_i32(), bh.to_i32(), bw, bh, flt, avg)
+        do_mc_chroma(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, uvoff, ref_slot, ref_k, row << (3i32 - ssv.to_i32()), col << (3i32 - ssh.to_i32()), b.mv[ri], 0i32, 0i32, uvbw.to_i32(), uvbh.to_i32(), uvbw, uvbh, flt, avg)
     }
 }
 
-priv fn inter_recon(mut dec: Vp9Decoder, row: i32, col: i32, yoff: u64, uvoff: u64, b: Vp9Block) -> i32 {
+@overflow(wrap)
+priv fn inter_recon(mut dec: Vp9Decoder, refs_ro: [Vp9Buf], mut local_refs: [Vp9Buf], done_refs: [std.sync.Shared<Vp9Buf>], mut pipe_state: [i32], px_prog: [std.sync.Atomic<i32>], px_latch: [std.sync.Latch], pub_frames: [std.sync.Mutex<Vp9PubFrame>], row: i32, col: i32, yoff: u64, uvoff: u64, b: Vp9Block) -> i32 {
     let sc0 = dec.mvscale[b.ref0.to_u64() * 2u64]
     let sc1: u16 = if b.comp { dec.mvscale[b.ref1.to_u64() * 2u64] } else { 0u16 }
     if sc0 == REF_INVALID_SCALE || (b.comp && sc1 == REF_INVALID_SCALE) { return -1i32 }
     let scaled = sc0 != 0u16 || (b.comp && sc1 != 0u16)
-    inter_pred_pass(mut dec, row, col, yoff, uvoff, b, 0u64, scaled)
+    inter_pred_pass(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, row, col, yoff, uvoff, b, 0u64, scaled)
     if b.comp {
-        inter_pred_pass(mut dec, row, col, yoff, uvoff, b, 1u64, scaled)
+        inter_pred_pass(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, row, col, yoff, uvoff, b, 1u64, scaled)
     }
     if !b.skip {
         let bw4 = bffmpeg.avcodec.vp9_data.BWH_TAB[26u64 + b.bs.to_u64() * 2u64].to_i32()
@@ -2664,6 +3056,7 @@ priv fn mask_edges(
     }
 }
 
+@overflow(wrap)
 priv fn filter_plane_cols(
     lim_lut: [u8; 64]
     mblim_lut: [u8; 64]
@@ -2747,6 +3140,7 @@ priv fn filter_plane_cols(
     }
 }
 
+@overflow(wrap)
 priv fn filter_plane_rows(
     lim_lut: [u8; 64]
     mblim_lut: [u8; 64]
@@ -2830,6 +3224,7 @@ priv fn filter_plane_rows(
     }
 }
 
+@overflow(wrap)
 priv fn loopfilter_sb(mut dec: Vp9Decoder, sb_col: u64, row: i32, col: i32, yoff: u64, uvoff: u64) {
     let lf = dec.lflvl[sb_col]
     let ys = dec.cur_frame.y_stride
@@ -2848,8 +3243,16 @@ priv fn loopfilter_sb(mut dec: Vp9Decoder, sb_col: u64, row: i32, col: i32, yoff
 
 // ---- Block & Superblock Recursion ----
 
+@overflow(wrap)
 priv fn decode_block(
     mut dec: Vp9Decoder
+    refs_ro: [Vp9Buf]
+    mut local_refs: [Vp9Buf]
+    done_refs: [std.sync.Shared<Vp9Buf>]
+    mut pipe_state: [i32]
+    px_prog: [std.sync.Atomic<i32>]
+    px_latch: [std.sync.Latch]
+    pub_frames: [std.sync.Mutex<Vp9PubFrame>]
     mut rac: bffmpeg.avcodec.vp9_prob_mv.VpxRac
     data: [u8]
     row: i32
@@ -2859,6 +3262,7 @@ priv fn decode_block(
     uvoff: u64
     bl: u32
     bp: u32
+    deferred_lf: bool
 ) -> i32 {
     let b = zero_block()
     b.bs = bl * 3u32 + bp
@@ -2899,9 +3303,9 @@ priv fn decode_block(
     }
 
     if b.intra {
-        intra_recon(mut dec, row, col, yoff, uvoff, b)
+        intra_recon(mut dec, row, col, yoff, uvoff, b, deferred_lf)
     } else {
-        if inter_recon(mut dec, row, col, yoff, uvoff, b) < 0i32 { return -1i32 }
+        if inter_recon(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, row, col, yoff, uvoff, b) < 0i32 { return -1i32 }
     }
 
     // Loopfilter masks
@@ -2932,6 +3336,13 @@ priv fn decode_block(
 
 priv fn decode_sb(
     mut dec: Vp9Decoder
+    refs_ro: [Vp9Buf]
+    mut local_refs: [Vp9Buf]
+    done_refs: [std.sync.Shared<Vp9Buf>]
+    mut pipe_state: [i32]
+    px_prog: [std.sync.Atomic<i32>]
+    px_latch: [std.sync.Latch]
+    pub_frames: [std.sync.Mutex<Vp9PubFrame>]
     mut rac: bffmpeg.avcodec.vp9_prob_mv.VpxRac
     data: [u8]
     row: i32
@@ -2940,6 +3351,7 @@ priv fn decode_sb(
     yoff: u64
     uvoff: u64
     bl: u32
+    deferred_lf: bool
 ) -> i32 {
     let sh = 3u32 - bl
     let c = (((dec.above_partition_ctx[col.to_u64()] >> sh.to_u8()) & 1u8)
@@ -2959,7 +3371,7 @@ priv fn decode_sb(
         } else {
             bffmpeg.avcodec.vp9_prob_mv.rac_get_tree(mut rac, data, bffmpeg.avcodec.vp9_data.PARTITION_TREE, dec.prob_p.view_of(), bffmpeg.avcodec.vp9_prob_mv.P_PARTITION + po_rel).to_u32()
         }
-        if decode_block(mut dec, mut rac, data, row, col, sb_col, yoff, uvoff, bl, bp) < 0i32 { return -1i32 }
+        if decode_block(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, mut rac, data, row, col, sb_col, yoff, uvoff, bl, bp, deferred_lf) < 0i32 { return -1i32 }
     } else if col + hbs < dec.cols {
         if row + hbs < dec.rows {
             bp = if kf_or_intra {
@@ -2968,26 +3380,26 @@ priv fn decode_sb(
                 bffmpeg.avcodec.vp9_prob_mv.rac_get_tree(mut rac, data, bffmpeg.avcodec.vp9_data.PARTITION_TREE, dec.prob_p.view_of(), bffmpeg.avcodec.vp9_prob_mv.P_PARTITION + po_rel).to_u32()
             }
             if bp == PARTITION_NONE {
-                if decode_block(mut dec, mut rac, data, row, col, sb_col, yoff, uvoff, bl, bp) < 0i32 { return -1i32 }
+                if decode_block(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, mut rac, data, row, col, sb_col, yoff, uvoff, bl, bp, deferred_lf) < 0i32 { return -1i32 }
             } else if bp == PARTITION_H {
-                if decode_block(mut dec, mut rac, data, row, col, sb_col, yoff, uvoff, bl, bp) < 0i32 { return -1i32 }
+                if decode_block(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, mut rac, data, row, col, sb_col, yoff, uvoff, bl, bp, deferred_lf) < 0i32 { return -1i32 }
                 let ny = yoff + (hbs.to_u64() * 8u64) * ys
                 let nuv = uvoff + ((hbs.to_u64() * 8u64) >> ssv) * uvs
-                if decode_block(mut dec, mut rac, data, row + hbs, col, sb_col, ny, nuv, bl, bp) < 0i32 { return -1i32 }
+                if decode_block(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, mut rac, data, row + hbs, col, sb_col, ny, nuv, bl, bp, deferred_lf) < 0i32 { return -1i32 }
             } else if bp == PARTITION_V {
-                if decode_block(mut dec, mut rac, data, row, col, sb_col, yoff, uvoff, bl, bp) < 0i32 { return -1i32 }
+                if decode_block(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, mut rac, data, row, col, sb_col, yoff, uvoff, bl, bp, deferred_lf) < 0i32 { return -1i32 }
                 let ny = yoff + hbs.to_u64() * 8u64
                 let nuv = uvoff + ((hbs.to_u64() * 8u64) >> ssh)
-                if decode_block(mut dec, mut rac, data, row, col + hbs, sb_col, ny, nuv, bl, bp) < 0i32 { return -1i32 }
+                if decode_block(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, mut rac, data, row, col + hbs, sb_col, ny, nuv, bl, bp, deferred_lf) < 0i32 { return -1i32 }
             } else {
                 let dx_y = hbs.to_u64() * 8u64
                 let dx_uv = dx_y >> ssh
                 let dy_y = dx_y * ys
                 let dy_uv = (dx_y >> ssv) * uvs
-                if decode_sb(mut dec, mut rac, data, row, col, sb_col, yoff, uvoff, bl + 1u32) < 0i32 { return -1i32 }
-                if decode_sb(mut dec, mut rac, data, row, col + hbs, sb_col, yoff + dx_y, uvoff + dx_uv, bl + 1u32) < 0i32 { return -1i32 }
-                if decode_sb(mut dec, mut rac, data, row + hbs, col, sb_col, yoff + dy_y, uvoff + dy_uv, bl + 1u32) < 0i32 { return -1i32 }
-                if decode_sb(mut dec, mut rac, data, row + hbs, col + hbs, sb_col, yoff + dy_y + dx_y, uvoff + dy_uv + dx_uv, bl + 1u32) < 0i32 { return -1i32 }
+                if decode_sb(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, mut rac, data, row, col, sb_col, yoff, uvoff, bl + 1u32, deferred_lf) < 0i32 { return -1i32 }
+                if decode_sb(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, mut rac, data, row, col + hbs, sb_col, yoff + dx_y, uvoff + dx_uv, bl + 1u32, deferred_lf) < 0i32 { return -1i32 }
+                if decode_sb(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, mut rac, data, row + hbs, col, sb_col, yoff + dy_y, uvoff + dy_uv, bl + 1u32, deferred_lf) < 0i32 { return -1i32 }
+                if decode_sb(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, mut rac, data, row + hbs, col + hbs, sb_col, yoff + dy_y + dx_y, uvoff + dy_uv + dx_uv, bl + 1u32, deferred_lf) < 0i32 { return -1i32 }
             }
         } else {
             let p1 = if kf_or_intra {
@@ -2999,11 +3411,11 @@ priv fn decode_sb(
                 bp = PARTITION_SPLIT
                 let dx_y = hbs.to_u64() * 8u64
                 let dx_uv = dx_y >> ssh
-                if decode_sb(mut dec, mut rac, data, row, col, sb_col, yoff, uvoff, bl + 1u32) < 0i32 { return -1i32 }
-                if decode_sb(mut dec, mut rac, data, row, col + hbs, sb_col, yoff + dx_y, uvoff + dx_uv, bl + 1u32) < 0i32 { return -1i32 }
+                if decode_sb(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, mut rac, data, row, col, sb_col, yoff, uvoff, bl + 1u32, deferred_lf) < 0i32 { return -1i32 }
+                if decode_sb(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, mut rac, data, row, col + hbs, sb_col, yoff + dx_y, uvoff + dx_uv, bl + 1u32, deferred_lf) < 0i32 { return -1i32 }
             } else {
                 bp = PARTITION_H
-                if decode_block(mut dec, mut rac, data, row, col, sb_col, yoff, uvoff, bl, bp) < 0i32 { return -1i32 }
+                if decode_block(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, mut rac, data, row, col, sb_col, yoff, uvoff, bl, bp, deferred_lf) < 0i32 { return -1i32 }
             }
         }
     } else if row + hbs < dec.rows {
@@ -3016,15 +3428,15 @@ priv fn decode_sb(
             bp = PARTITION_SPLIT
             let dy_y = (hbs.to_u64() * 8u64) * ys
             let dy_uv = ((hbs.to_u64() * 8u64) >> ssv) * uvs
-            if decode_sb(mut dec, mut rac, data, row, col, sb_col, yoff, uvoff, bl + 1u32) < 0i32 { return -1i32 }
-            if decode_sb(mut dec, mut rac, data, row + hbs, col, sb_col, yoff + dy_y, uvoff + dy_uv, bl + 1u32) < 0i32 { return -1i32 }
+            if decode_sb(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, mut rac, data, row, col, sb_col, yoff, uvoff, bl + 1u32, deferred_lf) < 0i32 { return -1i32 }
+            if decode_sb(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, mut rac, data, row + hbs, col, sb_col, yoff + dy_y, uvoff + dy_uv, bl + 1u32, deferred_lf) < 0i32 { return -1i32 }
         } else {
             bp = PARTITION_V
-            if decode_block(mut dec, mut rac, data, row, col, sb_col, yoff, uvoff, bl, bp) < 0i32 { return -1i32 }
+            if decode_block(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, mut rac, data, row, col, sb_col, yoff, uvoff, bl, bp, deferred_lf) < 0i32 { return -1i32 }
         }
     } else {
         bp = PARTITION_SPLIT
-        if decode_sb(mut dec, mut rac, data, row, col, sb_col, yoff, uvoff, bl + 1u32) < 0i32 { return -1i32 }
+        if decode_sb(mut dec, refs_ro, mut local_refs, done_refs, mut pipe_state, px_prog, px_latch, pub_frames, mut rac, data, row, col, sb_col, yoff, uvoff, bl + 1u32, deferred_lf) < 0i32 { return -1i32 }
     }
     dec.counts.partition[(bl.to_u64() * 4u64 + c) * 4u64 + bp.to_u64()] += 1u32
     0i32
@@ -3049,6 +3461,16 @@ priv fn decode_tiles(mut dec: Vp9Decoder, data: [u8], tile_off_in: u64) -> i32 {
     let ssv = dec.ss_v.to_u64()
     let yoff: u64 = 0u64
     let uvoff: u64 = 0u64
+    let refs_saved = std.mem.replace<Vec<Vp9Buf>>(mut dec.refs, [])
+    defer { dec.refs = refs_saved }
+    let empty_lr: Vec<Vp9Buf> = []
+    let empty_sh = Vec.new_linear<std.sync.Shared<Vp9Buf>>()
+    defer empty_sh.drain_with({ move s => std.sync.Shared.release<Vp9Buf>(move s) })
+    let empty_ps: Vec<i32> = []
+    let empty_prog: Vec<std.sync.Atomic<i32>> = []
+    let empty_latch: Vec<std.sync.Latch> = []
+    let empty_pf = Vec.new_linear<std.sync.Mutex<Vp9PubFrame>>()
+    defer empty_pf.drain_with({ move m => let _ = std.sync.Mutex.into_inner(move m) })
     let t_racs = Vec.filled<bffmpeg.avcodec.vp9_prob_mv.VpxRac>(dec.tile_cols, bffmpeg.avcodec.vp9_prob_mv.rac_init(data, 0u64, 0u64))
 
     for tr in 0u64..dec.tile_rows {
@@ -3100,7 +3522,7 @@ priv fn decode_tiles(mut dec: Vp9Decoder, data: [u8], tile_off_in: u64) -> i32 {
                 while col < tc_end {
                     for m in 0u64..128u64 { dec.lflvl[sb_col].mask[m] = 0u8 }
                     if bffmpeg.avcodec.vp9_prob_mv.rac_is_end(mut rc) { return -1i32 }
-                    if decode_sb(mut dec, mut rc, data, row, col, sb_col, yoff2, uvoff2, BL_64X64) < 0i32 { return -1i32 }
+                    if decode_sb(mut dec, refs_saved.view_of(), mut empty_lr.items.slice_mut(0u64, 0u64), empty_sh.view_linear(), mut empty_ps.items.slice_mut(0u64, 0u64), empty_prog.view_of(), empty_latch.view_of(), empty_pf.view_linear(), mut rc, data, row, col, sb_col, yoff2, uvoff2, BL_64X64, false) < 0i32 { return -1i32 }
                     col += 8i32
                     yoff2 += 64u64
                     uvoff2 += 64u64 >> ssh
@@ -3141,6 +3563,370 @@ priv fn decode_tiles(mut dec: Vp9Decoder, data: [u8], tile_off_in: u64) -> i32 {
             yoff += ys * 64u64
             uvoff += (uvs * 64u64) >> ssv
         }
+    }
+    0i32
+}
+
+priv struct Vp9TileOut {
+    ok: bool
+    y: Vec<u16>
+    u: Vec<u16>
+    v: Vec<u16>
+    mv: Vec<bffmpeg.avcodec.vp9_prob_mv.Vp9MvRefPair>
+    seg_map: Vec<u8>
+    lflvl: Vec<Vp9FilterSb>
+    counts: bffmpeg.avcodec.vp9_prob_mv.TileCounts
+    ys: u64
+    uvs: u64
+    tc_start_sb: u64
+    tw_sb: u64
+}
+
+priv fn empty_tile_out() -> Vp9TileOut {
+    Vp9TileOut {
+        ok: false, y: [], u: [], v: [], mv: [], seg_map: [], lflvl: [],
+        counts: bffmpeg.avcodec.vp9_prob_mv.new_tile_counts(),
+        ys: 0u64, uvs: 0u64, tc_start_sb: 0u64, tw_sb: 0u64
+    }
+}
+
+priv fn decode_tiles_par(mut dec: Vp9Decoder, data: [u8], tile_off_in: u64, mut out_packed: Option<bffmpeg.avutil.frame.VideoFrame>) -> i32 needs { std.tasks.Tasks } {
+    if dec.tile_cols < 2u64 || dec.tile_rows != 1u64 {
+        return decode_tiles(mut dec, data, tile_off_in)
+    }
+
+    let pos = tile_off_in
+    let end = data.len()
+    let nt = dec.tile_cols
+    let t_offs = Vec.filled<u64>(nt, 0u64)
+    let t_szs = Vec.filled<u64>(nt, 0u64)
+    for tc in 0u64..nt {
+        let tsz: u64 = if tc + 1u64 == nt {
+            end - pos
+        } else {
+            if pos + 4u64 > end { return -1i32 }
+            let s = (data[pos].to_u64() << 24u64) | (data[pos + 1u64].to_u64() << 16u64)
+                | (data[pos + 2u64].to_u64() << 8u64) | data[pos + 3u64].to_u64()
+            pos += 4u64
+            s
+        }
+        if tsz == 0u64 || pos + tsz > end { return -1i32 }
+        t_offs[tc] = pos
+        t_szs[tc] = tsz
+        pos += tsz
+    }
+
+    let tile_outs: Vec<Vp9TileOut> = Vec.with_capacity<Vp9TileOut>(nt)
+    for _ in 0u64..nt { tile_outs.push(empty_tile_out()) }
+
+    let sb_cols = dec.sb_cols
+    let sb_rows = dec.sb_rows
+    let ssh = dec.ss_h.to_u64()
+    let ssv = dec.ss_v.to_u64()
+    let cu = dec.cols.to_u64()
+    let kf_or_intra = dec.keyframe || dec.intraonly
+    let mv_sz = 64u64 * sb_cols * sb_rows
+    let zpair = bffmpeg.avcodec.vp9_prob_mv.Vp9MvRefPair {
+        mv0: bffmpeg.avcodec.vp9_prob_mv.mv_zero(),
+        mv1: bffmpeg.avcodec.vp9_prob_mv.mv_zero(),
+        ref0: 0i8, ref1: 0i8
+    }
+
+    std.tasks.par_for_chunks_mut<Vp9TileOut>(
+        mut tile_outs.items.slice_mut(0u64, nt),
+        1u64,
+        { tc, mut out_slot =>
+            let (tc_start, tc_end) = tile_offset(tc, dec.log2_tile_cols, sb_cols)
+            let tc_start_sb = (tc_start >> 3i32).to_u64()
+            let tc_end_sb = (tc_end >> 3i32).to_u64()
+            let tw_sb = tc_end_sb - tc_start_sb
+            let rc = bffmpeg.avcodec.vp9_prob_mv.rac_init(data, t_offs[tc], t_szs[tc])
+            if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rc, data, 128u8) != 0u32 {
+                out_slot[0] = empty_tile_out()
+            } else {
+                let t_ys = tw_sb * 64u64
+                let t_yh = sb_rows * 64u64
+                let t_uvs = t_ys >> ssh
+                let t_uvh = t_yh >> ssv
+                let tbuf = Vp9Buf {
+                    valid: true, w: dec.w, h: dec.h, ss_h: dec.ss_h, ss_v: dec.ss_v, bpp: dec.bpp,
+                    pix_fmt: dec.pix_fmt, y_stride: t_ys, uv_stride: t_uvs,
+                    y: Vec.filled<u16>(t_ys * t_yh, 0u16),
+                    u: Vec.filled<u16>(t_uvs * t_uvh, 0u16),
+                    v: Vec.filled<u16>(t_uvs * t_uvh, 0u16),
+                    seg_map: Vec.filled<u8>(mv_sz, 0u8),
+                    mv: Vec.filled<bffmpeg.avcodec.vp9_prob_mv.Vp9MvRefPair>(mv_sz, zpair),
+                }
+                let above_mode = if kf_or_intra {
+                    Vec.filled<u8>(cu * 2u64, bffmpeg.avcodec.vp9_dsp.DC_PRED.to_u8())
+                } else {
+                    Vec.filled<u8>(cu, bffmpeg.avcodec.vp9_prob_mv.NEARESTMV)
+                }
+                let uv_nnz_n = (sb_cols * 16u64) >> ssh
+                let tdec = Vp9Decoder {
+                    profile: dec.profile, bpp: dec.bpp, bpp_index: dec.bpp_index,
+                    ss_h: dec.ss_h, ss_v: dec.ss_v, pix_fmt: dec.pix_fmt,
+                    w: dec.w, h: dec.h, sb_cols, sb_rows, cols: dec.cols, rows: dec.rows,
+                    keyframe: dec.keyframe, last_keyframe: dec.last_keyframe, invisible: dec.invisible,
+                    errorres: dec.errorres, intraonly: dec.intraonly, resetctx: dec.resetctx,
+                    refreshrefmask: dec.refreshrefmask, highprecisionmvs: dec.highprecisionmvs,
+                    filtermode: dec.filtermode, allowcompinter: dec.allowcompinter,
+                    refreshctx: dec.refreshctx, parallelmode: dec.parallelmode,
+                    framectxid: dec.framectxid, use_last_frame_mvs: dec.use_last_frame_mvs,
+                    refidx: dec.refidx, signbias: dec.signbias, fixcompref: dec.fixcompref,
+                    varcompref: dec.varcompref, filter_level: dec.filter_level,
+                    filter_sharpness: dec.filter_sharpness, lf_delta_enabled: dec.lf_delta_enabled,
+                    lf_delta_ref: dec.lf_delta_ref, lf_delta_mode: dec.lf_delta_mode,
+                    yac_qi: dec.yac_qi, ydc_qdelta: dec.ydc_qdelta,
+                    uvdc_qdelta: dec.uvdc_qdelta, uvac_qdelta: dec.uvac_qdelta,
+                    lossless: dec.lossless, seg_enabled: dec.seg_enabled,
+                    seg_temporal: dec.seg_temporal, seg_absolute_vals: dec.seg_absolute_vals,
+                    seg_update_map: dec.seg_update_map, seg_prob: dec.seg_prob,
+                    seg_pred_prob: dec.seg_pred_prob, seg_feat: dec.seg_feat,
+                    txfmmode: dec.txfmmode, comppredmode: dec.comppredmode,
+                    log2_tile_cols: dec.log2_tile_cols, log2_tile_rows: dec.log2_tile_rows,
+                    tile_cols: dec.tile_cols, tile_rows: dec.tile_rows,
+                    lim_lut: dec.lim_lut, mblim_lut: dec.mblim_lut,
+                    prob_ctx_p: [], prob_ctx_coef: [],
+                    prob_p: dec.prob_p.clone(), prob_coef: dec.prob_coef.clone(),
+                    refs: [], cur_frame: tbuf,
+                    ref_mvpair_w: dec.ref_mvpair_w, ref_mvpair_h: dec.ref_mvpair_h,
+                    ref_mvpair: if dec.use_last_frame_mvs { dec.ref_mvpair.clone() } else { [] },
+                    ref_segmap_valid: dec.ref_segmap_valid,
+                    ref_segmap_w: dec.ref_segmap_w, ref_segmap_h: dec.ref_segmap_h,
+                    ref_segmap: if dec.ref_segmap_valid && dec.seg_enabled { dec.ref_segmap.clone() } else { [] },
+                    mvscale: dec.mvscale, mvstep: dec.mvstep,
+                    intra_pred_y: [], intra_pred_u: [], intra_pred_v: [],
+                    above_y_nnz_ctx: Vec.filled<u8>(sb_cols * 16u64, 0u8),
+                    above_uv_nnz_u: Vec.filled<u8>(uv_nnz_n, 0u8),
+                    above_uv_nnz_v: Vec.filled<u8>(uv_nnz_n, 0u8),
+                    above_mode_ctx: above_mode,
+                    above_mv_ctx: Vec.filled<bffmpeg.avcodec.vp9_prob_mv.Vp9Mv>(sb_cols * 32u64, bffmpeg.avcodec.vp9_prob_mv.mv_zero()),
+                    above_partition_ctx: Vec.filled<u8>(cu, 0u8),
+                    above_skip_ctx: Vec.filled<u8>(cu, 0u8),
+                    above_txfm_ctx: Vec.filled<u8>(cu, 0u8),
+                    above_segpred_ctx: Vec.filled<u8>(cu, 0u8),
+                    above_intra_ctx: Vec.filled<u8>(cu, 0u8),
+                    above_comp_ctx: Vec.filled<u8>(cu, 0u8),
+                    above_ref_ctx: Vec.filled<u8>(cu, 0u8),
+                    above_filter_ctx: Vec.filled<u8>(cu, 0u8),
+                    left_y_nnz_ctx: [0u8; 16], left_uv_nnz_u: [0u8; 16], left_uv_nnz_v: [0u8; 16],
+                    left_mode_ctx: [0u8; 16],
+                    left_mv_ctx: [bffmpeg.avcodec.vp9_prob_mv.mv_zero(); 32],
+                    left_partition_ctx: [0u8; 8], left_skip_ctx: [0u8; 8], left_txfm_ctx: [0u8; 8],
+                    left_segpred_ctx: [0u8; 8], left_intra_ctx: [0u8; 8], left_comp_ctx: [0u8; 8],
+                    left_ref_ctx: [0u8; 8], left_filter_ctx: [0u8; 8],
+                    lflvl: Vec.filled<Vp9FilterSb>(sb_rows * tw_sb, zero_filter_sb()),
+                    block_y: Vec.filled<i32>(4096u64, 0i32),
+                    block_u: Vec.filled<i32>(4096u64, 0i32),
+                    block_v: Vec.filled<i32>(4096u64, 0i32),
+                    eob_y: [0u16; 256], eob_u: [0u16; 256], eob_v: [0u16; 256],
+                    counts: bffmpeg.avcodec.vp9_prob_mv.new_tile_counts(),
+                    tile_col_start: tc_start,
+                }
+                let empty_lr: Vec<Vp9Buf> = []
+                let empty_sh = Vec.new_linear<std.sync.Shared<Vp9Buf>>()
+                defer empty_sh.drain_with({ move s => std.sync.Shared.release<Vp9Buf>(move s) })
+                let empty_ps: Vec<i32> = []
+                let empty_prog: Vec<std.sync.Atomic<i32>> = []
+                let empty_latch: Vec<std.sync.Latch> = []
+                let empty_pf = Vec.new_linear<std.sync.Mutex<Vp9PubFrame>>()
+                defer empty_pf.drain_with({ move m => let _ = std.sync.Mutex.into_inner(move m) })
+                let ok_t = true
+                for sby in 0u64..sb_rows {
+                    let row = (sby << 3u64).to_i32()
+                    for i in 0u64..8u64 {
+                        tdec.left_partition_ctx[i] = 0u8
+                        tdec.left_skip_ctx[i] = 0u8
+                        tdec.left_segpred_ctx[i] = 0u8
+                    }
+                    if kf_or_intra {
+                        for i in 0u64..16u64 { tdec.left_mode_ctx[i] = bffmpeg.avcodec.vp9_dsp.DC_PRED.to_u8() }
+                    } else {
+                        for i in 0u64..8u64 { tdec.left_mode_ctx[i] = bffmpeg.avcodec.vp9_prob_mv.NEARESTMV }
+                    }
+                    for i in 0u64..16u64 {
+                        tdec.left_y_nnz_ctx[i] = 0u8
+                        tdec.left_uv_nnz_u[i] = 0u8
+                        tdec.left_uv_nnz_v[i] = 0u8
+                    }
+                    let yrow_off = sby * 64u64 * t_ys
+                    let uvrow_off = sby * (64u64 >> ssv) * t_uvs
+                    for lsbx in 0u64..tw_sb {
+                        let col = tc_start + (lsbx << 3u64).to_i32()
+                        let lf_idx = sby * tw_sb + lsbx
+                        if bffmpeg.avcodec.vp9_prob_mv.rac_is_end(mut rc) { ok_t = false; break }
+                        if decode_sb(mut tdec, dec.refs.view_of(), mut empty_lr.items.slice_mut(0u64, 0u64), empty_sh.view_linear(), mut empty_ps.items.slice_mut(0u64, 0u64), empty_prog.view_of(), empty_latch.view_of(), empty_pf.view_linear(), mut rc, data, row, col, lf_idx, yrow_off + lsbx * 64u64, uvrow_off + ((lsbx * 64u64) >> ssh), BL_64X64, true) < 0i32 {
+                            ok_t = false
+                            break
+                        }
+                    }
+                    if !ok_t { break }
+                }
+                if ok_t {
+                    out_slot[0] = Vp9TileOut {
+                        ok: true,
+                        y: tdec.cur_frame.y, u: tdec.cur_frame.u, v: tdec.cur_frame.v,
+                        mv: tdec.cur_frame.mv, seg_map: tdec.cur_frame.seg_map,
+                        lflvl: tdec.lflvl, counts: tdec.counts,
+                        ys: t_ys, uvs: t_uvs, tc_start_sb, tw_sb,
+                    }
+                }
+            }
+        }
+    )
+
+    for tc in 0u64..nt {
+        if !tile_outs[tc].ok { return -1i32 }
+    }
+
+    // Merge counts if backward adaptation is active
+    if dec.refreshctx && !dec.parallelmode {
+        for tc in 0u64..nt {
+            bffmpeg.avcodec.vp9_prob_mv.merge_tile_counts(mut dec.counts, tile_outs[tc].counts, kf_or_intra)
+        }
+    }
+
+    // Assemble mv, seg_map, lflvl
+    let sb_cols8 = sb_cols * 8u64
+    let sb_rows8 = sb_rows * 8u64
+    let all_lflvl: Vec<Vp9FilterSb> = if dec.filter_level != 0u8 {
+        Vec.filled<Vp9FilterSb>(sb_rows * sb_cols, zero_filter_sb())
+    } else {
+        []
+    }
+    for tc in 0u64..nt {
+        let cs = tile_outs[tc].tc_start_sb
+        let tw = tile_outs[tc].tw_sb
+        let c8_s = cs * 8u64
+        let c8_w = tw * 8u64
+        for r8 in 0u64..sb_rows8 {
+            let ro = r8 * sb_cols8 + c8_s
+            let _ = std.slice.copy_from<bffmpeg.avcodec.vp9_prob_mv.Vp9MvRefPair>(
+                mut dec.cur_frame.mv.items.slice_mut(ro, ro + c8_w),
+                tile_outs[tc].mv.view_of()[ro..(ro + c8_w)]
+            )
+            let _ = std.slice.copy_bytes(
+                mut dec.cur_frame.seg_map.items.slice_mut(ro, ro + c8_w),
+                tile_outs[tc].seg_map.view_of()[ro..(ro + c8_w)]
+            )
+        }
+        if dec.filter_level != 0u8 {
+            for sby in 0u64..sb_rows {
+                for lsbx in 0u64..tw {
+                    all_lflvl[sby * sb_cols + cs + lsbx] = tile_outs[tc].lflvl[sby * tw + lsbx]
+                }
+            }
+        }
+    }
+
+    // Assemble Y, U, V planes AND run loopfilter across all 3 planes in parallel!
+    let ys = dec.cur_frame.y_stride
+    let uvs = dec.cur_frame.uv_stride
+    let yh = sb_rows * 64u64
+    let uvh = yh >> ssv
+    let uv_base: u64 = if (dec.ss_h | dec.ss_v) != 0u32 { 64u64 } else { 0u64 }
+    let lim_lut = dec.lim_lut
+    let mblim_lut = dec.mblim_lut
+    let bpp = dec.bpp
+    let ss_h = dec.ss_h
+    let ss_v = dec.ss_v
+    let do_lf = dec.filter_level != 0u8
+
+    let w_u = dec.w.to_u64()
+    let h_u = dec.h.to_u64()
+    let cw_u = (w_u + ssh) >> ssh
+    let ch_u = (h_u + ssv) >> ssv
+    let do_pack8 = !dec.invisible && bpp == 8u32
+
+    let planes: Vec<(Vec<u16>, Vec<u8>)> = Vec.with_capacity<(Vec<u16>, Vec<u8>)>(3u64)
+    planes.push((std.mem.replace(mut dec.cur_frame.y, []), []))
+    planes.push((std.mem.replace(mut dec.cur_frame.u, []), []))
+    planes.push((std.mem.replace(mut dec.cur_frame.v, []), []))
+
+    std.tasks.par_for_chunks_mut<(Vec<u16>, Vec<u8>)>(
+        mut planes.items.slice_mut(0u64, 3u64),
+        1u64,
+        { p, mut pslot =>
+            if p == 0u64 {
+                for tc in 0u64..nt {
+                    let x0 = tile_outs[tc].tc_start_sb * 64u64
+                    let tw_px = tile_outs[tc].tw_sb * 64u64
+                    let src_y = tile_outs[tc].y.view_of()
+                    for y in 0u64..yh {
+                        let d0 = y * ys + x0
+                        let s0 = y * tw_px
+                        let _ = std.slice.copy_from<u16>(mut pslot[0].0.items.slice_mut(d0, d0 + tw_px), src_y[s0..(s0 + tw_px)])
+                    }
+                }
+                if do_lf {
+                    let plen = pslot[0].0.len()
+                    for sby in 0u64..sb_rows {
+                        let row = (sby << 3u64).to_i32()
+                        let ly = sby * 64u64 * ys
+                        for sbx in 0u64..sb_cols {
+                            let col = (sbx << 3u64).to_i32()
+                            let lf = all_lflvl[sby * sb_cols + sbx]
+                            filter_plane_cols(lim_lut, mblim_lut, bpp, col, 0u32, 0u32, lf.level, lf.mask, 0u64, mut pslot[0].0.items.slice_mut(0u64, plen), ly + sbx * 64u64, ys)
+                            filter_plane_rows(lim_lut, mblim_lut, bpp, row, 0u32, 0u32, lf.level, lf.mask, 32u64, mut pslot[0].0.items.slice_mut(0u64, plen), ly + sbx * 64u64, ys)
+                        }
+                    }
+                }
+                if do_pack8 {
+                    let py = Vec.filled<u8>(w_u * h_u, 0u8)
+                    let _ = vp9_pack_plane_8(pslot[0].0.view_of(), ys, w_u, h_u, mut py.items.slice_mut(0u64, w_u * h_u), 0u64)
+                    pslot[0].1 = py
+                }
+            } else {
+                for tc in 0u64..nt {
+                    let x0 = (tile_outs[tc].tc_start_sb * 64u64) >> ssh
+                    let tw_px = (tile_outs[tc].tw_sb * 64u64) >> ssh
+                    let src_c = if p == 1u64 { tile_outs[tc].u.view_of() } else { tile_outs[tc].v.view_of() }
+                    for y in 0u64..uvh {
+                        let d0 = y * uvs + x0
+                        let s0 = y * tw_px
+                        let _ = std.slice.copy_from<u16>(mut pslot[0].0.items.slice_mut(d0, d0 + tw_px), src_c[s0..(s0 + tw_px)])
+                    }
+                }
+                if do_lf {
+                    let plen = pslot[0].0.len()
+                    let sb_h_uv = 64u64 >> ssv
+                    let sb_w_uv = 64u64 >> ssh
+                    for sby in 0u64..sb_rows {
+                        let row = (sby << 3u64).to_i32()
+                        let luv = sby * sb_h_uv * uvs
+                        for sbx in 0u64..sb_cols {
+                            let col = (sbx << 3u64).to_i32()
+                            let lf = all_lflvl[sby * sb_cols + sbx]
+                            filter_plane_cols(lim_lut, mblim_lut, bpp, col, ss_h, ss_v, lf.level, lf.mask, uv_base, mut pslot[0].0.items.slice_mut(0u64, plen), luv + sbx * sb_w_uv, uvs)
+                            filter_plane_rows(lim_lut, mblim_lut, bpp, row, ss_h, ss_v, lf.level, lf.mask, uv_base + 32u64, mut pslot[0].0.items.slice_mut(0u64, plen), luv + sbx * sb_w_uv, uvs)
+                        }
+                    }
+                }
+                if do_pack8 {
+                    let pc = Vec.filled<u8>(cw_u * ch_u, 0u8)
+                    let _ = vp9_pack_plane_8(pslot[0].0.view_of(), uvs, cw_u, ch_u, mut pc.items.slice_mut(0u64, cw_u * ch_u), 0u64)
+                    pslot[0].1 = pc
+                }
+            }
+        }
+    )
+
+    let (py0, pack_y) = std.mem.replace(mut planes[0], ([], []))
+    let (pu0, pack_u) = std.mem.replace(mut planes[1], ([], []))
+    let (pv0, pack_v) = std.mem.replace(mut planes[2], ([], []))
+    dec.cur_frame.y = py0
+    dec.cur_frame.u = pu0
+    dec.cur_frame.v = pv0
+    if do_pack8 {
+        let ylen = pack_y.len()
+        let clen = pack_u.len()
+        let total = ylen + clen * 2u64
+        let out = Vec.filled<u8>(total, 0u8)
+        let _ = std.slice.copy_bytes(mut out.items.slice_mut(0u64, ylen), pack_y.view_of())
+        let _ = std.slice.copy_bytes(mut out.items.slice_mut(ylen, ylen + clen), pack_u.view_of())
+        let _ = std.slice.copy_bytes(mut out.items.slice_mut(ylen + clen, total), pack_v.view_of())
+        out_packed = .Some(bffmpeg.avutil.frame.VideoFrame { width: dec.w, height: dec.h, fmt: dec.pix_fmt, pts: 0i64, data: out })
     }
     0i32
 }
@@ -3273,6 +4059,177 @@ priv fn decode_single_subframe(mut dec: Vp9Decoder, data: [u8]) -> Option<bffmpe
     .None
 }
 
+priv fn decode_single_subframe_par(mut dec: Vp9Decoder, data: [u8]) -> Option<bffmpeg.avutil.frame.VideoFrame> needs { std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError } {
+    let show_ref: u64 = 0u64
+    let retain_segmap = dec.ref_segmap_valid && (!dec.seg_enabled || !dec.seg_update_map)
+    let hdr_ret = decode_frame_header(mut dec, data, mut show_ref)
+    if hdr_ret < 0i64 {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "VP9 frame header decode failed" }
+    }
+    if hdr_ret == 0i64 {
+        if show_ref >= 8u64 || !dec.refs[show_ref].valid {
+            fail bffmpeg.avutil.error.AvError.BadHeader { msg: "VP9 show_existing_frame references unavailable slot" }
+        }
+        return .Some(buf_to_video_frame(dec.refs[show_ref]))
+    }
+
+    if !retain_segmap || dec.keyframe || dec.intraonly {
+        dec.ref_segmap_valid = false
+        dec.ref_segmap = []
+        if !dec.keyframe && !dec.intraonly && !dec.errorres && dec.cur_frame.valid {
+            dec.ref_segmap_valid = true
+            dec.ref_segmap_w = dec.cur_frame.w
+            dec.ref_segmap_h = dec.cur_frame.h
+            dec.ref_segmap = dec.cur_frame.seg_map.clone()
+        }
+    }
+    dec.ref_mvpair = []
+    dec.ref_mvpair_w = 0u32
+    dec.ref_mvpair_h = 0u32
+    if !dec.intraonly && !dec.keyframe && !dec.errorres && dec.cur_frame.valid {
+        dec.ref_mvpair_w = dec.cur_frame.w
+        dec.ref_mvpair_h = dec.cur_frame.h
+        dec.ref_mvpair = dec.cur_frame.mv.clone()
+    }
+
+    dec.cur_frame = alloc_buf(dec.w, dec.h, dec.ss_h, dec.ss_v, dec.bpp, dec.pix_fmt, dec.sb_cols, dec.sb_rows)
+
+    if dec.ref_segmap_valid && (dec.ref_mvpair_w != dec.w || dec.ref_mvpair_h != dec.h) {
+        dec.ref_segmap_valid = false
+        dec.ref_segmap = []
+    }
+
+    let cu = dec.cols.to_u64()
+    for i in 0u64..cu {
+        dec.above_partition_ctx[i] = 0u8
+        dec.above_skip_ctx[i] = 0u8
+        dec.above_segpred_ctx[i] = 0u8
+    }
+    if dec.keyframe || dec.intraonly {
+        for i in 0u64..(cu * 2u64) { dec.above_mode_ctx[i] = bffmpeg.avcodec.vp9_dsp.DC_PRED.to_u8() }
+    } else {
+        for i in 0u64..cu { dec.above_mode_ctx[i] = bffmpeg.avcodec.vp9_prob_mv.NEARESTMV }
+    }
+    for i in 0u64..(dec.sb_cols * 16u64) { dec.above_y_nnz_ctx[i] = 0u8 }
+    let uv_nnz_n = (dec.sb_cols * 16u64) >> dec.ss_h.to_u64()
+    for i in 0u64..uv_nnz_n {
+        dec.above_uv_nnz_u[i] = 0u8
+        dec.above_uv_nnz_v[i] = 0u8
+    }
+
+    if dec.refreshctx && dec.parallelmode {
+        let fid = dec.framectxid
+        for i in 0u64..4u64 {
+            for j in 0u64..2u64 {
+                for k in 0u64..2u64 {
+                    for l in 0u64..6u64 {
+                        for m in 0u64..6u64 {
+                            let base = (((i * 2u64 + j) * 2u64 + k) * 6u64 + l) * 6u64 + m
+                            for n in 0u64..3u64 {
+                                dec.prob_ctx_coef[fid][base * 3u64 + n] = dec.prob_coef[base * 11u64 + n]
+                            }
+                        }
+                    }
+                }
+            }
+            if dec.txfmmode.to_u64() == i { break }
+        }
+        dec.prob_ctx_p[fid] = dec.prob_p.clone()
+    }
+
+    let packed_opt: Option<bffmpeg.avutil.frame.VideoFrame> = .None
+    if decode_tiles_par(mut dec, data, hdr_ret.to_u64(), mut packed_opt) < 0i32 {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "VP9 tile decode failed" }
+    }
+
+    if dec.refreshctx && !dec.parallelmode {
+        let fid = dec.framectxid
+        bffmpeg.avcodec.vp9_prob_mv.adapt_probs(
+            mut dec.prob_ctx_p[fid].items.slice_mut(0u64, 311u64),
+            mut dec.prob_ctx_coef[fid].items.slice_mut(0u64, 1728u64),
+            dec.prob_p.view_of(),
+            dec.counts,
+            dec.keyframe || dec.intraonly,
+            dec.last_keyframe,
+            dec.comppredmode,
+            dec.txfmmode,
+            dec.filtermode,
+            dec.highprecisionmvs
+        )
+    }
+
+    let ret_frame: Option<bffmpeg.avutil.frame.VideoFrame> = if !dec.invisible {
+        if packed_opt is .Some(_) { packed_opt } else { .Some(buf_to_video_frame(dec.cur_frame)) }
+    } else {
+        .None
+    }
+
+    let rmask = dec.refreshrefmask & 0xffu32
+    if rmask != 0u32 && (rmask & (rmask - 1u32)) == 0u32 {
+        // Fast path: single ref slot refreshed -> move cur_frame pixels without 2.7MB clone!
+        // Keep metadata + mv + seg_map on cur_frame for next frame's ref_mvpair/ref_segmap.
+        let slot = std.u32.trailing_zeros(rmask).to_u64()
+        dec.refs[slot] = Vp9Buf {
+            valid: true, w: dec.cur_frame.w, h: dec.cur_frame.h,
+            ss_h: dec.cur_frame.ss_h, ss_v: dec.cur_frame.ss_v,
+            bpp: dec.cur_frame.bpp, pix_fmt: dec.cur_frame.pix_fmt,
+            y_stride: dec.cur_frame.y_stride, uv_stride: dec.cur_frame.uv_stride,
+            y: std.mem.replace(mut dec.cur_frame.y, []),
+            u: std.mem.replace(mut dec.cur_frame.u, []),
+            v: std.mem.replace(mut dec.cur_frame.v, []),
+            seg_map: [], mv: [],
+        }
+    } else {
+        for i in 0u64..8u64 {
+            if (rmask & (1u32 << i.to_u32())) != 0u32 {
+                dec.refs[i] = clone_buf(dec.cur_frame)
+            }
+        }
+    }
+
+    ret_frame
+}
+
+pub fn decode_packet_par(mut dec: Vp9Decoder, pkt: [u8], mut out_frames: Vec<bffmpeg.avutil.frame.VideoFrame>) needs { std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError } {
+    if pkt.len() == 0u64 { return }
+    let marker = pkt[pkt.len() - 1u64]
+    if (marker & 0xe0u8) == 0xc0u8 {
+        let len_sz = (1u8 + ((marker >> 3u8) & 3u8)).to_u64()
+        let nb_f = (1u8 + (marker & 7u8)).to_u64()
+        let idx_sz = 2u64 + nb_f * len_sz
+        if pkt.len() >= idx_sz && pkt[pkt.len() - idx_sz] == marker {
+            let sizes = Vec.with_capacity<u64>(nb_f)
+            let off = pkt.len() - idx_sz + 1u64
+            let total: u64 = 0u64
+            let valid = true
+            for _ in 0u64..nb_f {
+                let fsz: u64 = 0u64
+                for j in 0u64..len_sz {
+                    fsz = fsz | (pkt[off + j].to_u64() << (j * 8u64))
+                }
+                off += len_sz
+                total += fsz
+                if fsz == 0u64 || total > pkt.len() - idx_sz {
+                    valid = false
+                    break
+                }
+                sizes.push(fsz)
+            }
+            if valid {
+                let foff: u64 = 0u64
+                for fsz in sizes {
+                    let fr = decode_single_subframe_par(mut dec, pkt[foff..(foff + fsz)])?
+                    if fr is .Some(vf) { out_frames.push(vf) }
+                    foff += fsz
+                }
+                return
+            }
+        }
+    }
+    let fr = decode_single_subframe_par(mut dec, pkt)?
+    if fr is .Some(vf) { out_frames.push(vf) }
+}
+
 pub fn decode_packet(mut dec: Vp9Decoder, pkt: [u8], mut out_frames: Vec<bffmpeg.avutil.frame.VideoFrame>) fails { bffmpeg.avutil.error.AvError } {
     if pkt.len() == 0u64 { return }
     let marker = pkt[pkt.len() - 1u64]
@@ -3313,6 +4270,23 @@ pub fn decode_packet(mut dec: Vp9Decoder, pkt: [u8], mut out_frames: Vec<bffmpeg
     if fr is .Some(vf) { out_frames.push(vf) }
 }
 
+pub fn is_keyframe_packet(pkt: [u8]) -> bool {
+    if pkt.len() < 4u64 { return false }
+    let b0 = pkt[0]
+    if (b0 >> 6u8) != 2u8 { return false }
+    let prof = ((b0 >> 5u8) & 1u8) | (((b0 >> 4u8) & 1u8) << 1u8)
+    let show_existing: u8 = if prof == 3u8 { (b0 >> 2u8) & 1u8 } else { (b0 >> 3u8) & 1u8 }
+    let frame_type: u8 = if prof == 3u8 { (b0 >> 1u8) & 1u8 } else { (b0 >> 2u8) & 1u8 }
+    if show_existing != 0u8 || frame_type != 0u8 { return false }
+    // Verify 3-byte VP9 keyframe sync code 0x49 0x83 0x42
+    if prof < 3u8 {
+        // After 2+2+1+1+1+1 = 8 bits (marker, profile, show_existing=0, key=0, show_frame, error_resilient),
+        // byte 1..3 is sync code 0x49 0x83 0x42!
+        return pkt[1] == 0x49u8 && pkt[2] == 0x83u8 && pkt[3] == 0x42u8
+    }
+    true
+}
+
 pub fn decode_vp9_single(pkt: [u8]) -> bffmpeg.avutil.frame.VideoFrame fails { bffmpeg.avutil.error.AvError } {
     let dec = make_decoder()
     let frames: Vec<bffmpeg.avutil.frame.VideoFrame> = []
@@ -3322,4 +4296,830 @@ pub fn decode_vp9_single(pkt: [u8]) -> bffmpeg.avutil.frame.VideoFrame fails { b
     }
     let f = frames[0]
     bffmpeg.avutil.frame.VideoFrame { width: f.width, height: f.height, fmt: f.fmt, pts: f.pts, data: f.data.clone() }
+}
+
+// ============================================================
+// Row-Pipelined Multi-Frame Parallel VP9 IVF -> Y4M Decoder
+// ============================================================
+
+priv struct Vp9PipeJob {
+    keyframe: bool
+    last_keyframe: bool
+    invisible: bool
+    errorres: bool
+    intraonly: bool
+    highprecisionmvs: bool
+    filtermode: u32
+    allowcompinter: bool
+    use_last_frame_mvs: bool
+    signbias: [u8; 3]
+    fixcompref: u8
+    varcompref: [u8; 2]
+    filter_level: u8
+    filter_sharpness: i8
+    lf_delta_enabled: bool
+    lf_delta_ref: [i8; 4]
+    lf_delta_mode: [i8; 2]
+    lossless: bool
+    seg_enabled: bool
+    seg_temporal: bool
+    seg_absolute_vals: bool
+    seg_update_map: bool
+    seg_prob: [u8; 7]
+    seg_pred_prob: [u8; 3]
+    seg_feat: [SegFeat; 8]
+    txfmmode: u32
+    comppredmode: u32
+    log2_tile_cols: u32
+    log2_tile_rows: u32
+    tile_cols: u64
+    tile_rows: u64
+    lim_lut: [u8; 64]
+    mblim_lut: [u8; 64]
+    prob_p: Vec<u8>
+    prob_coef: Vec<u8>
+    tile_off: u64
+    ref_prods: [i32; 3]
+    prev_mv_prod: i32
+    prev_seg_prod: i32
+    disp_idx: i64
+    need_pub_px: bool
+    need_pub_mv: bool
+    parents: Vec<u64>
+}
+
+priv fn is_vp9_superframe(pkt: [u8]) -> bool {
+    if pkt.len() < 3u64 { return false }
+    let marker = pkt[pkt.len() - 1u64]
+    if (marker & 0xe0u8) != 0xc0u8 { return false }
+    let len_sz = (1u8 + ((marker >> 3u8) & 3u8)).to_u64()
+    let nb_f = (1u8 + (marker & 7u8)).to_u64()
+    let idx_sz = 2u64 + nb_f * len_sz
+    pkt.len() >= idx_sz && pkt[pkt.len() - idx_sz] == marker
+}
+
+// Decode a frame-parallel VP9 IVF stream using SB-row-pipelined multi-frame workers,
+// writing Y4M frames directly via lock-free `write_at` (`pwrite`).
+// Returns true on success, or false to fall back cleanly to sequential/tile-parallel decode.
+pub fn vp9_try_decode_ivf_rowpipe_y4m(
+    packets: Vec<Vec<u8>>
+    fps_num: i64
+    fps_den: i64
+    out_path: str,
+    want_fmt: str, // "" for the stream's own format; any other mismatch falls back
+) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    let n_pkts = packets.len()
+    let n_cpus = std.tasks.Tasks.width()
+    if n_pkts < 6u64 || n_cpus <= 1u64 { return false }
+
+    // Pass 1: parse all frame headers & build exact row-pipelined dependency graph (<1ms)
+    let hdec = make_decoder()
+    let jobs: Vec<Vp9PipeJob> = Vec.with_capacity<Vp9PipeJob>(n_pkts)
+    let slot_prod: [i32; 8] = [-1i32; 8]
+    let prev_coded: i32 = -1i32
+    let cur_seg_prod: i32 = -1i32
+    let disp_cnt: i64 = 0i64
+    let base_w: u32 = 0u32
+    let base_h: u32 = 0u32
+    let base_ssh: u32 = 0u32
+    let base_ssv: u32 = 0u32
+    let base_bpp: u32 = 8u32
+    let base_fmt = bffmpeg.avutil.frame.PixFmt.Yuv420p
+    let base_sb_cols: u64 = 0u64
+    let base_sb_rows: u64 = 0u64
+    let base_cols: i32 = 0i32
+    let base_rows: i32 = 0i32
+    let base_profile: u32 = 0u32
+    let base_bpp_index: u64 = 0u64
+
+    for pi in 0u64..n_pkts {
+        let pkt = packets[pi].view_of()
+        if pkt.len() == 0u64 || is_vp9_superframe(pkt) { return false }
+        let retain_segmap = hdec.ref_segmap_valid && (!hdec.seg_enabled || !hdec.seg_update_map)
+        let show_ref: u64 = 0u64
+        let hdr_ret = decode_frame_header(mut hdec, pkt, mut show_ref)
+        if hdr_ret <= 0i64 { return false }
+        if !hdec.parallelmode || hdec.tile_rows != 1u64 { return false }
+        if pi == 0u64 {
+            if !hdec.keyframe { return false }
+            base_w = hdec.w; base_h = hdec.h; base_ssh = hdec.ss_h; base_ssv = hdec.ss_v
+            base_bpp = hdec.bpp; base_fmt = hdec.pix_fmt
+            base_sb_cols = hdec.sb_cols; base_sb_rows = hdec.sb_rows
+            base_cols = hdec.cols; base_rows = hdec.rows
+            base_profile = hdec.profile; base_bpp_index = hdec.bpp_index
+            // Mark valid ref metadata so decode_frame_header passes size checks on future inter frames
+            for r in 0u64..8u64 {
+                hdec.refs[r].valid = true; hdec.refs[r].w = base_w; hdec.refs[r].h = base_h
+            }
+            hdec.cur_frame.valid = true; hdec.cur_frame.w = base_w; hdec.cur_frame.h = base_h
+        } else {
+            if hdec.w != base_w || hdec.h != base_h || hdec.ss_h != base_ssh || hdec.ss_v != base_ssv || hdec.bpp != base_bpp {
+                return false
+            }
+        }
+
+        // Exact segmap & mvpair producer tracking matching decode_single_subframe
+        if !retain_segmap || hdec.keyframe || hdec.intraonly {
+            hdec.ref_segmap_valid = false
+            cur_seg_prod = -1i32
+            if !hdec.keyframe && !hdec.intraonly && !hdec.errorres && prev_coded >= 0i32 {
+                hdec.ref_segmap_valid = true
+                cur_seg_prod = prev_coded
+            }
+        }
+        let pmv: i32 = if !hdec.intraonly && !hdec.keyframe && !hdec.errorres && prev_coded >= 0i32 {
+            prev_coded
+        } else {
+            -1i32
+        }
+        let pseg: i32 = if hdec.ref_segmap_valid && hdec.seg_enabled { cur_seg_prod } else { -1i32 }
+
+        // Forward-update saved prob_ctx when refreshctx && parallelmode
+        if hdec.refreshctx && hdec.parallelmode {
+            let fid = hdec.framectxid
+            for i in 0u64..4u64 {
+                for j in 0u64..2u64 {
+                    for k in 0u64..2u64 {
+                        for l in 0u64..6u64 {
+                            for m in 0u64..6u64 {
+                                let base = (((i * 2u64 + j) * 2u64 + k) * 6u64 + l) * 6u64 + m
+                                for n in 0u64..3u64 {
+                                    hdec.prob_ctx_coef[fid][base * 3u64 + n] = hdec.prob_coef[base * 11u64 + n]
+                                }
+                            }
+                        }
+                    }
+                }
+                if hdec.txfmmode.to_u64() == i { break }
+            }
+            hdec.prob_ctx_p[fid] = hdec.prob_p.clone()
+        }
+
+        let rprods: [i32; 3] = [-1i32; 3]
+        if !hdec.keyframe && !hdec.intraonly {
+            for k in 0u64..3u64 {
+                let pr = slot_prod[hdec.refidx[k].to_u64()]
+                if pr < 0i32 { return false }
+                rprods[k] = pr
+            }
+        }
+
+        let parents: Vec<u64> = []
+        if !hdec.keyframe && !hdec.intraonly {
+            for k in 0u64..3u64 {
+                let pu = rprods[k].to_u64()
+                jobs[pu].need_pub_px = true
+                if !parents.contains(pu) { parents.push(pu) }
+            }
+        }
+        if hdec.use_last_frame_mvs && pmv >= 0i32 {
+            let pu = pmv.to_u64()
+            jobs[pu].need_pub_mv = true
+            if !parents.contains(pu) { parents.push(pu) }
+        }
+        if pseg >= 0i32 {
+            let pu = pseg.to_u64()
+            jobs[pu].need_pub_mv = true
+            if !parents.contains(pu) { parents.push(pu) }
+        }
+
+        let didx: i64 = if !hdec.invisible {
+            let d = disp_cnt
+            disp_cnt += 1i64
+            d
+        } else {
+            -1i64
+        }
+
+        let jid = jobs.len().to_i32()
+        jobs.push(Vp9PipeJob {
+            keyframe: hdec.keyframe, last_keyframe: hdec.last_keyframe, invisible: hdec.invisible,
+            errorres: hdec.errorres, intraonly: hdec.intraonly, highprecisionmvs: hdec.highprecisionmvs,
+            filtermode: hdec.filtermode, allowcompinter: hdec.allowcompinter,
+            use_last_frame_mvs: hdec.use_last_frame_mvs && pmv >= 0i32,
+            signbias: hdec.signbias, fixcompref: hdec.fixcompref, varcompref: hdec.varcompref,
+            filter_level: hdec.filter_level, filter_sharpness: hdec.filter_sharpness,
+            lf_delta_enabled: hdec.lf_delta_enabled, lf_delta_ref: hdec.lf_delta_ref,
+            lf_delta_mode: hdec.lf_delta_mode, lossless: hdec.lossless,
+            seg_enabled: hdec.seg_enabled, seg_temporal: hdec.seg_temporal,
+            seg_absolute_vals: hdec.seg_absolute_vals, seg_update_map: hdec.seg_update_map,
+            seg_prob: hdec.seg_prob, seg_pred_prob: hdec.seg_pred_prob, seg_feat: hdec.seg_feat,
+            txfmmode: hdec.txfmmode, comppredmode: hdec.comppredmode,
+            log2_tile_cols: hdec.log2_tile_cols, log2_tile_rows: hdec.log2_tile_rows,
+            tile_cols: hdec.tile_cols, tile_rows: hdec.tile_rows,
+            lim_lut: hdec.lim_lut, mblim_lut: hdec.mblim_lut,
+            prob_p: hdec.prob_p.clone(), prob_coef: hdec.prob_coef.clone(),
+            tile_off: hdr_ret.to_u64(),
+            ref_prods: rprods, prev_mv_prod: pmv, prev_seg_prod: pseg,
+            disp_idx: didx, need_pub_px: false, need_pub_mv: false, parents,
+        })
+
+        for r in 0u64..8u64 {
+            if (hdec.refreshrefmask & (1u32 << r.to_u32())) != 0u32 {
+                slot_prod[r] = jid
+            }
+        }
+        prev_coded = jid
+    }
+
+    if disp_cnt <= 0i64 || jobs.len() < 6u64 { return false }
+
+    // Count consumer uses per frame for race-free memory reclamation
+    let uses_counts = Vec.filled<i32>(n_pkts, 0i32)
+    for fi in 0u64..n_pkts {
+        for p in jobs[fi].parents { uses_counts[p] += 1i32 }
+    }
+
+    if !want_fmt.is_empty() && want_fmt != bffmpeg.avutil.frame.pix_fmt_name(base_fmt) { return false }
+
+    // Open Y4M output file & write header
+    let w_u = base_w.to_u64()
+    let h_u = base_h.to_u64()
+    let ssh_u = base_ssh.to_u64()
+    let ssv_u = base_ssv.to_u64()
+    let cw_u = (w_u + ssh_u) >> ssh_u
+    let ch_u = (h_u + ssv_u) >> ssv_u
+    let bpc_bytes: u64 = if base_bpp > 8u32 { 2u64 } else { 1u64 }
+    let frame_bytes = (w_u * h_u + 2u64 * cw_u * ch_u) * bpc_bytes
+    let hdr_bytes = std.bytes.Bytes.with_capacity(64u64)
+    bffmpeg.avformat.y4m.write_header(
+        mut hdr_bytes, base_w, base_h,
+        if fps_num > 0i64 { fps_num } else { 25i64 },
+        if fps_den > 0i64 { fps_den } else { 1i64 },
+        1i64, 1i64, 'p', base_fmt
+    )?
+    let hdr_len = hdr_bytes.len()
+    let y4m_stride = 6u64 + frame_bytes
+    let fd = bffmpeg.avformat.frame_writer.open_output(out_path)?
+    defer std.sys.Fs.close_quiet(move fd)
+
+    // Shared synchronization & per-frame published row-bands
+    let px_prog: Vec<std.sync.Atomic<i32>> = Vec.with_capacity<std.sync.Atomic<i32>>(n_pkts)
+    let mv_prog: Vec<std.sync.Atomic<i32>> = Vec.with_capacity<std.sync.Atomic<i32>>(n_pkts)
+    let px_latch: Vec<std.sync.Latch> = Vec.with_capacity<std.sync.Latch>(n_pkts * base_sb_rows)
+    let mv_latch: Vec<std.sync.Latch> = Vec.with_capacity<std.sync.Latch>(n_pkts * base_sb_rows)
+    for _ in 0u64..(n_pkts * base_sb_rows) {
+        px_latch.push(std.sync.Latch.new(1u64))
+        mv_latch.push(std.sync.Latch.new(1u64))
+    }
+    let uses_left: Vec<std.sync.Atomic<i32>> = Vec.with_capacity<std.sync.Atomic<i32>>(n_pkts)
+    let pub_frames = Vec.new_linear<std.sync.Mutex<Vp9PubFrame>>()
+    defer pub_frames.drain_with({ move m => let _ = std.sync.Mutex.into_inner(move m) })
+
+    for fi in 0u64..n_pkts {
+        px_prog.push(std.sync.Atomic.new<i32>(-1i32))
+        mv_prog.push(std.sync.Atomic.new<i32>(-1i32))
+        uses_left.push(std.sync.Atomic.new<i32>(uses_counts[fi]))
+        let pf = if jobs[fi].need_pub_px || jobs[fi].need_pub_mv {
+            let yb: Vec<Vec<u16>> = if jobs[fi].need_pub_px {
+                let v: Vec<Vec<u16>> = Vec.with_capacity<Vec<u16>>(base_sb_rows)
+                for _ in 0u64..base_sb_rows { v.push([]) }
+                v
+            } else { [] }
+            let ub: Vec<Vec<u16>> = if jobs[fi].need_pub_px {
+                let v: Vec<Vec<u16>> = Vec.with_capacity<Vec<u16>>(base_sb_rows)
+                for _ in 0u64..base_sb_rows { v.push([]) }
+                v
+            } else { [] }
+            let vb: Vec<Vec<u16>> = if jobs[fi].need_pub_px {
+                let v: Vec<Vec<u16>> = Vec.with_capacity<Vec<u16>>(base_sb_rows)
+                for _ in 0u64..base_sb_rows { v.push([]) }
+                v
+            } else { [] }
+            let mb: Vec<Vec<bffmpeg.avcodec.vp9_prob_mv.Vp9MvRefPair>> = if jobs[fi].need_pub_mv {
+                let v: Vec<Vec<bffmpeg.avcodec.vp9_prob_mv.Vp9MvRefPair>> = Vec.with_capacity<Vec<bffmpeg.avcodec.vp9_prob_mv.Vp9MvRefPair>>(base_sb_rows)
+                for _ in 0u64..base_sb_rows { v.push([]) }
+                v
+            } else { [] }
+            let sb: Vec<Vec<u8>> = if jobs[fi].need_pub_mv {
+                let v: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(base_sb_rows)
+                for _ in 0u64..base_sb_rows { v.push([]) }
+                v
+            } else { [] }
+            Vp9PubFrame { y_bands: yb, u_bands: ub, v_bands: vb, mv_bands: mb, seg_bands: sb }
+        } else {
+            empty_pub_frame()
+        }
+        pub_frames.push_linear(std.sync.Mutex.new<Vp9PubFrame>(move pf))
+    }
+
+    // Build GOP-interleaved job schedule so independent GOPs decode simultaneously from t=0!
+    let gop_starts: Vec<u64> = []
+    for i in 0u64..n_pkts {
+        if i == 0u64 || (jobs[i].keyframe && jobs[i].parents.len() == 0u64) {
+            gop_starts.push(i)
+        }
+    }
+    let n_gops = gop_starts.len()
+    let gop_clean = n_gops > 1u64
+    if gop_clean {
+        for g in 0u64..n_gops {
+            let gs = gop_starts[g]
+            let ge = if g + 1u64 < n_gops { gop_starts[g + 1u64] } else { n_pkts }
+            for fi in gs..ge {
+                for p in jobs[fi].parents {
+                    if p < gs { gop_clean = false; break }
+                }
+                if !gop_clean { break }
+            }
+            if !gop_clean { break }
+        }
+    }
+    let job_order: Vec<u64> = Vec.with_capacity<u64>(n_pkts)
+    if gop_clean {
+        let gop_cur: Vec<u64> = Vec.with_capacity<u64>(n_gops)
+        let gop_end: Vec<u64> = Vec.with_capacity<u64>(n_gops)
+        for g in 0u64..n_gops {
+            gop_cur.push(gop_starts[g])
+            gop_end.push(if g + 1u64 < n_gops { gop_starts[g + 1u64] } else { n_pkts })
+        }
+        while job_order.len() < n_pkts {
+            for g in 0u64..n_gops {
+                if gop_cur[g] < gop_end[g] {
+                    job_order.push(gop_cur[g])
+                    gop_cur[g] += 1u64
+                }
+            }
+        }
+    } else {
+        for i in 0u64..n_pkts { job_order.push(i) }
+    }
+
+    let next_job = std.sync.Atomic.new<u64>(0u64)
+    let any_err = std.sync.Atomic.new<u32>(0u32)
+    let n_workers = if n_cpus > 14u64 { 14u64 } else { n_cpus }
+    if n_workers > n_pkts { n_workers = n_pkts }
+
+    let ys = base_sb_cols * 64u64
+    let uvs = ys >> ssh_u
+    let y_band_len = 64u64 * ys
+    let uv_band_len = (64u64 >> ssv_u) * uvs
+    let sb_cols8 = base_sb_cols * 8u64
+    let mv_band_len = 8u64 * sb_cols8
+    let mv_tot = 64u64 * base_sb_cols * base_sb_rows
+
+    let pub_done = Vec.new_linear<std.sync.Mutex<Option<std.sync.Shared<Vp9Buf>>>>()
+    for _ in 0u64..n_pkts {
+        pub_done.push_linear(std.sync.Mutex.new<Option<std.sync.Shared<Vp9Buf>>>(.None))
+    }
+    defer pub_done.drain_with({ move m =>
+        let opt = std.sync.Mutex.into_inner<Option<std.sync.Shared<Vp9Buf>>>(move m)
+        match opt {
+            .Some(sh) => std.sync.Shared.release<Vp9Buf>(move sh)
+            .None => ()
+        }
+    })
+    let free_pool = std.sync.Mutex.new<Vec<Vp9Buf>>([])
+    defer { let _ = std.sync.Mutex.into_inner<Vec<Vp9Buf>>(move free_pool) }
+
+    let pub_sl = pub_frames.view_linear()
+    let pub_done_sl = pub_done.view_linear()
+    let px_prog_sl = px_prog.view_of()
+    let mv_prog_sl = mv_prog.view_of()
+    let px_latch_sl = px_latch.view_of()
+    let mv_latch_sl = mv_latch.view_of()
+    let uses_sl = uses_left.view_of()
+    let bands = std.sync.Mutex.new<bffmpeg.avutil.pool.State>(bffmpeg.avutil.pool.new())
+    defer { let _ = std.sync.Mutex.into_inner<bffmpeg.avutil.pool.State>(move bands) }
+    let writer = std.sync.Mutex.new<bffmpeg.avformat.frame_writer.State>(bffmpeg.avformat.frame_writer.new())
+    defer { let _ = std.sync.Mutex.into_inner<bffmpeg.avformat.frame_writer.State>(move writer) }
+    let writer_ready = std.sync.Latch.new(1u64)
+    std.tasks.parallel_for(n_workers, { wi =>
+        if wi == 0u64 && !bffmpeg.avformat.frame_writer.start(writer, writer_ready, fd, hdr_bytes.view_of()) {
+            std.sync.Atomic.store<u32>(any_err, 1u32, std.sync.Ordering.Release)
+        }
+        // Allocate worker-private decoder (local_refs allocated LAZILY only for in-progress parents!)
+        let wdec = make_decoder()
+        wdec.profile = base_profile; wdec.bpp = base_bpp; wdec.bpp_index = base_bpp_index
+        wdec.ss_h = base_ssh; wdec.ss_v = base_ssv; wdec.pix_fmt = base_fmt
+        wdec.w = base_w; wdec.h = base_h
+        wdec.sb_cols = base_sb_cols; wdec.sb_rows = base_sb_rows
+        wdec.cols = base_cols; wdec.rows = base_rows
+        wdec.parallelmode = true; wdec.refreshctx = false
+        wdec.refidx = [0u8, 1u8, 2u8]
+        wdec.cur_frame = alloc_buf(base_w, base_h, base_ssh, base_ssv, base_bpp, base_fmt, base_sb_cols, base_sb_rows)
+        wdec.ref_mvpair = Vec.filled<bffmpeg.avcodec.vp9_prob_mv.Vp9MvRefPair>(mv_tot, bffmpeg.avcodec.vp9_prob_mv.Vp9MvRefPair {
+            mv0: bffmpeg.avcodec.vp9_prob_mv.mv_zero(), mv1: bffmpeg.avcodec.vp9_prob_mv.mv_zero(), ref0: 0i8, ref1: 0i8
+        })
+        wdec.ref_mvpair_w = base_w; wdec.ref_mvpair_h = base_h
+        wdec.ref_segmap = Vec.filled<u8>(mv_tot, 0u8)
+        wdec.ref_segmap_w = base_w; wdec.ref_segmap_h = base_h
+        wdec.intra_pred_y = Vec.filled<u16>(base_sb_cols * 64u64, 0u16)
+        wdec.intra_pred_u = Vec.filled<u16>((base_sb_cols * 64u64) >> ssh_u, 0u16)
+        wdec.intra_pred_v = Vec.filled<u16>((base_sb_cols * 64u64) >> ssh_u, 0u16)
+        wdec.above_y_nnz_ctx = Vec.filled<u8>(base_sb_cols * 16u64, 0u8)
+        let uv_nnz_n = (base_sb_cols * 16u64) >> ssh_u
+        wdec.above_uv_nnz_u = Vec.filled<u8>(uv_nnz_n, 0u8)
+        wdec.above_uv_nnz_v = Vec.filled<u8>(uv_nnz_n, 0u8)
+        wdec.above_mode_ctx = Vec.filled<u8>(base_cols.to_u64() * 2u64, 0u8)
+        wdec.above_mv_ctx = Vec.filled<bffmpeg.avcodec.vp9_prob_mv.Vp9Mv>(base_sb_cols * 32u64, bffmpeg.avcodec.vp9_prob_mv.mv_zero())
+        wdec.above_partition_ctx = Vec.filled<u8>(base_cols.to_u64(), 0u8)
+        wdec.above_skip_ctx = Vec.filled<u8>(base_cols.to_u64(), 0u8)
+        wdec.above_txfm_ctx = Vec.filled<u8>(base_cols.to_u64(), 0u8)
+        wdec.above_segpred_ctx = Vec.filled<u8>(base_cols.to_u64(), 0u8)
+        wdec.above_intra_ctx = Vec.filled<u8>(base_cols.to_u64(), 0u8)
+        wdec.above_comp_ctx = Vec.filled<u8>(base_cols.to_u64(), 0u8)
+        wdec.above_ref_ctx = Vec.filled<u8>(base_cols.to_u64(), 0u8)
+        wdec.above_filter_ctx = Vec.filled<u8>(base_cols.to_u64(), 0u8)
+        wdec.lflvl = Vec.filled<Vp9FilterSb>(base_sb_cols, zero_filter_sb())
+
+        let local_refs: Vec<Vp9Buf> = Vec.with_capacity<Vp9Buf>(3u64)
+        for _ in 0u64..3u64 {
+            local_refs.push(empty_buf())
+        }
+        let cached_ref_id: [i32; 3] = [-1i32; 3]
+        let cached_ref_sb: [i32; 3] = [-1i32; 3]
+        let empty_ro: Vec<Vp9Buf> = []
+        let pkt_buf = Vec.filled<u8>(6u64 + frame_bytes, 0u8)
+        pkt_buf[0] = 'F'; pkt_buf[1] = 'R'; pkt_buf[2] = 'A'; pkt_buf[3] = 'M'; pkt_buf[4] = 'E'; pkt_buf[5] = '\n'
+
+        loop {
+            if std.sync.Atomic.load<u32>(any_err, std.sync.Ordering.Acquire) != 0u32 { break }
+            let qi = std.sync.Atomic.fetch_add<u64>(next_job, 1u64, std.sync.Ordering.AcqRel)
+            if qi >= n_pkts { break }
+            let fi = job_order[qi]
+
+            let job = jobs[fi]
+            wdec.keyframe = job.keyframe; wdec.last_keyframe = job.last_keyframe
+            wdec.invisible = job.invisible; wdec.errorres = job.errorres; wdec.intraonly = job.intraonly
+            wdec.highprecisionmvs = job.highprecisionmvs; wdec.filtermode = job.filtermode
+            wdec.allowcompinter = job.allowcompinter; wdec.use_last_frame_mvs = job.use_last_frame_mvs
+            wdec.signbias = job.signbias; wdec.fixcompref = job.fixcompref; wdec.varcompref = job.varcompref
+            wdec.filter_level = job.filter_level; wdec.filter_sharpness = job.filter_sharpness
+            wdec.lf_delta_enabled = job.lf_delta_enabled; wdec.lf_delta_ref = job.lf_delta_ref
+            wdec.lf_delta_mode = job.lf_delta_mode; wdec.lossless = job.lossless
+            wdec.seg_enabled = job.seg_enabled; wdec.seg_temporal = job.seg_temporal
+            wdec.seg_absolute_vals = job.seg_absolute_vals; wdec.seg_update_map = job.seg_update_map
+            wdec.seg_prob = job.seg_prob; wdec.seg_pred_prob = job.seg_pred_prob; wdec.seg_feat = job.seg_feat
+            wdec.txfmmode = job.txfmmode; wdec.comppredmode = job.comppredmode
+            wdec.log2_tile_cols = job.log2_tile_cols; wdec.log2_tile_rows = job.log2_tile_rows
+            wdec.tile_cols = job.tile_cols; wdec.tile_rows = job.tile_rows
+            wdec.lim_lut = job.lim_lut; wdec.mblim_lut = job.mblim_lut
+            wdec.ref_segmap_valid = job.prev_seg_prod >= 0i32
+            let _ = std.slice.copy_bytes(mut wdec.prob_p.items.slice_mut(0u64, 311u64), job.prob_p.view_of()[0u64..311u64])
+            let _ = std.slice.copy_bytes(mut wdec.prob_coef.items.slice_mut(0u64, 6336u64), job.prob_coef.view_of()[0u64..6336u64])
+
+            // Reset above contexts
+            let cu = base_cols.to_u64()
+            let kf_or_intra = job.keyframe || job.intraonly
+            for i in 0u64..cu {
+                wdec.above_partition_ctx[i] = 0u8; wdec.above_skip_ctx[i] = 0u8; wdec.above_segpred_ctx[i] = 0u8
+            }
+            if kf_or_intra {
+                for i in 0u64..(cu * 2u64) { wdec.above_mode_ctx[i] = bffmpeg.avcodec.vp9_dsp.DC_PRED.to_u8() }
+            } else {
+                for i in 0u64..cu { wdec.above_mode_ctx[i] = bffmpeg.avcodec.vp9_prob_mv.NEARESTMV }
+            }
+            for i in 0u64..(base_sb_cols * 16u64) { wdec.above_y_nnz_ctx[i] = 0u8 }
+            for i in 0u64..uv_nnz_n { wdec.above_uv_nnz_u[i] = 0u8; wdec.above_uv_nnz_v[i] = 0u8 }
+
+            // Zero-copy grab any already-completed ref frames from pub_done!
+            let frame_done_refs = Vec.new_linear<std.sync.Shared<Vp9Buf>>()
+            let pipe_state = [job.ref_prods[0], job.ref_prods[1], job.ref_prods[2], -1i32, -1i32, -1i32, -1i32, -1i32, -1i32]
+            for rk in 0u64..3u64 {
+                let rp = job.ref_prods[rk]
+                if rp >= 0i32 {
+                    let sh_opt = std.sync.Mutex.with<Option<std.sync.Shared<Vp9Buf>>, Option<std.sync.Shared<Vp9Buf>>>(pub_done_sl[rp.to_u64()], { opt =>
+                        match opt {
+                            .Some(sh) => .Some(std.sync.Shared.share<Vp9Buf>(sh))
+                            .None => .None
+                        }
+                    })
+                    match sh_opt {
+                        .Some(sh) => {
+                            pipe_state[6u64 + rk] = frame_done_refs.len().to_i32()
+                            frame_done_refs.push_linear(move sh)
+                        }
+                        .None => {
+                            if local_refs[rk].y.len() == 0u64 {
+                                local_refs[rk] = alloc_buf(base_w, base_h, base_ssh, base_ssv, base_bpp, base_fmt, base_sb_cols, base_sb_rows)
+                            }
+                            if rp == cached_ref_id[rk] {
+                                pipe_state[3u64 + rk] = cached_ref_sb[rk]
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Fast-path: if prev_mv_prod / prev_seg_prod is already finished in pub_done, copy once upfront!
+            let mv_copied_upfront = false
+            if job.use_last_frame_mvs && job.prev_mv_prod >= 0i32 {
+                let p = job.prev_mv_prod.to_u64()
+                mv_copied_upfront = std.sync.Mutex.with<Option<std.sync.Shared<Vp9Buf>>, bool>(pub_done_sl[p], { opt =>
+                    match opt {
+                        .Some(sh) => {
+                            std.sync.Shared.with<Vp9Buf, ()>(sh, { rbuf =>
+                                let _ = std.slice.copy_from<bffmpeg.avcodec.vp9_prob_mv.Vp9MvRefPair>(
+                                    mut wdec.ref_mvpair.items.slice_mut(0u64, mv_tot),
+                                    rbuf.mv.view_of()[0u64..mv_tot]
+                                )
+                            })
+                            true
+                        }
+                        .None => false
+                    }
+                })
+            }
+            let seg_copied_upfront = false
+            if job.prev_seg_prod >= 0i32 && job.seg_enabled {
+                let p = job.prev_seg_prod.to_u64()
+                seg_copied_upfront = std.sync.Mutex.with<Option<std.sync.Shared<Vp9Buf>>, bool>(pub_done_sl[p], { opt =>
+                    match opt {
+                        .Some(sh) => {
+                            std.sync.Shared.with<Vp9Buf, ()>(sh, { rbuf =>
+                                let _ = std.slice.copy_bytes(
+                                    mut wdec.ref_segmap.items.slice_mut(0u64, mv_tot),
+                                    rbuf.seg_map.view_of()[0u64..mv_tot]
+                                )
+                            })
+                            true
+                        }
+                        .None => false
+                    }
+                })
+            }
+
+            // Initialize tile range decoders
+            let data = packets[fi].view_of()
+            let pos = job.tile_off
+            let end = data.len()
+            let nt = job.tile_cols
+            let t_racs = Vec.filled<bffmpeg.avcodec.vp9_prob_mv.VpxRac>(nt, bffmpeg.avcodec.vp9_prob_mv.rac_init(data, 0u64, 0u64))
+            let ok_f = true
+            for tc in 0u64..nt {
+                let tsz: u64 = if tc + 1u64 == nt {
+                    end - pos
+                } else {
+                    if pos + 4u64 > end { ok_f = false; break }
+                    let s = (data[pos].to_u64() << 24u64) | (data[pos + 1u64].to_u64() << 16u64)
+                        | (data[pos + 2u64].to_u64() << 8u64) | data[pos + 3u64].to_u64()
+                    pos += 4u64
+                    s
+                }
+                if tsz == 0u64 || pos + tsz > end { ok_f = false; break }
+                let rc = bffmpeg.avcodec.vp9_prob_mv.rac_init(data, pos, tsz)
+                if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rc, data, 128u8) != 0u32 { ok_f = false; break }
+                t_racs[tc] = rc
+                pos += tsz
+            }
+
+            let done_sl = frame_done_refs.view_linear()
+            let yoff: u64 = 0u64
+            let uvoff: u64 = 0u64
+            if ok_f {
+                for sby in 0u64..base_sb_rows {
+                    let sby_i = sby.to_i32()
+                    let row = (sby << 3u64).to_i32()
+
+                    // Await & pull temporal MV / segmap row band if not already copied upfront
+                    if job.use_last_frame_mvs && job.prev_mv_prod >= 0i32 && !mv_copied_upfront {
+                        let p = job.prev_mv_prod.to_u64()
+                        let av = std.sync.Atomic.load<i32>(mv_prog[p], std.sync.Ordering.Acquire)
+                        if av < sby_i {
+                            if av == -2i32 { ok_f = false } else {
+                                if bffmpeg.avutil.progress.wait_for(mv_prog[p], mv_latch[p * base_sb_rows + sby], sby_i) < sby_i { ok_f = false }
+                            }
+                        }
+                        if !ok_f { break }
+                        let mo = sby * mv_band_len
+                        std.sync.Mutex.with<Vp9PubFrame, ()>(pub_sl[p], { mut pf =>
+                            if sby < pf.mv_bands.len() && pf.mv_bands[sby].len() >= mv_band_len {
+                                let _ = std.slice.copy_from<bffmpeg.avcodec.vp9_prob_mv.Vp9MvRefPair>(
+                                    mut wdec.ref_mvpair.items.slice_mut(mo, mo + mv_band_len),
+                                    pf.mv_bands[sby].view_of()[0u64..mv_band_len]
+                                )
+                            }
+                        })
+                    }
+                    if job.prev_seg_prod >= 0i32 && job.seg_enabled && !seg_copied_upfront {
+                        let p = job.prev_seg_prod.to_u64()
+                        let av = std.sync.Atomic.load<i32>(mv_prog[p], std.sync.Ordering.Acquire)
+                        if av < sby_i {
+                            if av == -2i32 { ok_f = false } else {
+                                if bffmpeg.avutil.progress.wait_for(mv_prog[p], mv_latch[p * base_sb_rows + sby], sby_i) < sby_i { ok_f = false }
+                            }
+                        }
+                        if !ok_f { break }
+                        let so = sby * mv_band_len
+                        std.sync.Mutex.with<Vp9PubFrame, ()>(pub_sl[p], { mut pf =>
+                            if sby < pf.seg_bands.len() && pf.seg_bands[sby].len() >= mv_band_len {
+                                let _ = std.slice.copy_bytes(
+                                    mut wdec.ref_segmap.items.slice_mut(so, so + mv_band_len),
+                                    pf.seg_bands[sby].view_of()[0u64..mv_band_len]
+                                )
+                            }
+                        })
+                    }
+
+                    // Decode all tile columns for this SB row
+                    let yoff2 = yoff
+                    let uvoff2 = uvoff
+                    let sb_col: u64 = 0u64
+                    for tc in 0u64..nt {
+                        let (tc_start, tc_end) = tile_offset(tc, job.log2_tile_cols, base_sb_cols)
+                        wdec.tile_col_start = tc_start
+                        for i in 0u64..8u64 {
+                            wdec.left_partition_ctx[i] = 0u8; wdec.left_skip_ctx[i] = 0u8; wdec.left_segpred_ctx[i] = 0u8
+                        }
+                        if kf_or_intra {
+                            for i in 0u64..16u64 { wdec.left_mode_ctx[i] = bffmpeg.avcodec.vp9_dsp.DC_PRED.to_u8() }
+                        } else {
+                            for i in 0u64..8u64 { wdec.left_mode_ctx[i] = bffmpeg.avcodec.vp9_prob_mv.NEARESTMV }
+                        }
+                        for i in 0u64..16u64 { wdec.left_y_nnz_ctx[i] = 0u8; wdec.left_uv_nnz_u[i] = 0u8; wdec.left_uv_nnz_v[i] = 0u8 }
+
+                        let rc = t_racs[tc]
+                        let col = tc_start
+                        while col < tc_end {
+                            for m in 0u64..128u64 { wdec.lflvl[sb_col].mask[m] = 0u8 }
+                            if bffmpeg.avcodec.vp9_prob_mv.rac_is_end(mut rc) { ok_f = false; break }
+                            if decode_sb(mut wdec, empty_ro.view_of(), mut local_refs.items.slice_mut(0u64, 3u64), done_sl, mut pipe_state, px_prog_sl, px_latch_sl, pub_sl, mut rc, data, row, col, sb_col, yoff2, uvoff2, BL_64X64, false) < 0i32 {
+                                ok_f = false
+                                break
+                            }
+                            col += 8i32
+                            yoff2 += 64u64
+                            uvoff2 += 64u64 >> ssh_u
+                            sb_col += 1u64
+                        }
+                        t_racs[tc] = rc
+                        if !ok_f { break }
+                    }
+                    if !ok_f { break }
+
+                    // Publish mv & segmap band immediately (already final before loopfilter!)
+                    if job.need_pub_mv {
+                        let mo = sby * mv_band_len
+                        let mv_cp = wdec.cur_frame.mv.view_of()[mo..(mo + mv_band_len)].to_vec()
+                        let sg_cp = wdec.cur_frame.seg_map.view_of()[mo..(mo + mv_band_len)].to_vec()
+                        std.sync.Mutex.with<Vp9PubFrame, ()>(pub_sl[fi], { mut pf =>
+                            pf.mv_bands[sby] = mv_cp
+                            pf.seg_bands[sby] = sg_cp
+                        })
+                        std.sync.Atomic.store<i32>(mv_prog[fi], sby_i, std.sync.Ordering.Release)
+                        std.sync.Latch.count_down(mv_latch[fi * base_sb_rows + sby])
+                    }
+
+                    // Backup pre-loopfilter bottom row for next SB row's intra pred
+                    if row + 8i32 < base_rows {
+                        let ny = 8u64 * base_cols.to_u64()
+                        let ysrc = yoff + 63u64 * ys
+                        let _ = std.slice.copy_from<u16>(mut wdec.intra_pred_y.items.slice_mut(0u64, ny), wdec.cur_frame.y.view_of()[ysrc..(ysrc + ny)])
+                        let nuv = ny >> ssh_u
+                        let uvsrc = uvoff + ((64u64 >> ssv_u) - 1u64) * uvs
+                        let _ = std.slice.copy_from<u16>(mut wdec.intra_pred_u.items.slice_mut(0u64, nuv), wdec.cur_frame.u.view_of()[uvsrc..(uvsrc + nuv)])
+                        let _ = std.slice.copy_from<u16>(mut wdec.intra_pred_v.items.slice_mut(0u64, nuv), wdec.cur_frame.v.view_of()[uvsrc..(uvsrc + nuv)])
+                    }
+
+                    // Loopfilter this SB row
+                    if job.filter_level != 0u8 {
+                        let ly = yoff
+                        let luv = uvoff
+                        let lcol: i32 = 0i32
+                        let lsb: u64 = 0u64
+                        while lcol < base_cols {
+                            loopfilter_sb(mut wdec, lsb, row, lcol, ly, luv)
+                            lcol += 8i32
+                            ly += 64u64
+                            luv += 64u64 >> ssh_u
+                            lsb += 1u64
+                        }
+                    }
+
+                    // Publish Band `sby` pixels IMMEDIATELY — zero 1-SB-row lag!
+                    if job.need_pub_px {
+                        let sb_h_uv = 64u64 >> ssv_u
+                        let m_uv = 8u64
+                        let yr0 = if sby == 0u64 { 0u64 } else { sby * 64u64 - 8u64 }
+                        let yr1 = if sby + 1u64 == base_sb_rows { base_sb_rows * 64u64 } else { sby * 64u64 + 56u64 }
+                        let uvr0 = if sby == 0u64 { 0u64 } else { sby * sb_h_uv - m_uv }
+                        let uvr1 = if sby + 1u64 == base_sb_rows { base_sb_rows * sb_h_uv } else { sby * sb_h_uv + (sb_h_uv - m_uv) }
+                        let yb = bffmpeg.avutil.pool.copy_of(bands, wdec.cur_frame.y.view_of()[(yr0 * ys)..(yr1 * ys)])
+                        let ub = bffmpeg.avutil.pool.copy_of(bands, wdec.cur_frame.u.view_of()[(uvr0 * uvs)..(uvr1 * uvs)])
+                        let vb = bffmpeg.avutil.pool.copy_of(bands, wdec.cur_frame.v.view_of()[(uvr0 * uvs)..(uvr1 * uvs)])
+                        std.sync.Mutex.with<Vp9PubFrame, ()>(pub_sl[fi], { mut pf =>
+                            pf.y_bands[sby] = yb
+                            pf.u_bands[sby] = ub
+                            pf.v_bands[sby] = vb
+                        })
+                        std.sync.Atomic.store<i32>(px_prog[fi], sby_i, std.sync.Ordering.Release)
+                        std.sync.Latch.count_down(px_latch[fi * base_sb_rows + sby])
+                    }
+
+                    yoff += y_band_len
+                    uvoff += uv_band_len
+                }
+            }
+
+            // Release zero-copy parent handles BEFORE decrementing uses_left so try_unwrap recycles 100%!
+            frame_done_refs.drain_with({ move sh => std.sync.Shared.release<Vp9Buf>(move sh) })
+
+            // Update worker ref cache metadata (only for in-progress local_refs!)
+            for rk in 0u64..3u64 {
+                if job.ref_prods[rk] >= 0i32 && pipe_state[6u64 + rk] < 0i32 {
+                    cached_ref_id[rk] = job.ref_prods[rk]
+                    cached_ref_sb[rk] = pipe_state[3u64 + rk]
+                }
+            }
+
+            if !ok_f {
+                std.sync.Atomic.store<u32>(any_err, 1u32, std.sync.Ordering.Release)
+                std.sync.Atomic.store<i32>(px_prog[fi], -2i32, std.sync.Ordering.Release)
+                std.sync.Atomic.store<i32>(mv_prog[fi], -2i32, std.sync.Ordering.Release)
+                for r in 0u64..base_sb_rows {
+                    if std.sync.Latch.count(px_latch[fi * base_sb_rows + r]) > 0u64 { std.sync.Latch.count_down(px_latch[fi * base_sb_rows + r]) }
+                    if std.sync.Latch.count(mv_latch[fi * base_sb_rows + r]) > 0u64 { std.sync.Latch.count_down(mv_latch[fi * base_sb_rows + r]) }
+                }
+                break
+            }
+
+            // Publish finished ref frame into zero-copy pub_done (recycling from free_pool!)
+            if job.need_pub_px || job.need_pub_mv {
+                let next_buf = std.sync.Mutex.with<Vec<Vp9Buf>, Option<Vp9Buf>>(free_pool, { mut pool =>
+                    if pool.len() > 0u64 { .Some(pool.pop() catch { _ => empty_buf() }) } else { .None }
+                })
+                let replacement = match next_buf {
+                    .Some(b) => b
+                    .None => alloc_buf(base_w, base_h, base_ssh, base_ssv, base_bpp, base_fmt, base_sb_cols, base_sb_rows)
+                }
+                let fin_buf = std.mem.replace<Vp9Buf>(mut wdec.cur_frame, move replacement)
+                let sh = std.sync.Shared.new<Vp9Buf>(move fin_buf)
+                let sh_pub = std.sync.Shared.share<Vp9Buf>(sh)
+                std.sync.Mutex.with<Option<std.sync.Shared<Vp9Buf>>, ()>(pub_done_sl[fi], { mut slot =>
+                    let old = std.mem.replace<Option<std.sync.Shared<Vp9Buf>>>(mut slot, .Some(move sh_pub))
+                    match old {
+                        .Some(o) => std.sync.Shared.release<Vp9Buf>(move o)
+                        .None => ()
+                    }
+                })
+                if job.disp_idx >= 0i64 {
+                    let plen = pkt_buf.len()
+                    std.sync.Shared.with<Vp9Buf, ()>(sh, { rbuf =>
+                        if base_bpp == 8u32 {
+                            let off: u64 = 6u64
+                            off = vp9_pack_plane_8(rbuf.y.view_of(), ys, w_u, h_u, mut pkt_buf.items.slice_mut(0u64, plen), off)
+                            off = vp9_pack_plane_8(rbuf.u.view_of(), uvs, cw_u, ch_u, mut pkt_buf.items.slice_mut(0u64, plen), off)
+                            off = vp9_pack_plane_8(rbuf.v.view_of(), uvs, cw_u, ch_u, mut pkt_buf.items.slice_mut(0u64, plen), off)
+                        } else {
+                            let vf = buf_to_video_frame(rbuf)
+                            let _ = std.slice.copy_bytes(mut pkt_buf.items.slice_mut(6u64, plen), vf.data.view_of())
+                        }
+                    })
+                    let file_off = hdr_len + job.disp_idx.to_u64() * y4m_stride
+                    if !bffmpeg.avformat.frame_writer.put(writer, writer_ready, fd, file_off, mut pkt_buf, 6u64) {
+                        std.sync.Atomic.store<u32>(any_err, 1u32, std.sync.Ordering.Release)
+                    }
+                }
+                std.sync.Shared.release<Vp9Buf>(move sh)
+            } else if job.disp_idx >= 0i64 {
+                let plen = pkt_buf.len()
+                if base_bpp == 8u32 {
+                    let off: u64 = 6u64
+                    off = vp9_pack_plane_8(wdec.cur_frame.y.view_of(), ys, w_u, h_u, mut pkt_buf.items.slice_mut(0u64, plen), off)
+                    off = vp9_pack_plane_8(wdec.cur_frame.u.view_of(), uvs, cw_u, ch_u, mut pkt_buf.items.slice_mut(0u64, plen), off)
+                    off = vp9_pack_plane_8(wdec.cur_frame.v.view_of(), uvs, cw_u, ch_u, mut pkt_buf.items.slice_mut(0u64, plen), off)
+                } else {
+                    let vf = buf_to_video_frame(wdec.cur_frame)
+                    let _ = std.slice.copy_bytes(mut pkt_buf.items.slice_mut(6u64, plen), vf.data.view_of())
+                }
+                let file_off = hdr_len + job.disp_idx.to_u64() * y4m_stride
+                if !bffmpeg.avformat.frame_writer.put(writer, writer_ready, fd, file_off, mut pkt_buf, 6u64) {
+                    std.sync.Atomic.store<u32>(any_err, 1u32, std.sync.Ordering.Release)
+                }
+            }
+
+            // Reclaim parent frames whose last consumer just finished (recycle Vp9Buf into free_pool!)
+            for p in job.parents {
+                let prev_u = std.sync.Atomic.fetch_sub<i32>(uses_left[p], 1i32, std.sync.Ordering.AcqRel)
+                if prev_u == 1i32 {
+                    let old_bands = std.sync.Mutex.with<Vp9PubFrame, (Vec<Vec<u16>>, Vec<Vec<u16>>, Vec<Vec<u16>>)>(pub_sl[p], { mut pf =>
+                        let old = (std.mem.replace<Vec<Vec<u16>>>(mut pf.y_bands, []), std.mem.replace<Vec<Vec<u16>>>(mut pf.u_bands, []), std.mem.replace<Vec<Vec<u16>>>(mut pf.v_bands, []))
+                        pf.mv_bands = []; pf.seg_bands = []
+                        old
+                    })
+                    let (old_y, old_u, old_v) = old_bands
+                    bffmpeg.avutil.pool.give(bands, move old_y)
+                    bffmpeg.avutil.pool.give(bands, move old_u)
+                    bffmpeg.avutil.pool.give(bands, move old_v)
+                    let taken = std.sync.Mutex.with<Option<std.sync.Shared<Vp9Buf>>, Option<std.sync.Shared<Vp9Buf>>>(pub_done_sl[p], { mut slot =>
+                        std.mem.replace<Option<std.sync.Shared<Vp9Buf>>>(mut slot, .None)
+                    })
+                    match taken {
+                        .Some(sh) => {
+                            match std.sync.Shared.try_unwrap<Vp9Buf>(move sh) {
+                                .Ok(buf) => {
+                                    std.sync.Mutex.with<Vec<Vp9Buf>, ()>(free_pool, { mut pool => pool.push(move buf) })
+                                }
+                                .Err(sh2) => std.sync.Shared.release<Vp9Buf>(move sh2)
+                            }
+                        }
+                        .None => ()
+                    }
+                }
+            }
+        }
+    })
+
+    std.sync.Atomic.load<u32>(any_err, std.sync.Ordering.Acquire) == 0u32
 }

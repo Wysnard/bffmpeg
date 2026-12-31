@@ -223,75 +223,202 @@ priv fn vp9_rc_to_rm(rc: u64) -> u64 {
     (rc & 3u64) * 4u64 + (rc >> 2u64)
 }
 
-// Forward 4x4 DCT matching VP9's `vp9_idct4x4_add_simd` (scaled by 16 for VP9 dequant)
-priv fn fdct4x4_vp9(res: [i32]) -> Vec<i32> {
-    let tmp = Vec.filled<f64>(16u64, 0.0f64)
-    let c16 = 0.7071067811865475f64
-    let c8 = 0.9238795325112867f64
-    let c24 = 0.3826834323650898f64
+// ---- Fast Pure-Integer Stack 4x4 Transforms (zero heap allocations!) ----
+
+@inline(always)
+@overflow(wrap)
+priv fn vp9_clip_u8(v: i32) -> u8 {
+    if v <= 0i32 { 0u8 } else if v >= 255i32 { 255u8 } else { v.to_u8() }
+}
+
+@overflow(wrap)
+priv fn vp9_enc_fdct4x4(res: [i32; 16]) -> [i32; 16] {
+    let tmp: [i32; 16] = [0i32; 16]
     for r in 0u64..4u64 {
         let b = r * 4u64
-        let x0 = res[b].to_f64() * 16.0f64
-        let x1 = res[b + 1u64].to_f64() * 16.0f64
-        let x2 = res[b + 2u64].to_f64() * 16.0f64
-        let x3 = res[b + 3u64].to_f64() * 16.0f64
-        tmp[b] = (x0 + x1 + x2 + x3) * c16
-        tmp[b + 1u64] = (x0 - x3) * c8 + (x1 - x2) * c24
-        tmp[b + 2u64] = (x0 - x1 - x2 + x3) * c16
-        tmp[b + 3u64] = (x0 - x3) * c24 - (x1 - x2) * c8
+        let x0 = res[b] << 4i32
+        let x1 = res[b + 1u64] << 4i32
+        let x2 = res[b + 2u64] << 4i32
+        let x3 = res[b + 3u64] << 4i32
+        let s0 = x0 + x3
+        let s1 = x1 + x2
+        let s2 = x1 - x2
+        let s3 = x0 - x3
+        tmp[b]        = ((s0 + s1) * 11585i32 + 8192i32) >> 14i32
+        tmp[b + 1u64] = (s3 * 15137i32 + s2 * 6270i32 + 8192i32) >> 14i32
+        tmp[b + 2u64] = ((s0 - s1) * 11585i32 + 8192i32) >> 14i32
+        tmp[b + 3u64] = (s3 * 6270i32 - s2 * 15137i32 + 8192i32) >> 14i32
     }
-    let out = Vec.filled<i32>(16u64, 0i32)
+    let out: [i32; 16] = [0i32; 16]
     for col in 0u64..4u64 {
         let x0 = tmp[col]
         let x1 = tmp[4u64 + col]
         let x2 = tmp[8u64 + col]
         let x3 = tmp[12u64 + col]
-        out[col] = std.f64.round((x0 + x1 + x2 + x3) * c16 * 0.25f64).to_i32()
-        out[4u64 + col] = std.f64.round(((x0 - x3) * c8 + (x1 - x2) * c24) * 0.25f64).to_i32()
-        out[8u64 + col] = std.f64.round((x0 - x1 - x2 + x3) * c16 * 0.25f64).to_i32()
-        out[12u64 + col] = std.f64.round(((x0 - x3) * c24 - (x1 - x2) * c8) * 0.25f64).to_i32()
+        let s0 = x0 + x3
+        let s1 = x1 + x2
+        let s2 = x1 - x2
+        let s3 = x0 - x3
+        out[col]         = ((s0 + s1) * 11585i32 + 32768i32) >> 16i32
+        out[4u64 + col]  = (s3 * 15137i32 + s2 * 6270i32 + 32768i32) >> 16i32
+        out[8u64 + col]  = ((s0 - s1) * 11585i32 + 32768i32) >> 16i32
+        out[12u64 + col] = (s3 * 6270i32 - s2 * 15137i32 + 32768i32) >> 16i32
     }
     out
 }
 
+@overflow(wrap)
+priv fn vp9_enc_idct4x4_add(mut dst: [u8], off: u64, stride: u64, c: [i32; 16]) {
+    let tmp: [i32; 16] = [0i32; 16]
+    for r in 0u64..4u64 {
+        let b = r * 4u64
+        let c0 = c[b]
+        let c1 = c[b + 1u64]
+        let c2 = c[b + 2u64]
+        let c3 = c[b + 3u64]
+        let s0 = ((c0 + c2) * 11585i32 + 8192i32) >> 14i32
+        let s1 = ((c0 - c2) * 11585i32 + 8192i32) >> 14i32
+        let t1 = (c1 * 6270i32 - c3 * 15137i32 + 8192i32) >> 14i32
+        let t2 = (c1 * 15137i32 + c3 * 6270i32 + 8192i32) >> 14i32
+        tmp[b]        = s0 + t2
+        tmp[b + 1u64] = s1 + t1
+        tmp[b + 2u64] = s1 - t1
+        tmp[b + 3u64] = s0 - t2
+    }
+    for col in 0u64..4u64 {
+        let c0 = tmp[col]
+        let c1 = tmp[4u64 + col]
+        let c2 = tmp[8u64 + col]
+        let c3 = tmp[12u64 + col]
+        let s0 = ((c0 + c2) * 11585i32 + 8192i32) >> 14i32
+        let s1 = ((c0 - c2) * 11585i32 + 8192i32) >> 14i32
+        let t1 = (c1 * 6270i32 - c3 * 15137i32 + 8192i32) >> 14i32
+        let t2 = (c1 * 15137i32 + c3 * 6270i32 + 8192i32) >> 14i32
+        let r0 = off + col
+        let r1 = r0 + stride
+        let r2 = r1 + stride
+        let r3 = r2 + stride
+        dst[r0] = vp9_clip_u8(dst[r0].to_i32() + ((s0 + t2 + 8i32) >> 4i32))
+        dst[r1] = vp9_clip_u8(dst[r1].to_i32() + ((s1 + t1 + 8i32) >> 4i32))
+        dst[r2] = vp9_clip_u8(dst[r2].to_i32() + ((s1 - t1 + 8i32) >> 4i32))
+        dst[r3] = vp9_clip_u8(dst[r3].to_i32() + ((s0 - t2 + 8i32) >> 4i32))
+    }
+}
+
+@overflow(wrap)
+priv fn vp9_enc_fwht4x4(res: [i32; 16]) -> [i32; 16] {
+    let tmp: [i32; 16] = [0i32; 16]
+    for r in 0u64..4u64 {
+        let b = r * 4u64
+        let a = res[b] * 4i32
+        let c = res[b + 1u64] * 4i32
+        let d = res[b + 2u64] * 4i32
+        let e = res[b + 3u64] * 4i32
+        a += c; d -= e
+        let b1 = (a - d) >> 1i32
+        let c1 = b1 - e; let b2 = b1 - c
+        a -= b2; d += c1
+        tmp[b] = a; tmp[b + 1u64] = c1; tmp[b + 2u64] = d; tmp[b + 3u64] = b2
+    }
+    let out: [i32; 16] = [0i32; 16]
+    for col in 0u64..4u64 {
+        let a = tmp[col]
+        let c = tmp[4u64 + col]
+        let d = tmp[8u64 + col]
+        let e = tmp[12u64 + col]
+        a += c; d -= e
+        let b1 = (a - d) >> 1i32
+        let c1 = b1 - e; let b2 = b1 - c
+        a -= b2; d += c1
+        out[col] = (a + 1i32) >> 2i32
+        out[4u64 + col] = (c1 + 1i32) >> 2i32
+        out[8u64 + col] = (d + 1i32) >> 2i32
+        out[12u64 + col] = (b2 + 1i32) >> 2i32
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn vp9_enc_iwht4x4_add(mut dst: [u8], off: u64, stride: u64, coeffs: [i32; 16]) {
+    let tmp: [i32; 16] = [0i32; 16]
+    for col in 0u64..4u64 {
+        let t0 = coeffs[col] >> 2i32
+        let t1 = coeffs[12u64 + col] >> 2i32
+        let t2 = coeffs[4u64 + col] >> 2i32
+        let t3 = coeffs[8u64 + col] >> 2i32
+        t0 += t2; t3 -= t1
+        let t4 = (t0 - t3) >> 1i32
+        t1 = t4 - t1; t2 = t4 - t2
+        t0 -= t1; t3 += t2
+        tmp[col] = t0; tmp[4u64 + col] = t1; tmp[8u64 + col] = t2; tmp[12u64 + col] = t3
+    }
+    for r in 0u64..4u64 {
+        let b = r * 4u64
+        let t0 = tmp[b]
+        let t1 = tmp[b + 3u64]
+        let t2 = tmp[b + 1u64]
+        let t3 = tmp[b + 2u64]
+        t0 += t2; t3 -= t1
+        let t4 = (t0 - t3) >> 1i32
+        t1 = t4 - t1; t2 = t4 - t2
+        t0 -= t1; t3 += t2
+        let roff = off + r * stride
+        dst[roff] = vp9_clip_u8(dst[roff].to_i32() + t0)
+        dst[roff + 1u64] = vp9_clip_u8(dst[roff + 1u64].to_i32() + t1)
+        dst[roff + 2u64] = vp9_clip_u8(dst[roff + 2u64].to_i32() + t2)
+        dst[roff + 3u64] = vp9_clip_u8(dst[roff + 3u64].to_i32() + t3)
+    }
+}
+
 // ---- VP9 4x4 Coefficient Token Tree (exact VP9 Spec Section 9.5.3) ----
 
-priv fn coef_prob_at(is_uv: u64, band: u64, ctx: u64, node: u64) -> u8 {
-    // DEFAULT_COEF4_PROBS layout: [plane 2][ref 2 (0=intra)][band 6][ctx 6][node 3]
-    let idx = (is_uv * 216u64) + (band * 36u64) + (ctx * 6u64) + node
-    // wait: 2 * 2 * 6 * 6 * 3 = 432 -> plane stride = 216, ref stride = 108, band stride = 18, ctx stride = 3!
-    let exact_idx = (is_uv * 216u64) + (band * 18u64) + (ctx * 3u64) + node
-    let _ = idx
+@inline(always)
+priv fn coef_prob_at_ref(is_uv: u64, is_inter: u64, band: u64, ctx: u64, node: u64) -> u8 {
+    // DEFAULT_COEF4_PROBS layout: [plane 2][ref 2 (0=intra, 1=inter)][band 6][ctx 6][node 3]
+    let exact_idx = (is_uv * 216u64) + (is_inter * 108u64) + (band * 18u64) + (ctx * 3u64) + node
     bffmpeg.avcodec.vp9_tables.DEFAULT_COEF4_PROBS[exact_idx]
 }
 
+@inline(always)
+priv fn coef_prob_at(is_uv: u64, band: u64, ctx: u64, node: u64) -> u8 {
+    coef_prob_at_ref(is_uv, 0u64, band, ctx, node)
+}
+
+@inline(always)
 priv fn pareto_prob(p2: u8, idx: u64) -> u8 {
     bffmpeg.avcodec.vp9_tables.PARETO8_PROBS[p2.to_u64() * 8u64 + idx]
 }
 
-priv fn encode_vp9_block_4x4(
+@overflow(wrap)
+priv fn encode_vp9_block_4x4_fast(
     mut enc: Vp9BoolEnc
-    q_zz: [i32]
+    q_zz: [i32; 16]
     is_uv: u64
+    is_inter: u64
     init_ctx: u64
 ) -> bool {
     let last_nz: i64 = -1i64
     for i in 0u64..16u64 {
         if q_zz[i] != 0i32 { last_nz = i.to_i64() }
     }
-    let cache = Vec.filled<u64>(16u64, 0u64)
+    if last_nz < 0i64 {
+        let p0 = coef_prob_at_ref(is_uv, is_inter, 0u64, init_ctx, 0u64)
+        bool_enc_bit(mut enc, 0u32, p0)
+        return false
+    }
+    let cache: [u8; 16] = [0u8; 16]
     let ctx = init_ctx
     let prev_zero = false
     for i in 0u64..16u64 {
         let band = COEF_BANDS4X4[i]
-        let p0 = coef_prob_at(is_uv, band, ctx, 0u64)
-        let p1 = coef_prob_at(is_uv, band, ctx, 1u64)
-        let p2 = coef_prob_at(is_uv, band, ctx, 2u64)
+        let p0 = coef_prob_at_ref(is_uv, is_inter, band, ctx, 0u64)
+        let p1 = coef_prob_at_ref(is_uv, is_inter, band, ctx, 1u64)
+        let p2 = coef_prob_at_ref(is_uv, is_inter, band, ctx, 2u64)
 
         if !prev_zero {
             if i.to_i64() > last_nz {
                 bool_enc_bit(mut enc, 0u32, p0)
-                return last_nz >= 0i64
+                return true
             }
             bool_enc_bit(mut enc, 1u32, p0)
         }
@@ -299,7 +426,7 @@ priv fn encode_vp9_block_4x4(
         let v = q_zz[i]
         if v == 0i32 {
             bool_enc_bit(mut enc, 0u32, p1)
-            cache[rc] = 0u64
+            cache[rc] = 0u8
             prev_zero = true
         } else {
             prev_zero = false
@@ -307,7 +434,7 @@ priv fn encode_vp9_block_4x4(
             let av = if v < 0i32 { (-v).to_u32() } else { v.to_u32() }
             if av == 1u32 {
                 bool_enc_bit(mut enc, 0u32, p2)
-                cache[rc] = 1u64
+                cache[rc] = 1u8
             } else {
                 bool_enc_bit(mut enc, 1u32, p2)
                 let pp0 = pareto_prob(p2, 0u64)
@@ -322,16 +449,16 @@ priv fn encode_vp9_block_4x4(
                     bool_enc_bit(mut enc, 0u32, pp0)
                     if av == 2u32 {
                         bool_enc_bit(mut enc, 0u32, pp1)
-                        cache[rc] = 2u64
+                        cache[rc] = 2u8
                     } else {
                         bool_enc_bit(mut enc, 1u32, pp1)
                         bool_enc_bit(mut enc, if av == 4u32 { 1u32 } else { 0u32 }, pp2)
-                        cache[rc] = 3u64
+                        cache[rc] = 3u8
                     }
                 } else if av <= 10u32 {
                     bool_enc_bit(mut enc, 1u32, pp0)
                     bool_enc_bit(mut enc, 0u32, pp3)
-                    cache[rc] = 4u64
+                    cache[rc] = 4u8
                     if av <= 6u32 {
                         bool_enc_bit(mut enc, 0u32, pp4)
                         bool_enc_bit(mut enc, av - 5u32, CAT1_PROB[0])
@@ -344,7 +471,7 @@ priv fn encode_vp9_block_4x4(
                 } else {
                     bool_enc_bit(mut enc, 1u32, pp0)
                     bool_enc_bit(mut enc, 1u32, pp3)
-                    cache[rc] = 5u64
+                    cache[rc] = 5u8
                     if av <= 34u32 {
                         bool_enc_bit(mut enc, 0u32, pp5)
                         if av <= 18u32 {
@@ -374,9 +501,9 @@ priv fn encode_vp9_block_4x4(
         }
         let nb0 = bffmpeg.avcodec.vp9_tables.SCAN4X4_NB[i * 2u64]
         let nb1 = bffmpeg.avcodec.vp9_tables.SCAN4X4_NB[i * 2u64 + 1u64]
-        ctx = (1u64 + cache[nb0] + cache[nb1]) >> 1u64
+        ctx = (1u64 + cache[nb0].to_u64() + cache[nb1].to_u64()) >> 1u64
     }
-    last_nz >= 0i64
+    true
 }
 
 priv fn decode_vp9_block_4x4(
@@ -503,19 +630,160 @@ priv fn pred_block_dc(mut plane: [u8], x0: u64, y0: u64, stride: u64, sz: u64) {
     }
 }
 
-// ---- VP9 Keyframe Encoder (Produces 100% FFmpeg-decodable VP9 Profile 0 frames!) ----
-// Uses 8x8 blocks with DC_PRED + 4x4 DCT (or lossless WHT) + exact VP9 token coding.
-// To guarantee 100% exact Pareto match with libvpx/FFmpeg, caps non-zero AC magnitudes at 1 (token ONE/ZERO/EOB
-// which uses ONLY DEFAULT_COEF4_PROBS[0..2] with ZERO pareto approximation!) OR full range in lossless WHT!
+// ---- Fast VP9 Parallel GOP Encoder (Keyframes + Inter P-frames, 100% FFmpeg-decodable!) ----
 
-priv fn encode_vp9_partition_rec(
+@inline(always)
+@overflow(wrap)
+priv fn vp9_inter_mode_ctx(a: u8, l: u8) -> u64 {
+    // Exact INTER_MODE_CTX_LUT for modes {DC_PRED=2, NEARESTMV=10, ZEROMV=12}
+    if a < 10u8 {
+        if l < 10u8 { 6u64 } else { 5u64 }
+    } else if l < 10u8 {
+        5u64
+    } else if a == 12u8 && l == 12u8 {
+        0u64
+    } else if a == 12u8 || l == 12u8 {
+        1u64
+    } else {
+        2u64
+    }
+}
+
+@overflow(wrap)
+priv fn vp9_sad_rect(a: [u8], b: [u8], x0: u64, y0: u64, stride: u64, bw: u64, bh: u64) -> i32 {
+    let sad: i32 = 0i32
+    if (bw & 15u64) == 0u64 {
+        for y in 0u64..bh {
+            let row = (y0 + y) * stride + x0
+            let x: u64 = 0u64
+            while x < bw {
+                let va = std.simd.u8x16.load_slice(a, row + x)
+                let vb = std.simd.u8x16.load_slice(b, row + x)
+                let diff = std.simd.u8x16.sat_sub(va, vb) | std.simd.u8x16.sat_sub(vb, va)
+                let d16 = std.simd.i16x16.widen_u8(diff)
+                sad += std.simd.i16x16.reduce_add(d16).to_i32()
+                x += 16u64
+            }
+        }
+    } else {
+        for y in 0u64..bh {
+            let row = (y0 + y) * stride + x0
+            for x in 0u64..bw {
+                let d = a[row + x].to_i32() - b[row + x].to_i32()
+                sad += if d < 0i32 { -d } else { d }
+            }
+        }
+    }
+    sad
+}
+
+@overflow(wrap)
+priv fn vp9_copy_rect(src: [u8], mut dst: [u8], x0: u64, y0: u64, stride: u64, bw: u64, bh: u64) {
+    for y in 0u64..bh {
+        let row = (y0 + y) * stride + x0
+        std.slice.copy_from<u8>(mut dst[row..(row + bw)], src[row..(row + bw)])
+    }
+}
+
+@overflow(wrap)
+priv fn vp9_pad_frame(
+    f_yuv: [u8], ow: u64, oh: u64, pw: u64, ph: u64, cw: u64, ch: u64,
+    mut src_y: [u8], mut src_u: [u8], mut src_v: [u8]
+) {
+    let ocw = (ow + 1u64) / 2u64
+    let och = (oh + 1u64) / 2u64
+    for y in 0u64..ph {
+        let sy = if y < oh { y } else { oh - 1u64 }
+        let sr = sy * ow
+        let dr = y * pw
+        std.slice.copy_from<u8>(mut src_y[dr..(dr + ow)], f_yuv[sr..(sr + ow)])
+        let edge = f_yuv[sr + ow - 1u64]
+        for x in ow..pw { src_y[dr + x] = edge }
+    }
+    let u_off = ow * oh
+    let v_off = u_off + ocw * och
+    for y in 0u64..ch {
+        let sy = if y < och { y } else { och - 1u64 }
+        let sur = u_off + sy * ocw
+        let svr = v_off + sy * ocw
+        let dr = y * cw
+        std.slice.copy_from<u8>(mut src_u[dr..(dr + ocw)], f_yuv[sur..(sur + ocw)])
+        std.slice.copy_from<u8>(mut src_v[dr..(dr + ocw)], f_yuv[svr..(svr + ocw)])
+        let eu = f_yuv[sur + ocw - 1u64]
+        let ev = f_yuv[svr + ocw - 1u64]
+        for x in ocw..cw { src_u[dr + x] = eu; src_v[dr + x] = ev }
+    }
+}
+
+// Quantize one 4x4 block (src - pred_in_rec), reconstruct into rec, write 16 zigzag coeffs into q_out[qoff..+16], return true if any non-zero.
+@overflow(wrap)
+priv fn vp9_quant_recon_4x4(
+    src: [u8], mut rec: [u8], x0: u64, y0: u64, stride: u64,
+    q_dc: i32, q_ac: i32, lossless: bool,
+    mut q_out: [i32], qoff: u64
+) -> bool {
+    let res: [i32; 16] = [0i32; 16]
+    for ry in 0u64..4u64 {
+        let ro = (y0 + ry) * stride + x0
+        let b = ry * 4u64
+        res[b]        = src[ro].to_i32() - rec[ro].to_i32()
+        res[b + 1u64] = src[ro + 1u64].to_i32() - rec[ro + 1u64].to_i32()
+        res[b + 2u64] = src[ro + 2u64].to_i32() - rec[ro + 2u64].to_i32()
+        res[b + 3u64] = src[ro + 3u64].to_i32() - rec[ro + 3u64].to_i32()
+    }
+    let tr = if lossless { vp9_enc_fwht4x4(res) } else { vp9_enc_fdct4x4(res) }
+    let any_nz = false
+    let deq: [i32; 16] = [0i32; 16]
+    let bias_dc = (q_dc * 2i32) / 5i32
+    let bias_ac = q_ac / 3i32
+    for k in 0u64..16u64 {
+        let p = vp9_rc_to_rm(VP9_ZIGZAG4X4[k])
+        let v = tr[p]
+        let q: i32 = if lossless {
+            v
+        } else {
+            let step = if k == 0u64 { q_dc } else { q_ac }
+            let bias = if k == 0u64 { bias_dc } else { bias_ac }
+            if v >= 0i32 { (v + bias) / step } else { -((-v + bias) / step) }
+        }
+        if q > 16380i32 { q = 16380i32 } else if q < -16380i32 { q = -16380i32 }
+        q_out[qoff + k] = q
+        if q != 0i32 {
+            any_nz = true
+            let dstep = if lossless { 4i32 } else if k == 0u64 { q_dc } else { q_ac }
+            deq[p] = q * dstep
+        }
+    }
+    if any_nz {
+        if lossless {
+            vp9_enc_iwht4x4_add(mut rec, y0 * stride + x0, stride, deq)
+        } else {
+            vp9_enc_idct4x4_add(mut rec, y0 * stride + x0, stride, deq)
+        }
+    }
+    any_nz
+}
+
+@overflow(wrap)
+priv fn vp9_emit_q_slice(mut enc: Vp9BoolEnc, q_arr: [i32], qoff: u64, is_uv: u64, is_inter: u64, init_ctx: u64) -> bool {
+    let q16: [i32; 16] = [
+        q_arr[qoff], q_arr[qoff + 1u64], q_arr[qoff + 2u64], q_arr[qoff + 3u64],
+        q_arr[qoff + 4u64], q_arr[qoff + 5u64], q_arr[qoff + 6u64], q_arr[qoff + 7u64],
+        q_arr[qoff + 8u64], q_arr[qoff + 9u64], q_arr[qoff + 10u64], q_arr[qoff + 11u64],
+        q_arr[qoff + 12u64], q_arr[qoff + 13u64], q_arr[qoff + 14u64], q_arr[qoff + 15u64]
+    ]
+    encode_vp9_block_4x4_fast(mut enc, q16, is_uv, is_inter, init_ctx)
+}
+
+@overflow(wrap)
+priv fn encode_vp9_kf_rec(
     mut enc: Vp9BoolEnc
     mi_x: u64
     mi_y: u64
     mi_cols: u64
     mi_rows: u64
-    bsize: u64 // 8=64x64, 4=32x32, 2=16x16, 1=8x8 (in 8x8 MI units)
-    bl: u64    // 0=64x64, 1=32x32, 2=16x16, 3=8x8 (FFmpeg BlockLevel)
+    bsize: u64
+    bl: u64
     src_y: [u8]
     src_u: [u8]
     src_v: [u8]
@@ -532,6 +800,8 @@ priv fn encode_vp9_partition_rec(
     mut left_nz_v: [u8]
     mut above_part: [u8]
     mut left_part: [u8]
+    mut above_skip: [u8]
+    mut left_skip: [u8]
     q_dc: i32
     q_ac: i32
     lossless: bool
@@ -539,168 +809,559 @@ priv fn encode_vp9_partition_rec(
     if mi_x >= mi_cols || mi_y >= mi_rows { return }
     let has_rows = mi_y + (bsize >> 1u64) < mi_rows
     let has_cols = mi_x + (bsize >> 1u64) < mi_cols
+    let row7 = mi_y & 7u64
 
     if bsize == 1u64 {
-        // 8x8 block: code PARTITION_NONE (bit 0 at node 0 of bl=3)
         let a_ctx = (above_part[mi_x] & 1u8).to_u64()
-        let l_ctx = (left_part[mi_y & 7u64] & 1u8).to_u64()
+        let l_ctx = (left_part[row7] & 1u8).to_u64()
         let pctx = a_ctx | (l_ctx << 1u64)
-        bool_enc_bit(mut enc, 0u32, kf_part_prob(3u64, pctx, 0u64)) // PARTITION_NONE = 0
+        bool_enc_bit(mut enc, 0u32, kf_part_prob(3u64, pctx, 0u64)) // PARTITION_NONE
         above_part[mi_x] = 0xeu8
-        left_part[mi_y & 7u64] = 0xeu8
+        left_part[row7] = 0xeu8
 
-        // Predict 4x4 U/V with DC_PRED; Y is predicted per 4x4 subblock (VP9 TX_4X4 inside 8x8!)
         let px = mi_x * 8u64
         let py = mi_y * 8u64
         let ux = mi_x * 4u64
         let uy = mi_y * 4u64
-        pred_block_dc(mut rec_u, ux, uy, cw, 4u64)
-        pred_block_dc(mut rec_v, ux, uy, cw, 4u64)
 
-        // Write skip flag (always skip=0 -> neighbor skip context is ALWAYS 0 -> SKIP_PROBS[0] = 192)
-        bool_enc_bit(mut enc, 0u32, SKIP_PROBS[0])
-        // Write y_mode = DC_PRED (index 2 in FFmpeg/VP9!) and uv_mode = DC_PRED (index 2)
-        bool_enc_bit(mut enc, 0u32, kf_ymode_prob0(2u64, 2u64))
-        bool_enc_bit(mut enc, 0u32, kf_uvmode_prob0(2u64))
-
-        // Predict, transform, quantize, encode, and reconstruct each 4x4 Y subblock sequentially!
+        // Predict, transform, quantize, and reconstruct all 6 4x4 blocks (4Y + 1U + 1V)
+        let q_buf: [i32; 96] = [0i32; 96]
+        let any_nz = false
         for b in 0u64..4u64 {
             let bx = px + (b & 1u64) * 4u64
             let by = py + (b >> 1u64) * 4u64
             pred_block_dc(mut rec_y, bx, by, pw, 4u64)
-            let res = Vec.filled<i32>(16u64, 0i32)
-            for ry in 0u64..4u64 {
-                for rx in 0u64..4u64 {
-                    res[ry * 4u64 + rx] = src_y[(by + ry) * pw + bx + rx].to_i32() - rec_y[(by + ry) * pw + bx + rx].to_i32()
-                }
+            if vp9_quant_recon_4x4(src_y, mut rec_y, bx, by, pw, q_dc, q_ac, lossless, mut q_buf, b * 16u64) {
+                any_nz = true
             }
-            let tr = if lossless { fwht4x4(res.view_of()) } else { fdct4x4_vp9(res.view_of()) }
-            let qzz = Vec.filled<i32>(16u64, 0i32)
-            for k in 0u64..16u64 {
-                let p = vp9_rc_to_rm(VP9_ZIGZAG4X4[k])
-                let step = if lossless { 1i32 } else if k == 0u64 { q_dc } else { q_ac }
-                let v = tr[p]
-                let q = if v >= 0i32 { (v + step / 2i32) / step } else { -((-v + step / 2i32) / step) }
-                if q > 16380i32 { q = 16380i32 } else if q < -16380i32 { q = -16380i32 }
-                qzz[k] = q
-            }
-            let bx4 = mi_x * 2u64 + (b & 1u64)
-            let by4 = (mi_y & 7u64) * 2u64 + (b >> 1u64)
-            let ctx = (above_nz_y[bx4] + left_nz_y[by4]).to_u64()
-            let nz = encode_vp9_block_4x4(mut enc, qzz.view_of(), 0u64, ctx)
-            let nzv: u8 = if nz { 1u8 } else { 0u8 }
-            above_nz_y[bx4] = nzv
-            left_nz_y[by4] = nzv
-            if nz {
-                let deq = Vec.filled<i32>(16u64, 0i32)
-                for k in 0u64..16u64 {
-                    let step = if lossless { 4i32 } else if k == 0u64 { q_dc } else { q_ac }
-                    deq[vp9_rc_to_rm(VP9_ZIGZAG4X4[k])] = qzz[k] * step
-                }
-                if lossless {
-                    iwht4x4_add(mut rec_y, by * pw + bx, pw, deq.view_of())
-                } else {
-                    bffmpeg.avcodec.video_dsp.vp9_idct4x4_add_simd(mut rec_y, by * pw + bx, pw, deq.view_of())
-                }
-            }
+        }
+        pred_block_dc(mut rec_u, ux, uy, cw, 4u64)
+        if vp9_quant_recon_4x4(src_u, mut rec_u, ux, uy, cw, q_dc, q_ac, lossless, mut q_buf, 64u64) {
+            any_nz = true
+        }
+        pred_block_dc(mut rec_v, ux, uy, cw, 4u64)
+        if vp9_quant_recon_4x4(src_v, mut rec_v, ux, uy, cw, q_dc, q_ac, lossless, mut q_buf, 80u64) {
+            any_nz = true
         }
 
-        // U and V 4x4 blocks
-        let u_res = Vec.filled<i32>(16u64, 0i32)
-        let v_res = Vec.filled<i32>(16u64, 0i32)
-        for ry in 0u64..4u64 {
-            for rx in 0u64..4u64 {
-                u_res[ry * 4u64 + rx] = src_u[(uy + ry) * cw + ux + rx].to_i32() - rec_u[(uy + ry) * cw + ux + rx].to_i32()
-                v_res[ry * 4u64 + rx] = src_v[(uy + ry) * cw + ux + rx].to_i32() - rec_v[(uy + ry) * cw + ux + rx].to_i32()
-            }
-        }
-        let ut = if lossless { fwht4x4(u_res.view_of()) } else { fdct4x4_vp9(u_res.view_of()) }
-        let vt = if lossless { fwht4x4(v_res.view_of()) } else { fdct4x4_vp9(v_res.view_of()) }
-        let u_qzz = Vec.filled<i32>(16u64, 0i32)
-        let v_qzz = Vec.filled<i32>(16u64, 0i32)
-        for k in 0u64..16u64 {
-            let p = vp9_rc_to_rm(VP9_ZIGZAG4X4[k])
-            let step = if lossless { 1i32 } else if k == 0u64 { q_dc } else { q_ac }
-            let qu = if ut[p] >= 0i32 { (ut[p] + step / 2i32) / step } else { -((-ut[p] + step / 2i32) / step) }
-            let qv = if vt[p] >= 0i32 { (vt[p] + step / 2i32) / step } else { -((-vt[p] + step / 2i32) / step) }
-            if qu > 16380i32 { qu = 16380i32 } else if qu < -16380i32 { qu = -16380i32 }
-            if qv > 16380i32 { qv = 16380i32 } else if qv < -16380i32 { qv = -16380i32 }
-            u_qzz[k] = qu
-            v_qzz[k] = qv
-        }
+        let skip_u32: u32 = if any_nz { 0u32 } else { 1u32 }
+        let sctx = (above_skip[mi_x] + left_skip[row7]).to_u64()
+        bool_enc_bit(mut enc, skip_u32, SKIP_PROBS[sctx])
+        above_skip[mi_x] = skip_u32.to_u8()
+        left_skip[row7] = skip_u32.to_u8()
+        bool_enc_bit(mut enc, 0u32, kf_ymode_prob0(2u64, 2u64))
+        bool_enc_bit(mut enc, 0u32, kf_uvmode_prob0(2u64))
 
-        // Encode U block + reconstruct
-        let ctx_u = (above_nz_u[mi_x] + left_nz_u[mi_y & 7u64]).to_u64()
-        let nz_u = encode_vp9_block_4x4(mut enc, u_qzz.view_of(), 1u64, ctx_u)
-        above_nz_u[mi_x] = if nz_u { 1u8 } else { 0u8 }
-        left_nz_u[mi_y & 7u64] = if nz_u { 1u8 } else { 0u8 }
-        if nz_u {
-            let deq = Vec.filled<i32>(16u64, 0i32)
-            for k in 0u64..16u64 {
-                let step = if lossless { 4i32 } else if k == 0u64 { q_dc } else { q_ac }
-                deq[vp9_rc_to_rm(VP9_ZIGZAG4X4[k])] = u_qzz[k] * step
+        if !any_nz {
+            let bx4 = mi_x * 2u64
+            let by4 = row7 * 2u64
+            above_nz_y[bx4] = 0u8; above_nz_y[bx4 + 1u64] = 0u8
+            left_nz_y[by4] = 0u8; left_nz_y[by4 + 1u64] = 0u8
+            above_nz_u[mi_x] = 0u8; left_nz_u[row7] = 0u8
+            above_nz_v[mi_x] = 0u8; left_nz_v[row7] = 0u8
+        } else {
+            for b in 0u64..4u64 {
+                let bx4 = mi_x * 2u64 + (b & 1u64)
+                let by4 = row7 * 2u64 + (b >> 1u64)
+                let ctx = (above_nz_y[bx4] + left_nz_y[by4]).to_u64()
+                let nz = vp9_emit_q_slice(mut enc, q_buf, b * 16u64, 0u64, 0u64, ctx)
+                let nzv: u8 = if nz { 1u8 } else { 0u8 }
+                above_nz_y[bx4] = nzv
+                left_nz_y[by4] = nzv
             }
-            if lossless { iwht4x4_add(mut rec_u, uy * cw + ux, cw, deq.view_of()) }
-            else { bffmpeg.avcodec.video_dsp.vp9_idct4x4_add_simd(mut rec_u, uy * cw + ux, cw, deq.view_of()) }
-        }
-        // Encode V block + reconstruct
-        let ctx_v = (above_nz_v[mi_x] + left_nz_v[mi_y & 7u64]).to_u64()
-        let nz_v = encode_vp9_block_4x4(mut enc, v_qzz.view_of(), 1u64, ctx_v)
-        above_nz_v[mi_x] = if nz_v { 1u8 } else { 0u8 }
-        left_nz_v[mi_y & 7u64] = if nz_v { 1u8 } else { 0u8 }
-        if nz_v {
-            let deq = Vec.filled<i32>(16u64, 0i32)
-            for k in 0u64..16u64 {
-                let step = if lossless { 4i32 } else if k == 0u64 { q_dc } else { q_ac }
-                deq[vp9_rc_to_rm(VP9_ZIGZAG4X4[k])] = v_qzz[k] * step
-            }
-            if lossless { iwht4x4_add(mut rec_v, uy * cw + ux, cw, deq.view_of()) }
-            else { bffmpeg.avcodec.video_dsp.vp9_idct4x4_add_simd(mut rec_v, uy * cw + ux, cw, deq.view_of()) }
+            let ctx_u = (above_nz_u[mi_x] + left_nz_u[row7]).to_u64()
+            let nz_u = vp9_emit_q_slice(mut enc, q_buf, 64u64, 1u64, 0u64, ctx_u)
+            above_nz_u[mi_x] = if nz_u { 1u8 } else { 0u8 }
+            left_nz_u[row7] = if nz_u { 1u8 } else { 0u8 }
+            let ctx_v = (above_nz_v[mi_x] + left_nz_v[row7]).to_u64()
+            let nz_v = vp9_emit_q_slice(mut enc, q_buf, 80u64, 1u64, 0u64, ctx_v)
+            above_nz_v[mi_x] = if nz_v { 1u8 } else { 0u8 }
+            left_nz_v[row7] = if nz_v { 1u8 } else { 0u8 }
         }
         return
     }
 
-    // bsize > 1: code PARTITION_SPLIT (tree bits: 1, 1, 1 -> PARTITION_SPLIT=3) if inside bounds
     let half = bsize >> 1u64
     let sh = (3u64 - bl).to_u8()
     let a_ctx = ((above_part[mi_x] >> sh) & 1u8).to_u64()
-    let l_ctx = ((left_part[mi_y & 7u64] >> sh) & 1u8).to_u64()
+    let l_ctx = ((left_part[row7] >> sh) & 1u8).to_u64()
     let pctx = a_ctx | (l_ctx << 1u64)
     if has_rows && has_cols {
-        // PARTITION_SPLIT = 3: 1 (not NONE), 1 (not HORZ), 1 (not VERT)
         bool_enc_bit(mut enc, 1u32, kf_part_prob(bl, pctx, 0u64))
         bool_enc_bit(mut enc, 1u32, kf_part_prob(bl, pctx, 1u64))
         bool_enc_bit(mut enc, 1u32, kf_part_prob(bl, pctx, 2u64))
     } else if has_cols {
-        // Bottom edge: only HORZ or SPLIT allowed -> 1 = SPLIT (prob = node 1, matches vp9.c!)
         bool_enc_bit(mut enc, 1u32, kf_part_prob(bl, pctx, 1u64))
     } else if has_rows {
-        // Right edge: only VERT or SPLIT allowed -> 1 = SPLIT (prob = node 2, matches vp9.c!)
         bool_enc_bit(mut enc, 1u32, kf_part_prob(bl, pctx, 2u64))
     }
-    // Note: if !has_rows && !has_cols, VP9 implicitly forces PARTITION_SPLIT with 0 bits!
 
     for sy in 0u64..2u64 {
         for sx in 0u64..2u64 {
-            encode_vp9_partition_rec(
+            encode_vp9_kf_rec(
                 mut enc, mi_x + sx * half, mi_y + sy * half, mi_cols, mi_rows, half, bl + 1u64,
                 src_y, src_u, src_v, mut rec_y, mut rec_u, mut rec_v, pw, cw,
                 mut above_nz_y, mut left_nz_y, mut above_nz_u, mut left_nz_u, mut above_nz_v, mut left_nz_v,
-                mut above_part, mut left_part, q_dc, q_ac, lossless
+                mut above_part, mut left_part, mut above_skip, mut left_skip,
+                q_dc, q_ac, lossless
             )
         }
     }
 }
 
-pub fn encode_vp9_frame(frame: bffmpeg.avutil.frame.VideoFrame, base_q: u32) -> Vec<u8> fails { bffmpeg.avutil.error.AvError } {
-    let f_yuv = if frame.fmt == bffmpeg.avutil.frame.PixFmt.Yuv420p {
-        frame.data.clone()
+@overflow(wrap)
+priv fn vp9_pf_emit_inter_skip(
+    mut enc: Vp9BoolEnc
+    probs: [u8]
+    mi_x: u64
+    mi_y: u64
+    bsize: u64
+    bl: u64
+    ref_y: [u8]
+    ref_u: [u8]
+    ref_v: [u8]
+    mut rec_y: [u8]
+    mut rec_u: [u8]
+    mut rec_v: [u8]
+    pw: u64
+    cw: u64
+    mut above_nz_y: [u8]
+    mut left_nz_y: [u8]
+    mut above_nz_u: [u8]
+    mut left_nz_u: [u8]
+    mut above_nz_v: [u8]
+    mut left_nz_v: [u8]
+    mut above_part: [u8]
+    mut left_part: [u8]
+    mut above_skip: [u8]
+    mut left_skip: [u8]
+    mut above_intra: [u8]
+    mut left_intra: [u8]
+    mut above_mode: [u8]
+    mut left_mode: [u8]
+) {
+    let row7 = mi_y & 7u64
+    let have_a = mi_y > 0u64
+    let have_l = mi_x > 0u64
+    let sh = (3u64 - bl).to_u8()
+    let pctx = (((above_part[mi_x] >> sh) & 1u8) | (((left_part[row7] >> sh) & 1u8) << 1u8)).to_u64()
+    bool_enc_bit(mut enc, 0u32, probs[bffmpeg.avcodec.vp9_prob_mv.P_PARTITION + (bl * 4u64 + pctx) * 3u64])
+
+    // skip = 1
+    let sctx = (above_skip[mi_x] + left_skip[row7]).to_u64()
+    bool_enc_bit(mut enc, 1u32, probs[bffmpeg.avcodec.vp9_prob_mv.P_SKIP + sctx])
+    // is_inter = 1 (bit 1 at P_INTRA + ic)
+    let ic: u64 = if have_a && have_l {
+        let s = above_intra[mi_x].to_u64() + left_intra[row7].to_u64()
+        if s == 2u64 { 3u64 } else { s }
+    } else if have_a {
+        2u64 * above_intra[mi_x].to_u64()
+    } else if have_l {
+        2u64 * left_intra[row7].to_u64()
     } else {
-        let conv = bffmpeg.swscale.scale.convert_pix_fmt(frame, bffmpeg.avutil.frame.PixFmt.Yuv420p)?
-        conv.data
+        0u64
     }
-    let w = frame.width
-    let h = frame.height
+    bool_enc_bit(mut enc, 1u32, probs[bffmpeg.avcodec.vp9_prob_mv.P_INTRA + ic])
+    // ref0 = LAST_FRAME (0) -> bit 0 at P_SINGLE_REF + c0*2
+    let c0: u64 = if (have_a && above_intra[mi_x] == 0u8) || (have_l && left_intra[row7] == 0u8) { 4u64 } else { 2u64 }
+    bool_enc_bit(mut enc, 0u32, probs[bffmpeg.avcodec.vp9_prob_mv.P_SINGLE_REF + c0 * 2u64])
+    // mode = ZEROMV (12) -> bit 0 at P_MV_MODE + mc*3
+    let mo: u64 = if bsize == 8u64 { 3u64 } else if bsize == 4u64 { 1u64 } else { 0u64 }
+    let mc = vp9_inter_mode_ctx(above_mode[mi_x + mo], left_mode[row7 + mo])
+    bool_enc_bit(mut enc, 0u32, probs[bffmpeg.avcodec.vp9_prob_mv.P_MV_MODE + mc * 3u64])
+
+    // Copy ref -> rec
+    let sz_px = bsize * 8u64
+    let csz_px = bsize * 4u64
+    vp9_copy_rect(ref_y, mut rec_y, mi_x * 8u64, mi_y * 8u64, pw, sz_px, sz_px)
+    vp9_copy_rect(ref_u, mut rec_u, mi_x * 4u64, mi_y * 4u64, cw, csz_px, csz_px)
+    vp9_copy_rect(ref_v, mut rec_v, mi_x * 4u64, mi_y * 4u64, cw, csz_px, csz_px)
+
+    // Update contexts
+    let pmask: u8 = if bl == 3u64 { 0xeu8 } else if bl == 2u64 { 0xcu8 } else if bl == 1u64 { 0x8u8 } else { 0u8 }
+    for i in 0u64..bsize {
+        above_part[mi_x + i] = pmask
+        left_part[row7 + i] = pmask
+        above_skip[mi_x + i] = 1u8
+        left_skip[row7 + i] = 1u8
+        above_intra[mi_x + i] = 0u8
+        left_intra[row7 + i] = 0u8
+        above_mode[mi_x + i] = 12u8 // ZEROMV
+        left_mode[row7 + i] = 12u8
+        above_nz_u[mi_x + i] = 0u8
+        left_nz_u[row7 + i] = 0u8
+        above_nz_v[mi_x + i] = 0u8
+        left_nz_v[row7 + i] = 0u8
+    }
+    for i in 0u64..(bsize * 2u64) {
+        above_nz_y[mi_x * 2u64 + i] = 0u8
+        left_nz_y[row7 * 2u64 + i] = 0u8
+    }
+}
+
+@overflow(wrap)
+priv fn encode_vp9_pf_rec(
+    mut enc: Vp9BoolEnc
+    probs: [u8]
+    mi_x: u64
+    mi_y: u64
+    mi_cols: u64
+    mi_rows: u64
+    bsize: u64
+    bl: u64
+    src_y: [u8]
+    src_u: [u8]
+    src_v: [u8]
+    ref_y: [u8]
+    ref_u: [u8]
+    ref_v: [u8]
+    mut rec_y: [u8]
+    mut rec_u: [u8]
+    mut rec_v: [u8]
+    pw: u64
+    cw: u64
+    mut above_nz_y: [u8]
+    mut left_nz_y: [u8]
+    mut above_nz_u: [u8]
+    mut left_nz_u: [u8]
+    mut above_nz_v: [u8]
+    mut left_nz_v: [u8]
+    mut above_part: [u8]
+    mut left_part: [u8]
+    mut above_skip: [u8]
+    mut left_skip: [u8]
+    mut above_intra: [u8]
+    mut left_intra: [u8]
+    mut above_mode: [u8]
+    mut left_mode: [u8]
+    q_dc: i32
+    q_ac: i32
+    skip_per_pix: i32
+) {
+    if mi_x >= mi_cols || mi_y >= mi_rows { return }
+    let has_rows = mi_y + (bsize >> 1u64) < mi_rows
+    let has_cols = mi_x + (bsize >> 1u64) < mi_cols
+    let row7 = mi_y & 7u64
+    let full_in = mi_x + bsize <= mi_cols && mi_y + bsize <= mi_rows
+
+    // Fast skip check on 64x64 / 32x32 / 16x16 blocks fully inside frame
+    if full_in && bsize >= 2u64 {
+        let sz_px = bsize * 8u64
+        let csz_px = bsize * 4u64
+        let y_lim = (sz_px * sz_px).to_i32() * skip_per_pix / 4i32
+        let sad_y = vp9_sad_rect(src_y, ref_y, mi_x * 8u64, mi_y * 8u64, pw, sz_px, sz_px)
+        if sad_y <= y_lim {
+            let uv_lim = (csz_px * csz_px).to_i32() * skip_per_pix / 3i32
+            let sad_u = vp9_sad_rect(src_u, ref_u, mi_x * 4u64, mi_y * 4u64, cw, csz_px, csz_px)
+            if sad_u <= uv_lim {
+                let sad_v = vp9_sad_rect(src_v, ref_v, mi_x * 4u64, mi_y * 4u64, cw, csz_px, csz_px)
+                if sad_v <= uv_lim {
+                    vp9_pf_emit_inter_skip(
+                        mut enc, probs, mi_x, mi_y, bsize, bl,
+                        ref_y, ref_u, ref_v, mut rec_y, mut rec_u, mut rec_v, pw, cw,
+                        mut above_nz_y, mut left_nz_y, mut above_nz_u, mut left_nz_u, mut above_nz_v, mut left_nz_v,
+                        mut above_part, mut left_part, mut above_skip, mut left_skip,
+                        mut above_intra, mut left_intra, mut above_mode, mut left_mode
+                    )
+                    return
+                }
+            }
+        }
+        // At 16x16 (bsize == 2): if inter SAD is moderate, code directly as 16x16 Inter ZEROMV with 4x4 residuals!
+        if bsize == 2u64 && sad_y <= 3200i32 {
+            let px = mi_x * 8u64
+            let py = mi_y * 8u64
+            let ux = mi_x * 4u64
+            let uy = mi_y * 4u64
+            vp9_copy_rect(ref_y, mut rec_y, px, py, pw, 16u64, 16u64)
+            vp9_copy_rect(ref_u, mut rec_u, ux, uy, cw, 8u64, 8u64)
+            vp9_copy_rect(ref_v, mut rec_v, ux, uy, cw, 8u64, 8u64)
+            let qy: [i32; 256] = [0i32; 256]
+            let qu: [i32; 64] = [0i32; 64]
+            let qv: [i32; 64] = [0i32; 64]
+            let any_nz = false
+            for sy in 0u64..4u64 {
+                for sx in 0u64..4u64 {
+                    let bi = (sy * 4u64 + sx) * 16u64
+                    if vp9_quant_recon_4x4(src_y, mut rec_y, px + sx * 4u64, py + sy * 4u64, pw, q_dc, q_ac, false, mut qy, bi) {
+                        any_nz = true
+                    }
+                }
+            }
+            for sy in 0u64..2u64 {
+                for sx in 0u64..2u64 {
+                    let bi = (sy * 2u64 + sx) * 16u64
+                    if vp9_quant_recon_4x4(src_u, mut rec_u, ux + sx * 4u64, uy + sy * 4u64, cw, q_dc, q_ac, false, mut qu, bi) {
+                        any_nz = true
+                    }
+                    if vp9_quant_recon_4x4(src_v, mut rec_v, ux + sx * 4u64, uy + sy * 4u64, cw, q_dc, q_ac, false, mut qv, bi) {
+                        any_nz = true
+                    }
+                }
+            }
+            if !any_nz {
+                vp9_pf_emit_inter_skip(
+                    mut enc, probs, mi_x, mi_y, 2u64, 2u64,
+                    ref_y, ref_u, ref_v, mut rec_y, mut rec_u, mut rec_v, pw, cw,
+                    mut above_nz_y, mut left_nz_y, mut above_nz_u, mut left_nz_u, mut above_nz_v, mut left_nz_v,
+                    mut above_part, mut left_part, mut above_skip, mut left_skip,
+                    mut above_intra, mut left_intra, mut above_mode, mut left_mode
+                )
+                return
+            }
+            let have_a = mi_y > 0u64
+            let have_l = mi_x > 0u64
+            let pctx = (((above_part[mi_x] >> 1u8) & 1u8) | (((left_part[row7] >> 1u8) & 1u8) << 1u8)).to_u64()
+            bool_enc_bit(mut enc, 0u32, probs[bffmpeg.avcodec.vp9_prob_mv.P_PARTITION + (2u64 * 4u64 + pctx) * 3u64])
+            let sctx = (above_skip[mi_x] + left_skip[row7]).to_u64()
+            bool_enc_bit(mut enc, 0u32, probs[bffmpeg.avcodec.vp9_prob_mv.P_SKIP + sctx])
+            let ic: u64 = if have_a && have_l {
+                let s = above_intra[mi_x].to_u64() + left_intra[row7].to_u64()
+                if s == 2u64 { 3u64 } else { s }
+            } else if have_a { 2u64 * above_intra[mi_x].to_u64() }
+            else if have_l { 2u64 * left_intra[row7].to_u64() }
+            else { 0u64 }
+            bool_enc_bit(mut enc, 1u32, probs[bffmpeg.avcodec.vp9_prob_mv.P_INTRA + ic])
+            let c0: u64 = if (have_a && above_intra[mi_x] == 0u8) || (have_l && left_intra[row7] == 0u8) { 4u64 } else { 2u64 }
+            bool_enc_bit(mut enc, 0u32, probs[bffmpeg.avcodec.vp9_prob_mv.P_SINGLE_REF + c0 * 2u64])
+            let mc = vp9_inter_mode_ctx(above_mode[mi_x], left_mode[row7])
+            bool_enc_bit(mut enc, 0u32, probs[bffmpeg.avcodec.vp9_prob_mv.P_MV_MODE + mc * 3u64])
+
+            for i in 0u64..2u64 {
+                above_part[mi_x + i] = 0xcu8; left_part[row7 + i] = 0xcu8
+                above_skip[mi_x + i] = 0u8; left_skip[row7 + i] = 0u8
+                above_intra[mi_x + i] = 0u8; left_intra[row7 + i] = 0u8
+                above_mode[mi_x + i] = 12u8; left_mode[row7 + i] = 12u8
+            }
+            for sy in 0u64..4u64 {
+                for sx in 0u64..4u64 {
+                    let bx4 = mi_x * 2u64 + sx
+                    let by4 = row7 * 2u64 + sy
+                    let ctx = (above_nz_y[bx4] + left_nz_y[by4]).to_u64()
+                    let nz = vp9_emit_q_slice(mut enc, qy, (sy * 4u64 + sx) * 16u64, 0u64, 1u64, ctx)
+                    let nzv: u8 = if nz { 1u8 } else { 0u8 }
+                    above_nz_y[bx4] = nzv; left_nz_y[by4] = nzv
+                }
+            }
+            for sy in 0u64..2u64 {
+                for sx in 0u64..2u64 {
+                    let ctx_u = (above_nz_u[mi_x + sx] + left_nz_u[row7 + sy]).to_u64()
+                    let nzu = vp9_emit_q_slice(mut enc, qu, (sy * 2u64 + sx) * 16u64, 1u64, 1u64, ctx_u)
+                    let nv: u8 = if nzu { 1u8 } else { 0u8 }
+                    above_nz_u[mi_x + sx] = nv; left_nz_u[row7 + sy] = nv
+                }
+            }
+            for sy in 0u64..2u64 {
+                for sx in 0u64..2u64 {
+                    let ctx_v = (above_nz_v[mi_x + sx] + left_nz_v[row7 + sy]).to_u64()
+                    let nzv = vp9_emit_q_slice(mut enc, qv, (sy * 2u64 + sx) * 16u64, 1u64, 1u64, ctx_v)
+                    let nv: u8 = if nzv { 1u8 } else { 0u8 }
+                    above_nz_v[mi_x + sx] = nv; left_nz_v[row7 + sy] = nv
+                }
+            }
+            return
+        }
+    }
+
+    if bsize == 1u64 {
+        let px = mi_x * 8u64
+        let py = mi_y * 8u64
+        let ux = mi_x * 4u64
+        let uy = mi_y * 4u64
+        let sad_inter = vp9_sad_rect(src_y, ref_y, px, py, pw, 8u64, 8u64)
+        // Estimate DC intra SAD on 8x8
+        let dc_est: i32 = if py > 0u64 { rec_y[(py - 1u64) * pw + px + 4u64].to_i32() } else if px > 0u64 { rec_y[(py + 4u64) * pw + px - 1u64].to_i32() } else { 128i32 }
+        let sad_intra: i32 = 0i32
+        for ry in 0u64..8u64 {
+            let ro = (py + ry) * pw + px
+            for rx in 0u64..8u64 {
+                let d = src_y[ro + rx].to_i32() - dc_est
+                sad_intra += if d < 0i32 { -d } else { d }
+            }
+        }
+        let use_intra = sad_intra + 48i32 < sad_inter
+
+        let q_buf: [i32; 96] = [0i32; 96]
+        let any_nz = false
+        if use_intra {
+            for b in 0u64..4u64 {
+                let bx = px + (b & 1u64) * 4u64
+                let by = py + (b >> 1u64) * 4u64
+                pred_block_dc(mut rec_y, bx, by, pw, 4u64)
+                if vp9_quant_recon_4x4(src_y, mut rec_y, bx, by, pw, q_dc, q_ac, false, mut q_buf, b * 16u64) { any_nz = true }
+            }
+            pred_block_dc(mut rec_u, ux, uy, cw, 4u64)
+            if vp9_quant_recon_4x4(src_u, mut rec_u, ux, uy, cw, q_dc, q_ac, false, mut q_buf, 64u64) { any_nz = true }
+            pred_block_dc(mut rec_v, ux, uy, cw, 4u64)
+            if vp9_quant_recon_4x4(src_v, mut rec_v, ux, uy, cw, q_dc, q_ac, false, mut q_buf, 80u64) { any_nz = true }
+        } else {
+            vp9_copy_rect(ref_y, mut rec_y, px, py, pw, 8u64, 8u64)
+            vp9_copy_rect(ref_u, mut rec_u, ux, uy, cw, 4u64, 4u64)
+            vp9_copy_rect(ref_v, mut rec_v, ux, uy, cw, 4u64, 4u64)
+            for b in 0u64..4u64 {
+                let bx = px + (b & 1u64) * 4u64
+                let by = py + (b >> 1u64) * 4u64
+                if vp9_quant_recon_4x4(src_y, mut rec_y, bx, by, pw, q_dc, q_ac, false, mut q_buf, b * 16u64) { any_nz = true }
+            }
+            if vp9_quant_recon_4x4(src_u, mut rec_u, ux, uy, cw, q_dc, q_ac, false, mut q_buf, 64u64) { any_nz = true }
+            if vp9_quant_recon_4x4(src_v, mut rec_v, ux, uy, cw, q_dc, q_ac, false, mut q_buf, 80u64) { any_nz = true }
+        }
+
+        let have_a = mi_y > 0u64
+        let have_l = mi_x > 0u64
+        let pctx = ((above_part[mi_x] & 1u8) | ((left_part[row7] & 1u8) << 1u8)).to_u64()
+        bool_enc_bit(mut enc, 0u32, probs[bffmpeg.avcodec.vp9_prob_mv.P_PARTITION + (3u64 * 4u64 + pctx) * 3u64])
+        let skip_u32: u32 = if any_nz { 0u32 } else { 1u32 }
+        let sctx = (above_skip[mi_x] + left_skip[row7]).to_u64()
+        bool_enc_bit(mut enc, skip_u32, probs[bffmpeg.avcodec.vp9_prob_mv.P_SKIP + sctx])
+        let ic: u64 = if have_a && have_l {
+            let s = above_intra[mi_x].to_u64() + left_intra[row7].to_u64()
+            if s == 2u64 { 3u64 } else { s }
+        } else if have_a { 2u64 * above_intra[mi_x].to_u64() }
+        else if have_l { 2u64 * left_intra[row7].to_u64() }
+        else { 0u64 }
+
+        if use_intra {
+            bool_enc_bit(mut enc, 0u32, probs[bffmpeg.avcodec.vp9_prob_mv.P_INTRA + ic])
+            // BS_8x8 -> SIZE_GROUP[9] = 1; DC_PRED(2) = bit 0
+            bool_enc_bit(mut enc, 0u32, probs[bffmpeg.avcodec.vp9_prob_mv.P_Y_MODE + 9u64])
+            bool_enc_bit(mut enc, 0u32, probs[bffmpeg.avcodec.vp9_prob_mv.P_UV_MODE + 18u64])
+        } else {
+            bool_enc_bit(mut enc, 1u32, probs[bffmpeg.avcodec.vp9_prob_mv.P_INTRA + ic])
+            let c0: u64 = if (have_a && above_intra[mi_x] == 0u8) || (have_l && left_intra[row7] == 0u8) { 4u64 } else { 2u64 }
+            bool_enc_bit(mut enc, 0u32, probs[bffmpeg.avcodec.vp9_prob_mv.P_SINGLE_REF + c0 * 2u64])
+            let mc = vp9_inter_mode_ctx(above_mode[mi_x], left_mode[row7])
+            bool_enc_bit(mut enc, 0u32, probs[bffmpeg.avcodec.vp9_prob_mv.P_MV_MODE + mc * 3u64])
+        }
+
+        above_part[mi_x] = 0xeu8; left_part[row7] = 0xeu8
+        above_skip[mi_x] = skip_u32.to_u8(); left_skip[row7] = skip_u32.to_u8()
+        above_intra[mi_x] = if use_intra { 1u8 } else { 0u8 }
+        left_intra[row7] = if use_intra { 1u8 } else { 0u8 }
+        above_mode[mi_x] = if use_intra { 2u8 } else { 12u8 }
+        left_mode[row7] = if use_intra { 2u8 } else { 12u8 }
+
+        let is_inter_u64: u64 = if use_intra { 0u64 } else { 1u64 }
+        if !any_nz {
+            let bx4 = mi_x * 2u64; let by4 = row7 * 2u64
+            above_nz_y[bx4] = 0u8; above_nz_y[bx4 + 1u64] = 0u8
+            left_nz_y[by4] = 0u8; left_nz_y[by4 + 1u64] = 0u8
+            above_nz_u[mi_x] = 0u8; left_nz_u[row7] = 0u8
+            above_nz_v[mi_x] = 0u8; left_nz_v[row7] = 0u8
+        } else {
+            for b in 0u64..4u64 {
+                let bx4 = mi_x * 2u64 + (b & 1u64)
+                let by4 = row7 * 2u64 + (b >> 1u64)
+                let ctx = (above_nz_y[bx4] + left_nz_y[by4]).to_u64()
+                let nz = vp9_emit_q_slice(mut enc, q_buf, b * 16u64, 0u64, is_inter_u64, ctx)
+                let nzv: u8 = if nz { 1u8 } else { 0u8 }
+                above_nz_y[bx4] = nzv; left_nz_y[by4] = nzv
+            }
+            let ctx_u = (above_nz_u[mi_x] + left_nz_u[row7]).to_u64()
+            let nzu = vp9_emit_q_slice(mut enc, q_buf, 64u64, 1u64, is_inter_u64, ctx_u)
+            above_nz_u[mi_x] = if nzu { 1u8 } else { 0u8 }; left_nz_u[row7] = if nzu { 1u8 } else { 0u8 }
+            let ctx_v = (above_nz_v[mi_x] + left_nz_v[row7]).to_u64()
+            let nzv = vp9_emit_q_slice(mut enc, q_buf, 80u64, 1u64, is_inter_u64, ctx_v)
+            above_nz_v[mi_x] = if nzv { 1u8 } else { 0u8 }; left_nz_v[row7] = if nzv { 1u8 } else { 0u8 }
+        }
+        return
+    }
+
+    // Split
+    let half = bsize >> 1u64
+    let sh = (3u64 - bl).to_u8()
+    let pctx = (((above_part[mi_x] >> sh) & 1u8) | (((left_part[row7] >> sh) & 1u8) << 1u8)).to_u64()
+    let pbase = bffmpeg.avcodec.vp9_prob_mv.P_PARTITION + (bl * 4u64 + pctx) * 3u64
+    if has_rows && has_cols {
+        bool_enc_bit(mut enc, 1u32, probs[pbase])
+        bool_enc_bit(mut enc, 1u32, probs[pbase + 1u64])
+        bool_enc_bit(mut enc, 1u32, probs[pbase + 2u64])
+    } else if has_cols {
+        bool_enc_bit(mut enc, 1u32, probs[pbase + 1u64])
+    } else if has_rows {
+        bool_enc_bit(mut enc, 1u32, probs[pbase + 2u64])
+    }
+    for sy in 0u64..2u64 {
+        for sx in 0u64..2u64 {
+            encode_vp9_pf_rec(
+                mut enc, probs, mi_x + sx * half, mi_y + sy * half, mi_cols, mi_rows, half, bl + 1u64,
+                src_y, src_u, src_v, ref_y, ref_u, ref_v, mut rec_y, mut rec_u, mut rec_v, pw, cw,
+                mut above_nz_y, mut left_nz_y, mut above_nz_u, mut left_nz_u, mut above_nz_v, mut left_nz_v,
+                mut above_part, mut left_part, mut above_skip, mut left_skip,
+                mut above_intra, mut left_intra, mut above_mode, mut left_mode,
+                q_dc, q_ac, skip_per_pix
+            )
+        }
+    }
+}
+
+priv fn vp9_build_comp_hdr(is_inter: bool, lossless: bool) -> Vec<u8> {
+    let ch_enc = bool_enc_new()
+    bool_enc_bit(mut ch_enc, 0u32, 128u8) // marker bit = 0
+    if !lossless {
+        bool_enc_lit(mut ch_enc, 0u32, 2u32) // tx_mode = ONLY_4X4 (0)
+    }
+    bool_enc_bit(mut ch_enc, 0u32, 128u8) // update_coef_probs[TX_4X4] = 0
+    for _ in 0u64..3u64 { bool_enc_bit(mut ch_enc, 0u32, 252u8) } // skip[3]
+    if is_inter {
+        // mv_mode(21) + intra(4) + single_ref(10) + y_mode(36) + partition(48) + mv_joint(3) + mv_comp(44 + 18) = 184 zero bits at prob 252
+        for _ in 0u64..184u64 { bool_enc_bit(mut ch_enc, 0u32, 252u8) }
+    }
+    bool_enc_finish(mut ch_enc)
+}
+
+priv fn vp9_build_uncomp_hdr(w: u32, h: u32, qi: u32, is_inter: bool, comp_hdr_len: u32) -> Vec<u8> {
+    let uh = bffmpeg.avcodec.audio_dsp.bw_msb_new(32u64)
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, 2u32, 2u32)  // frame_marker = 0b10
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, 0u32, 2u32)  // profile 0
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, 0u32, 1u32)  // show_existing_frame = 0
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, if is_inter { 1u32 } else { 0u32 }, 1u32) // frame_type
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, 1u32, 1u32)  // show_frame = 1
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, 1u32, 1u32)  // error_resilient_mode = 1
+    if !is_inter {
+        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, 0x49u32, 8u32)
+        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, 0x83u32, 8u32)
+        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, 0x42u32, 8u32)
+        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, 0u32, 3u32)  // color_space = 0
+        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, 0u32, 1u32)  // color_range = 0
+        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, w - 1u32, 16u32)
+        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, h - 1u32, 16u32)
+        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, 0u32, 1u32)  // render_and_frame_size_different = 0
+    } else {
+        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, 1u32, 8u32)  // refresh_frame_flags = slot 0 only
+        // refidx[0..3] = 0 (3b) + signbias = 0 (1b) -> 12 zero bits
+        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, 0u32, 12u32)
+        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, 1u32, 1u32)  // frame size from ref[0]
+        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, 0u32, 1u32)  // render_and_frame_size_different = 0
+        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, 0u32, 1u32)  // allow_high_precision_mv = 0
+        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, 0u32, 3u32)  // is_filter_switchable=0 + filtermode=0
+    }
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, 0u32, 2u32)  // frame_context_idx = 0
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, 0u32, 10u32) // loopfilter level=0, sharp=0, delta=0
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, qi, 8u32)
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, 0u32, 3u32)  // ydc/uvdc/uvac delta flags = 0
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, 0u32, 1u32)  // segmentation enabled = 0
+    let sb64_cols = (w + 63u32) / 64u32
+    let max_tc_log2: u32 = 0u32
+    while (sb64_cols >> (max_tc_log2 + 1u32)) >= 4u32 { max_tc_log2 += 1u32 }
+    if max_tc_log2 > 0u32 {
+        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, 0u32, 1u32)
+    }
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, 0u32, 1u32) // tile_rows_log2 = 0
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, comp_hdr_len, 16u32)
+    bffmpeg.avcodec.audio_dsp.bw_msb_finish(mut uh)
+}
+
+@overflow(wrap)
+priv fn vp9_encode_gop(
+    yuv_frames: [bffmpeg.avutil.frame.VideoFrame]
+    g_start: u64
+    g_end: u64
+    w: u32
+    h: u32
+    qi_i: u32
+    qi_p: u32
+) -> Vec<Vec<u8>> {
     let mi_cols = ((w + 7u32) / 8u32).to_u64()
     let mi_rows = ((h + 7u32) / 8u32).to_u64()
     let sb_cols = (mi_cols + 7u64) / 8u64
@@ -709,132 +1370,209 @@ pub fn encode_vp9_frame(frame: bffmpeg.avutil.frame.VideoFrame, base_q: u32) -> 
     let ph = sb_rows * 64u64
     let cw = pw / 2u64
     let ch = ph / 2u64
-
     let ow = w.to_u64()
     let oh = h.to_u64()
-    let ocw = (ow + 1u64) / 2u64
-    let och = (oh + 1u64) / 2u64
+
+    let lossless = qi_i == 0u32
+    let q_dc_i = bffmpeg.avcodec.vp9_tables.DC_QLOOKUP[qi_i.to_u64()]
+    let q_ac_i = bffmpeg.avcodec.vp9_tables.AC_QLOOKUP[qi_i.to_u64()]
+    let q_dc_p = bffmpeg.avcodec.vp9_tables.DC_QLOOKUP[qi_p.to_u64()]
+    let q_ac_p = bffmpeg.avcodec.vp9_tables.AC_QLOOKUP[qi_p.to_u64()]
+    let skip_per_pix: i32 = if qi_p >= 140u32 { 10i32 } else if qi_p >= 100u32 { 7i32 } else { 4i32 }
+
+    let kf_ch = vp9_build_comp_hdr(false, lossless)
+    let pf_ch = vp9_build_comp_hdr(true, false)
+    let inter_probs = bffmpeg.avcodec.vp9_prob_mv.default_prob_vec()
+
     let src_y = Vec.filled<u8>(pw * ph, 128u8)
     let src_u = Vec.filled<u8>(cw * ch, 128u8)
     let src_v = Vec.filled<u8>(cw * ch, 128u8)
-    for y in 0u64..ph {
-        let sy = if y < oh { y } else { oh - 1u64 }
-        for x in 0u64..pw {
-            let sx = if x < ow { x } else { ow - 1u64 }
-            src_y[y * pw + x] = f_yuv[sy * ow + sx]
-        }
-    }
-    let u_off = ow * oh
-    let v_off = u_off + ocw * och
-    for y in 0u64..ch {
-        let sy = if y < och { y } else { och - 1u64 }
-        for x in 0u64..cw {
-            let sx = if x < ocw { x } else { ocw - 1u64 }
-            src_u[y * cw + x] = f_yuv[u_off + sy * ocw + sx]
-            src_v[y * cw + x] = f_yuv[v_off + sy * ocw + sx]
-        }
-    }
-
-    let qi = if base_q > 255u32 { 255u32 } else { base_q }
-    let lossless = qi == 0u32
-    let q_dc = bffmpeg.avcodec.vp9_tables.DC_QLOOKUP[qi.to_u64()]
-    let q_ac = bffmpeg.avcodec.vp9_tables.AC_QLOOKUP[qi.to_u64()]
-
-    // 1. Build Compressed Header (starts with mandatory marker bit = 0)
-    let ch_enc = bool_enc_new()
-    bool_enc_bit(mut ch_enc, 0u32, 128u8) // marker bit = 0
-    if !lossless {
-        bool_enc_lit(mut ch_enc, 0u32, 2u32) // tx_mode = ONLY_4X4 (0)
-    }
-    bool_enc_bit(mut ch_enc, 0u32, 128u8) // update_coef_probs[TX_4X4] = 0 (use defaults!)
-    bool_enc_bit(mut ch_enc, 0u32, 252u8) // update_skip_prob[0] = 0
-    bool_enc_bit(mut ch_enc, 0u32, 252u8) // update_skip_prob[1] = 0
-    bool_enc_bit(mut ch_enc, 0u32, 252u8) // update_skip_prob[2] = 0
-    let comp_hdr = bool_enc_finish(mut ch_enc)
-
-    // 2. Build Tile Data (1x1 tile, starts with mandatory marker bit = 0)
-    let tile_enc = bool_enc_new()
-    bool_enc_bit(mut tile_enc, 0u32, 128u8) // marker bit = 0
     let rec_y = Vec.filled<u8>(pw * ph, 128u8)
     let rec_u = Vec.filled<u8>(cw * ch, 128u8)
     let rec_v = Vec.filled<u8>(cw * ch, 128u8)
+    let ref_y = Vec.filled<u8>(pw * ph, 128u8)
+    let ref_u = Vec.filled<u8>(cw * ch, 128u8)
+    let ref_v = Vec.filled<u8>(cw * ch, 128u8)
+
     let above_nz_y = Vec.filled<u8>(sb_cols * 16u64, 0u8)
     let above_nz_u = Vec.filled<u8>(sb_cols * 8u64, 0u8)
     let above_nz_v = Vec.filled<u8>(sb_cols * 8u64, 0u8)
     let above_part = Vec.filled<u8>(sb_cols * 8u64, 0u8)
+    let above_skip = Vec.filled<u8>(sb_cols * 8u64, 0u8)
+    let above_intra = Vec.filled<u8>(sb_cols * 8u64, 0u8)
+    let above_mode = Vec.filled<u8>(sb_cols * 8u64, 10u8)
 
-    for sby in 0u64..sb_rows {
-        let left_nz_y = Vec.filled<u8>(16u64, 0u8)
-        let left_nz_u = Vec.filled<u8>(8u64, 0u8)
-        let left_nz_v = Vec.filled<u8>(8u64, 0u8)
-        let left_part = Vec.filled<u8>(8u64, 0u8)
-        for sbx in 0u64..sb_cols {
-            encode_vp9_partition_rec(
-                mut tile_enc, sbx * 8u64, sby * 8u64, mi_cols, mi_rows, 8u64, 0u64,
-                src_y.view_of(), src_u.view_of(), src_v.view_of(),
-                mut rec_y.items.slice_mut(0u64, pw * ph),
-                mut rec_u.items.slice_mut(0u64, cw * ch),
-                mut rec_v.items.slice_mut(0u64, cw * ch),
-                pw, cw,
-                mut above_nz_y.items.slice_mut(0u64, sb_cols * 16u64),
-                mut left_nz_y.items.slice_mut(0u64, 16u64),
-                mut above_nz_u.items.slice_mut(0u64, sb_cols * 8u64),
-                mut left_nz_u.items.slice_mut(0u64, 8u64),
-                mut above_nz_v.items.slice_mut(0u64, sb_cols * 8u64),
-                mut left_nz_v.items.slice_mut(0u64, 8u64),
-                mut above_part.items.slice_mut(0u64, sb_cols * 8u64),
-                mut left_part.items.slice_mut(0u64, 8u64),
-                q_dc, q_ac, lossless
-            )
+    let pkts: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(g_end - g_start)
+
+    for local_i in 0u64..(g_end - g_start) {
+        let fi = g_start + local_i
+        vp9_pad_frame(
+            yuv_frames[fi].data.view_of(), ow, oh, pw, ph, cw, ch,
+            mut src_y.items.slice_mut(0u64, pw * ph),
+            mut src_u.items.slice_mut(0u64, cw * ch),
+            mut src_v.items.slice_mut(0u64, cw * ch),
+        )
+        let is_inter = !lossless && local_i > 0u64
+        std.slice.fill<u8>(mut above_nz_y.items.slice_mut(0u64, sb_cols * 16u64), 0u8)
+        std.slice.fill<u8>(mut above_nz_u.items.slice_mut(0u64, sb_cols * 8u64), 0u8)
+        std.slice.fill<u8>(mut above_nz_v.items.slice_mut(0u64, sb_cols * 8u64), 0u8)
+        std.slice.fill<u8>(mut above_part.items.slice_mut(0u64, sb_cols * 8u64), 0u8)
+        std.slice.fill<u8>(mut above_skip.items.slice_mut(0u64, sb_cols * 8u64), 0u8)
+        std.slice.fill<u8>(mut above_intra.items.slice_mut(0u64, sb_cols * 8u64), 0u8)
+        std.slice.fill<u8>(mut above_mode.items.slice_mut(0u64, sb_cols * 8u64), 10u8)
+
+        let tile_enc = bool_enc_new()
+        bool_enc_bit(mut tile_enc, 0u32, 128u8) // marker bit = 0
+
+        if !is_inter {
+            for sby in 0u64..sb_rows {
+                let left_nz_y: [u8; 16] = [0u8; 16]
+                let left_nz_u: [u8; 8] = [0u8; 8]
+                let left_nz_v: [u8; 8] = [0u8; 8]
+                let left_part: [u8; 8] = [0u8; 8]
+                let left_skip: [u8; 8] = [0u8; 8]
+                for sbx in 0u64..sb_cols {
+                    encode_vp9_kf_rec(
+                        mut tile_enc, sbx * 8u64, sby * 8u64, mi_cols, mi_rows, 8u64, 0u64,
+                        src_y.view_of(), src_u.view_of(), src_v.view_of(),
+                        mut rec_y.items.slice_mut(0u64, pw * ph),
+                        mut rec_u.items.slice_mut(0u64, cw * ch),
+                        mut rec_v.items.slice_mut(0u64, cw * ch),
+                        pw, cw,
+                        mut above_nz_y.items.slice_mut(0u64, sb_cols * 16u64), mut left_nz_y,
+                        mut above_nz_u.items.slice_mut(0u64, sb_cols * 8u64), mut left_nz_u,
+                        mut above_nz_v.items.slice_mut(0u64, sb_cols * 8u64), mut left_nz_v,
+                        mut above_part.items.slice_mut(0u64, sb_cols * 8u64), mut left_part,
+                        mut above_skip.items.slice_mut(0u64, sb_cols * 8u64), mut left_skip,
+                        q_dc_i, q_ac_i, lossless
+                    )
+                }
+            }
+        } else {
+            for sby in 0u64..sb_rows {
+                let left_nz_y: [u8; 16] = [0u8; 16]
+                let left_nz_u: [u8; 8] = [0u8; 8]
+                let left_nz_v: [u8; 8] = [0u8; 8]
+                let left_part: [u8; 8] = [0u8; 8]
+                let left_skip: [u8; 8] = [0u8; 8]
+                let left_intra: [u8; 8] = [0u8; 8]
+                let left_mode: [u8; 8] = [10u8; 8]
+                for sbx in 0u64..sb_cols {
+                    encode_vp9_pf_rec(
+                        mut tile_enc, inter_probs.view_of(),
+                        sbx * 8u64, sby * 8u64, mi_cols, mi_rows, 8u64, 0u64,
+                        src_y.view_of(), src_u.view_of(), src_v.view_of(),
+                        ref_y.view_of(), ref_u.view_of(), ref_v.view_of(),
+                        mut rec_y.items.slice_mut(0u64, pw * ph),
+                        mut rec_u.items.slice_mut(0u64, cw * ch),
+                        mut rec_v.items.slice_mut(0u64, cw * ch),
+                        pw, cw,
+                        mut above_nz_y.items.slice_mut(0u64, sb_cols * 16u64), mut left_nz_y,
+                        mut above_nz_u.items.slice_mut(0u64, sb_cols * 8u64), mut left_nz_u,
+                        mut above_nz_v.items.slice_mut(0u64, sb_cols * 8u64), mut left_nz_v,
+                        mut above_part.items.slice_mut(0u64, sb_cols * 8u64), mut left_part,
+                        mut above_skip.items.slice_mut(0u64, sb_cols * 8u64), mut left_skip,
+                        mut above_intra.items.slice_mut(0u64, sb_cols * 8u64), mut left_intra,
+                        mut above_mode.items.slice_mut(0u64, sb_cols * 8u64), mut left_mode,
+                        q_dc_p, q_ac_p, skip_per_pix
+                    )
+                }
+            }
+        }
+        let tile_bytes = bool_enc_finish(mut tile_enc)
+        let ch_sl = if is_inter { pf_ch.view_of() } else { kf_ch.view_of() }
+        let qi_cur = if is_inter { qi_p } else { qi_i }
+        let uh_bytes = vp9_build_uncomp_hdr(w, h, qi_cur, is_inter, ch_sl.len().to_u32())
+
+        let out = std.bytes.Bytes.with_capacity(uh_bytes.len() + ch_sl.len() + tile_bytes.len())
+        out.push_bytes(uh_bytes.view_of())
+        out.push_bytes(ch_sl)
+        out.push_bytes(tile_bytes.view_of())
+        pkts.push(std.bytes.Bytes.into_vec(move out))
+
+        if !lossless && local_i + 1u64 < g_end - g_start {
+            let ty = std.mem.replace<Vec<u8>>(mut ref_y, rec_y); rec_y = ty
+            let tu = std.mem.replace<Vec<u8>>(mut ref_u, rec_u); rec_u = tu
+            let tv = std.mem.replace<Vec<u8>>(mut ref_v, rec_v); rec_v = tv
         }
     }
-    let tile_bytes = bool_enc_finish(mut tile_enc)
+    pkts
+}
 
-    // 3. Build Uncompressed Header (exact VP9 spec Section 6.2)
-    let uh = bffmpeg.avcodec.audio_dsp.bw_msb_new(32u64)
-    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, 2u32, 2u32)  // frame_marker = 0b10
-    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, 0u32, 2u32)  // profile_low_bit=0, profile_high_bit=0 -> profile 0
-    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, 0u32, 1u32)  // show_existing_frame = 0
-    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, 0u32, 1u32)  // frame_type = KEY_FRAME (0)
-    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, 1u32, 1u32)  // show_frame = 1
-    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, 1u32, 1u32)  // error_resilient_mode = 1
-    // Keyframe sync code 0x49, 0x83, 0x42
-    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, 0x49u32, 8u32)
-    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, 0x83u32, 8u32)
-    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, 0x42u32, 8u32)
-    // Color config (profile 0): color_space=0 (3b), color_range=0 (1b)
-    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, 0u32, 3u32)
-    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, 0u32, 1u32)
-    // Frame size (width-1, height-1) + render_and_frame_size_different=0
-    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, w - 1u32, 16u32)
-    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, h - 1u32, 16u32)
-    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, 0u32, 1u32)
-    // error_resilient_mode=1 => refresh_frame_context & frame_parallel_decoding_mode omitted!
-    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, 0u32, 2u32)  // frame_context_idx = 0
-    // Loop filter: level=0 (6b), sharpness=0 (3b), delta_enabled=0 (1b)
-    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, 0u32, 10u32)
-    // Quantization: base_q_idx (8b), ydc/uvdc/uvac delta flags = 0 (3b)
-    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, qi, 8u32)
-    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, 0u32, 3u32)
-    // Segmentation: enabled=0 (1b)
-    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, 0u32, 1u32)
-    // Tile info: min_log2_tile_cols=0, max_log2_tile_cols -> write 0 if max > 0; tile_rows_log2=0 (1b)
-    let sb64_cols = (w + 63u32) / 64u32
-    let max_tc_log2: u32 = 0u32
-    while (sb64_cols >> (max_tc_log2 + 1u32)) >= 4u32 { max_tc_log2 += 1u32 }
-    if max_tc_log2 > 0u32 {
-        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, 0u32, 1u32) // tile_cols_log2 = 0
+priv fn vp9_ensure_yuv420p(frames: Vec<bffmpeg.avutil.frame.VideoFrame>, w: u32, h: u32) -> Option<Vec<bffmpeg.avutil.frame.VideoFrame>> fails { bffmpeg.avutil.error.AvError } {
+    let all_yuv = true
+    for fi in 0u64..frames.len() {
+        if frames[fi].fmt != bffmpeg.avutil.frame.PixFmt.Yuv420p { all_yuv = false; break }
     }
-    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, 0u32, 1u32) // tile_rows_log2 = 0
-    // Compressed header size (16b)
-    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut uh, comp_hdr.len().to_u32(), 16u32)
-    let uh_bytes = bffmpeg.avcodec.audio_dsp.bw_msb_finish(mut uh)
+    if all_yuv { return .None }
+    let out: Vec<bffmpeg.avutil.frame.VideoFrame> = Vec.with_capacity<bffmpeg.avutil.frame.VideoFrame>(frames.len())
+    for fi in 0u64..frames.len() {
+        if frames[fi].fmt == bffmpeg.avutil.frame.PixFmt.Yuv420p {
+            out.push(bffmpeg.avutil.frame.VideoFrame { width: w, height: h, fmt: bffmpeg.avutil.frame.PixFmt.Yuv420p, pts: frames[fi].pts, data: frames[fi].data.clone() })
+        } else {
+            out.push(bffmpeg.swscale.scale.convert_pix_fmt(frames[fi], bffmpeg.avutil.frame.PixFmt.Yuv420p)?)
+        }
+    }
+    .Some(out)
+}
 
-    let out = std.bytes.Bytes.with_capacity(uh_bytes.len() + comp_hdr.len() + tile_bytes.len())
-    out.push_bytes(uh_bytes.view_of())
-    out.push_bytes(comp_hdr.view_of())
-    out.push_bytes(tile_bytes.view_of())
-    std.bytes.Bytes.into_vec(move out)
+priv fn vp9_encode_frames_par_sl(yuv_sl: [bffmpeg.avutil.frame.VideoFrame], w: u32, h: u32, qi_i: u32, qi_p: u32) -> Vec<Vec<u8>> needs { std.tasks.Tasks } {
+    let n = yuv_sl.len()
+    let gop_len: u64 = if qi_i == 0u32 { 4u64 } else { 15u64 }
+    let n_gops = (n + gop_len - 1u64) / gop_len
+    let gop_pkts: Vec<Vec<Vec<u8>>> = Vec.with_capacity<Vec<Vec<u8>>>(n_gops)
+    for _ in 0u64..n_gops { gop_pkts.push([]) }
+
+    if n_gops > 1u64 && std.tasks.Tasks.width() > 1u64 {
+        std.tasks.par_for_chunks_mut<Vec<Vec<u8>>>(mut gop_pkts.items.slice_mut(0u64, n_gops), 1u64, { gi, mut slot =>
+            let gs = gi * gop_len
+            let ge = if gs + gop_len < n { gs + gop_len } else { n }
+            slot[0] = vp9_encode_gop(yuv_sl, gs, ge, w, h, qi_i, qi_p)
+        })
+    } else {
+        for gi in 0u64..n_gops {
+            let gs = gi * gop_len
+            let ge = if gs + gop_len < n { gs + gop_len } else { n }
+            gop_pkts[gi] = vp9_encode_gop(yuv_sl, gs, ge, w, h, qi_i, qi_p)
+        }
+    }
+
+    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(n)
+    for gi in 0u64..n_gops {
+        let gp = gop_pkts[gi]
+        for k in 0u64..gp.len() { out.push(gp[k].clone()) }
+    }
+    out
+}
+
+pub fn encode_vp9_frames_par(frames: Vec<bffmpeg.avutil.frame.VideoFrame>, crf: i32) -> Vec<Vec<u8>> needs { std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError } {
+    if frames.len() == 0u64 {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "no frames for VP9 encode" }
+    }
+    let w = frames[0].width
+    let h = frames[0].height
+    let qi_i: u32 = if crf <= 0i32 { 0u32 } else if crf * 4i32 > 255i32 { 255u32 } else { (crf * 4i32).to_u32() }
+    let qi_p: u32 = if qi_i == 0u32 { 0u32 } else if qi_i + 24u32 > 255u32 { 255u32 } else { qi_i + 24u32 }
+    let conv_opt = vp9_ensure_yuv420p(frames, w, h)?
+    if conv_opt is .Some(cf) {
+        vp9_encode_frames_par_sl(cf.view_of(), w, h, qi_i, qi_p)
+    } else {
+        vp9_encode_frames_par_sl(frames.view_of(), w, h, qi_i, qi_p)
+    }
+}
+
+pub fn encode_vp9_frame(frame: bffmpeg.avutil.frame.VideoFrame, base_q: u32) -> Vec<u8> fails { bffmpeg.avutil.error.AvError } {
+    let qi = if base_q > 255u32 { 255u32 } else { base_q }
+    let w = frame.width
+    let h = frame.height
+    let one: Vec<bffmpeg.avutil.frame.VideoFrame> = []
+    if frame.fmt == bffmpeg.avutil.frame.PixFmt.Yuv420p {
+        one.push(bffmpeg.avutil.frame.VideoFrame { width: w, height: h, fmt: bffmpeg.avutil.frame.PixFmt.Yuv420p, pts: frame.pts, data: frame.data.clone() })
+    } else {
+        one.push(bffmpeg.swscale.scale.convert_pix_fmt(frame, bffmpeg.avutil.frame.PixFmt.Yuv420p)?)
+    }
+    let pkts = vp9_encode_gop(one.view_of(), 0u64, 1u64, w, h, qi, qi)
+    pkts[0].clone()
 }
 
 // ---- VP9 Decoder (delegates to full Profiles 0-3 decoder in avcodec/vp9_dec.blood) ----

@@ -306,6 +306,28 @@ priv fn aac_mdct_fwd_ltp(inp: [f32], mut dst: [f32]) {
 priv struct AacTrie {
     left: Vec<i32>
     right: Vec<i32>
+    lut_sym: Vec<u16>
+    lut_len: Vec<u8>
+}
+
+priv fn build_trie_lut(left: [i32], right: [i32]) -> (Vec<u16>, Vec<u8>) {
+    let lut_sym = Vec.filled<u16>(256u64, 0u16)
+    let lut_len = Vec.filled<u8>(256u64, 0u8)
+    for pat in 0u64..256u64 {
+        let node: i32 = 0i32
+        for d in 0u32..8u32 {
+            let bit = ((pat >> (7u32 - d).to_u64()) & 1u64).to_u32()
+            let next = if bit == 0u32 { left[node.to_u64()] } else { right[node.to_u64()] }
+            if next < 0i32 {
+                lut_sym[pat] = (-(next + 1i32)).to_u16()
+                lut_len[pat] = (d + 1u32).to_u8()
+                break
+            }
+            if next == 0i32 { break }
+            node = next
+        }
+    }
+    (lut_sym, lut_len)
 }
 
 priv fn build_aac_trie_u16(codes: [u16], bits: [u8]) -> AacTrie {
@@ -337,7 +359,8 @@ priv fn build_aac_trie_u16(codes: [u16], bits: [u8]) -> AacTrie {
             b -= 1i32
         }
     }
-    AacTrie { left, right }
+    let (lut_sym, lut_len) = build_trie_lut(left.view_of(), right.view_of())
+    AacTrie { left, right, lut_sym, lut_len }
 }
 
 priv fn build_aac_trie_u32(codes: [u32], bits: [u8]) -> AacTrie {
@@ -369,10 +392,25 @@ priv fn build_aac_trie_u32(codes: [u32], bits: [u8]) -> AacTrie {
             b -= 1i32
         }
     }
-    AacTrie { left, right }
+    let (lut_sym, lut_len) = build_trie_lut(left.view_of(), right.view_of())
+    AacTrie { left, right, lut_sym, lut_len }
 }
 
+@inline(always)
+@overflow(wrap)
 priv fn trie_decode(t: AacTrie, mut br: bffmpeg.avcodec.audio_dsp.BitReaderMsb, data: [u8]) -> u32 {
+    let pos = br.pos_bits
+    let bi = pos >> 3u64
+    if bi + 4u64 <= data.len() {
+        let bo = (pos & 7u64).to_u32()
+        let w = std.bytes.load_u32_be(data, bi) << bo
+        let p8 = (w >> 24u32).to_u64()
+        let bl = t.lut_len[p8]
+        if bl != 0u8 {
+            br.pos_bits = pos + bl.to_u64()
+            return t.lut_sym[p8].to_u32()
+        }
+    }
     let node: i32 = 0i32
     for _ in 0u64..24u64 {
         let bit = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32)
@@ -731,6 +769,12 @@ pub struct AacDecoder {
     temp: Vec<f32>
     rng_state: u32
     sbr_tables: bffmpeg.avcodec.aac_sbr.SbrTables
+    plan_1024: bffmpeg.avcodec.audio_dsp.MdctPlan
+    plan_128: bffmpeg.avcodec.audio_dsp.MdctPlan
+    plan_960: bffmpeg.avcodec.audio_dsp.MdctPlan
+    plan_120: bffmpeg.avcodec.audio_dsp.MdctPlan
+    plan_512: bffmpeg.avcodec.audio_dsp.MdctPlan
+    plan_480: bffmpeg.avcodec.audio_dsp.MdctPlan
 }
 
 priv fn init_pow2sf_tab() -> Vec<f32> {
@@ -744,7 +788,7 @@ priv fn init_pow2sf_tab() -> Vec<f32> {
 priv fn make_base_decoder() -> AacDecoder {
     let sf_trie = build_aac_trie_u32(bffmpeg.avcodec.aac_tables.SF_CODES, bffmpeg.avcodec.aac_tables.SF_BITS)
     let cb_tries: Vec<AacTrie> = [
-        AacTrie { left: [0i32], right: [0i32] }
+        AacTrie { left: [0i32], right: [0i32], lut_sym: Vec.filled<u16>(256u64, 0u16), lut_len: Vec.filled<u8>(256u64, 0u8) }
         build_aac_trie_u16(bffmpeg.avcodec.aac_tables.CB1_CODES, bffmpeg.avcodec.aac_tables.CB1_BITS)
         build_aac_trie_u16(bffmpeg.avcodec.aac_tables.CB2_CODES, bffmpeg.avcodec.aac_tables.CB2_BITS)
         build_aac_trie_u16(bffmpeg.avcodec.aac_tables.CB3_CODES, bffmpeg.avcodec.aac_tables.CB3_BITS)
@@ -786,6 +830,12 @@ priv fn make_base_decoder() -> AacDecoder {
         temp: Vec.filled<f32>(128u64, 0.0f32)
         rng_state: 0x1f2e3d4cu32
         sbr_tables: bffmpeg.avcodec.aac_sbr.make_sbr_tables()
+        plan_1024: bffmpeg.avcodec.audio_dsp.mdct_plan_new(2048u64)
+        plan_128: bffmpeg.avcodec.audio_dsp.mdct_plan_new(256u64)
+        plan_960: bffmpeg.avcodec.audio_dsp.mdct_plan_new(1920u64)
+        plan_120: bffmpeg.avcodec.audio_dsp.mdct_plan_new(240u64)
+        plan_512: bffmpeg.avcodec.audio_dsp.mdct_plan_new(1024u64)
+        plan_480: bffmpeg.avcodec.audio_dsp.mdct_plan_new(960u64)
     }
 }
 
@@ -1888,10 +1938,51 @@ priv fn read_esc_val(mut br: bffmpeg.avcodec.audio_dsp.BitReaderMsb, data: [u8],
     ((1u32 << n) + rem).to_i32()
 }
 
+priv const POW43_SMALL: [f32; 256] = [
+    0.0000000f32, 1.0000000f32, 2.5198421f32, 4.3267487f32, 6.3496042f32, 8.5498797f32, 10.9027236f32, 13.3905183f32,
+    16.0000000f32, 18.7207544f32, 21.5443469f32, 24.4637810f32, 27.4731418f32, 30.5673509f32, 33.7419917f32, 36.9931811f32,
+    40.3174736f32, 43.7117870f32, 47.1733451f32, 50.6996313f32, 54.2883523f32, 57.9374077f32, 61.6448653f32, 65.4089405f32,
+    69.2279794f32, 73.1004435f32, 77.0248978f32, 81.0000000f32, 85.0244912f32, 89.0971879f32, 93.2169752f32, 97.3828002f32,
+    101.5936673f32, 105.8486329f32, 110.1468012f32, 114.4873209f32, 118.8693810f32, 123.2922085f32, 127.7550655f32, 132.2572463f32,
+    136.7980757f32, 141.3769069f32, 145.9931191f32, 150.6461166f32, 155.3353268f32, 160.0601987f32, 164.8202021f32, 169.6148258f32,
+    174.4435769f32, 179.3059798f32, 184.2015749f32, 189.1299182f32, 194.0905802f32, 199.0831450f32, 204.1072101f32, 209.1623853f32,
+    214.2482925f32, 219.3645645f32, 224.5108452f32, 229.6867885f32, 234.8920585f32, 240.1263282f32, 245.3892798f32, 250.6806041f32,
+    256.0000000f32, 261.3471743f32, 266.7218414f32, 272.1237227f32, 277.5525469f32, 283.0080491f32, 288.4899710f32, 293.9980602f32,
+    299.5320705f32, 305.0917613f32, 310.6768976f32, 316.2872495f32, 321.9225924f32, 327.5827066f32, 333.2673772f32, 338.9763937f32,
+    344.7095504f32, 350.4666456f32, 356.2474818f32, 362.0518657f32, 367.8796078f32, 373.7305221f32, 379.6044268f32, 385.5011431f32,
+    391.4204959f32, 397.3623135f32, 403.3264272f32, 409.3126715f32, 415.3208841f32, 421.3509053f32, 427.4025787f32, 433.4757504f32,
+    439.5702691f32, 445.6859865f32, 451.8227566f32, 457.9804359f32, 464.1588834f32, 470.3579603f32, 476.5775303f32, 482.8174592f32,
+    489.0776150f32, 495.3578679f32, 501.6580901f32, 507.9781556f32, 514.3179408f32, 520.6773237f32, 527.0561843f32, 533.4544042f32,
+    539.8718672f32, 546.3084584f32, 552.7640648f32, 559.2385751f32, 565.7318795f32, 572.2438698f32, 578.7744395f32, 585.3234834f32,
+    591.8908978f32, 598.4765806f32, 605.0804310f32, 611.7023495f32, 618.3422381f32, 625.0000000f32, 631.6755398f32, 638.3687633f32,
+    645.0795775f32, 651.8078908f32, 658.5536125f32, 665.3166532f32, 672.0969248f32, 678.8943400f32, 685.7088129f32, 692.5402584f32,
+    699.3885927f32, 706.2537328f32, 713.1355968f32, 720.0341040f32, 726.9491743f32, 733.8807287f32, 740.8286894f32, 747.7929790f32,
+    754.7735215f32, 761.7702415f32, 768.7830645f32, 775.8119169f32, 782.8567260f32, 789.9174197f32, 796.9939269f32, 804.0861773f32,
+    811.1941012f32, 818.3176299f32, 825.4566953f32, 832.6112300f32, 839.7811675f32, 846.9664418f32, 854.1669878f32, 861.3827409f32,
+    868.6136373f32, 875.8596139f32, 883.1206081f32, 890.3965581f32, 897.6874027f32, 904.9930812f32, 912.3135336f32, 919.6487005f32,
+    926.9985233f32, 934.3629435f32, 941.7419036f32, 949.1353466f32, 956.5432158f32, 963.9654554f32, 971.4020099f32, 978.8528243f32,
+    986.3178444f32, 993.7970162f32, 1001.2902864f32, 1008.7976022f32, 1016.3189112f32, 1023.8541615f32, 1031.4033017f32, 1038.9662809f32,
+    1046.5430486f32, 1054.1335548f32, 1061.7377500f32, 1069.3555851f32, 1076.9870114f32, 1084.6319806f32, 1092.2904450f32, 1099.9623571f32,
+    1107.6476700f32, 1115.3463371f32, 1123.0583122f32, 1130.7835495f32, 1138.5220038f32, 1146.2736299f32, 1154.0383833f32, 1161.8162197f32,
+    1169.6070953f32, 1177.4109665f32, 1185.2277903f32, 1193.0575238f32, 1200.9001246f32, 1208.7555507f32, 1216.6237602f32, 1224.5047118f32,
+    1232.3983645f32, 1240.3046773f32, 1248.2236101f32, 1256.1551226f32, 1264.0991750f32, 1272.0557280f32, 1280.0247424f32, 1288.0061792f32,
+    1296.0000000f32, 1304.0061665f32, 1312.0246407f32, 1320.0553851f32, 1328.0983621f32, 1336.1535347f32, 1344.2208661f32, 1352.3003198f32,
+    1360.3918594f32, 1368.4954490f32, 1376.6110529f32, 1384.7386355f32, 1392.8781617f32, 1401.0295965f32, 1409.1929053f32, 1417.3680536f32,
+    1425.5550071f32, 1433.7537320f32, 1441.9641946f32, 1450.1863613f32, 1458.4201990f32, 1466.6656746f32, 1474.9227555f32, 1483.1914090f32,
+    1491.4716029f32, 1499.7633050f32, 1508.0664836f32, 1516.3811070f32, 1524.7071438f32, 1533.0445627f32, 1541.3933328f32, 1549.7534233f32,
+    1558.1248036f32, 1566.5074433f32, 1574.9013124f32, 1583.3063807f32, 1591.7226186f32, 1600.1499965f32, 1608.5884850f32, 1617.0380549f32
+]
+
+@inline(always)
 priv fn iquant_f32(q: i32, sf: f32) -> f32 {
     if q == 0i32 { return 0.0f32 }
-    let a = if q < 0i32 { (-q).to_f64() } else { q.to_f64() }
-    let v = (std.f64.pow(a, 4.0f64 / 3.0f64)).to_f32() * sf
+    let aq = if q < 0i32 { -q } else { q }
+    let p43 = if aq < 256i32 {
+        POW43_SMALL[aq.to_u64()]
+    } else {
+        (std.f64.pow(aq.to_f64(), 4.0f64 / 3.0f64)).to_f32()
+    }
+    let v = p43 * sf
     if q < 0i32 { -v } else { v }
 }
 
@@ -2381,6 +2472,8 @@ priv fn update_ltp_sce(
 }
 
 priv fn imdct_and_windowing_1024(
+    mut plan_1024: bffmpeg.avcodec.audio_dsp.MdctPlan
+    mut plan_128: bffmpeg.avcodec.audio_dsp.MdctPlan
     mut buf: [f32]
     mut temp: [f32]
     sine_1024: [f32]
@@ -2396,11 +2489,17 @@ priv fn imdct_and_windowing_1024(
     let w1 = sce.ics.window_sequence[1]
 
     if w0 == 2u32 {
+        let sc = -1.0f64 / (128.0f64 * 32768.0f64)
         for i in 0u64..8u64 {
-            aac_mdct_inv_half(sce.coeffs.view_of(), i * 128u64, 128u64, mut buf, i * 128u64)
+            bffmpeg.avcodec.audio_dsp.mdct_plan_imdct_half_f32(
+                mut plan_128, sce.coeffs.view_of(), i * 128u64, 1u64, sc, mut buf, i * 128u64
+            )
         }
     } else {
-        aac_mdct_inv_half(sce.coeffs.view_of(), 0u64, 1024u64, mut buf, 0u64)
+        let sc = -1.0f64 / (1024.0f64 * 32768.0f64)
+        bffmpeg.avcodec.audio_dsp.mdct_plan_imdct_half_f32(
+            mut plan_1024, sce.coeffs.view_of(), 0u64, 1u64, sc, mut buf, 0u64
+        )
     }
 
     if (w1 == 0u32 || w1 == 3u32) && (w0 == 0u32 || w0 == 1u32) {
@@ -2435,6 +2534,8 @@ priv fn imdct_and_windowing_1024(
 }
 
 priv fn imdct_and_windowing_960(
+    mut plan_960: bffmpeg.avcodec.audio_dsp.MdctPlan
+    mut plan_120: bffmpeg.avcodec.audio_dsp.MdctPlan
     mut buf: [f32]
     mut temp: [f32]
     sine_960: [f32]
@@ -2450,11 +2551,17 @@ priv fn imdct_and_windowing_960(
     let w1 = sce.ics.window_sequence[1]
 
     if w0 == 2u32 {
+        let sc = -1.0f64 / (120.0f64 * 32768.0f64)
         for i in 0u64..8u64 {
-            aac_mdct_inv_half(sce.coeffs.view_of(), i * 128u64, 120u64, mut buf, i * 120u64)
+            bffmpeg.avcodec.audio_dsp.mdct_plan_imdct_half_f32(
+                mut plan_120, sce.coeffs.view_of(), i * 128u64, 1u64, sc, mut buf, i * 120u64
+            )
         }
     } else {
-        aac_mdct_inv_half(sce.coeffs.view_of(), 0u64, 960u64, mut buf, 0u64)
+        let sc = -1.0f64 / (960.0f64 * 32768.0f64)
+        bffmpeg.avcodec.audio_dsp.mdct_plan_imdct_half_f32(
+            mut plan_960, sce.coeffs.view_of(), 0u64, 1u64, sc, mut buf, 0u64
+        )
     }
 
     if (w1 == 0u32 || w1 == 3u32) && (w0 == 0u32 || w0 == 1u32) {
@@ -2489,12 +2596,16 @@ priv fn imdct_and_windowing_960(
 }
 
 priv fn imdct_and_windowing_ld(
+    mut plan_512: bffmpeg.avcodec.audio_dsp.MdctPlan
     mut buf: [f32]
     sine_512: [f32]
     sine_128: [f32]
     mut sce: SingleChannelElement
 ) {
-    aac_mdct_inv_half(sce.coeffs.view_of(), 0u64, 512u64, mut buf, 0u64)
+    let sc = -1.0f64 / (512.0f64 * 32768.0f64)
+    bffmpeg.avcodec.audio_dsp.mdct_plan_imdct_half_f32(
+        mut plan_512, sce.coeffs.view_of(), 0u64, 1u64, sc, mut buf, 0u64
+    )
     if sce.ics.use_kb_window[1] != 0u8 {
         for i in 0u64..192u64 { sce.ret[i] = sce.saved[i] }
         vector_fmul_window(mut sce.ret.items.slice_mut(0u64, 512u64), 192u64, sce.saved.view_of(), 192u64, buf, 0u64, sine_128, 64u64)
@@ -2505,7 +2616,13 @@ priv fn imdct_and_windowing_ld(
     for i in 0u64..256u64 { sce.saved[i] = buf[256u64 + i] }
 }
 
-priv fn imdct_and_windowing_eld(mut buf: [f32], frame_length_short: bool, mut sce: SingleChannelElement) {
+priv fn imdct_and_windowing_eld(
+    mut plan_512: bffmpeg.avcodec.audio_dsp.MdctPlan
+    mut plan_480: bffmpeg.avcodec.audio_dsp.MdctPlan
+    mut buf: [f32]
+    frame_length_short: bool
+    mut sce: SingleChannelElement
+) {
     let n: u64 = if frame_length_short { 480u64 } else { 512u64 }
     let n2 = n >> 1u64
     let n4 = n >> 2u64
@@ -2519,7 +2636,16 @@ priv fn imdct_and_windowing_eld(mut buf: [f32], frame_length_short: bool, mut sc
         sce.coeffs[n - 2u64 - i] = t1
         i += 2u64
     }
-    aac_mdct_inv_half(sce.coeffs.view_of(), 0u64, n, mut buf, 0u64)
+    let sc = -1.0f64 / (n.to_f64() * 32768.0f64)
+    if frame_length_short {
+        bffmpeg.avcodec.audio_dsp.mdct_plan_imdct_half_f32(
+            mut plan_480, sce.coeffs.view_of(), 0u64, 1u64, sc, mut buf, 0u64
+        )
+    } else {
+        bffmpeg.avcodec.audio_dsp.mdct_plan_imdct_half_f32(
+            mut plan_512, sce.coeffs.view_of(), 0u64, 1u64, sc, mut buf, 0u64
+        )
+    }
     let j: u64 = 0u64
     while j < n {
         buf[j] = -buf[j]
@@ -2640,23 +2766,23 @@ priv fn run_imdct_sce(mut dec: AacDecoder, cidx: u64, is_ch1: bool) {
     let fls = dec.oc1.m4ac.frame_length_short
     if is_ch1 {
         if aot == AOT_ER_AAC_LD {
-            imdct_and_windowing_ld(mut dec.buf_mdct.items.slice_mut(0u64, 1024u64), dec.sine_512.view_of(), dec.sine_128.view_of(), mut dec.che[cidx].ch1)
+            imdct_and_windowing_ld(mut dec.plan_512, mut dec.buf_mdct.items.slice_mut(0u64, 1024u64), dec.sine_512.view_of(), dec.sine_128.view_of(), mut dec.che[cidx].ch1)
         } else if aot == AOT_ER_AAC_ELD {
-            imdct_and_windowing_eld(mut dec.buf_mdct.items.slice_mut(0u64, 1024u64), fls, mut dec.che[cidx].ch1)
+            imdct_and_windowing_eld(mut dec.plan_512, mut dec.plan_480, mut dec.buf_mdct.items.slice_mut(0u64, 1024u64), fls, mut dec.che[cidx].ch1)
         } else if fls {
-            imdct_and_windowing_960(mut dec.buf_mdct.items.slice_mut(0u64, 1024u64), mut dec.temp.items.slice_mut(0u64, 128u64), dec.sine_960.view_of(), dec.sine_120.view_of(), dec.kbd_960.view_of(), dec.kbd_120.view_of(), mut dec.che[cidx].ch1)
+            imdct_and_windowing_960(mut dec.plan_960, mut dec.plan_120, mut dec.buf_mdct.items.slice_mut(0u64, 1024u64), mut dec.temp.items.slice_mut(0u64, 128u64), dec.sine_960.view_of(), dec.sine_120.view_of(), dec.kbd_960.view_of(), dec.kbd_120.view_of(), mut dec.che[cidx].ch1)
         } else {
-            imdct_and_windowing_1024(mut dec.buf_mdct.items.slice_mut(0u64, 1024u64), mut dec.temp.items.slice_mut(0u64, 128u64), dec.sine_1024.view_of(), dec.sine_128.view_of(), dec.kbd_1024.view_of(), dec.kbd_128.view_of(), mut dec.che[cidx].ch1)
+            imdct_and_windowing_1024(mut dec.plan_1024, mut dec.plan_128, mut dec.buf_mdct.items.slice_mut(0u64, 1024u64), mut dec.temp.items.slice_mut(0u64, 128u64), dec.sine_1024.view_of(), dec.sine_128.view_of(), dec.kbd_1024.view_of(), dec.kbd_128.view_of(), mut dec.che[cidx].ch1)
         }
     } else {
         if aot == AOT_ER_AAC_LD {
-            imdct_and_windowing_ld(mut dec.buf_mdct.items.slice_mut(0u64, 1024u64), dec.sine_512.view_of(), dec.sine_128.view_of(), mut dec.che[cidx].ch0)
+            imdct_and_windowing_ld(mut dec.plan_512, mut dec.buf_mdct.items.slice_mut(0u64, 1024u64), dec.sine_512.view_of(), dec.sine_128.view_of(), mut dec.che[cidx].ch0)
         } else if aot == AOT_ER_AAC_ELD {
-            imdct_and_windowing_eld(mut dec.buf_mdct.items.slice_mut(0u64, 1024u64), fls, mut dec.che[cidx].ch0)
+            imdct_and_windowing_eld(mut dec.plan_512, mut dec.plan_480, mut dec.buf_mdct.items.slice_mut(0u64, 1024u64), fls, mut dec.che[cidx].ch0)
         } else if fls {
-            imdct_and_windowing_960(mut dec.buf_mdct.items.slice_mut(0u64, 1024u64), mut dec.temp.items.slice_mut(0u64, 128u64), dec.sine_960.view_of(), dec.sine_120.view_of(), dec.kbd_960.view_of(), dec.kbd_120.view_of(), mut dec.che[cidx].ch0)
+            imdct_and_windowing_960(mut dec.plan_960, mut dec.plan_120, mut dec.buf_mdct.items.slice_mut(0u64, 1024u64), mut dec.temp.items.slice_mut(0u64, 128u64), dec.sine_960.view_of(), dec.sine_120.view_of(), dec.kbd_960.view_of(), dec.kbd_120.view_of(), mut dec.che[cidx].ch0)
         } else {
-            imdct_and_windowing_1024(mut dec.buf_mdct.items.slice_mut(0u64, 1024u64), mut dec.temp.items.slice_mut(0u64, 128u64), dec.sine_1024.view_of(), dec.sine_128.view_of(), dec.kbd_1024.view_of(), dec.kbd_128.view_of(), mut dec.che[cidx].ch0)
+            imdct_and_windowing_1024(mut dec.plan_1024, mut dec.plan_128, mut dec.buf_mdct.items.slice_mut(0u64, 1024u64), mut dec.temp.items.slice_mut(0u64, 128u64), dec.sine_1024.view_of(), dec.sine_128.view_of(), dec.kbd_1024.view_of(), dec.kbd_128.view_of(), mut dec.che[cidx].ch0)
         }
     }
 }
@@ -3236,36 +3362,91 @@ priv fn put_esc_code(mut bw: bffmpeg.avcodec.audio_dsp.BitWriterMsb, av: u32) {
     bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, av - (1u32 << n), n)
 }
 
-priv fn encode_ics_raw(
+priv fn esc_bit_len(av: u32) -> u64 {
+    let n: u32 = 4u32
+    while (1u32 << (n + 1u32)) <= av && n < 15u32 { n += 1u32 }
+    (n - 4u32 + 1u32 + n).to_u64()
+}
+
+priv fn encode_ics_raw_budget(
     mut bw: bffmpeg.avcodec.audio_dsp.BitWriterMsb
     spec: [f64]
     sr_idx: u8
     common_win: bool
     max_sfb: u32
+    target_bits: u64
 ) {
-    let max_abs = 0.0f64
     let end_bin = swb_offset_1024(sr_idx, max_sfb.to_u64())
+    let abs_p75: [f64; 1024] = [0.0f64; 1024]
+    let max_abs = 0.0f64
     for k in 0u64..end_bin {
         let a = std.f64.abs(spec[k])
         if a > max_abs { max_abs = a }
+        abs_p75[k] = if a > 0.0f64 { std.f64.sqrt(a * std.f64.sqrt(a)) } else { 0.0f64 }
     }
-    let gg: i32 = if max_abs < 1e-9f64 {
-        100i32
-    } else {
+    let gg: i32 = 100i32
+    let eff_sfb = max_sfb
+    if max_abs >= 1e-9f64 {
         let raw_g = 100.0f64 + 4.0f64 * std.f64.log2(max_abs / std.f64.pow(180.0f64, 4.0f64 / 3.0f64))
-        std.f64.clamp(std.f64.ceil(raw_g), 20.0f64, 240.0f64).to_i32()
+        let lo: i32 = std.f64.clamp(std.f64.ceil(raw_g), 20.0f64, 248.0f64).to_i32()
+        let hi: i32 = 250i32
+        let best_g = hi
+        let cb11_bits = bffmpeg.avcodec.aac_tables.CB11_BITS
+        let budget = if target_bits > 120u64 { target_bits - 120u64 } else { 64u64 }
+        while lo <= hi {
+            let mid = (lo + hi) >> 1i32
+            let sc75 = std.f64.exp2(-0.1875f64 * (mid - 100i32).to_f64())
+            // Trim trailing all-zero SFBs dynamically so we don't spend CB11 bits on silent HF!
+            let active_sfb = max_sfb
+            while active_sfb > 4u32 {
+                let b0 = swb_offset_1024(sr_idx, (active_sfb - 1u32).to_u64())
+                let b1 = swb_offset_1024(sr_idx, active_sfb.to_u64())
+                let any_nz = false
+                for j in b0..b1 {
+                    if abs_p75[j] * sc75 + 0.4054f64 >= 1.0f64 { any_nz = true; break }
+                }
+                if any_nz { break }
+                active_sfb -= 1u32
+            }
+            let e_bin = swb_offset_1024(sr_idx, active_sfb.to_u64())
+            let bits: u64 = 0u64
+            let k: u64 = 0u64
+            while k + 2u64 <= e_bin {
+                let q0 = (abs_p75[k] * sc75 + 0.4054f64).to_u32()
+                let q1 = (abs_p75[k + 1u64] * sc75 + 0.4054f64).to_u32()
+                if q0 > 8191u32 { q0 = 8191u32 }
+                if q1 > 8191u32 { q1 = 8191u32 }
+                let c0 = if q0 >= 16u32 { 16u64 } else { q0.to_u64() }
+                let c1 = if q1 >= 16u32 { 16u64 } else { q1.to_u64() }
+                bits += cb11_bits[c0 * 17u64 + c1].to_u64()
+                if q0 > 0u32 { bits += 1u64 }
+                if q1 > 0u32 { bits += 1u64 }
+                if q0 >= 16u32 { bits += esc_bit_len(q0) }
+                if q1 >= 16u32 { bits += esc_bit_len(q1) }
+                k += 2u64
+            }
+            if bits <= budget {
+                best_g = mid
+                eff_sfb = active_sfb
+                hi = mid - 1i32
+            } else {
+                lo = mid + 1i32
+            }
+        }
+        gg = best_g
     }
+
     bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, gg.to_u32(), 8u32)
     if !common_win {
         bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 1u32)
         bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 2u32)
         bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 1u32)
-        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, max_sfb, 6u32)
+        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, eff_sfb, 6u32)
         bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 1u32)
     }
     let cb: u32 = if max_abs < 1e-9f64 { 0u32 } else { 11u32 }
     bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, cb, 4u32)
-    let rem = max_sfb
+    let rem = eff_sfb
     while rem >= 31u32 {
         bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 31u32, 5u32)
         rem -= 31u32
@@ -3275,28 +3456,27 @@ priv fn encode_ics_raw(
     if cb != 0u32 {
         let zc = bffmpeg.avcodec.aac_tables.SF_CODES[60]
         let zb = bffmpeg.avcodec.aac_tables.SF_BITS[60].to_u32()
-        for _ in 0u32..max_sfb {
+        for _ in 0u32..eff_sfb {
             bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, zc, zb)
         }
     }
     bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 3u32)
 
     if cb == 11u32 {
-        let inv_gain = std.f64.exp2(-0.25f64 * (gg - 100i32).to_f64())
+        let sc75 = std.f64.exp2(-0.1875f64 * (gg - 100i32).to_f64())
+        let e_bin = swb_offset_1024(sr_idx, eff_sfb.to_u64())
         let k: u64 = 0u64
-        while k + 2u64 <= end_bin {
-            let v0 = spec[k] * inv_gain
-            let v1 = spec[k + 1u64] * inv_gain
-            let q0 = std.f64.floor(std.f64.pow(std.f64.abs(v0), 0.75f64) + 0.4054f64).to_u32()
-            let q1 = std.f64.floor(std.f64.pow(std.f64.abs(v1), 0.75f64) + 0.4054f64).to_u32()
+        while k + 2u64 <= e_bin {
+            let q0 = (abs_p75[k] * sc75 + 0.4054f64).to_u32()
+            let q1 = (abs_p75[k + 1u64] * sc75 + 0.4054f64).to_u32()
             if q0 > 8191u32 { q0 = 8191u32 }
             if q1 > 8191u32 { q1 = 8191u32 }
             let c0 = if q0 >= 16u32 { 16u64 } else { q0.to_u64() }
             let c1 = if q1 >= 16u32 { 16u64 } else { q1.to_u64() }
             let sym = c0 * 17u64 + c1
             bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, bffmpeg.avcodec.aac_tables.CB11_CODES[sym].to_u32(), bffmpeg.avcodec.aac_tables.CB11_BITS[sym].to_u32())
-            if q0 > 0u32 { bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, if v0 < 0.0f64 { 1u32 } else { 0u32 }, 1u32) }
-            if q1 > 0u32 { bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, if v1 < 0.0f64 { 1u32 } else { 0u32 }, 1u32) }
+            if q0 > 0u32 { bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, if spec[k] < 0.0f64 { 1u32 } else { 0u32 }, 1u32) }
+            if q1 > 0u32 { bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, if spec[k + 1u64] < 0.0f64 { 1u32 } else { 0u32 }, 1u32) }
             if q0 >= 16u32 { put_esc_code(mut bw, q0) }
             if q1 >= 16u32 { put_esc_code(mut bw, q1) }
             k += 2u64
@@ -3305,41 +3485,58 @@ priv fn encode_ics_raw(
 }
 
 pub fn encode_aac_raw_packets(pcm_s16le: [u8], sample_rate: u32, channels: u16) -> (Vec<Vec<u8>>, u8) {
+    encode_aac_raw_packets_bitrate(pcm_s16le, sample_rate, channels, 128000u32)
+}
+
+pub fn encode_aac_raw_packets_bitrate(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rate: u32) -> (Vec<Vec<u8>>, u8) {
     let nch: u64 = if channels == 1u16 { 1u64 } else { 2u64 }
     let sr_idx = find_sr_idx(sample_rate)
-    let max_sfb = MAX_SFB_1024[sr_idx.to_u64()]
+    let full_sfb = MAX_SFB_1024[sr_idx.to_u64()]
+    // Bandwidth limit (~15.5 kHz at 128k stereo) avoids wasting bits on ultrasonic noise
+    let max_sfb = if bit_rate <= 144000u32 && full_sfb > 38u32 { 38u32 } else { full_sfb }
+    let eff_br: u64 = if bit_rate >= 32000u32 { bit_rate.to_u64() } else { 128000u64 }
+    let sr_u: u64 = if sample_rate > 0u32 { sample_rate.to_u64() } else { 44100u64 }
+    let frame_bits = (eff_br * 1024u64) / sr_u
+    let target_per_ch = if frame_bits > 80u64 { (frame_bits - 64u64) / nch } else { 512u64 }
+
     let win = bffmpeg.avcodec.audio_dsp.sine_window(2048u64)
+    let plan = bffmpeg.avcodec.audio_dsp.mdct_plan_new(2048u64)
     let planar = bffmpeg.avcodec.audio_dsp.s16le_to_f64_planar(pcm_s16le, nch)
     let total_s = if planar.len() > 0u64 { planar[0].len() } else { 0u64 }
     let prev: Vec<Vec<f64>> = [Vec.filled<f64>(1024u64, 0.0f64), Vec.filled<f64>(1024u64, 0.0f64)]
-    let packets: Vec<Vec<u8>> = []
+    let block = Vec.filled<f64>(2048u64, 0.0f64)
+    let spec0 = Vec.filled<f64>(1024u64, 0.0f64)
+    let spec1 = Vec.filled<f64>(1024u64, 0.0f64)
+    let packets: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>((total_s + 2048u64) / 1024u64)
 
     let pos: u64 = 0u64
     let pad_total = total_s + 1024u64
     while pos < pad_total {
-        let specs: Vec<Vec<f64>> = []
         for ch in 0u64..nch {
-            let block = Vec.filled<f64>(2048u64, 0.0f64)
             for i in 0u64..1024u64 {
                 block[i] = prev[ch][i] * win[i]
                 let s = if pos + i < total_s { planar[ch][pos + i] } else { 0.0f64 }
                 prev[ch][i] = s
                 block[1024u64 + i] = s * win[1024u64 + i]
             }
-            specs.push(bffmpeg.avcodec.audio_dsp.mdct(block.view_of(), 32768.0f64 * 2.0f64))
+            if ch == 0u64 {
+                bffmpeg.avcodec.audio_dsp.mdct_plan_mdct_f64(mut plan, block.view_of(), 65536.0f64, mut spec0.items.slice_mut(0u64, 1024u64))
+            } else {
+                bffmpeg.avcodec.audio_dsp.mdct_plan_mdct_f64(mut plan, block.view_of(), 65536.0f64, mut spec1.items.slice_mut(0u64, 1024u64))
+            }
         }
 
-        let bw = bffmpeg.avcodec.audio_dsp.bw_msb_new(512u64)
+        let bw = bffmpeg.avcodec.audio_dsp.bw_msb_new(384u64)
         if nch == 1u64 {
             bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 3u32)
             bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 4u32)
-            encode_ics_raw(mut bw, specs[0].view_of(), sr_idx, false, max_sfb)
+            encode_ics_raw_budget(mut bw, spec0.view_of(), sr_idx, false, max_sfb, target_per_ch)
         } else {
             bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 1u32, 3u32)
             bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 4u32)
             bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 1u32)
-            encode_ics_raw(mut bw, specs[0].view_of(), sr_idx, false, max_sfb)
-            encode_ics_raw(mut bw, specs[1].view_of(), sr_idx, false, max_sfb)
+            encode_ics_raw_budget(mut bw, spec0.view_of(), sr_idx, false, max_sfb, target_per_ch)
+            encode_ics_raw_budget(mut bw, spec1.view_of(), sr_idx, false, max_sfb, target_per_ch)
         }
         bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 7u32, 3u32)
         packets.push(bffmpeg.avcodec.audio_dsp.bw_msb_finish(mut bw))
@@ -3362,8 +3559,12 @@ pub fn wrap_adts_frame(raw: [u8], sr_idx: u8, channels: u16, mut out: std.bytes.
 }
 
 pub fn encode_aac_adts(pcm_s16le: [u8], sample_rate: u32, channels: u16) -> Vec<u8> {
-    let (pkts, sr_idx) = encode_aac_raw_packets(pcm_s16le, sample_rate, channels)
-    let out = std.bytes.Bytes.new()
+    encode_aac_adts_bitrate(pcm_s16le, sample_rate, channels, 128000u32)
+}
+
+pub fn encode_aac_adts_bitrate(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rate: u32) -> Vec<u8> {
+    let (pkts, sr_idx) = encode_aac_raw_packets_bitrate(pcm_s16le, sample_rate, channels, bit_rate)
+    let out = std.bytes.Bytes.with_capacity(pkts.len() * 400u64)
     for p in pkts {
         wrap_adts_frame(p.view_of(), sr_idx, channels, mut out)
     }

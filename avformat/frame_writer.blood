@@ -1,0 +1,115 @@
+namespace bffmpeg.avformat.frame_writer
+
+// Fixed-stride frame output shared by the frame-parallel decoders.
+//
+// Concurrent `pwrite` calls to one file do not run in parallel on Linux: they contend on the inode
+// lock, so decode workers would stall behind each other's output. Here one worker at a time writes; the
+// others leave their packed frame in a queue for it and go straight back to decoding.
+//
+// Emptying a large existing output file is slow too, so `start` does it from a worker while the others
+// already decode.
+
+// Frames that may wait before a worker has to write its own, which bounds memory.
+const MAX_QUEUED: u64 = 16u64
+
+priv struct Pending {
+    off: u64
+    data: Vec<u8>
+}
+
+pub struct State {
+    priv queued: Vec<Pending>
+    priv spare: Vec<Vec<u8>>
+    priv writing: bool
+}
+
+// The writer counts as busy until `start` has run, so frames finished before that are queued.
+pub fn new() -> State {
+    State { queued: [], spare: [], writing: true }
+}
+
+// Opens `path` for writing without emptying it; `start` does that.
+pub fn open_output(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let existing = try std.sys.Fs.open(path, std.sys.OpenHow.WriteOnly)
+    match move existing {
+        .Ok(fd) => fd
+        .Err(_) => std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    }
+}
+
+// Empties the file, writes `header` and whatever was queued meanwhile. Exactly one worker must call this,
+// before it calls `put`. `ready` opens once the file may be written. Returns false if a write failed.
+pub fn start(q: std.sync.Mutex<State>, ready: std.sync.Latch, fd: std.os.Fd, header: [u8]) -> bool needs { std.sys.Fs } {
+    let ok = true
+    // Devices such as /dev/null cannot be truncated, and have no size.
+    if (try std.sys.Fs.truncate(fd, 0u64)).is_err() {
+        let size = std.sys.Fs.size(fd) catch { std.sys.IoError { .. } => 1u64 }
+        ok = size == 0u64
+    }
+    if (try std.sys.Fs.write_at(fd, 0u64, header)).is_err() { ok = false }
+    std.sync.Latch.count_down(ready)
+    drain(q, fd) && ok
+}
+
+@derive(Copy)
+priv enum Turn {
+    Write
+    WriteBeside
+    Queued
+}
+
+// Writes `buf` at `off`, now or through the worker that is already writing. `buf` comes back with the
+// same length and `prefix_len` leading bytes, but the rest of its contents are unspecified.
+// Returns false if a write made by this call failed.
+pub fn put(
+    q: std.sync.Mutex<State>,
+    ready: std.sync.Latch,
+    fd: std.os.Fd,
+    off: u64,
+    mut buf: Vec<u8>,
+    prefix_len: u64,
+) -> bool needs { std.sys.Fs } {
+    let n = buf.len()
+    let turn = std.sync.Mutex.with<State, Turn>(q, { mut s =>
+        if !s.writing {
+            s.writing = true
+            Turn.Write
+        } else if s.queued.len() >= MAX_QUEUED {
+            Turn.WriteBeside
+        } else {
+            let next: Vec<u8> = s.spare.pop() catch { std.NotFound { .. } => [] }
+            s.queued.push(Pending { off, data: std.mem.replace<Vec<u8>>(mut buf, move next) })
+            if buf.len() != n {
+                buf = Vec.filled<u8>(n, 0u8)
+                let last = s.queued.len() - 1u64
+                for i in 0u64..prefix_len { buf[i] = s.queued[last].data[i] }
+            }
+            Turn.Queued
+        }
+    })
+    if turn is .Queued { return true }
+    if turn is .WriteBeside { std.sync.Latch.wait(ready) }
+    let ok = (try std.sys.Fs.write_at(fd, off, buf.view_of())).is_ok()
+    if turn is .WriteBeside { return ok }
+    drain(q, fd) && ok
+}
+
+// Writes queued frames until none are left, then lets the next worker become the writer.
+priv fn drain(q: std.sync.Mutex<State>, fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    let ok = true
+    loop {
+        let item = std.sync.Mutex.with<State, Option<Pending>>(q, { mut s =>
+            if s.queued.is_empty() {
+                s.writing = false
+                .None
+            } else {
+                s.queued.try_remove(0u64)
+            }
+        })
+        let .Some(p) = move item else { break }
+        if (try std.sys.Fs.write_at(fd, p.off, p.data.view_of())).is_err() { ok = false }
+        let data = std.mem.take(mut p.data)
+        std.sync.Mutex.with<State, ()>(q, { mut s => s.spare.push(move data) })
+    }
+    ok
+}

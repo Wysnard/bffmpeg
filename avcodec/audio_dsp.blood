@@ -1,11 +1,11 @@
 namespace bffmpeg.avcodec.audio_dsp
 
-// Shared Pure-Blood audio DSP primitives for Milestone 3 lossy audio codecs (MP3, AAC-LC, Vorbis, Opus):
-// - MSB-first and LSB-first BitReader / BitWriter
-// - Radix-2 Cooley-Tukey FFT & IFFT
-// - Fast MDCT / IMDCT (FFT-accelerated for power-of-two and direct for small/composite lengths)
+// Shared Pure-Blood audio DSP primitives for lossy audio codecs (MP3, AAC, Vorbis, Opus):
+// - Fast 32-bit-load MSB-first and LSB-first BitReader / BitWriter
+// - Radix-2 & Mixed-Radix (15 * 2^k Good-Thomas) FFT / IFFT
+// - Fast N/4-point FFT-accelerated IMDCT & MDCT (both stateless and zero-alloc `MdctPlan`)
 // - Sine, Kaiser-Bessel Derived (KBD), and Vorbis windows
-// - SIMD f32x4 overlap-add and PCM s16le conversion
+// - SIMD f32x4 overlap-add and PCM s16le/f32le conversion
 
 // ---- MSB-first BitReader (used by MP3, AAC, H.264) ----
 
@@ -18,12 +18,23 @@ pub fn br_msb_new(data_len_bytes: u64) -> BitReaderMsb {
     BitReaderMsb { pos_bits: 0u64, total_bits: data_len_bytes * 8u64 }
 }
 
+@inline(always)
 pub fn br_msb_bits_left(r: BitReaderMsb) -> u64 {
     if r.pos_bits >= r.total_bits { 0u64 } else { r.total_bits - r.pos_bits }
 }
 
+@inline(always)
+@overflow(wrap)
 pub fn br_msb_read(mut r: BitReaderMsb, data: [u8], nbits: u32) -> u32 {
     if nbits == 0u32 { return 0u32 }
+    let pos = r.pos_bits
+    let byte_idx = pos >> 3u64
+    let bit_off = (pos & 7u64).to_u32()
+    if nbits <= 25u32 && byte_idx + 4u64 <= data.len() {
+        let w = std.bytes.load_u32_be(data, byte_idx)
+        r.pos_bits = pos + nbits.to_u64()
+        return (w << bit_off) >> (32u32 - nbits)
+    }
     let val: u32 = 0u32
     let rem = nbits
     while rem > 0u32 {
@@ -32,13 +43,13 @@ pub fn br_msb_read(mut r: BitReaderMsb, data: [u8], nbits: u32) -> u32 {
             r.pos_bits += rem.to_u64()
             break
         }
-        let byte_idx = r.pos_bits >> 3u64
-        let bit_off = (r.pos_bits & 7u64).to_u32()
-        let avail = 8u32 - bit_off
+        let bi = r.pos_bits >> 3u64
+        let bo = (r.pos_bits & 7u64).to_u32()
+        let avail = 8u32 - bo
         let take = if rem < avail { rem } else { avail }
         let shift = avail - take
-        let mask = ((1u32 << take) - 1u32)
-        let bits = (data[byte_idx].to_u32() >> shift) & mask
+        let mask = (1u32 << take) - 1u32
+        let bits = (data[bi].to_u32() >> shift) & mask
         val = (val << take) | bits
         r.pos_bits += take.to_u64()
         rem -= take
@@ -46,15 +57,18 @@ pub fn br_msb_read(mut r: BitReaderMsb, data: [u8], nbits: u32) -> u32 {
     val
 }
 
+@inline(always)
 pub fn br_msb_peek(r: BitReaderMsb, data: [u8], nbits: u32) -> u32 {
     let tmp = BitReaderMsb { pos_bits: r.pos_bits, total_bits: r.total_bits }
     br_msb_read(mut tmp, data, nbits)
 }
 
+@inline(always)
 pub fn br_msb_skip(mut r: BitReaderMsb, nbits: u64) {
     r.pos_bits += nbits
 }
 
+@inline(always)
 pub fn br_msb_align(mut r: BitReaderMsb) {
     let m = r.pos_bits & 7u64
     if m != 0u64 {
@@ -74,19 +88,24 @@ pub fn bw_msb_new(cap: u64) -> BitWriterMsb {
     BitWriterMsb { bytes: Vec.with_capacity<u8>(cap), cur: 0u8, used: 0u32 }
 }
 
+@overflow(wrap)
 pub fn bw_msb_put(mut w: BitWriterMsb, val: u32, nbits: u32) {
     if nbits == 0u32 { return }
-    let i: i32 = nbits.to_i32() - 1i32
-    while i >= 0i32 {
-        let bit = ((val >> i.to_u32()) & 1u32).to_u8()
-        w.cur = (w.cur << 1u8) | bit
-        w.used += 1u32
+    let rem = nbits
+    while rem > 0u32 {
+        let space = 8u32 - w.used
+        let take = if rem < space { rem } else { space }
+        let shift = rem - take
+        let mask = (1u32 << take) - 1u32
+        let bits = ((val >> shift) & mask).to_u8()
+        w.cur = (w.cur << take.to_u8()) | bits
+        w.used += take
+        rem -= take
         if w.used == 8u32 {
             w.bytes.push(w.cur)
             w.cur = 0u8
             w.used = 0u32
         }
-        i -= 1i32
     }
 }
 
@@ -119,8 +138,19 @@ pub fn br_lsb_new(data_len_bytes: u64) -> BitReaderLsb {
     BitReaderLsb { pos_bits: 0u64, total_bits: data_len_bytes * 8u64 }
 }
 
+@inline(always)
+@overflow(wrap)
 pub fn br_lsb_read(mut r: BitReaderLsb, data: [u8], nbits: u32) -> u32 {
     if nbits == 0u32 { return 0u32 }
+    let pos = r.pos_bits
+    let byte_idx = pos >> 3u64
+    let bit_off = (pos & 7u64).to_u32()
+    if nbits <= 25u32 && byte_idx + 4u64 <= data.len() {
+        let w = std.bytes.load_u32_le(data, byte_idx)
+        r.pos_bits = pos + nbits.to_u64()
+        let mask = (1u32 << nbits) - 1u32
+        return (w >> bit_off) & mask
+    }
     let val: u32 = 0u32
     let shift: u32 = 0u32
     let rem = nbits
@@ -129,12 +159,12 @@ pub fn br_lsb_read(mut r: BitReaderLsb, data: [u8], nbits: u32) -> u32 {
             r.pos_bits += rem.to_u64()
             break
         }
-        let byte_idx = r.pos_bits >> 3u64
-        let bit_off = (r.pos_bits & 7u64).to_u32()
-        let avail = 8u32 - bit_off
+        let bi = r.pos_bits >> 3u64
+        let bo = (r.pos_bits & 7u64).to_u32()
+        let avail = 8u32 - bo
         let take = if rem < avail { rem } else { avail }
         let mask = (1u32 << take) - 1u32
-        let bits = (data[byte_idx].to_u32() >> bit_off) & mask
+        let bits = (data[bi].to_u32() >> bo) & mask
         val = val | (bits << shift)
         r.pos_bits += take.to_u64()
         shift += take
@@ -153,11 +183,19 @@ pub fn bw_lsb_new(cap: u64) -> BitWriterLsb {
     BitWriterLsb { bytes: Vec.with_capacity<u8>(cap), cur: 0u8, used: 0u32 }
 }
 
+@overflow(wrap)
 pub fn bw_lsb_put(mut w: BitWriterLsb, val: u32, nbits: u32) {
-    for i in 0u32..nbits {
-        let bit = ((val >> i) & 1u32).to_u8()
-        w.cur = w.cur | (bit << w.used.to_u8())
-        w.used += 1u32
+    let v = val
+    let rem = nbits
+    while rem > 0u32 {
+        let space = 8u32 - w.used
+        let take = if rem < space { rem } else { space }
+        let mask = (1u32 << take) - 1u32
+        let bits = (v & mask).to_u8()
+        w.cur = w.cur | (bits << w.used.to_u8())
+        w.used += take
+        v = v >> take
+        rem -= take
         if w.used == 8u32 {
             w.bytes.push(w.cur)
             w.cur = 0u8
@@ -175,12 +213,17 @@ pub fn bw_lsb_finish(mut w: BitWriterLsb) -> Vec<u8> {
     w.bytes.clone()
 }
 
-// ---- Radix-2 In-Place FFT (forward: inverse=false, inverse: inverse=true) ----
+// ---- Fast Radix-2 & Mixed-Radix (15 * 2^k) FFT ----
 
-pub fn fft_inplace(mut re: [f64], mut im: [f64], inverse: bool) {
+priv fn is_pow2(n: u64) -> bool {
+    n > 0u64 && (n & (n - 1u64)) == 0u64
+}
+
+// Unnormalized radix-2 FFT (no 1/N scaling on inverse).
+@overflow(wrap)
+priv fn fft_pow2_unnorm(mut re: [f64], mut im: [f64], inverse: bool) {
     let n = re.len()
     if n <= 1u64 { return }
-    // Bit-reversal permutation
     let j: u64 = 0u64
     for i in 1u64..n {
         let bit = n >> 1u64
@@ -195,7 +238,33 @@ pub fn fft_inplace(mut re: [f64], mut im: [f64], inverse: bool) {
         }
     }
     let sign = if inverse { 1.0f64 } else { -1.0f64 }
-    let len: u64 = 2u64
+    // Stage 1: len = 2 (twiddle is always 1)
+    let i0: u64 = 0u64
+    while i0 < n {
+        let u_r = re[i0]; let u_i = im[i0]
+        let v_r = re[i0 + 1u64]; let v_i = im[i0 + 1u64]
+        re[i0] = u_r + v_r; im[i0] = u_i + v_i
+        re[i0 + 1u64] = u_r - v_r; im[i0 + 1u64] = u_i - v_i
+        i0 += 2u64
+    }
+    if n <= 2u64 { return }
+    // Stage 2: len = 4 (twiddles 1 and +-j)
+    let i1: u64 = 0u64
+    while i1 < n {
+        let a0r = re[i1]; let a0i = im[i1]
+        let a2r = re[i1 + 2u64]; let a2i = im[i1 + 2u64]
+        re[i1] = a0r + a2r; im[i1] = a0i + a2i
+        re[i1 + 2u64] = a0r - a2r; im[i1 + 2u64] = a0i - a2i
+
+        let a1r = re[i1 + 1u64]; let a1i = im[i1 + 1u64]
+        let b3r = re[i1 + 3u64]; let b3i = im[i1 + 3u64]
+        let v3r = -sign * b3i
+        let v3i = sign * b3r
+        re[i1 + 1u64] = a1r + v3r; im[i1 + 1u64] = a1i + v3i
+        re[i1 + 3u64] = a1r - v3r; im[i1 + 3u64] = a1i - v3i
+        i1 += 4u64
+    }
+    let len: u64 = 8u64
     while len <= n {
         let ang = sign * std.f64.TAU / len.to_f64()
         let wlen_r = std.f64.cos(ang)
@@ -206,14 +275,18 @@ pub fn fft_inplace(mut re: [f64], mut im: [f64], inverse: bool) {
             let wr = 1.0f64
             let wi = 0.0f64
             for k in 0u64..half {
-                let u_r = re[i + k]
-                let u_i = im[i + k]
-                let v_r = re[i + k + half] * wr - im[i + k + half] * wi
-                let v_i = re[i + k + half] * wi + im[i + k + half] * wr
-                re[i + k] = u_r + v_r
-                im[i + k] = u_i + v_i
-                re[i + k + half] = u_r - v_r
-                im[i + k + half] = u_i - v_i
+                let idx1 = i + k
+                let idx2 = idx1 + half
+                let u_r = re[idx1]
+                let u_i = im[idx1]
+                let b_r = re[idx2]
+                let b_i = im[idx2]
+                let v_r = b_r * wr - b_i * wi
+                let v_i = b_r * wi + b_i * wr
+                re[idx1] = u_r + v_r
+                im[idx1] = u_i + v_i
+                re[idx2] = u_r - v_r
+                im[idx2] = u_i - v_i
                 let next_wr = wr * wlen_r - wi * wlen_i
                 wi = wr * wlen_i + wi * wlen_r
                 wr = next_wr
@@ -222,6 +295,12 @@ pub fn fft_inplace(mut re: [f64], mut im: [f64], inverse: bool) {
         }
         len = len << 1u64
     }
+}
+
+pub fn fft_inplace(mut re: [f64], mut im: [f64], inverse: bool) {
+    let n = re.len()
+    if n <= 1u64 { return }
+    fft_pow2_unnorm(mut re, mut im, inverse)
     if inverse {
         let inv_n = 1.0f64 / n.to_f64()
         for i in 0u64..n {
@@ -231,16 +310,255 @@ pub fn fft_inplace(mut re: [f64], mut im: [f64], inverse: bool) {
     }
 }
 
-priv fn is_pow2(n: u64) -> bool {
-    n > 0u64 && (n & (n - 1u64)) == 0u64
+// Good-Thomas 15-point DFT (3x5, zero internal twiddle muls, stack-only).
+@inline(always)
+priv fn dft15_gt(xr: [f64; 15], xi: [f64; 15], inverse: bool, mut yr: [f64; 15], mut yi: [f64; 15]) {
+    let s = if inverse { 1.0f64 } else { -1.0f64 }
+    let s3 = s * 0.86602540378443864676f64 // sqrt(3)/2
+    let c1 = 0.30901699437494742410f64     // cos(2*pi/5)
+    let s1 = s * 0.95105651629515357212f64 // sin(2*pi/5)
+    let c2 = -0.80901699437494742410f64    // cos(4*pi/5)
+    let s2 = s * 0.58778525229247312917f64 // sin(4*pi/5)
+
+    // 5x 3-pt DFTs: idx = (5*i + 3*j) % 15
+    let tr: [f64; 15] = [0.0f64; 15]
+    let ti: [f64; 15] = [0.0f64; 15]
+    // j = 0: (0, 5, 10), j = 1: (3, 8, 13), j = 2: (6, 11, 1), j = 3: (9, 14, 4), j = 4: (12, 2, 7)
+    let idx0: [u64; 5] = [0u64, 3u64, 6u64, 9u64, 12u64]
+    let idx1: [u64; 5] = [5u64, 8u64, 11u64, 14u64, 2u64]
+    let idx2: [u64; 5] = [10u64, 13u64, 1u64, 4u64, 7u64]
+    for j in 0u64..5u64 {
+        let a0r = xr[idx0[j]]; let a0i = xi[idx0[j]]
+        let a1r = xr[idx1[j]]; let a1i = xi[idx1[j]]
+        let a2r = xr[idx2[j]]; let a2i = xi[idx2[j]]
+        let sr = a1r + a2r; let si = a1i + a2i
+        let dr = a1r - a2r; let di = a1i - a2i
+        tr[j] = a0r + sr; ti[j] = a0i + si
+        let mr = a0r - 0.5f64 * sr; let mi = a0i - 0.5f64 * si
+        tr[5u64 + j] = mr - s3 * di; ti[5u64 + j] = mi + s3 * dr
+        tr[10u64 + j] = mr + s3 * di; ti[10u64 + j] = mi - s3 * dr
+    }
+    // 3x 5-pt DFTs along u = 0, 1, 2 -> output index (10*u + 6*v) % 15
+    let out_base: [u64; 3] = [0u64, 10u64, 5u64]
+    for u in 0u64..3u64 {
+        let b = u * 5u64
+        let x0r = tr[b]; let x0i = ti[b]
+        let x1r = tr[b + 1u64]; let x1i = ti[b + 1u64]
+        let x2r = tr[b + 2u64]; let x2i = ti[b + 2u64]
+        let x3r = tr[b + 3u64]; let x3i = ti[b + 3u64]
+        let x4r = tr[b + 4u64]; let x4i = ti[b + 4u64]
+        let t1r = x1r + x4r; let t1i = x1i + x4i
+        let t2r = x2r + x3r; let t2i = x2i + x3i
+        let t3r = x1r - x4r; let t3i = x1i - x4i
+        let t4r = x2r - x3r; let t4i = x2i - x3i
+        let ob = out_base[u]
+        yr[ob] = x0r + t1r + t2r; yi[ob] = x0i + t1i + t2i
+        let m1r = x0r + c1 * t1r + c2 * t2r
+        let m1i = x0i + c1 * t1i + c2 * t2i
+        let m2r = x0r + c2 * t1r + c1 * t2r
+        let m2i = x0i + c2 * t1i + c1 * t2i
+        let n1r = -(s1 * t3i + s2 * t4i)
+        let n1i = s1 * t3r + s2 * t4r
+        let n2r = -(s2 * t3i - s1 * t4i)
+        let n2i = s2 * t3r - s1 * t4r
+        let i1 = if ob + 6u64 >= 15u64 { ob + 6u64 - 15u64 } else { ob + 6u64 }
+        let i2 = if ob + 12u64 >= 15u64 { ob + 12u64 - 15u64 } else { ob + 12u64 }
+        let i3 = if ob + 3u64 >= 15u64 { ob + 3u64 - 15u64 } else { ob + 3u64 }
+        let i4 = if ob + 9u64 >= 15u64 { ob + 9u64 - 15u64 } else { ob + 9u64 }
+        yr[i1] = m1r + n1r; yi[i1] = m1i + n1i
+        yr[i2] = m2r + n2r; yi[i2] = m2i + n2i
+        yr[i3] = m2r - n2r; yi[i3] = m2i - n2i
+        yr[i4] = m1r - n1r; yi[i4] = m1i - n1i
+    }
 }
 
-// O(N log N) arbitrary-length DFT via Bluestein's chirp-z algorithm (exact for non-power-of-2 N like 240/480/960/1920).
-priv fn dft_any_inplace(mut re: [f64], mut im: [f64], inverse: bool) {
+// Fast unnormalized mixed-radix FFT for M = 15 * 2^k (e.g. 60, 120, 240, 480 for Opus CELT & AAC-960).
+priv fn fft_15p_unnorm(mut re: [f64], mut im: [f64], inverse: bool, mut tmp_r: [f64], mut tmp_i: [f64]) {
+    let m = re.len()
+    let p = m / 15u64
+    // 15 independent p-point radix-2 FFTs laid out contiguously in tmp_r/tmp_i
+    for r in 0u64..15u64 {
+        let off = r * p
+        for k in 0u64..p {
+            let src = r + 15u64 * k
+            tmp_r[off + k] = re[src]
+            tmp_i[off + k] = im[src]
+        }
+        fft_pow2_unnorm(mut tmp_r[off..(off + p)], mut tmp_i[off..(off + p)], inverse)
+    }
+    let sign = if inverse { 1.0f64 } else { -1.0f64 }
+    let base_ang = sign * std.f64.TAU / m.to_f64()
+    let xr: [f64; 15] = [0.0f64; 15]
+    let xi: [f64; 15] = [0.0f64; 15]
+    let yr: [f64; 15] = [0.0f64; 15]
+    let yi: [f64; 15] = [0.0f64; 15]
+    for k in 0u64..p {
+        xr[0] = tmp_r[k]
+        xi[0] = tmp_i[k]
+        if k == 0u64 {
+            for r in 1u64..15u64 {
+                xr[r] = tmp_r[r * p]
+                xi[r] = tmp_i[r * p]
+            }
+        } else {
+            let ang_k = base_ang * k.to_f64()
+            let dc = std.f64.cos(ang_k)
+            let ds = std.f64.sin(ang_k)
+            let c = dc
+            let s = ds
+            for r in 1u64..15u64 {
+                let sr = tmp_r[r * p + k]
+                let si = tmp_i[r * p + k]
+                xr[r] = sr * c - si * s
+                xi[r] = sr * s + si * c
+                let nc = c * dc - s * ds
+                s = c * ds + s * dc
+                c = nc
+            }
+        }
+        dft15_gt(xr, xi, inverse, mut yr, mut yi)
+        for q in 0u64..15u64 {
+            re[k + q * p] = yr[q]
+            im[k + q * p] = yi[q]
+        }
+    }
+}
+
+// Fast unnormalized mixed-radix FFT for M = 15 * 2^k using precomputed twiddle tables (zero trig calls!).
+priv fn fft_15p_plan_unnorm(
+    mut re: [f64]
+    mut im: [f64]
+    inverse: bool
+    mut tmp_r: [f64]
+    mut tmp_i: [f64]
+    tw15_r: [f64]
+    tw15_i: [f64]
+    pow2_bitrev: [u64]
+    pow2_tw_r: [f64]
+    pow2_tw_i: [f64]
+) {
+    let m = re.len()
+    let p = m / 15u64
+    for r in 0u64..15u64 {
+        let off = r * p
+        for k in 0u64..p {
+            let src = r + 15u64 * k
+            tmp_r[off + k] = re[src]
+            tmp_i[off + k] = im[src]
+        }
+        fft_pow2_plan_unnorm(mut tmp_r[off..(off + p)], mut tmp_i[off..(off + p)], inverse, pow2_bitrev, pow2_tw_r, pow2_tw_i)
+    }
+    let xr: [f64; 15] = [0.0f64; 15]
+    let xi: [f64; 15] = [0.0f64; 15]
+    let yr: [f64; 15] = [0.0f64; 15]
+    let yi: [f64; 15] = [0.0f64; 15]
+    let sign_i = if inverse { 1.0f64 } else { -1.0f64 }
+    for k in 0u64..p {
+        xr[0] = tmp_r[k]
+        xi[0] = tmp_i[k]
+        let tb = k * 15u64
+        for r in 1u64..15u64 {
+            let sr = tmp_r[r * p + k]
+            let si = tmp_i[r * p + k]
+            let c = tw15_r[tb + r]
+            let s = sign_i * tw15_i[tb + r]
+            xr[r] = sr * c - si * s
+            xi[r] = sr * s + si * c
+        }
+        dft15_gt(xr, xi, inverse, mut yr, mut yi)
+        for q in 0u64..15u64 {
+            re[k + q * p] = yr[q]
+            im[k + q * p] = yi[q]
+        }
+    }
+}
+
+// Precomputed-twiddle radix-2 unnormalized FFT (zero trig calls!).
+@overflow(wrap)
+priv fn fft_pow2_plan_unnorm(
+    mut re: [f64]
+    mut im: [f64]
+    inverse: bool
+    bitrev: [u64]
+    tw_r: [f64]
+    tw_i: [f64]
+) {
+    let n = re.len()
+    if n <= 1u64 { return }
+    for i in 0u64..n {
+        let j = bitrev[i]
+        if i < j {
+            let tr = re[i]; re[i] = re[j]; re[j] = tr
+            let ti = im[i]; im[i] = im[j]; im[j] = ti
+        }
+    }
+    let sign = if inverse { 1.0f64 } else { -1.0f64 }
+    // Stage 1: len = 2
+    let i0: u64 = 0u64
+    while i0 < n {
+        let u_r = re[i0]; let u_i = im[i0]
+        let v_r = re[i0 + 1u64]; let v_i = im[i0 + 1u64]
+        re[i0] = u_r + v_r; im[i0] = u_i + v_i
+        re[i0 + 1u64] = u_r - v_r; im[i0 + 1u64] = u_i - v_i
+        i0 += 2u64
+    }
+    if n <= 2u64 { return }
+    // Stage 2: len = 4
+    let i1: u64 = 0u64
+    while i1 < n {
+        let a0r = re[i1]; let a0i = im[i1]
+        let a2r = re[i1 + 2u64]; let a2i = im[i1 + 2u64]
+        re[i1] = a0r + a2r; im[i1] = a0i + a2i
+        re[i1 + 2u64] = a0r - a2r; im[i1 + 2u64] = a0i - a2i
+        let a1r = re[i1 + 1u64]; let a1i = im[i1 + 1u64]
+        let b3r = re[i1 + 3u64]; let b3i = im[i1 + 3u64]
+        let v3r = -sign * b3i
+        let v3i = sign * b3r
+        re[i1 + 1u64] = a1r + v3r; im[i1 + 1u64] = a1i + v3i
+        re[i1 + 3u64] = a1r - v3r; im[i1 + 3u64] = a1i - v3i
+        i1 += 4u64
+    }
+    let len: u64 = 8u64
+    let tw_off: u64 = 0u64
+    while len <= n {
+        let half = len >> 1u64
+        let i: u64 = 0u64
+        while i < n {
+            for k in 0u64..half {
+                let idx1 = i + k
+                let idx2 = idx1 + half
+                let wr = tw_r[tw_off + k]
+                let wi = sign * tw_i[tw_off + k]
+                let u_r = re[idx1]
+                let u_i = im[idx1]
+                let b_r = re[idx2]
+                let b_i = im[idx2]
+                let v_r = b_r * wr - b_i * wi
+                let v_i = b_r * wi + b_i * wr
+                re[idx1] = u_r + v_r
+                im[idx1] = u_i + v_i
+                re[idx2] = u_r - v_r
+                im[idx2] = u_i - v_i
+            }
+            i += len
+        }
+        tw_off += half
+        len = len << 1u64
+    }
+}
+
+// O(N log N) arbitrary-length unnormalized DFT via Bluestein's chirp-z (fallback for exotic lengths).
+priv fn dft_any_unnorm(mut re: [f64], mut im: [f64], inverse: bool) {
     let n = re.len()
     if n <= 1u64 { return }
     if is_pow2(n) {
-        fft_inplace(mut re, mut im, inverse)
+        fft_pow2_unnorm(mut re, mut im, inverse)
+        return
+    }
+    if (n % 15u64) == 0u64 && is_pow2(n / 15u64) {
+        let tr = Vec.filled<f64>(n, 0.0f64)
+        let ti = Vec.filled<f64>(n, 0.0f64)
+        fft_15p_unnorm(mut re, mut im, inverse, mut tr.items.slice_mut(0u64, n), mut ti.items.slice_mut(0u64, n))
         return
     }
     let m: u64 = 1u64
@@ -248,14 +566,12 @@ priv fn dft_any_inplace(mut re: [f64], mut im: [f64], inverse: bool) {
     while m < need { m = m << 1u64 }
     let sign = if inverse { 1.0f64 } else { -1.0f64 }
     let nf = n.to_f64()
-
     let wr = Vec.with_capacity<f64>(n)
     let wi = Vec.with_capacity<f64>(n)
     let ar = Vec.filled<f64>(m, 0.0f64)
     let ai = Vec.filled<f64>(m, 0.0f64)
     let br = Vec.filled<f64>(m, 0.0f64)
     let bi = Vec.filled<f64>(m, 0.0f64)
-
     for k in 0u64..n {
         let km = (k * k) % (2u64 * n)
         let ang = sign * std.f64.PI * km.to_f64() / nf
@@ -272,8 +588,8 @@ priv fn dft_any_inplace(mut re: [f64], mut im: [f64], inverse: bool) {
             bi[m - k] = -s
         }
     }
-    fft_inplace(mut ar.items.slice_mut(0u64, m), mut ai.items.slice_mut(0u64, m), false)
-    fft_inplace(mut br.items.slice_mut(0u64, m), mut bi.items.slice_mut(0u64, m), false)
+    fft_pow2_unnorm(mut ar.items.slice_mut(0u64, m), mut ai.items.slice_mut(0u64, m), false)
+    fft_pow2_unnorm(mut br.items.slice_mut(0u64, m), mut bi.items.slice_mut(0u64, m), false)
     for i in 0u64..m {
         let tr = ar[i] * br[i] - ai[i] * bi[i]
         let ti = ar[i] * bi[i] + ai[i] * br[i]
@@ -281,50 +597,345 @@ priv fn dft_any_inplace(mut re: [f64], mut im: [f64], inverse: bool) {
         ai[i] = ti
     }
     fft_inplace(mut ar.items.slice_mut(0u64, m), mut ai.items.slice_mut(0u64, m), true)
-    let inv_scale = if inverse { 1.0f64 / nf } else { 1.0f64 }
     for k in 0u64..n {
         let tr = ar[k] * wr[k] - ai[k] * wi[k]
         let ti = ar[k] * wi[k] + ai[k] * wr[k]
-        re[k] = tr * inv_scale
-        im[k] = ti * inv_scale
+        re[k] = tr
+        im[k] = ti
     }
 }
 
-// Standard IMDCT: takes N/2 spectral coefficients `spec`, returns N time-domain samples.
-// Uses O(N log N) FFT/Bluestein for N >= 64 (or power-of-2 >= 16), and exact direct formula for small N (MP3 12/36).
-// Formula: out[n] = (2 / N) * sum_{k=0}^{N/2-1} spec[k] * cos(pi / (N/2) * (n + 0.5 + N/4) * (k + 0.5))
+// ---- Reusable Zero-Allocation Precomputed N/4 MDCT/IMDCT Plan ----
+
+pub struct MdctPlan {
+    pub n: u64
+    m: u64
+    is_15p: bool
+    tw_pre_r: Vec<f64>
+    tw_pre_i: Vec<f64>
+    pow2_bitrev: Vec<u64>
+    pow2_tw_r: Vec<f64>
+    pow2_tw_i: Vec<f64>
+    tw15_r: Vec<f64>
+    tw15_i: Vec<f64>
+    re: Vec<f64>
+    im: Vec<f64>
+    tmp_r: Vec<f64>
+    tmp_i: Vec<f64>
+}
+
+pub fn mdct_plan_new(n: u64) -> MdctPlan {
+    let m = n >> 2u64
+    let is_15p = (m % 15u64) == 0u64 && is_pow2(m / 15u64)
+    let p = if is_15p { m / 15u64 } else { m }
+
+    let tw_pre_r = Vec.with_capacity<f64>(m)
+    let tw_pre_i = Vec.with_capacity<f64>(m)
+    let nf = n.to_f64()
+    for k in 0u64..m {
+        let ang = std.f64.TAU * (k.to_f64() + 0.125f64) / nf
+        tw_pre_r.push(std.f64.cos(ang))
+        tw_pre_i.push(std.f64.sin(ang))
+    }
+
+    let pow2_bitrev = Vec.filled<u64>(p, 0u64)
+    if is_pow2(p) && p > 1u64 {
+        let j: u64 = 0u64
+        for i in 1u64..p {
+            let bit = p >> 1u64
+            while (j & bit) != 0u64 {
+                j = j ^ bit
+                bit = bit >> 1u64
+            }
+            j = j ^ bit
+            pow2_bitrev[i] = j
+        }
+    }
+    let pow2_tw_r: Vec<f64> = []
+    let pow2_tw_i: Vec<f64> = []
+    if is_pow2(p) {
+        let len: u64 = 8u64
+        while len <= p {
+            let half = len >> 1u64
+            for k in 0u64..half {
+                let ang = std.f64.TAU * k.to_f64() / len.to_f64()
+                pow2_tw_r.push(std.f64.cos(ang))
+                pow2_tw_i.push(std.f64.sin(ang))
+            }
+            len = len << 1u64
+        }
+    }
+
+    let tw15_r: Vec<f64> = []
+    let tw15_i: Vec<f64> = []
+    if is_15p {
+        tw15_r = Vec.with_capacity<f64>(p * 15u64)
+        tw15_i = Vec.with_capacity<f64>(p * 15u64)
+        let mf = m.to_f64()
+        for k in 0u64..p {
+            for r in 0u64..15u64 {
+                let ang = std.f64.TAU * (r * k).to_f64() / mf
+                tw15_r.push(std.f64.cos(ang))
+                tw15_i.push(std.f64.sin(ang))
+            }
+        }
+    }
+
+    MdctPlan {
+        n
+        m
+        is_15p
+        tw_pre_r
+        tw_pre_i
+        pow2_bitrev
+        pow2_tw_r
+        pow2_tw_i
+        tw15_r
+        tw15_i
+        re: Vec.filled<f64>(m, 0.0f64)
+        im: Vec.filled<f64>(m, 0.0f64)
+        tmp_r: Vec.filled<f64>(if is_15p { m } else { 0u64 }, 0.0f64)
+        tmp_i: Vec.filled<f64>(if is_15p { m } else { 0u64 }, 0.0f64)
+    }
+}
+
+// Zero-alloc half-IMDCT into `dst[dst_off .. dst_off + N/2]` matching `imdct(spec, scale)[N/4 .. 3*N/4]`.
+// Supports strided `f32` input (`spec[src_off + k * stride]`) for both AAC (`stride=1`) and Opus CELT (`stride=blocks`)!
+@overflow(wrap)
+pub fn mdct_plan_imdct_half_f32(
+    mut plan: MdctPlan
+    spec: [f32]
+    src_off: u64
+    stride: u64
+    scale: f64
+    mut dst: [f32]
+    dst_off: u64
+) {
+    let m = plan.m
+    let half = m << 1u64
+    for k in 0u64..m {
+        let xr = spec[src_off + (2u64 * k) * stride].to_f64()
+        let xi = -spec[src_off + (half - 1u64 - 2u64 * k) * stride].to_f64()
+        let c = plan.tw_pre_r[k]
+        let s = plan.tw_pre_i[k]
+        plan.re[k] = xr * c - xi * s
+        plan.im[k] = xr * s + xi * c
+    }
+    if plan.is_15p {
+        fft_15p_plan_unnorm(
+            mut plan.re.items.slice_mut(0u64, m), mut plan.im.items.slice_mut(0u64, m), true,
+            mut plan.tmp_r.items.slice_mut(0u64, m), mut plan.tmp_i.items.slice_mut(0u64, m),
+            plan.tw15_r.view_of(), plan.tw15_i.view_of(),
+            plan.pow2_bitrev.view_of(), plan.pow2_tw_r.view_of(), plan.pow2_tw_i.view_of()
+        )
+    } else if is_pow2(m) {
+        fft_pow2_plan_unnorm(
+            mut plan.re.items.slice_mut(0u64, m), mut plan.im.items.slice_mut(0u64, m), true,
+            plan.pow2_bitrev.view_of(), plan.pow2_tw_r.view_of(), plan.pow2_tw_i.view_of()
+        )
+    } else {
+        dft_any_unnorm(mut plan.re.items.slice_mut(0u64, m), mut plan.im.items.slice_mut(0u64, m), true)
+    }
+    // We want out[m .. 3m] stored into dst[dst_off .. dst_off + 2m]:
+    // Notice for out[0..4m]:
+    //   2p >= m: out[2p - m] = yr, out[2m - 1 - (2p - m)] = out[3m - 1 - 2p] = -yr  (which lies in [m..2m)!)
+    //   2p <  m: out[3m + 2p] = -yr, out[4m - 1 - (m + 2p)] = out[3m - 1 - 2p] = -yr (which lies in [2m..3m)!)
+    //   2p <  m: out[m - 1 - 2p] = yi, out[2m - 1 - (m - 1 - 2p)] = out[m + 2p] = -yi (which lies in [m..2m)!)
+    //   2p >= m: out[5m - 1 - 2p] = -yi, out[4m - 1 - (3m - 1 - 2p)] = out[m + 2p] = -yi (which lies in [2m..3m)!)
+    // UNIFIED CLOSED FORM FOR ALL p in 0..m:
+    //   out[m + 2p]       = -yi  => dst[dst_off + 2p]           = -yi
+    //   out[3m - 1 - 2p]  = -yr  => dst[dst_off + 2m - 1 - 2p]  = -yr
+    let neg_scale = -scale
+    for p in 0u64..m {
+        let wr = plan.re[p]
+        let wi = plan.im[p]
+        let c = plan.tw_pre_r[p]
+        let s = plan.tw_pre_i[p]
+        let yr = (wr * c - wi * s) * neg_scale
+        let yi = (wr * s + wi * c) * neg_scale
+        dst[dst_off + 2u64 * p] = yi.to_f32()
+        dst[dst_off + half - 1u64 - 2u64 * p] = yr.to_f32()
+    }
+}
+
+// Zero-alloc full IMDCT into `out[0..N]` (used by Vorbis).
+@overflow(wrap)
+pub fn mdct_plan_imdct_full_f64(
+    mut plan: MdctPlan
+    spec: [f64]
+    scale: f64
+    mut out: [f64]
+) {
+    let m = plan.m
+    let half = m << 1u64
+    let n = plan.n
+    for k in 0u64..m {
+        let xr = spec[2u64 * k]
+        let xi = -spec[half - 1u64 - 2u64 * k]
+        let c = plan.tw_pre_r[k]
+        let s = plan.tw_pre_i[k]
+        plan.re[k] = xr * c - xi * s
+        plan.im[k] = xr * s + xi * c
+    }
+    if plan.is_15p {
+        fft_15p_plan_unnorm(
+            mut plan.re.items.slice_mut(0u64, m), mut plan.im.items.slice_mut(0u64, m), true,
+            mut plan.tmp_r.items.slice_mut(0u64, m), mut plan.tmp_i.items.slice_mut(0u64, m),
+            plan.tw15_r.view_of(), plan.tw15_i.view_of(),
+            plan.pow2_bitrev.view_of(), plan.pow2_tw_r.view_of(), plan.pow2_tw_i.view_of()
+        )
+    } else if is_pow2(m) {
+        fft_pow2_plan_unnorm(
+            mut plan.re.items.slice_mut(0u64, m), mut plan.im.items.slice_mut(0u64, m), true,
+            plan.pow2_bitrev.view_of(), plan.pow2_tw_r.view_of(), plan.pow2_tw_i.view_of()
+        )
+    } else {
+        dft_any_unnorm(mut plan.re.items.slice_mut(0u64, m), mut plan.im.items.slice_mut(0u64, m), true)
+    }
+    let m_half = m >> 1u64
+    for p in 0u64..m {
+        let wr = plan.re[p]
+        let wi = plan.im[p]
+        let c = plan.tw_pre_r[p]
+        let s = plan.tw_pre_i[p]
+        let yr = (wr * c - wi * s) * scale
+        let yi = (wr * s + wi * c) * scale
+        if p >= m_half {
+            let idx = 2u64 * p - m
+            out[idx] = yr
+            out[half - 1u64 - idx] = -yr
+            let idx2 = 5u64 * m - 1u64 - 2u64 * p
+            out[idx2] = -yi
+            out[n - 1u64 - (idx2 - half)] = -yi
+        } else {
+            let idx = 3u64 * m + 2u64 * p
+            out[idx] = -yr
+            out[n - 1u64 - (idx - half)] = -yr
+            let idx2 = m - 1u64 - 2u64 * p
+            out[idx2] = yi
+            out[half - 1u64 - idx2] = -yi
+        }
+    }
+}
+
+// Zero-alloc forward MDCT into `out[0..N/2]` using a precomputed `MdctPlan` (zero trig calls!).
+@overflow(wrap)
+pub fn mdct_plan_mdct_f64(
+    mut plan: MdctPlan
+    samples: [f64]
+    scale: f64
+    mut out: [f64]
+) {
+    let m = plan.m
+    let half = m << 1u64
+    let m_half = m >> 1u64
+    for p in 0u64..m {
+        let yr: f64 = 0.0f64
+        let yi: f64 = 0.0f64
+        if p >= m_half {
+            yr = samples[2u64 * p - m] - samples[3u64 * m - 1u64 - 2u64 * p]
+            yi = -samples[5u64 * m - 1u64 - 2u64 * p] - samples[m + 2u64 * p]
+        } else {
+            yr = -samples[3u64 * m + 2u64 * p] - samples[3u64 * m - 1u64 - 2u64 * p]
+            yi = samples[m - 1u64 - 2u64 * p] - samples[m + 2u64 * p]
+        }
+        let c = plan.tw_pre_r[p]
+        let s = plan.tw_pre_i[p]
+        plan.re[p] = yr * c + yi * s
+        plan.im[p] = -yr * s + yi * c
+    }
+    if plan.is_15p {
+        fft_15p_plan_unnorm(
+            mut plan.re.items.slice_mut(0u64, m), mut plan.im.items.slice_mut(0u64, m), false,
+            mut plan.tmp_r.items.slice_mut(0u64, m), mut plan.tmp_i.items.slice_mut(0u64, m),
+            plan.tw15_r.view_of(), plan.tw15_i.view_of(),
+            plan.pow2_bitrev.view_of(), plan.pow2_tw_r.view_of(), plan.pow2_tw_i.view_of()
+        )
+    } else if is_pow2(m) {
+        fft_pow2_plan_unnorm(
+            mut plan.re.items.slice_mut(0u64, m), mut plan.im.items.slice_mut(0u64, m), false,
+            plan.pow2_bitrev.view_of(), plan.pow2_tw_r.view_of(), plan.pow2_tw_i.view_of()
+        )
+    } else {
+        dft_any_unnorm(mut plan.re.items.slice_mut(0u64, m), mut plan.im.items.slice_mut(0u64, m), false)
+    }
+    for k in 0u64..m {
+        let wr = plan.re[k]
+        let wi = plan.im[k]
+        let c = plan.tw_pre_r[k]
+        let s = plan.tw_pre_i[k]
+        let xr = wr * c + wi * s
+        let xi = -wr * s + wi * c
+        out[2u64 * k] = xr * scale
+        out[half - 1u64 - 2u64 * k] = -xi * scale
+    }
+}
+
+// Standard stateless IMDCT: takes N/2 spectral coefficients `spec`, returns N time-domain samples.
+// Uses fast N/4-point FFT (radix-2 or Good-Thomas 15*2^k) with twiddle recurrence (4 trig calls total!).
+// Formula: out[n] = scale * sum_{k=0}^{N/2-1} spec[k] * cos(pi / (N/2) * (n + 0.5 + N/4) * (k + 0.5))
 pub fn imdct(spec: [f64], scale: f64) -> Vec<f64> {
     let half = spec.len()
     let n = half * 2u64
     let out = Vec.filled<f64>(n, 0.0f64)
     if half == 0u64 { return out }
 
-    if (n >= 16u64 && is_pow2(n)) || n >= 64u64 {
-        let n4 = n >> 2u64
-        let n2 = half
-        let phase0 = std.f64.TAU / n.to_f64()
-        let n4_f = n4.to_f64() + 0.5f64
-        // Use N-point DFT of zero-padded length-N array (100% algebraically exact O(N log N)):
-        let gre = Vec.filled<f64>(n, 0.0f64)
-        let gim = Vec.filled<f64>(n, 0.0f64)
-        for k in 0u64..n2 {
-            let ang = phase0 * n4_f * (k.to_f64() + 0.5f64)
-            gre[k] = spec[k] * std.f64.cos(ang)
-            gim[k] = spec[k] * std.f64.sin(ang)
+    if (n & 3u64) == 0u64 && n >= 16u64 {
+        let m = n >> 2u64
+        if is_pow2(m) || ((m % 15u64) == 0u64 && is_pow2(m / 15u64)) || n >= 64u64 {
+            let re = Vec.filled<f64>(m, 0.0f64)
+            let im = Vec.filled<f64>(m, 0.0f64)
+            let nf = n.to_f64()
+            let ang0 = std.f64.TAU * 0.125f64 / nf
+            let step = std.f64.TAU / nf
+            let c0 = std.f64.cos(ang0)
+            let s0 = std.f64.sin(ang0)
+            let dc = std.f64.cos(step)
+            let ds = std.f64.sin(step)
+            let c = c0
+            let s = s0
+            for k in 0u64..m {
+                let xr = spec[2u64 * k]
+                let xi = -spec[half - 1u64 - 2u64 * k]
+                re[k] = xr * c - xi * s
+                im[k] = xr * s + xi * c
+                let nc = c * dc - s * ds
+                s = c * ds + s * dc
+                c = nc
+            }
+            dft_any_unnorm(mut re.items.slice_mut(0u64, m), mut im.items.slice_mut(0u64, m), true)
+            c = c0
+            s = s0
+            let m_half = m >> 1u64
+            for p in 0u64..m {
+                let wr = re[p]
+                let wi = im[p]
+                let yr = (wr * c - wi * s) * scale
+                let yi = (wr * s + wi * c) * scale
+                if p >= m_half {
+                    let idx = 2u64 * p - m
+                    out[idx] = yr
+                    out[half - 1u64 - idx] = -yr
+                    let idx2 = 5u64 * m - 1u64 - 2u64 * p
+                    out[idx2] = -yi
+                    out[n - 1u64 - (idx2 - half)] = -yi
+                } else {
+                    let idx = 3u64 * m + 2u64 * p
+                    out[idx] = -yr
+                    out[n - 1u64 - (idx - half)] = -yr
+                    let idx2 = m - 1u64 - 2u64 * p
+                    out[idx2] = yi
+                    out[half - 1u64 - idx2] = -yi
+                }
+                let nc = c * dc - s * ds
+                s = c * ds + s * dc
+                c = nc
+            }
+            return out
         }
-        dft_any_inplace(mut gre.items.slice_mut(0u64, n), mut gim.items.slice_mut(0u64, n), true)
-        // Inverse FFT divided by N, so multiply by N * scale, and apply post-twiddle exp(+j * pi/N * n)
-        let mult = n.to_f64() * scale
-        for idx in 0u64..n {
-            let post = (std.f64.PI / n.to_f64()) * idx.to_f64()
-            let c = std.f64.cos(post)
-            let s = std.f64.sin(post)
-            out[idx] = (gre[idx] * c - gim[idx] * s) * mult
-        }
-        return out
     }
 
-    // Exact direct IMDCT for small / non-power-of-two sizes (MP3 N=36/12, Opus CELT N=240/480/960/1920)
+    // Exact direct IMDCT for tiny sizes (e.g. N=12/36)
     let f = std.f64.PI / half.to_f64()
     let shift = 0.5f64 + (half.to_f64() * 0.5f64)
     for idx in 0u64..n {
@@ -339,6 +950,7 @@ pub fn imdct(spec: [f64], scale: f64) -> Vec<f64> {
 }
 
 // Forward MDCT: takes N windowed time-domain samples, returns N/2 spectral coefficients.
+// Fast N/4-point FFT transpose of IMDCT (4 trig calls total!).
 // Formula: X[k] = scale * sum_{n=0}^{N-1} x[n] * cos(pi / (N/2) * (n + 0.5 + N/4) * (k + 0.5))
 pub fn mdct(samples: [f64], scale: f64) -> Vec<f64> {
     let n = samples.len()
@@ -346,25 +958,61 @@ pub fn mdct(samples: [f64], scale: f64) -> Vec<f64> {
     let out = Vec.filled<f64>(half, 0.0f64)
     if half == 0u64 { return out }
 
-    if (n >= 16u64 && is_pow2(n)) || n >= 64u64 {
-        let n4_f = (n / 4u64).to_f64() + 0.5f64
-        let phase0 = std.f64.TAU / n.to_f64()
-        let gre = Vec.filled<f64>(n, 0.0f64)
-        let gim = Vec.filled<f64>(n, 0.0f64)
-        // Multiply by exp(-j * pi/N * n)
-        for idx in 0u64..n {
-            let ang = -(std.f64.PI / n.to_f64()) * idx.to_f64()
-            gre[idx] = samples[idx] * std.f64.cos(ang)
-            gim[idx] = samples[idx] * std.f64.sin(ang)
+    if (n & 3u64) == 0u64 && n >= 16u64 {
+        let m = n >> 2u64
+        if is_pow2(m) || ((m % 15u64) == 0u64 && is_pow2(m / 15u64)) || n >= 64u64 {
+            let re = Vec.filled<f64>(m, 0.0f64)
+            let im = Vec.filled<f64>(m, 0.0f64)
+            let nf = n.to_f64()
+            let ang0 = std.f64.TAU * 0.125f64 / nf
+            let step = std.f64.TAU / nf
+            let c0 = std.f64.cos(ang0)
+            let s0 = std.f64.sin(ang0)
+            let dc = std.f64.cos(step)
+            let ds = std.f64.sin(step)
+            let c = c0
+            let s = s0
+            let m_half = m >> 1u64
+            // Exact adjoint of the IMDCT scatter:
+            // yr_adj[p] = (p >= m/2) ? (x[2p-m] - x[3m-1-2p]) : (-x[3m+2p] - x[3m-1-2p])
+            // yi_adj[p] = (p >= m/2) ? (-x[5m-1-2p] - x[m+2p]) : (x[m-1-2p] - x[m+2p])
+            for p in 0u64..m {
+                let yr: f64 = 0.0f64
+                let yi: f64 = 0.0f64
+                if p >= m_half {
+                    yr = samples[2u64 * p - m] - samples[3u64 * m - 1u64 - 2u64 * p]
+                    yi = -samples[5u64 * m - 1u64 - 2u64 * p] - samples[m + 2u64 * p]
+                } else {
+                    yr = -samples[3u64 * m + 2u64 * p] - samples[3u64 * m - 1u64 - 2u64 * p]
+                    yi = samples[m - 1u64 - 2u64 * p] - samples[m + 2u64 * p]
+                }
+                // Multiply by exp(-j * ang) = (c - j*s) -> adjoint of post-twiddle exp(+j * ang)
+                // Wait: <A z, y> = <z, A* y>, and Re(z * conj(w)) = Re(z)*Re(w) + Im(z)*Im(w),
+                // so adjoint of mul by exp(+j*a) is mul by exp(-j*a)!
+                re[p] = yr * c + yi * s
+                im[p] = -yr * s + yi * c
+                let nc = c * dc - s * ds
+                s = c * ds + s * dc
+                c = nc
+            }
+            // Adjoint of unnormalized IFFT (+j) is unnormalized forward FFT (-j)!
+            dft_any_unnorm(mut re.items.slice_mut(0u64, m), mut im.items.slice_mut(0u64, m), false)
+            c = c0
+            s = s0
+            for k in 0u64..m {
+                let wr = re[k]
+                let wi = im[k]
+                // Adjoint of pre-twiddle exp(+j*a) is exp(-j*a):
+                let xr = wr * c + wi * s
+                let xi = -wr * s + wi * c
+                out[2u64 * k] = xr * scale
+                out[half - 1u64 - 2u64 * k] = -xi * scale
+                let nc = c * dc - s * ds
+                s = c * ds + s * dc
+                c = nc
+            }
+            return out
         }
-        dft_any_inplace(mut gre.items.slice_mut(0u64, n), mut gim.items.slice_mut(0u64, n), false)
-        for k in 0u64..half {
-            let ang = -phase0 * n4_f * (k.to_f64() + 0.5f64)
-            let c = std.f64.cos(ang)
-            let s = std.f64.sin(ang)
-            out[k] = (gre[k] * c - gim[k] * s) * scale
-        }
-        return out
     }
 
     let f = std.f64.PI / half.to_f64()

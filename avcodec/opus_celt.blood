@@ -123,6 +123,10 @@ pub struct CeltFrame {
     pub tf_change: Vec<i32>
     pub qcoeff: Vec<i32>
     pub hadamard_tmp: Vec<f32>
+    pub plan_120: bffmpeg.avcodec.audio_dsp.MdctPlan
+    pub plan_240: bffmpeg.avcodec.audio_dsp.MdctPlan
+    pub plan_480: bffmpeg.avcodec.audio_dsp.MdctPlan
+    pub plan_960: bffmpeg.avcodec.audio_dsp.MdctPlan
 }
 
 priv fn new_celt_block() -> CeltBlock {
@@ -175,6 +179,10 @@ pub fn celt_init(output_channels: u64) -> CeltFrame {
         tf_change: Vec.filled<i32>(CELT_MAX_BANDS, 0i32)
         qcoeff: Vec.filled<i32>(256u64, 0i32)
         hadamard_tmp: Vec.filled<f32>(256u64, 0.0f32)
+        plan_120: bffmpeg.avcodec.audio_dsp.mdct_plan_new(240u64)
+        plan_240: bffmpeg.avcodec.audio_dsp.mdct_plan_new(480u64)
+        plan_480: bffmpeg.avcodec.audio_dsp.mdct_plan_new(960u64)
+        plan_960: bffmpeg.avcodec.audio_dsp.mdct_plan_new(1920u64)
     }
     celt_flush(mut f)
     f
@@ -1413,17 +1421,11 @@ priv fn process_anticollapse(mut f: CeltFrame, ch: u64) {
 }
 
 // Half-IMDCT matching FFmpeg av_tx AV_TX_FLOAT_MDCT inv with scale = -1/32768.
-// Uses audio_dsp.imdct(spec, +1/32768)[blocksize/2 .. 3*blocksize/2].
-priv fn celt_imdct_half(coeffs: [f32], src_off: u64, stride: u64, blocksize: u64, mut dst: [f32], dst_off: u64) {
-    let spec = Vec.with_capacity<f64>(blocksize)
-    for k in 0u64..blocksize {
-        spec.push(coeffs[src_off + k * stride].to_f64())
-    }
-    let full = bffmpeg.avcodec.audio_dsp.imdct(spec.view_of(), 1.0f64 / 32768.0f64)
-    let half = blocksize >> 1u64
-    for i in 0u64..blocksize {
-        dst[dst_off + i] = full[half + i].to_f32()
-    }
+// Uses zero-alloc precomputed N/4 Good-Thomas 15*2^k MdctPlan!
+priv fn celt_imdct_half(mut plan: bffmpeg.avcodec.audio_dsp.MdctPlan, coeffs: [f32], src_off: u64, stride: u64, mut dst: [f32], dst_off: u64) {
+    bffmpeg.avcodec.audio_dsp.mdct_plan_imdct_half_f32(
+        mut plan, coeffs, src_off, stride, 1.0f64 / 32768.0f64, mut dst, dst_off
+    )
 }
 
 priv fn vector_fmul_window(mut buf: [f32], dst_off: u64, src0_off: u64, src1_off: u64, len: u64) {
@@ -1544,8 +1546,19 @@ pub fn celt_decode_frame(
         let blen = f.block[ch].buf.len()
         for j in 0u64..f.blocks {
             let dst_off = 1024u64 + j * f.blocksize
-            celt_imdct_half(f.coeffs.view_of(), base + j, f.blocks, f.blocksize,
-                mut f.block[ch].buf.items.slice_mut(0u64, blen), dst_off + CELT_OVERLAP / 2u64)
+            if f.blocksize == 960u64 {
+                celt_imdct_half(mut f.plan_960, f.coeffs.view_of(), base + j, f.blocks,
+                    mut f.block[ch].buf.items.slice_mut(0u64, blen), dst_off + CELT_OVERLAP / 2u64)
+            } else if f.blocksize == 480u64 {
+                celt_imdct_half(mut f.plan_480, f.coeffs.view_of(), base + j, f.blocks,
+                    mut f.block[ch].buf.items.slice_mut(0u64, blen), dst_off + CELT_OVERLAP / 2u64)
+            } else if f.blocksize == 240u64 {
+                celt_imdct_half(mut f.plan_240, f.coeffs.view_of(), base + j, f.blocks,
+                    mut f.block[ch].buf.items.slice_mut(0u64, blen), dst_off + CELT_OVERLAP / 2u64)
+            } else {
+                celt_imdct_half(mut f.plan_120, f.coeffs.view_of(), base + j, f.blocks,
+                    mut f.block[ch].buf.items.slice_mut(0u64, blen), dst_off + CELT_OVERLAP / 2u64)
+            }
             vector_fmul_window(mut f.block[ch].buf.items.slice_mut(0u64, blen),
                 dst_off, dst_off, dst_off + CELT_OVERLAP / 2u64, CELT_OVERLAP / 2u64)
         }

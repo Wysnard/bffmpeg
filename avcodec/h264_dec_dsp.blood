@@ -10,6 +10,7 @@ namespace bffmpeg.avcodec.h264_dec
 // ============================================================
 
 // 4x4 IDCT on raster-ordered block[0..15] (row*4 + col), adds to dst and clips to [0, bd_max].
+@overflow(wrap)
 pub fn h264_idct4_add(
     mut dst: Vec<u16>,
     dst_off: u64,
@@ -51,6 +52,7 @@ pub fn h264_idct4_add(
     }
 }
 
+@overflow(wrap)
 pub fn h264_idct4_dc_add(
     mut dst: Vec<u16>,
     dst_off: u64,
@@ -68,6 +70,7 @@ pub fn h264_idct4_dc_add(
 }
 
 // 8x8 IDCT on raster-ordered block[0..63] (row*8 + col), adds to dst and clips to [0, bd_max].
+@overflow(wrap)
 pub fn h264_idct8_add(
     mut dst: Vec<u16>,
     dst_off: u64,
@@ -874,16 +877,186 @@ pub fn h264_pred_chroma(
 // ============================================================
 
 @inline(always)
-priv fn fetch_clamped(src: Vec<u16>, base_off: u64, stride: u64, w: i32, h: i32, x: i32, y: i32) -> i32 {
+priv fn fetch_clamped(src: [u16], base_off: u64, stride: u64, w: i32, h: i32, x: i32, y: i32) -> i32 {
     let cx = h264_iclip(x, 0, w - 1).to_u64()
     let cy = h264_iclip(y, 0, h - 1).to_u64()
     return src[base_off + cy * stride + cx].to_i32()
 }
 
-// 1/4-pel Luma MC (ITU-T H.264 8.4.2.2.1), writes into flat out[0..bw*bh] (stride = bw).
+@inline(always)
+@overflow(wrap)
+priv fn h264_load_i16x8(src: [u16], off: u64) -> simd<i16, 8> {
+    bffmpeg.avutil.simd.load_i16x8(src, off)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn h264_store_i16x8(v: simd<i16, 8>, mut dst: [u16], off: u64) {
+    bffmpeg.avutil.simd.store_i16x8(v, mut dst, off)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn h264_i16x8_abs(v: simd<i16, 8>) -> simd<i16, 8> {
+    let s = v >> std.simd.i16x8.splat(15i16)
+    (v ^ s) - s
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn h264_mc_luma_h_row_in(
+    src: [u16], srow: u64, x0: u64, bwu: u64, dx: i32, bd_max: i32,
+    mut out: [u16], drow: u64,
+) {
+    if bd_max == 255 && bwu >= 8u64 {
+        let vm5 = std.simd.i16x8.splat(-5i16)
+        let v20 = std.simd.i16x8.splat(20i16)
+        let v16 = std.simd.i16x8.splat(16i16)
+        let vsh5 = std.simd.i16x8.splat(5i16)
+        let v0 = std.simd.i16x8.splat(0i16)
+        let v255 = std.simd.i16x8.splat(255i16)
+        let v1 = std.simd.i16x8.splat(1i16)
+        let vsh1 = std.simd.i16x8.splat(1i16)
+        let p = srow + x0
+        let x: u64 = 0u64
+        while x + 8u64 <= bwu {
+            let px = p + x
+            let vp0 = h264_load_i16x8(src, px - 2u64)
+            let vp1 = h264_load_i16x8(src, px - 1u64)
+            let vp2 = h264_load_i16x8(src, px)
+            let vp3 = h264_load_i16x8(src, px + 1u64)
+            let vp4 = h264_load_i16x8(src, px + 2u64)
+            let vp5 = h264_load_i16x8(src, px + 3u64)
+            let acc = vp0 + (vp1 + vp4) * vm5 + (vp2 + vp3) * v20 + vp5 + v16
+            let hp = std.simd.i16x8.min(std.simd.i16x8.max(acc >> vsh5, v0), v255)
+            let res = if dx == 2 { hp } else if dx == 1 { (vp2 + hp + v1) >> vsh1 } else { (vp3 + hp + v1) >> vsh1 }
+            h264_store_i16x8(res, mut out, drow + x)
+            x += 8u64
+        }
+        return
+    }
+    if bwu >= 4u64 {
+        let vm5 = std.simd.i32x4.splat(-5i32)
+        let v20 = std.simd.i32x4.splat(20i32)
+        let v16 = std.simd.i32x4.splat(16i32)
+        let vsh5 = std.simd.i32x4.splat(5i32)
+        let v1 = std.simd.i32x4.splat(1i32)
+        let vsh1 = std.simd.i32x4.splat(1i32)
+        let p = srow + x0
+        let x: u64 = 0u64
+        while x + 4u64 <= bwu {
+            let vp2 = bffmpeg.avutil.simd.load_i32x4(src, p + x)
+            let vp3 = bffmpeg.avutil.simd.load_i32x4(src, p + x + 1u64)
+            let acc = bffmpeg.avutil.simd.load_i32x4(src, p + x - 2u64)
+                + bffmpeg.avutil.simd.load_i32x4(src, p + x - 1u64) * vm5
+                + (vp2 + vp3) * v20
+                + bffmpeg.avutil.simd.load_i32x4(src, p + x + 2u64) * vm5
+                + bffmpeg.avutil.simd.load_i32x4(src, p + x + 3u64)
+                + v16
+            let hp = std.simd.i32x4.clamp(acc >> vsh5, 0i32, bd_max)
+            let res = if dx == 2 { hp } else if dx == 1 { (vp2 + hp + v1) >> vsh1 } else { (vp3 + hp + v1) >> vsh1 }
+            bffmpeg.avutil.simd.store_i32x4(res, mut out, drow + x)
+            x += 4u64
+        }
+        return
+    }
+    let p = srow + x0
+    for x in 0u64..bwu {
+        let p0 = src[p + x - 2u64].to_i32()
+        let p1 = src[p + x - 1u64].to_i32()
+        let p2 = src[p + x].to_i32()
+        let p3 = src[p + x + 1u64].to_i32()
+        let p4 = src[p + x + 2u64].to_i32()
+        let p5 = src[p + x + 3u64].to_i32()
+        let hp = h264_iclip((p0 - 5 * p1 + 20 * (p2 + p3) - 5 * p4 + p5 + 16) >> 5, 0, bd_max)
+        let val = if dx == 2 { hp } else if dx == 1 { (p2 + hp + 1) >> 1 } else { (p3 + hp + 1) >> 1 }
+        out[drow + x] = val.to_u16()
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn h264_mc_luma_v_row_in(
+    src: [u16], r0: u64, r1: u64, r2: u64, r3: u64, r4: u64, r5: u64,
+    x0: u64, bwu: u64, dy: i32, bd_max: i32,
+    mut out: [u16], drow: u64,
+) {
+    if bd_max == 255 && bwu >= 8u64 {
+        let vm5 = std.simd.i16x8.splat(-5i16)
+        let v20 = std.simd.i16x8.splat(20i16)
+        let v16 = std.simd.i16x8.splat(16i16)
+        let vsh5 = std.simd.i16x8.splat(5i16)
+        let v0 = std.simd.i16x8.splat(0i16)
+        let v255 = std.simd.i16x8.splat(255i16)
+        let v1 = std.simd.i16x8.splat(1i16)
+        let vsh1 = std.simd.i16x8.splat(1i16)
+        let x: u64 = 0u64
+        while x + 8u64 <= bwu {
+            let cx = x0 + x
+            let vp0 = h264_load_i16x8(src, r0 + cx)
+            let vp1 = h264_load_i16x8(src, r1 + cx)
+            let vp2 = h264_load_i16x8(src, r2 + cx)
+            let vp3 = h264_load_i16x8(src, r3 + cx)
+            let vp4 = h264_load_i16x8(src, r4 + cx)
+            let vp5 = h264_load_i16x8(src, r5 + cx)
+            let acc = vp0 + (vp1 + vp4) * vm5 + (vp2 + vp3) * v20 + vp5 + v16
+            let hp = std.simd.i16x8.min(std.simd.i16x8.max(acc >> vsh5, v0), v255)
+            let res = if dy == 2 { hp } else if dy == 1 { (vp2 + hp + v1) >> vsh1 } else { (vp3 + hp + v1) >> vsh1 }
+            h264_store_i16x8(res, mut out, drow + x)
+            x += 8u64
+        }
+        return
+    }
+    if bwu >= 4u64 {
+        let vm5 = std.simd.i32x4.splat(-5i32)
+        let v20 = std.simd.i32x4.splat(20i32)
+        let v16 = std.simd.i32x4.splat(16i32)
+        let vsh5 = std.simd.i32x4.splat(5i32)
+        let v1 = std.simd.i32x4.splat(1i32)
+        let vsh1 = std.simd.i32x4.splat(1i32)
+        let x: u64 = 0u64
+        while x + 4u64 <= bwu {
+            let cx = x0 + x
+            let vp0 = bffmpeg.avutil.simd.load_i32x4(src, r0 + cx)
+            let vp1 = bffmpeg.avutil.simd.load_i32x4(src, r1 + cx)
+            let vp2 = bffmpeg.avutil.simd.load_i32x4(src, r2 + cx)
+            let vp3 = bffmpeg.avutil.simd.load_i32x4(src, r3 + cx)
+            let vp4 = bffmpeg.avutil.simd.load_i32x4(src, r4 + cx)
+            let vp5 = bffmpeg.avutil.simd.load_i32x4(src, r5 + cx)
+            let hp = std.simd.i32x4.clamp((vp0 + (vp1 + vp4) * vm5 + (vp2 + vp3) * v20 + vp5 + v16) >> vsh5, 0i32, bd_max)
+            let res = if dy == 2 { hp } else if dy == 1 { (vp2 + hp + v1) >> vsh1 } else { (vp3 + hp + v1) >> vsh1 }
+            bffmpeg.avutil.simd.store_i32x4(res, mut out, drow + x)
+            x += 4u64
+        }
+        return
+    }
+    for x in 0u64..bwu {
+        let cx = x0 + x
+        let p0 = src[r0 + cx].to_i32()
+        let p1 = src[r1 + cx].to_i32()
+        let p2 = src[r2 + cx].to_i32()
+        let p3 = src[r3 + cx].to_i32()
+        let p4 = src[r4 + cx].to_i32()
+        let p5 = src[r5 + cx].to_i32()
+        let hp = h264_iclip((p0 - 5 * p1 + 20 * (p2 + p3) - 5 * p4 + p5 + 16) >> 5, 0, bd_max)
+        let val = if dy == 2 { hp } else if dy == 1 { (p2 + hp + 1) >> 1 } else { (p3 + hp + 1) >> 1 }
+        out[drow + x] = val.to_u16()
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn h264_store_i32x4(v: simd<i32, 4>, mut dst: [i32], off: u64) {
+    std.simd.i32x4.store_slice(v, mut dst, off)
+}
+
+// 1/4-pel Luma MC (ITU-T H.264 8.4.2.2.1), writes into out[out_off + y*out_stride + x].
+@overflow(wrap)
 pub fn h264_mc_luma(
-    mut out: Vec<u16>,
-    src: Vec<u16>,
+    mut out: [u16],
+    out_off: u64,
+    out_stride: u64,
+    src_v: [u16],
     ref_base: u64,
     ref_stride: u64,
     ref_w: i32,
@@ -897,32 +1070,63 @@ pub fn h264_mc_luma(
     bd_max: i32,
 ) {
     let bwu = bw.to_u64()
+    let bhu = bh.to_u64()
     if dx == 0 && dy == 0 {
+        if x_int >= 0 && x_int + bw <= ref_w && y_int >= 0 && y_int + bh <= ref_h {
+            let x0 = x_int.to_u64()
+            let y0 = y_int.to_u64()
+            if bwu == 16u64 {
+                for y in 0u64..bhu {
+                    let v = std.simd.u16x16.load_slice(src_v, ref_base + (y0 + y) * ref_stride + x0)
+                    std.simd.u16x16.store_slice(v, mut out, out_off + y * out_stride)
+                }
+            } else if bwu == 8u64 {
+                for y in 0u64..bhu {
+                    let v = h264_load_i16x8(src_v, ref_base + (y0 + y) * ref_stride + x0)
+                    h264_store_i16x8(v, mut out, out_off + y * out_stride)
+                }
+            } else {
+                for y in 0u64..bhu {
+                    let sr = ref_base + (y0 + y) * ref_stride + x0
+                    let dr = out_off + y * out_stride
+                    for x in 0u64..bwu { out[dr + x] = src_v[sr + x] }
+                }
+            }
+            return
+        }
         for y in 0..bh {
             let cy = h264_iclip(y_int + y, 0, ref_h - 1).to_u64()
             let srow = ref_base + cy * ref_stride
-            let drow = y.to_u64() * bwu
+            let drow = out_off + y.to_u64() * out_stride
             for x in 0..bw {
                 let cx = h264_iclip(x_int + x, 0, ref_w - 1).to_u64()
-                out[drow + x.to_u64()] = src[srow + cx]
+                out[drow + x.to_u64()] = src_v[srow + cx]
             }
         }
         return
     }
     if dy == 0 {
-        // Horizontal only: dx = 1, 2, 3
+        if x_int >= 2 && x_int + bw + 3 <= ref_w && y_int >= 0 && y_int + bh <= ref_h {
+            let x0 = x_int.to_u64()
+            let y0 = y_int.to_u64()
+            for y in 0u64..bhu {
+                let srow = ref_base + (y0 + y) * ref_stride
+                h264_mc_luma_h_row_in(src_v, srow, x0, bwu, dx, bd_max, mut out, out_off + y * out_stride)
+            }
+            return
+        }
         for y in 0..bh {
             let cy = h264_iclip(y_int + y, 0, ref_h - 1).to_u64()
             let srow = ref_base + cy * ref_stride
-            let drow = y.to_u64() * bwu
+            let drow = out_off + y.to_u64() * out_stride
             for x in 0..bw {
                 let sx = x_int + x
-                let p0 = src[srow + h264_iclip(sx - 2, 0, ref_w - 1).to_u64()].to_i32()
-                let p1 = src[srow + h264_iclip(sx - 1, 0, ref_w - 1).to_u64()].to_i32()
-                let p2 = src[srow + h264_iclip(sx + 0, 0, ref_w - 1).to_u64()].to_i32()
-                let p3 = src[srow + h264_iclip(sx + 1, 0, ref_w - 1).to_u64()].to_i32()
-                let p4 = src[srow + h264_iclip(sx + 2, 0, ref_w - 1).to_u64()].to_i32()
-                let p5 = src[srow + h264_iclip(sx + 3, 0, ref_w - 1).to_u64()].to_i32()
+                let p0 = src_v[srow + h264_iclip(sx - 2, 0, ref_w - 1).to_u64()].to_i32()
+                let p1 = src_v[srow + h264_iclip(sx - 1, 0, ref_w - 1).to_u64()].to_i32()
+                let p2 = src_v[srow + h264_iclip(sx + 0, 0, ref_w - 1).to_u64()].to_i32()
+                let p3 = src_v[srow + h264_iclip(sx + 1, 0, ref_w - 1).to_u64()].to_i32()
+                let p4 = src_v[srow + h264_iclip(sx + 2, 0, ref_w - 1).to_u64()].to_i32()
+                let p5 = src_v[srow + h264_iclip(sx + 3, 0, ref_w - 1).to_u64()].to_i32()
                 let hp = h264_iclip((p0 - 5 * p1 + 20 * p2 + 20 * p3 - 5 * p4 + p5 + 16) >> 5, 0, bd_max)
                 let val = if dx == 2 { hp } else if dx == 1 { (p2 + hp + 1) >> 1 } else { (p3 + hp + 1) >> 1 }
                 out[drow + x.to_u64()] = val.to_u16()
@@ -931,7 +1135,21 @@ pub fn h264_mc_luma(
         return
     }
     if dx == 0 {
-        // Vertical only: dy = 1, 2, 3
+        if x_int >= 0 && x_int + bw <= ref_w && y_int >= 2 && y_int + bh + 3 <= ref_h {
+            let x0 = x_int.to_u64()
+            let y0 = y_int.to_u64()
+            for y in 0u64..bhu {
+                let sy = y0 + y
+                let r0 = ref_base + (sy - 2u64) * ref_stride
+                let r1 = r0 + ref_stride
+                let r2 = r1 + ref_stride
+                let r3 = r2 + ref_stride
+                let r4 = r3 + ref_stride
+                let r5 = r4 + ref_stride
+                h264_mc_luma_v_row_in(src_v, r0, r1, r2, r3, r4, r5, x0, bwu, dy, bd_max, mut out, out_off + y * out_stride)
+            }
+            return
+        }
         for y in 0..bh {
             let sy = y_int + y
             let r0 = ref_base + h264_iclip(sy - 2, 0, ref_h - 1).to_u64() * ref_stride
@@ -940,43 +1158,196 @@ pub fn h264_mc_luma(
             let r3 = ref_base + h264_iclip(sy + 1, 0, ref_h - 1).to_u64() * ref_stride
             let r4 = ref_base + h264_iclip(sy + 2, 0, ref_h - 1).to_u64() * ref_stride
             let r5 = ref_base + h264_iclip(sy + 3, 0, ref_h - 1).to_u64() * ref_stride
-            let drow = y.to_u64() * bwu
+            let drow = out_off + y.to_u64() * out_stride
             for x in 0..bw {
                 let cx = h264_iclip(x_int + x, 0, ref_w - 1).to_u64()
-                let p0 = src[r0 + cx].to_i32()
-                let p1 = src[r1 + cx].to_i32()
-                let p2 = src[r2 + cx].to_i32()
-                let p3 = src[r3 + cx].to_i32()
-                let p4 = src[r4 + cx].to_i32()
-                let p5 = src[r5 + cx].to_i32()
-                let hp = h264_iclip((p0 - 5 * p1 + 20 * p2 + 20 * p3 - 5 * p4 + p5 + 16) >> 5, 0, bd_max)
+                let p0 = src_v[r0 + cx].to_i32()
+                let p1 = src_v[r1 + cx].to_i32()
+                let p2 = src_v[r2 + cx].to_i32()
+                let p3 = src_v[r3 + cx].to_i32()
+                let p4 = src_v[r4 + cx].to_i32()
+                let p5 = src_v[r5 + cx].to_i32()
+                let hp = h264_iclip((p0 - 5 * p1 + 20 * (p2 + p3) - 5 * p4 + p5 + 16) >> 5, 0, bd_max)
                 let val = if dy == 2 { hp } else if dy == 1 { (p2 + hp + 1) >> 1 } else { (p3 + hp + 1) >> 1 }
                 out[drow + x.to_u64()] = val.to_u16()
             }
         }
         return
     }
+    let inside_2d = x_int >= 2 && x_int + bw + 4 <= ref_w && y_int >= 2 && y_int + bh + 4 <= ref_h
     if dx == 2 || dy == 2 {
-        // Center half-pel (2,2) or half+quarter (1,2), (3,2), (2,1), (2,3)
         let tmp_h = bh + 5
-        let mid_raw: Vec<i32> = Vec.filled(tmp_h.to_u64() * bwu, 0)
+        if inside_2d && bd_max == 255 && bwu >= 8u64 {
+            let mid16: [i16; 336] = [0i16; 336]
+            let vm5_16 = std.simd.i16x8.splat(-5i16)
+            let v20_16 = std.simd.i16x8.splat(20i16)
+            let x0 = x_int.to_u64()
+            let y0 = (y_int - 2).to_u64()
+            for ty in 0u64..tmp_h.to_u64() {
+                let p = ref_base + (y0 + ty) * ref_stride + x0
+                let mrow = ty * bwu
+                let x: u64 = 0u64
+                while x + 8u64 <= bwu {
+                    let px = p + x
+                    let acc = h264_load_i16x8(src_v, px - 2u64)
+                        + (h264_load_i16x8(src_v, px - 1u64) + h264_load_i16x8(src_v, px + 2u64)) * vm5_16
+                        + (h264_load_i16x8(src_v, px) + h264_load_i16x8(src_v, px + 1u64)) * v20_16
+                        + h264_load_i16x8(src_v, px + 3u64)
+                    std.simd.i16x8.store_slice(acc, mut mid16, mrow + x)
+                    x += 8u64
+                }
+            }
+            let vm5 = std.simd.i32x8.splat(-5i32)
+            let v20 = std.simd.i32x8.splat(20i32)
+            let v512 = std.simd.i32x8.splat(512i32)
+            let vsh10 = std.simd.i32x8.splat(10i32)
+            let v16 = std.simd.i32x8.splat(16i32)
+            let vsh5 = std.simd.i32x8.splat(5i32)
+            let v1 = std.simd.i32x8.splat(1i32)
+            let vsh1 = std.simd.i32x8.splat(1i32)
+            let v16_16 = std.simd.i16x8.splat(16i16)
+            let vsh5_16 = std.simd.i16x8.splat(5i16)
+            let v0_16 = std.simd.i16x8.splat(0i16)
+            let v255_16 = std.simd.i16x8.splat(255i16)
+            let vx_off: u64 = if dx == 3 { 1u64 } else { 0u64 }
+            for y in 0u64..bhu {
+                let drow = out_off + y * out_stride
+                let y0m = y * bwu
+                let y1m = y0m + bwu
+                let y2m = y1m + bwu
+                let y3m = y2m + bwu
+                let y4m = y3m + bwu
+                let y5m = y4m + bwu
+                let sy = y_int.to_u64() + y
+                let r0 = ref_base + (sy - 2u64) * ref_stride
+                let r1 = r0 + ref_stride
+                let r2 = r1 + ref_stride
+                let r3 = r2 + ref_stride
+                let r4 = r3 + ref_stride
+                let r5 = r4 + ref_stride
+                let x: u64 = 0u64
+                while x + 8u64 <= bwu {
+                    let m0 = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(mid16, y0m + x))
+                    let m1 = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(mid16, y1m + x))
+                    let m2 = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(mid16, y2m + x))
+                    let m3 = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(mid16, y3m + x))
+                    let m4 = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(mid16, y4m + x))
+                    let m5 = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(mid16, y5m + x))
+                    let cv = std.simd.i32x8.clamp((m0 + (m1 + m4) * vm5 + (m2 + m3) * v20 + m5 + v512) >> vsh10, 0i32, 255i32)
+                    let res = if dx == 2 && dy == 2 {
+                        cv
+                    } else if dx == 2 {
+                        let h_raw = if dy == 1 { m2 } else { m3 }
+                        let h_px = std.simd.i32x8.clamp((h_raw + v16) >> vsh5, 0i32, 255i32)
+                        (cv + h_px + v1) >> vsh1
+                    } else {
+                        let cx = x0 + x + vx_off
+                        let vp0 = h264_load_i16x8(src_v, r0 + cx)
+                        let vp1 = h264_load_i16x8(src_v, r1 + cx)
+                        let vp2 = h264_load_i16x8(src_v, r2 + cx)
+                        let vp3 = h264_load_i16x8(src_v, r3 + cx)
+                        let vp4 = h264_load_i16x8(src_v, r4 + cx)
+                        let vp5 = h264_load_i16x8(src_v, r5 + cx)
+                        let v16p = std.simd.i16x8.min(std.simd.i16x8.max((vp0 + (vp1 + vp4) * vm5_16 + (vp2 + vp3) * v20_16 + vp5 + v16_16) >> vsh5_16, v0_16), v255_16)
+                        let v_px = std.simd.i32x8.widen_i16(v16p)
+                        (cv + v_px + v1) >> vsh1
+                    }
+                    bffmpeg.avutil.simd.store_i32x8(res, mut out, drow + x)
+                    x += 8u64
+                }
+            }
+            return
+        }
+        let mid_raw: [i32; 336] = [0; 336]
+        let vm5 = std.simd.i32x4.splat(-5i32)
+        let v20 = std.simd.i32x4.splat(20i32)
+        if inside_2d && bwu >= 4u64 {
+            let x0 = x_int.to_u64()
+            let y0 = (y_int - 2).to_u64()
+            for ty in 0u64..tmp_h.to_u64() {
+                let p = ref_base + (y0 + ty) * ref_stride + x0
+                let mrow = ty * bwu
+                let x: u64 = 0u64
+                while x + 4u64 <= bwu {
+                    let acc = bffmpeg.avutil.simd.load_i32x4(src_v, p + x - 2u64)
+                        + (bffmpeg.avutil.simd.load_i32x4(src_v, p + x - 1u64) + bffmpeg.avutil.simd.load_i32x4(src_v, p + x + 2u64)) * vm5
+                        + (bffmpeg.avutil.simd.load_i32x4(src_v, p + x) + bffmpeg.avutil.simd.load_i32x4(src_v, p + x + 1u64)) * v20
+                        + bffmpeg.avutil.simd.load_i32x4(src_v, p + x + 3u64)
+                    h264_store_i32x4(acc, mut mid_raw, mrow + x)
+                    x += 4u64
+                }
+            }
+            let v512 = std.simd.i32x4.splat(512i32)
+            let vsh10 = std.simd.i32x4.splat(10i32)
+            let v16 = std.simd.i32x4.splat(16i32)
+            let vsh5 = std.simd.i32x4.splat(5i32)
+            let v1 = std.simd.i32x4.splat(1i32)
+            let vsh1 = std.simd.i32x4.splat(1i32)
+            let vx_off: u64 = if dx == 3 { 1u64 } else { 0u64 }
+            for y in 0u64..bhu {
+                let drow = out_off + y * out_stride
+                let y0m = y * bwu
+                let y1m = y0m + bwu
+                let y2m = y1m + bwu
+                let y3m = y2m + bwu
+                let y4m = y3m + bwu
+                let y5m = y4m + bwu
+                let sy = y_int.to_u64() + y
+                let r0 = ref_base + (sy - 2u64) * ref_stride
+                let r1 = r0 + ref_stride
+                let r2 = r1 + ref_stride
+                let r3 = r2 + ref_stride
+                let r4 = r3 + ref_stride
+                let r5 = r4 + ref_stride
+                let x: u64 = 0u64
+                while x + 4u64 <= bwu {
+                    let m0 = std.simd.i32x4.load_slice(mid_raw, y0m + x)
+                    let m1 = std.simd.i32x4.load_slice(mid_raw, y1m + x)
+                    let m2 = std.simd.i32x4.load_slice(mid_raw, y2m + x)
+                    let m3 = std.simd.i32x4.load_slice(mid_raw, y3m + x)
+                    let m4 = std.simd.i32x4.load_slice(mid_raw, y4m + x)
+                    let m5 = std.simd.i32x4.load_slice(mid_raw, y5m + x)
+                    let cv = std.simd.i32x4.clamp((m0 + (m1 + m4) * vm5 + (m2 + m3) * v20 + m5 + v512) >> vsh10, 0i32, bd_max)
+                    let res = if dx == 2 && dy == 2 {
+                        cv
+                    } else if dx == 2 {
+                        let h_raw = if dy == 1 { m2 } else { m3 }
+                        let h_px = std.simd.i32x4.clamp((h_raw + v16) >> vsh5, 0i32, bd_max)
+                        (cv + h_px + v1) >> vsh1
+                    } else {
+                        let cx = x0 + x + vx_off
+                        let vp0 = bffmpeg.avutil.simd.load_i32x4(src_v, r0 + cx)
+                        let vp1 = bffmpeg.avutil.simd.load_i32x4(src_v, r1 + cx)
+                        let vp2 = bffmpeg.avutil.simd.load_i32x4(src_v, r2 + cx)
+                        let vp3 = bffmpeg.avutil.simd.load_i32x4(src_v, r3 + cx)
+                        let vp4 = bffmpeg.avutil.simd.load_i32x4(src_v, r4 + cx)
+                        let vp5 = bffmpeg.avutil.simd.load_i32x4(src_v, r5 + cx)
+                        let v_px = std.simd.i32x4.clamp((vp0 + (vp1 + vp4) * vm5 + (vp2 + vp3) * v20 + vp5 + v16) >> vsh5, 0i32, bd_max)
+                        (cv + v_px + v1) >> vsh1
+                    }
+                    bffmpeg.avutil.simd.store_i32x4(res, mut out, drow + x)
+                    x += 4u64
+                }
+            }
+            return
+        }
         for ty in 0..tmp_h {
             let cy = h264_iclip(y_int + ty - 2, 0, ref_h - 1).to_u64()
             let srow = ref_base + cy * ref_stride
             let mrow = ty.to_u64() * bwu
             for x in 0..bw {
                 let sx = x_int + x
-                let p0 = src[srow + h264_iclip(sx - 2, 0, ref_w - 1).to_u64()].to_i32()
-                let p1 = src[srow + h264_iclip(sx - 1, 0, ref_w - 1).to_u64()].to_i32()
-                let p2 = src[srow + h264_iclip(sx + 0, 0, ref_w - 1).to_u64()].to_i32()
-                let p3 = src[srow + h264_iclip(sx + 1, 0, ref_w - 1).to_u64()].to_i32()
-                let p4 = src[srow + h264_iclip(sx + 2, 0, ref_w - 1).to_u64()].to_i32()
-                let p5 = src[srow + h264_iclip(sx + 3, 0, ref_w - 1).to_u64()].to_i32()
+                let p0 = src_v[srow + h264_iclip(sx - 2, 0, ref_w - 1).to_u64()].to_i32()
+                let p1 = src_v[srow + h264_iclip(sx - 1, 0, ref_w - 1).to_u64()].to_i32()
+                let p2 = src_v[srow + h264_iclip(sx + 0, 0, ref_w - 1).to_u64()].to_i32()
+                let p3 = src_v[srow + h264_iclip(sx + 1, 0, ref_w - 1).to_u64()].to_i32()
+                let p4 = src_v[srow + h264_iclip(sx + 2, 0, ref_w - 1).to_u64()].to_i32()
+                let p5 = src_v[srow + h264_iclip(sx + 3, 0, ref_w - 1).to_u64()].to_i32()
                 mid_raw[mrow + x.to_u64()] = p0 - 5 * p1 + 20 * p2 + 20 * p3 - 5 * p4 + p5
             }
         }
         for y in 0..bh {
-            let drow = y.to_u64() * bwu
+            let drow = out_off + y.to_u64() * out_stride
             let y0 = y.to_u64() * bwu
             let y1 = (y + 1).to_u64() * bwu
             let y2 = (y + 2).to_u64() * bwu
@@ -994,19 +1365,17 @@ pub fn h264_mc_luma(
                 let val = if dx == 2 && dy == 2 {
                     c_val
                 } else if dx == 2 {
-                    // (2, 1) uses h-halfpel at y+0 (mid_raw[y2]); (2, 3) uses h-halfpel at y+1 (mid_raw[y3])
                     let h_raw = if dy == 1 { mid_raw[y2 + xu] } else { mid_raw[y3 + xu] }
                     let h_px = h264_iclip((h_raw + 16) >> 5, 0, bd_max)
                     (c_val + h_px + 1) >> 1
                 } else {
-                    // (1, 2) uses v-halfpel at x+0; (3, 2) uses v-halfpel at x+1
                     let vx = x_int + x + (if dx == 3 { 1 } else { 0 })
-                    let p0 = fetch_clamped(src, ref_base, ref_stride, ref_w, ref_h, vx, sy - 2)
-                    let p1 = fetch_clamped(src, ref_base, ref_stride, ref_w, ref_h, vx, sy - 1)
-                    let p2 = fetch_clamped(src, ref_base, ref_stride, ref_w, ref_h, vx, sy + 0)
-                    let p3 = fetch_clamped(src, ref_base, ref_stride, ref_w, ref_h, vx, sy + 1)
-                    let p4 = fetch_clamped(src, ref_base, ref_stride, ref_w, ref_h, vx, sy + 2)
-                    let p5 = fetch_clamped(src, ref_base, ref_stride, ref_w, ref_h, vx, sy + 3)
+                    let p0 = fetch_clamped(src_v, ref_base, ref_stride, ref_w, ref_h, vx, sy - 2)
+                    let p1 = fetch_clamped(src_v, ref_base, ref_stride, ref_w, ref_h, vx, sy - 1)
+                    let p2 = fetch_clamped(src_v, ref_base, ref_stride, ref_w, ref_h, vx, sy + 0)
+                    let p3 = fetch_clamped(src_v, ref_base, ref_stride, ref_w, ref_h, vx, sy + 1)
+                    let p4 = fetch_clamped(src_v, ref_base, ref_stride, ref_w, ref_h, vx, sy + 2)
+                    let p5 = fetch_clamped(src_v, ref_base, ref_stride, ref_w, ref_h, vx, sy + 3)
                     let v_px = h264_iclip((p0 - 5 * p1 + 20 * p2 + 20 * p3 - 5 * p4 + p5 + 16) >> 5, 0, bd_max)
                     (c_val + v_px + 1) >> 1
                 }
@@ -1018,27 +1387,114 @@ pub fn h264_mc_luma(
     // Diagonal quarter-pel: (1,1), (3,1), (1,3), (3,3)
     let hy_off = if dy == 3 { 1 } else { 0 }
     let vx_off = if dx == 3 { 1 } else { 0 }
+    if inside_2d && bd_max == 255 && bwu >= 8u64 {
+        let x0 = x_int.to_u64()
+        let y0 = y_int.to_u64()
+        let hyo = hy_off.to_u64()
+        let vxo = vx_off.to_u64()
+        let vm5 = std.simd.i16x8.splat(-5i16)
+        let v20 = std.simd.i16x8.splat(20i16)
+        let v16 = std.simd.i16x8.splat(16i16)
+        let vsh5 = std.simd.i16x8.splat(5i16)
+        let v0 = std.simd.i16x8.splat(0i16)
+        let v255 = std.simd.i16x8.splat(255i16)
+        let v1 = std.simd.i16x8.splat(1i16)
+        let vsh1 = std.simd.i16x8.splat(1i16)
+        for y in 0u64..bhu {
+            let sy = y0 + y
+            let drow = out_off + y * out_stride
+            let hr = ref_base + (sy + hyo) * ref_stride + x0
+            let r0 = ref_base + (sy - 2u64) * ref_stride
+            let r1 = r0 + ref_stride
+            let r2 = r1 + ref_stride
+            let r3 = r2 + ref_stride
+            let r4 = r3 + ref_stride
+            let r5 = r4 + ref_stride
+            let x: u64 = 0u64
+            while x + 8u64 <= bwu {
+                let hx = hr + x
+                let h_acc = h264_load_i16x8(src_v, hx - 2u64)
+                    + (h264_load_i16x8(src_v, hx - 1u64) + h264_load_i16x8(src_v, hx + 2u64)) * vm5
+                    + (h264_load_i16x8(src_v, hx) + h264_load_i16x8(src_v, hx + 1u64)) * v20
+                    + h264_load_i16x8(src_v, hx + 3u64) + v16
+                let h_px = std.simd.i16x8.min(std.simd.i16x8.max(h_acc >> vsh5, v0), v255)
+                let cx = x0 + x + vxo
+                let v_acc = h264_load_i16x8(src_v, r0 + cx)
+                    + (h264_load_i16x8(src_v, r1 + cx) + h264_load_i16x8(src_v, r4 + cx)) * vm5
+                    + (h264_load_i16x8(src_v, r2 + cx) + h264_load_i16x8(src_v, r3 + cx)) * v20
+                    + h264_load_i16x8(src_v, r5 + cx) + v16
+                let v_px = std.simd.i16x8.min(std.simd.i16x8.max(v_acc >> vsh5, v0), v255)
+                h264_store_i16x8((h_px + v_px + v1) >> vsh1, mut out, drow + x)
+                x += 8u64
+            }
+        }
+        return
+    }
+    if inside_2d && bwu >= 4u64 {
+        let x0 = x_int.to_u64()
+        let y0 = y_int.to_u64()
+        let hyo = hy_off.to_u64()
+        let vxo = vx_off.to_u64()
+        let vm5 = std.simd.i32x4.splat(-5i32)
+        let v20 = std.simd.i32x4.splat(20i32)
+        let v16 = std.simd.i32x4.splat(16i32)
+        let vsh5 = std.simd.i32x4.splat(5i32)
+        let v1 = std.simd.i32x4.splat(1i32)
+        let vsh1 = std.simd.i32x4.splat(1i32)
+        for y in 0u64..bhu {
+            let sy = y0 + y
+            let drow = out_off + y * out_stride
+            let hr = ref_base + (sy + hyo) * ref_stride + x0
+            let r0 = ref_base + (sy - 2u64) * ref_stride
+            let r1 = r0 + ref_stride
+            let r2 = r1 + ref_stride
+            let r3 = r2 + ref_stride
+            let r4 = r3 + ref_stride
+            let r5 = r4 + ref_stride
+            let x: u64 = 0u64
+            while x + 4u64 <= bwu {
+                let h_px = std.simd.i32x4.clamp(
+                    (bffmpeg.avutil.simd.load_i32x4(src_v, hr + x - 2u64)
+                        + (bffmpeg.avutil.simd.load_i32x4(src_v, hr + x - 1u64) + bffmpeg.avutil.simd.load_i32x4(src_v, hr + x + 2u64)) * vm5
+                        + (bffmpeg.avutil.simd.load_i32x4(src_v, hr + x) + bffmpeg.avutil.simd.load_i32x4(src_v, hr + x + 1u64)) * v20
+                        + bffmpeg.avutil.simd.load_i32x4(src_v, hr + x + 3u64) + v16) >> vsh5,
+                    0i32, bd_max
+                )
+                let cx = x0 + x + vxo
+                let vp0 = bffmpeg.avutil.simd.load_i32x4(src_v, r0 + cx)
+                let vp1 = bffmpeg.avutil.simd.load_i32x4(src_v, r1 + cx)
+                let vp2 = bffmpeg.avutil.simd.load_i32x4(src_v, r2 + cx)
+                let vp3 = bffmpeg.avutil.simd.load_i32x4(src_v, r3 + cx)
+                let vp4 = bffmpeg.avutil.simd.load_i32x4(src_v, r4 + cx)
+                let vp5 = bffmpeg.avutil.simd.load_i32x4(src_v, r5 + cx)
+                let v_px = std.simd.i32x4.clamp((vp0 + (vp1 + vp4) * vm5 + (vp2 + vp3) * v20 + vp5 + v16) >> vsh5, 0i32, bd_max)
+                bffmpeg.avutil.simd.store_i32x4((h_px + v_px + v1) >> vsh1, mut out, drow + x)
+                x += 4u64
+            }
+        }
+        return
+    }
     for y in 0..bh {
         let sy = y_int + y
-        let drow = y.to_u64() * bwu
+        let drow = out_off + y.to_u64() * out_stride
         for x in 0..bw {
             let sx = x_int + x
             let hy = sy + hy_off
-            let hp0 = fetch_clamped(src, ref_base, ref_stride, ref_w, ref_h, sx - 2, hy)
-            let hp1 = fetch_clamped(src, ref_base, ref_stride, ref_w, ref_h, sx - 1, hy)
-            let hp2 = fetch_clamped(src, ref_base, ref_stride, ref_w, ref_h, sx + 0, hy)
-            let hp3 = fetch_clamped(src, ref_base, ref_stride, ref_w, ref_h, sx + 1, hy)
-            let hp4 = fetch_clamped(src, ref_base, ref_stride, ref_w, ref_h, sx + 2, hy)
-            let hp5 = fetch_clamped(src, ref_base, ref_stride, ref_w, ref_h, sx + 3, hy)
+            let hp0 = fetch_clamped(src_v, ref_base, ref_stride, ref_w, ref_h, sx - 2, hy)
+            let hp1 = fetch_clamped(src_v, ref_base, ref_stride, ref_w, ref_h, sx - 1, hy)
+            let hp2 = fetch_clamped(src_v, ref_base, ref_stride, ref_w, ref_h, sx + 0, hy)
+            let hp3 = fetch_clamped(src_v, ref_base, ref_stride, ref_w, ref_h, sx + 1, hy)
+            let hp4 = fetch_clamped(src_v, ref_base, ref_stride, ref_w, ref_h, sx + 2, hy)
+            let hp5 = fetch_clamped(src_v, ref_base, ref_stride, ref_w, ref_h, sx + 3, hy)
             let h_px = h264_iclip((hp0 - 5 * hp1 + 20 * hp2 + 20 * hp3 - 5 * hp4 + hp5 + 16) >> 5, 0, bd_max)
 
             let vx = sx + vx_off
-            let vp0 = fetch_clamped(src, ref_base, ref_stride, ref_w, ref_h, vx, sy - 2)
-            let vp1 = fetch_clamped(src, ref_base, ref_stride, ref_w, ref_h, vx, sy - 1)
-            let vp2 = fetch_clamped(src, ref_base, ref_stride, ref_w, ref_h, vx, sy + 0)
-            let vp3 = fetch_clamped(src, ref_base, ref_stride, ref_w, ref_h, vx, sy + 1)
-            let vp4 = fetch_clamped(src, ref_base, ref_stride, ref_w, ref_h, vx, sy + 2)
-            let vp5 = fetch_clamped(src, ref_base, ref_stride, ref_w, ref_h, vx, sy + 3)
+            let vp0 = fetch_clamped(src_v, ref_base, ref_stride, ref_w, ref_h, vx, sy - 2)
+            let vp1 = fetch_clamped(src_v, ref_base, ref_stride, ref_w, ref_h, vx, sy - 1)
+            let vp2 = fetch_clamped(src_v, ref_base, ref_stride, ref_w, ref_h, vx, sy + 0)
+            let vp3 = fetch_clamped(src_v, ref_base, ref_stride, ref_w, ref_h, vx, sy + 1)
+            let vp4 = fetch_clamped(src_v, ref_base, ref_stride, ref_w, ref_h, vx, sy + 2)
+            let vp5 = fetch_clamped(src_v, ref_base, ref_stride, ref_w, ref_h, vx, sy + 3)
             let v_px = h264_iclip((vp0 - 5 * vp1 + 20 * vp2 + 20 * vp3 - 5 * vp4 + vp5 + 16) >> 5, 0, bd_max)
 
             out[drow + x.to_u64()] = ((h_px + v_px + 1) >> 1).to_u16()
@@ -1046,10 +1502,13 @@ pub fn h264_mc_luma(
     }
 }
 
-// 1/8-pel Chroma MC (ITU-T H.264 8.4.2.2.2), writes into flat out[0..bw*bh] (stride = bw).
+// 1/8-pel Chroma MC (ITU-T H.264 8.4.2.2.2), writes into out[out_off + y*out_stride + x].
+@overflow(wrap)
 pub fn h264_mc_chroma(
-    mut out: Vec<u16>,
-    src: Vec<u16>,
+    mut out: [u16],
+    out_off: u64,
+    out_stride: u64,
+    src_v: [u16],
     ref_base: u64,
     ref_stride: u64,
     ref_w: i32,
@@ -1060,29 +1519,99 @@ pub fn h264_mc_chroma(
     dy: i32, // 0..7
     bw: i32,
     bh: i32,
+    bd_max: i32,
 ) {
+    let bwu = bw.to_u64()
+    let bhu = bh.to_u64()
+    if dx == 0 && dy == 0 && x_int >= 0 && x_int + bw <= ref_w && y_int >= 0 && y_int + bh <= ref_h {
+        let x0 = x_int.to_u64()
+        let y0 = y_int.to_u64()
+        if bwu == 8u64 {
+            for y in 0u64..bhu {
+                let v = h264_load_i16x8(src_v, ref_base + (y0 + y) * ref_stride + x0)
+                h264_store_i16x8(v, mut out, out_off + y * out_stride)
+            }
+        } else {
+            for y in 0u64..bhu {
+                let sr = ref_base + (y0 + y) * ref_stride + x0
+                let dr = out_off + y * out_stride
+                for x in 0u64..bwu { out[dr + x] = src_v[sr + x] }
+            }
+        }
+        return
+    }
     let a = (8 - dx) * (8 - dy)
     let b = dx * (8 - dy)
     let c = (8 - dx) * dy
     let d = dx * dy
-    let bwu = bw.to_u64()
+    if x_int >= 0 && x_int + bw < ref_w && y_int >= 0 && y_int + bh < ref_h {
+        let x0 = x_int.to_u64()
+        let y0 = y_int.to_u64()
+        if bd_max == 255 && bwu >= 8u64 {
+            let va = std.simd.i16x8.splat(a.to_i16())
+            let vb = std.simd.i16x8.splat(b.to_i16())
+            let vc = std.simd.i16x8.splat(c.to_i16())
+            let vd = std.simd.i16x8.splat(d.to_i16())
+            let v32 = std.simd.i16x8.splat(32i16)
+            let vsh6 = std.simd.i16x8.splat(6i16)
+            for y in 0u64..bhu {
+                let r0 = ref_base + (y0 + y) * ref_stride + x0
+                let r1 = r0 + ref_stride
+                let drow = out_off + y * out_stride
+                let x: u64 = 0u64
+                while x + 8u64 <= bwu {
+                    let p00 = h264_load_i16x8(src_v, r0 + x)
+                    let p01 = h264_load_i16x8(src_v, r0 + x + 1u64)
+                    let p10 = h264_load_i16x8(src_v, r1 + x)
+                    let p11 = h264_load_i16x8(src_v, r1 + x + 1u64)
+                    h264_store_i16x8((p00 * va + p01 * vb + p10 * vc + p11 * vd + v32) >> vsh6, mut out, drow + x)
+                    x += 8u64
+                }
+            }
+            return
+        }
+        if bwu >= 4u64 {
+            let va = std.simd.i32x4.splat(a)
+            let vb = std.simd.i32x4.splat(b)
+            let vc = std.simd.i32x4.splat(c)
+            let vd = std.simd.i32x4.splat(d)
+            let v32 = std.simd.i32x4.splat(32i32)
+            let vsh6 = std.simd.i32x4.splat(6i32)
+            for y in 0u64..bhu {
+                let r0 = ref_base + (y0 + y) * ref_stride + x0
+                let r1 = r0 + ref_stride
+                let drow = out_off + y * out_stride
+                let x: u64 = 0u64
+                while x + 4u64 <= bwu {
+                    let p00 = bffmpeg.avutil.simd.load_i32x4(src_v, r0 + x)
+                    let p01 = bffmpeg.avutil.simd.load_i32x4(src_v, r0 + x + 1u64)
+                    let p10 = bffmpeg.avutil.simd.load_i32x4(src_v, r1 + x)
+                    let p11 = bffmpeg.avutil.simd.load_i32x4(src_v, r1 + x + 1u64)
+                    bffmpeg.avutil.simd.store_i32x4((p00 * va + p01 * vb + p10 * vc + p11 * vd + v32) >> vsh6, mut out, drow + x)
+                    x += 4u64
+                }
+            }
+            return
+        }
+    }
     for y in 0..bh {
         let cy0 = h264_iclip(y_int + y, 0, ref_h - 1).to_u64()
         let cy1 = h264_iclip(y_int + y + 1, 0, ref_h - 1).to_u64()
         let r0 = ref_base + cy0 * ref_stride
         let r1 = ref_base + cy1 * ref_stride
-        let drow = y.to_u64() * bwu
+        let drow = out_off + y.to_u64() * out_stride
         for x in 0..bw {
             let cx0 = h264_iclip(x_int + x, 0, ref_w - 1).to_u64()
             let cx1 = h264_iclip(x_int + x + 1, 0, ref_w - 1).to_u64()
-            let v = a * src[r0 + cx0].to_i32() + b * src[r0 + cx1].to_i32()
-                + c * src[r1 + cx0].to_i32() + d * src[r1 + cx1].to_i32()
+            let v = a * src_v[r0 + cx0].to_i32() + b * src_v[r0 + cx1].to_i32()
+                + c * src_v[r1 + cx0].to_i32() + d * src_v[r1 + cx1].to_i32()
             out[drow + x.to_u64()] = ((v + 32) >> 6).to_u16()
         }
     }
 }
 
 // Store / Weighted Store / Bi-Avg / Bi-Weighted into destination plane
+@overflow(wrap)
 pub fn h264_put_block(
     mut dst: Vec<u16>,
     dst_off: u64,
@@ -1092,13 +1621,45 @@ pub fn h264_put_block(
     bh: i32,
 ) {
     let bwu = bw.to_u64()
-    for y in 0..bh.to_u64() {
+    let bhu = bh.to_u64()
+    let tv = tmp.view_of()
+    let dlen = dst.len()
+    if bwu == 16u64 {
+        let ds = dst.items.slice_mut(0u64, dlen)
+        for y in 0u64..bhu {
+            let v = std.simd.u16x16.load_slice(tv, y * 16u64)
+            std.simd.u16x16.store_slice(v, mut ds, dst_off + y * dst_stride)
+        }
+        return
+    }
+    if bwu == 8u64 {
+        for y in 0u64..bhu {
+            let dr = dst_off + y * dst_stride
+            let tr = y * 8u64
+            dst[dr] = tv[tr]; dst[dr + 1u64] = tv[tr + 1u64]
+            dst[dr + 2u64] = tv[tr + 2u64]; dst[dr + 3u64] = tv[tr + 3u64]
+            dst[dr + 4u64] = tv[tr + 4u64]; dst[dr + 5u64] = tv[tr + 5u64]
+            dst[dr + 6u64] = tv[tr + 6u64]; dst[dr + 7u64] = tv[tr + 7u64]
+        }
+        return
+    }
+    if bwu == 4u64 {
+        for y in 0u64..bhu {
+            let dr = dst_off + y * dst_stride
+            let tr = y * 4u64
+            dst[dr] = tv[tr]; dst[dr + 1u64] = tv[tr + 1u64]
+            dst[dr + 2u64] = tv[tr + 2u64]; dst[dr + 3u64] = tv[tr + 3u64]
+        }
+        return
+    }
+    for y in 0u64..bhu {
         let dr = dst_off + y * dst_stride
         let tr = y * bwu
-        for x in 0u64..bwu { dst[dr + x] = tmp[tr + x] }
+        let _ = std.slice.copy_from<u16>(mut dst.items.slice_mut(dr, dr + bwu), tv[tr..(tr + bwu)])
     }
 }
 
+@overflow(wrap)
 pub fn h264_put_weighted(
     mut dst: Vec<u16>,
     dst_off: u64,
@@ -1112,18 +1673,40 @@ pub fn h264_put_weighted(
     bit_depth: i32,
     bd_max: i32,
 ) {
+    if weight == (1 << log2_denom) && offset == 0 {
+        h264_put_block(mut dst, dst_off, dst_stride, tmp, bw, bh)
+        return
+    }
     let bwu = bw.to_u64()
+    let tv = tmp.view_of()
     let off = (offset << (log2_denom + (bit_depth - 8))) + (if log2_denom > 0 { 1 << (log2_denom - 1) } else { 0 })
+    if bwu >= 4u64 {
+        let vw = std.simd.i32x4.splat(weight)
+        let vo = std.simd.i32x4.splat(off)
+        let vsh = std.simd.i32x4.splat(log2_denom)
+        for y in 0u64..bh.to_u64() {
+            let dr = dst_off + y * dst_stride
+            let tr = y * bwu
+            let x: u64 = 0u64
+            while x + 4u64 <= bwu {
+                let p = bffmpeg.avutil.simd.load_i32x4(tv, tr + x)
+                bffmpeg.avutil.simd.store_i32x4(std.simd.i32x4.clamp((p * vw + vo) >> vsh, 0i32, bd_max), mut dst, dr + x)
+                x += 4u64
+            }
+        }
+        return
+    }
     for y in 0..bh.to_u64() {
         let dr = dst_off + y * dst_stride
         let tr = y * bwu
         for x in 0u64..bwu {
-            let v = (tmp[tr + x].to_i32() * weight + off) >> log2_denom
+            let v = (tv[tr + x].to_i32() * weight + off) >> log2_denom
             dst[dr + x] = h264_iclip(v, 0, bd_max).to_u16()
         }
     }
 }
 
+@overflow(wrap)
 pub fn h264_put_bi_avg(
     mut dst: Vec<u16>,
     dst_off: u64,
@@ -1134,15 +1717,61 @@ pub fn h264_put_bi_avg(
     bh: i32,
 ) {
     let bwu = bw.to_u64()
+    let bhu = bh.to_u64()
+    let t0 = tmp0.view_of()
+    let t1 = tmp1.view_of()
+    if bwu == 16u64 {
+        let v1 = std.simd.u16x16.splat(1u16)
+        let vsh = std.simd.u16x16.splat(1u16)
+        let dlen = dst.len()
+        let ds = dst.items.slice_mut(0u64, dlen)
+        for y in 0u64..bhu {
+            let tr = y * 16u64
+            let p0 = std.simd.u16x16.load_slice(t0, tr)
+            let p1 = std.simd.u16x16.load_slice(t1, tr)
+            std.simd.u16x16.store_slice((p0 + p1 + v1) >> vsh, mut ds, dst_off + y * dst_stride)
+        }
+        return
+    }
+    if bwu == 8u64 {
+        let v1 = std.simd.i16x8.splat(1i16)
+        let vsh = std.simd.i16x8.splat(1i16)
+        let dlen = dst.len()
+        let ds = dst.items.slice_mut(0u64, dlen)
+        for y in 0u64..bhu {
+            let tr = y * 8u64
+            let p0 = h264_load_i16x8(t0, tr)
+            let p1 = h264_load_i16x8(t1, tr)
+            h264_store_i16x8((p0 + p1 + v1) >> vsh, mut ds, dst_off + y * dst_stride)
+        }
+        return
+    }
+    if bwu >= 4u64 {
+        let v1 = std.simd.i32x4.splat(1i32)
+        let vsh = std.simd.i32x4.splat(1i32)
+        for y in 0u64..bh.to_u64() {
+            let dr = dst_off + y * dst_stride
+            let tr = y * bwu
+            let x: u64 = 0u64
+            while x + 4u64 <= bwu {
+                let p0 = bffmpeg.avutil.simd.load_i32x4(t0, tr + x)
+                let p1 = bffmpeg.avutil.simd.load_i32x4(t1, tr + x)
+                bffmpeg.avutil.simd.store_i32x4((p0 + p1 + v1) >> vsh, mut dst, dr + x)
+                x += 4u64
+            }
+        }
+        return
+    }
     for y in 0..bh.to_u64() {
         let dr = dst_off + y * dst_stride
         let tr = y * bwu
         for x in 0u64..bwu {
-            dst[dr + x] = ((tmp0[tr + x].to_i32() + tmp1[tr + x].to_i32() + 1) >> 1).to_u16()
+            dst[dr + x] = ((t0[tr + x].to_i32() + t1[tr + x].to_i32() + 1) >> 1).to_u16()
         }
     }
 }
 
+@overflow(wrap)
 pub fn h264_put_bi_weighted(
     mut dst: Vec<u16>,
     dst_off: u64,
@@ -1158,15 +1787,55 @@ pub fn h264_put_bi_weighted(
     bit_depth: i32,
     bd_max: i32,
 ) {
+    if off_sum == 0 && w0 == (1 << log2_denom) && w1 == (1 << log2_denom) {
+        h264_put_bi_avg(mut dst, dst_off, dst_stride, tmp0, tmp1, bw, bh)
+        return
+    }
     let bwu = bw.to_u64()
+    let bhu = bh.to_u64()
+    let t0 = tmp0.view_of()
+    let t1 = tmp1.view_of()
     let o_scaled = off_sum << (bit_depth - 8)
     let off = ((o_scaled + 1) | 1) << log2_denom
     let sh = log2_denom + 1
+    if bwu == 16u64 && off_sum == 0 && bit_depth == 8 && w0 >= 0 && w1 >= 0 && (w0 + w1) == (1 << sh) && log2_denom <= 6 {
+        let vw0 = std.simd.u16x16.splat(w0.to_u16())
+        let vw1 = std.simd.u16x16.splat(w1.to_u16())
+        let vo = std.simd.u16x16.splat(off.to_u16())
+        let vsh = std.simd.u16x16.splat(sh.to_u16())
+        let dlen = dst.len()
+        let ds = dst.items.slice_mut(0u64, dlen)
+        for y in 0u64..bhu {
+            let tr = y * 16u64
+            let p0 = std.simd.u16x16.load_slice(t0, tr)
+            let p1 = std.simd.u16x16.load_slice(t1, tr)
+            std.simd.u16x16.store_slice((p0 * vw0 + p1 * vw1 + vo) >> vsh, mut ds, dst_off + y * dst_stride)
+        }
+        return
+    }
+    if bwu >= 4u64 {
+        let vw0 = std.simd.i32x4.splat(w0)
+        let vw1 = std.simd.i32x4.splat(w1)
+        let vo = std.simd.i32x4.splat(off)
+        let vsh = std.simd.i32x4.splat(sh)
+        for y in 0u64..bh.to_u64() {
+            let dr = dst_off + y * dst_stride
+            let tr = y * bwu
+            let x: u64 = 0u64
+            while x + 4u64 <= bwu {
+                let p0 = bffmpeg.avutil.simd.load_i32x4(t0, tr + x)
+                let p1 = bffmpeg.avutil.simd.load_i32x4(t1, tr + x)
+                bffmpeg.avutil.simd.store_i32x4(std.simd.i32x4.clamp((p0 * vw0 + p1 * vw1 + vo) >> vsh, 0i32, bd_max), mut dst, dr + x)
+                x += 4u64
+            }
+        }
+        return
+    }
     for y in 0..bh.to_u64() {
         let dr = dst_off + y * dst_stride
         let tr = y * bwu
         for x in 0u64..bwu {
-            let v = (tmp0[tr + x].to_i32() * w0 + tmp1[tr + x].to_i32() * w1 + off) >> sh
+            let v = (t0[tr + x].to_i32() * w0 + t1[tr + x].to_i32() * w1 + off) >> sh
             dst[dr + x] = h264_iclip(v, 0, bd_max).to_u16()
         }
     }
@@ -1176,6 +1845,7 @@ pub fn h264_put_bi_weighted(
 // 4. In-Loop Deblocking Filter Edge Primitives (FFmpeg h264dsp_template.c)
 // ============================================================
 
+@overflow(wrap)
 pub fn h264_filter_luma_edge(
     mut plane: Vec<u16>,
     off: u64,
@@ -1188,6 +1858,56 @@ pub fn h264_filter_luma_edge(
     bit_depth: i32,
     bd_max: i32,
 ) {
+    let plen = plane.len()
+    let pl = plane.items.slice_mut(0u64, plen)
+    let xs2 = xstride * 2u64
+    let xs3 = xstride * 3u64
+    if bit_depth == 8 && ystride == 1u64 && inner_iters == 4 {
+        let valpha = std.simd.i16x8.splat(alpha_in.to_i16())
+        let vbeta = std.simd.i16x8.splat(beta_in.to_i16())
+        let v0 = std.simd.i16x8.splat(0i16)
+        let v1 = std.simd.i16x8.splat(1i16)
+        let vm1 = std.simd.i16x8.splat(-1i16)
+        let v4 = std.simd.i16x8.splat(4i16)
+        let v255 = std.simd.i16x8.splat(255i16)
+        let vsh1 = std.simd.i16x8.splat(1i16)
+        let vsh3 = std.simd.i16x8.splat(3i16)
+        let vsh15 = std.simd.i16x8.splat(15i16)
+        for half in 0u64..2u64 {
+            let ta = tc0[half * 2u64].to_i16()
+            let tb = tc0[half * 2u64 + 1u64].to_i16()
+            if ta < 0i16 && tb < 0i16 { continue }
+            let pix = off + half * 8u64
+            let vtc0 = std.simd.i16x8.from_array([ta, ta, ta, ta, tb, tb, tb, tb])
+            let m_act = (vm1 - vtc0) >> vsh15
+            let vp0 = h264_load_i16x8(pl, pix - xstride)
+            let vq0 = h264_load_i16x8(pl, pix)
+            let m_ab = m_act & ((h264_i16x8_abs(vp0 - vq0) - valpha) >> vsh15)
+            if std.simd.i16x8.reduce_add(m_ab) == 0i16 { continue }
+            let vp1 = h264_load_i16x8(pl, pix - xs2)
+            let vq1 = h264_load_i16x8(pl, pix + xstride)
+            m_ab = m_ab & ((h264_i16x8_abs(vp1 - vp0) - vbeta) >> vsh15) & ((h264_i16x8_abs(vq1 - vq0) - vbeta) >> vsh15)
+            if std.simd.i16x8.reduce_add(m_ab) == 0i16 { continue }
+            let vp2 = h264_load_i16x8(pl, pix - xs3)
+            let vq2 = h264_load_i16x8(pl, pix + xs2)
+            let mp2 = m_ab & ((h264_i16x8_abs(vp2 - vp0) - vbeta) >> vsh15)
+            let mq2 = m_ab & ((h264_i16x8_abs(vq2 - vq0) - vbeta) >> vsh15)
+            let vtc_pos = std.simd.i16x8.max(vtc0, v0)
+            let neg_tc_pos = v0 - vtc_pos
+            let avg_pq = (vp0 + vq0 + v1) >> vsh1
+            let dp = std.simd.i16x8.min(std.simd.i16x8.max(((vp2 + avg_pq) >> vsh1) - vp1, neg_tc_pos), vtc_pos) & mp2
+            let dq = std.simd.i16x8.min(std.simd.i16x8.max(((vq2 + avg_pq) >> vsh1) - vq1, neg_tc_pos), vtc_pos) & mq2
+            h264_store_i16x8(vp1 + dp, mut pl, pix - xs2)
+            h264_store_i16x8(vq1 + dq, mut pl, pix + xstride)
+            let vtc = vtc_pos - mp2 - mq2
+            let neg_tc = v0 - vtc
+            let raw_d = ((vq0 - vp0) * v4 + (vp1 - vq1) + v4) >> vsh3
+            let delta = std.simd.i16x8.min(std.simd.i16x8.max(raw_d, neg_tc), vtc) & m_ab
+            h264_store_i16x8(std.simd.i16x8.min(std.simd.i16x8.max(vp0 + delta, v0), v255), mut pl, pix - xstride)
+            h264_store_i16x8(std.simd.i16x8.min(std.simd.i16x8.max(vq0 - delta, v0), v255), mut pl, pix)
+        }
+        return
+    }
     let bd8 = bit_depth - 8
     let alpha = alpha_in << bd8
     let beta = beta_in << bd8
@@ -1199,37 +1919,40 @@ pub fn h264_filter_luma_edge(
             continue
         }
         for _ in 0..inner_iters {
-            let p0 = plane[pix - 1u64 * xstride].to_i32()
-            let p1 = plane[pix - 2u64 * xstride].to_i32()
-            let p2 = plane[pix - 3u64 * xstride].to_i32()
-            let q0 = plane[pix].to_i32()
-            let q1 = plane[pix + 1u64 * xstride].to_i32()
-            let q2 = plane[pix + 2u64 * xstride].to_i32()
-            if h264_iabs(p0 - q0) < alpha && h264_iabs(p1 - p0) < beta && h264_iabs(q1 - q0) < beta {
-                let tc = tc_orig
-                if h264_iabs(p2 - p0) < beta {
-                    if tc_orig != 0 {
-                        let dp = h264_iclip(((p2 + ((p0 + q0 + 1) >> 1)) >> 1) - p1, -tc_orig, tc_orig)
-                        plane[pix - 2u64 * xstride] = (p1 + dp).to_u16()
+            let p0 = pl[pix - xstride].to_i32()
+            let q0 = pl[pix].to_i32()
+            if h264_iabs(p0 - q0) < alpha {
+                let p1 = pl[pix - xs2].to_i32()
+                let q1 = pl[pix + xstride].to_i32()
+                if h264_iabs(p1 - p0) < beta && h264_iabs(q1 - q0) < beta {
+                    let p2 = pl[pix - xs3].to_i32()
+                    let q2 = pl[pix + xs2].to_i32()
+                    let tc = tc_orig
+                    if h264_iabs(p2 - p0) < beta {
+                        if tc_orig != 0 {
+                            let dp = h264_iclip(((p2 + ((p0 + q0 + 1) >> 1)) >> 1) - p1, -tc_orig, tc_orig)
+                            pl[pix - xs2] = (p1 + dp).to_u16()
+                        }
+                        tc += 1
                     }
-                    tc += 1
-                }
-                if h264_iabs(q2 - q0) < beta {
-                    if tc_orig != 0 {
-                        let dq = h264_iclip(((q2 + ((p0 + q0 + 1) >> 1)) >> 1) - q1, -tc_orig, tc_orig)
-                        plane[pix + 1u64 * xstride] = (q1 + dq).to_u16()
+                    if h264_iabs(q2 - q0) < beta {
+                        if tc_orig != 0 {
+                            let dq = h264_iclip(((q2 + ((p0 + q0 + 1) >> 1)) >> 1) - q1, -tc_orig, tc_orig)
+                            pl[pix + xstride] = (q1 + dq).to_u16()
+                        }
+                        tc += 1
                     }
-                    tc += 1
+                    let delta = h264_iclip(((q0 - p0) * 4 + (p1 - q1) + 4) >> 3, -tc, tc)
+                    pl[pix - xstride] = h264_iclip(p0 + delta, 0, bd_max).to_u16()
+                    pl[pix] = h264_iclip(q0 - delta, 0, bd_max).to_u16()
                 }
-                let delta = h264_iclip(((q0 - p0) * 4 + (p1 - q1) + 4) >> 3, -tc, tc)
-                plane[pix - 1u64 * xstride] = h264_iclip(p0 + delta, 0, bd_max).to_u16()
-                plane[pix] = h264_iclip(q0 - delta, 0, bd_max).to_u16()
             }
             pix += ystride
         }
     }
 }
 
+@overflow(wrap)
 pub fn h264_filter_luma_intra_edge(
     mut plane: Vec<u16>,
     off: u64,
@@ -1244,41 +1967,47 @@ pub fn h264_filter_luma_intra_edge(
     let alpha = alpha_in << bd8
     let beta = beta_in << bd8
     let pix = off
+    let xs2 = xstride * 2u64
+    let xs3 = xstride * 3u64
+    let xs4 = xstride * 4u64
     let total = 4 * inner_iters
     for _ in 0..total {
-        let p2 = plane[pix - 3u64 * xstride].to_i32()
-        let p1 = plane[pix - 2u64 * xstride].to_i32()
-        let p0 = plane[pix - 1u64 * xstride].to_i32()
+        let p0 = plane[pix - xstride].to_i32()
         let q0 = plane[pix].to_i32()
-        let q1 = plane[pix + 1u64 * xstride].to_i32()
-        let q2 = plane[pix + 2u64 * xstride].to_i32()
-        if h264_iabs(p0 - q0) < alpha && h264_iabs(p1 - p0) < beta && h264_iabs(q1 - q0) < beta {
-            if h264_iabs(p0 - q0) < ((alpha >> 2) + 2) {
-                if h264_iabs(p2 - p0) < beta {
-                    let p3 = plane[pix - 4u64 * xstride].to_i32()
-                    plane[pix - 1u64 * xstride] = ((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3).to_u16()
-                    plane[pix - 2u64 * xstride] = ((p2 + p1 + p0 + q0 + 2) >> 2).to_u16()
-                    plane[pix - 3u64 * xstride] = ((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3).to_u16()
+        if h264_iabs(p0 - q0) < alpha {
+            let p1 = plane[pix - xs2].to_i32()
+            let q1 = plane[pix + xstride].to_i32()
+            if h264_iabs(p1 - p0) < beta && h264_iabs(q1 - q0) < beta {
+                let p2 = plane[pix - xs3].to_i32()
+                let q2 = plane[pix + xs2].to_i32()
+                if h264_iabs(p0 - q0) < ((alpha >> 2) + 2) {
+                    if h264_iabs(p2 - p0) < beta {
+                        let p3 = plane[pix - xs4].to_i32()
+                        plane[pix - xstride] = ((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3).to_u16()
+                        plane[pix - xs2] = ((p2 + p1 + p0 + q0 + 2) >> 2).to_u16()
+                        plane[pix - xs3] = ((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3).to_u16()
+                    } else {
+                        plane[pix - xstride] = ((2 * p1 + p0 + q1 + 2) >> 2).to_u16()
+                    }
+                    if h264_iabs(q2 - q0) < beta {
+                        let q3 = plane[pix + xs3].to_i32()
+                        plane[pix] = ((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3).to_u16()
+                        plane[pix + xstride] = ((p0 + q0 + q1 + q2 + 2) >> 2).to_u16()
+                        plane[pix + xs2] = ((2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3).to_u16()
+                    } else {
+                        plane[pix] = ((2 * q1 + q0 + p1 + 2) >> 2).to_u16()
+                    }
                 } else {
-                    plane[pix - 1u64 * xstride] = ((2 * p1 + p0 + q1 + 2) >> 2).to_u16()
-                }
-                if h264_iabs(q2 - q0) < beta {
-                    let q3 = plane[pix + 3u64 * xstride].to_i32()
-                    plane[pix] = ((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3).to_u16()
-                    plane[pix + 1u64 * xstride] = ((p0 + q0 + q1 + q2 + 2) >> 2).to_u16()
-                    plane[pix + 2u64 * xstride] = ((2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3).to_u16()
-                } else {
+                    plane[pix - xstride] = ((2 * p1 + p0 + q1 + 2) >> 2).to_u16()
                     plane[pix] = ((2 * q1 + q0 + p1 + 2) >> 2).to_u16()
                 }
-            } else {
-                plane[pix - 1u64 * xstride] = ((2 * p1 + p0 + q1 + 2) >> 2).to_u16()
-                plane[pix] = ((2 * q1 + q0 + p1 + 2) >> 2).to_u16()
             }
         }
         pix += ystride
     }
 }
 
+@overflow(wrap)
 pub fn h264_filter_chroma_edge(
     mut plane: Vec<u16>,
     off: u64,
@@ -1291,6 +2020,35 @@ pub fn h264_filter_chroma_edge(
     bit_depth: i32,
     bd_max: i32,
 ) {
+    if bit_depth == 8 && ystride == 1u64 && inner_iters == 2 {
+        // Horizontal edge of a 4:2:0 or 4:2:2 block: 8 adjacent columns, two per bS.
+        let n = plane.len()
+        let pl = plane.items.slice_mut(0u64, n)
+        let v0 = std.simd.i16x8.splat(0i16)
+        let sh15 = std.simd.i16x8.splat(15i16)
+        let t = [tc0[0].to_i16(), tc0[1].to_i16(), tc0[2].to_i16(), tc0[3].to_i16()]
+        let vt = std.simd.i16x8.from_array([t[0], t[0], t[1], t[1], t[2], t[2], t[3], t[3]])
+        let valpha = std.simd.i16x8.splat(alpha_in.to_i16())
+        let vbeta = std.simd.i16x8.splat(beta_in.to_i16())
+        let p1 = h264_load_i16x8(pl, off - 2u64 * xstride)
+        let p0 = h264_load_i16x8(pl, off - xstride)
+        let q0 = h264_load_i16x8(pl, off)
+        let q1 = h264_load_i16x8(pl, off + xstride)
+        // `x >> 15` is all ones where x is negative, i.e. where a comparison holds.
+        let on = ((std.simd.i16x8.splat(-1i16) - vt) >> sh15)
+            & ((h264_i16x8_abs(p0 - q0) - valpha) >> sh15)
+            & ((h264_i16x8_abs(p1 - p0) - vbeta) >> sh15)
+            & ((h264_i16x8_abs(q1 - q0) - vbeta) >> sh15)
+        if std.simd.i16x8.reduce_add(on) == 0i16 { return }
+        let tc = vt + std.simd.i16x8.splat(1i16)
+        let four = std.simd.i16x8.splat(4i16)
+        let raw = ((q0 - p0) * four + (p1 - q1) + four) >> std.simd.i16x8.splat(3i16)
+        let d = std.simd.i16x8.min(std.simd.i16x8.max(raw, v0 - tc), tc) & on
+        let v255 = std.simd.i16x8.splat(255i16)
+        h264_store_i16x8(std.simd.i16x8.min(std.simd.i16x8.max(p0 + d, v0), v255), mut pl, off - xstride)
+        h264_store_i16x8(std.simd.i16x8.min(std.simd.i16x8.max(q0 - d, v0), v255), mut pl, off)
+        return
+    }
     let bd8 = bit_depth - 8
     let alpha = alpha_in << bd8
     let beta = beta_in << bd8
@@ -1317,6 +2075,7 @@ pub fn h264_filter_chroma_edge(
     }
 }
 
+@overflow(wrap)
 pub fn h264_filter_chroma_intra_edge(
     mut plane: Vec<u16>,
     off: u64,

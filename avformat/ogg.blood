@@ -31,19 +31,31 @@ pub fn is_ogg(head: [u8]) -> bool {
         && head[3] == 'S'
 }
 
+priv fn build_ogg_crc_table() -> [u32; 256] {
+    let tab: [u32; 256] = [0u32; 256]
+    for i in 0u64..256u64 {
+        let r: u32 = i.to_u32() << 24u32
+        for _ in 0u64..8u64 {
+            if (r & 0x80000000u32) != 0u32 {
+                r = (r << 1u32) ^ 0x04c11db7u32
+            } else {
+                r = r << 1u32
+            }
+        }
+        tab[i] = r
+    }
+    tab
+}
+
+priv const OGG_CRC_TAB: [u32; 256] = build_ogg_crc_table()
+
 // Exact RFC 3533 Ogg CRC-32 (polynomial 0x04c11db7, MSB-first, direct, init 0, no final XOR).
 @overflow(wrap)
 pub fn ogg_crc32(data: [u8]) -> u32 {
     let crc: u32 = 0u32
     for i in 0u64..data.len() {
-        crc = crc ^ (data[i].to_u32() << 24u32)
-        for _ in 0u64..8u64 {
-            if (crc & 0x80000000u32) != 0u32 {
-                crc = (crc << 1u32) ^ 0x04c11db7u32
-            } else {
-                crc = crc << 1u32
-            }
-        }
+        let idx = ((crc >> 24u32) ^ data[i].to_u32()).to_u64()
+        crc = (crc << 8u32) ^ OGG_CRC_TAB[idx]
     }
     crc
 }
@@ -341,12 +353,13 @@ pub fn build_opus_tags() -> Vec<u8> {
 }
 
 // Mux an entire Ogg stream given header packets (granule=0) and audio packets with granules.
+// Packs multiple audio packets per Ogg page (up to ~64 segments / ~16 KB) for low overhead & fast CRC.
 pub fn mux_ogg_stream(
     serial: u32
     header_packets: Vec<Vec<u8>>
     audio_packets: Vec<(Vec<u8>, i64)>
 ) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(4096u64)
+    let out = std.bytes.Bytes.with_capacity(8192u64)
     let seq: u32 = 0u32
     for hi in 0u64..header_packets.len() {
         let is_bos = hi == 0u64
@@ -354,10 +367,46 @@ pub fn mux_ogg_stream(
         write_ogg_packet(mut out, serial, mut seq, is_bos, is_eos, 0i64, header_packets[hi].view_of())
     }
     let na = audio_packets.len()
+    if na == 0u64 {
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    let segs: Vec<u8> = Vec.with_capacity<u8>(255u64)
+    let body = std.bytes.Bytes.with_capacity(16384u64)
+    let last_gran: i64 = -1i64
+
     for ai in 0u64..na {
         let (pkt, gran) = audio_packets[ai]
-        let is_eos = ai + 1u64 == na
-        write_ogg_packet(mut out, serial, mut seq, false, is_eos, gran, pkt.view_of())
+        let plen = pkt.len()
+        let need_segs = (plen / 255u64) + 1u64
+        // If adding this packet would exceed 255 segments or ~48 KB, flush current page first
+        if segs.len() > 0u64 && (segs.len() + need_segs > 255u64 || body.len() + plen > 16384u64) {
+            write_ogg_page(mut out, serial, seq, 0u8, last_gran, segs.view_of(), body.view_of())
+            seq += 1u32
+            segs.clear()
+            body.clear()
+            last_gran = -1i64
+        }
+        if need_segs > 255u64 {
+            // Very large packet (>65 KB): use multi-page write_ogg_packet
+            let is_eos = ai + 1u64 == na
+            write_ogg_packet(mut out, serial, mut seq, false, is_eos, gran, pkt.view_of())
+        } else {
+            let off: u64 = 0u64
+            while plen - off >= 255u64 {
+                segs.push(255u8)
+                body.push_bytes(pkt[off..(off + 255u64)])
+                off += 255u64
+            }
+            let rem = plen - off
+            segs.push(rem.to_u8())
+            if rem > 0u64 {
+                body.push_bytes(pkt[off..plen])
+            }
+            last_gran = gran
+        }
+    }
+    if segs.len() > 0u64 {
+        write_ogg_page(mut out, serial, seq, 0x04u8, last_gran, segs.view_of(), body.view_of())
     }
     std.bytes.Bytes.into_vec(move out)
 }

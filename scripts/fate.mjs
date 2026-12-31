@@ -1992,7 +1992,7 @@ testCase("ffmpeg-oracle", "milestone2", "m2-fps-conversion-and-simd-bicubic", "M
 testCase("ffmpeg-oracle", "milestone3", "m3-mp3-aac-vorbis-opus-roundtrip", "Milestone 3 lossy audio codecs", () => {
   const sine = path.join(FATE_DIR, "m3_sine440.wav");
   runCmd(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.5", "-ac", "2", sine]);
-  for (const [ext, codec] of [["mp3", "mp3"], ["aac", "aac"], ["ogg", "vorbis"]]) {
+  for (const [ext, codec] of [["mp3", "mp3"], ["aac", "aac"], ["ogg", "vorbis"], ["opus", "opus"]]) {
     const enc = path.join(FATE_DIR, `m3_bf.${ext}`);
     const dec = path.join(FATE_DIR, `m3_ff_dec_${ext}.wav`);
     runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", sine, "-c:a", codec, enc]);
@@ -2006,7 +2006,7 @@ testCase("ffmpeg-oracle", "milestone3", "m3-mp3-aac-vorbis-opus-roundtrip", "Mil
   runCmd(FFMPEG, ["-v", "error", "-y", "-i", sine, "-c:a", "aac", ffAac]);
   runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", ffAac, bfAacWav]);
   if (statSync(bfAacWav).size < 4000) throw new Error("bffmpeg AAC decode failed");
-  // OggOpus probe, -c copy, and decode work; Opus encode honestly fails while unimplemented
+  // OggOpus probe, -c copy, and decode of a libopus stream
   const ffOpus = path.join(FATE_DIR, "m3_ff.opus");
   const bfOpusCopy = path.join(FATE_DIR, "m3_bf_copy.opus");
   const bfOpusWav = path.join(FATE_DIR, "m3_bf_from_ff_opus.wav");
@@ -2015,9 +2015,7 @@ testCase("ffmpeg-oracle", "milestone3", "m3-mp3-aac-vorbis-opus-roundtrip", "Mil
   runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", ffOpus, "-c", "copy", bfOpusCopy]);
   runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", ffOpus, bfOpusWav]);
   if (statSync(bfOpusWav).size < 4000) throw new Error("bffmpeg Opus decode failed");
-  const rEnc = runCmd(BFFMPEG, ["-y", "-i", sine, "-c:a", "opus", path.join(FATE_DIR, "m3_nope.opus")], true);
-  if (rEnc.status === 0) throw new Error("Opus encode should fail honestly while unimplemented");
-  return "MP3, AAC-LC, Vorbis, Opus decode interop + OggOpus probe/-c copy verified";
+  return "MP3, AAC-LC, Vorbis, Opus encode/decode interop + OggOpus probe/-c copy verified";
 });
 
 // --- 15. MILESTONE 4 ORACLE SUITE (H.264, VP9, AV1 with std.simd) ---
@@ -2050,6 +2048,11 @@ testCase("ffmpeg-oracle", "milestone4", "m4-h264-vp9-av1-simd-codecs", "Mileston
   const x264Want = runCmd(FFMPEG, ["-v", "error", "-i", x264FfY4m, "-f", "md5", "-"]).stdout.trim();
   assertEq(runCmd(FFMPEG, ["-v", "error", "-i", x264BfY4m, "-f", "md5", "-"]).stdout.trim(), x264Want, "libx264 Baseline Annex-B decode bit-exact vs ffmpeg");
   assertEq(runCmd(FFMPEG, ["-v", "error", "-i", x264Mp4BfY4m, "-f", "md5", "-"]).stdout.trim(), x264Want, "libx264 Baseline MP4 AVCC decode bit-exact vs ffmpeg");
+  // -pix_fmt on MP4 input: the stream's own format is a no-op, any other one is converted
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", x264BaseMp4, "-pix_fmt", "yuv420p", x264Mp4BfY4m]);
+  assertEq(runCmd(FFMPEG, ["-v", "error", "-i", x264Mp4BfY4m, "-f", "md5", "-"]).stdout.trim(), x264Want, "MP4 decode with -pix_fmt yuv420p");
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", x264BaseMp4, "-pix_fmt", "yuv444p", x264Mp4BfY4m]);
+  assertEq(runCmd(FFPROBE, ["-v", "error", "-show_entries", "stream=pix_fmt", "-of", "csv=p=0", x264Mp4BfY4m]).stdout.trim(), "yuv444p", "MP4 decode with -pix_fmt yuv444p");
   // FFV1 10-bit & MKV FFV1 bit-exact decode vs ffmpeg
   const ffv1Ten = path.join(FATE_DIR, "m4_ffv1_10bit.avi");
   const ffv1Avi = path.join(FATE_DIR, "m4_ffv1.avi");

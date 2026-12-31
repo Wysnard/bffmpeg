@@ -1,0 +1,84 @@
+namespace bffmpeg.avutil.simd
+
+// Vector loads and stores between `[u16]` pixel planes and the signed lanes that filters compute in.
+//
+// `std.simd` has no `[u16]` load for these widths, and indexing the plane once per lane leaves a bounds
+// check per lane that blocks vectorization. Taking a fixed-length subslice first leaves a single check,
+// and each helper then compiles to one vector load or store.
+
+@inline(always)
+@overflow(wrap)
+pub fn load_i16x8(src: [u16], off: u64) -> simd<i16, 8> {
+    let s = src[off..(off + 8u64)]
+    std.simd.i16x8.from_array([
+        s[0u64].to_i16(), s[1u64].to_i16(), s[2u64].to_i16(), s[3u64].to_i16(),
+        s[4u64].to_i16(), s[5u64].to_i16(), s[6u64].to_i16(), s[7u64].to_i16(),
+    ])
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn load_i32x4(src: [u16], off: u64) -> simd<i32, 4> {
+    let s = src[off..(off + 4u64)]
+    std.simd.i32x4.from_array([s[0u64].to_i32(), s[1u64].to_i32(), s[2u64].to_i32(), s[3u64].to_i32()])
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn load_i32x8(src: [u16], off: u64) -> simd<i32, 8> {
+    let s = src[off..(off + 8u64)]
+    std.simd.i32x8.from_array([
+        s[0u64].to_i32(), s[1u64].to_i32(), s[2u64].to_i32(), s[3u64].to_i32(),
+        s[4u64].to_i32(), s[5u64].to_i32(), s[6u64].to_i32(), s[7u64].to_i32(),
+    ])
+}
+
+// Traps through an ordinary bounds check unless `off + n <= dst.len()`. Mutable slices cannot be
+// re-sliced, so this stands in for the subslice that the loads take.
+@inline(always)
+@overflow(wrap)
+priv fn check_room(mut dst: [u16], off: u64, n: u64) {
+    let len = dst.len()
+    if off > len || len - off < n { dst[len] = 0u16 }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn store_i16x8(v: simd<i16, 8>, mut dst: [u16], off: u64) {
+    check_room(mut dst, off, 8u64)
+    let a = std.simd.i16x8.to_array(v)
+    dst[off] = a[0].to_u16(); dst[off + 1u64] = a[1].to_u16()
+    dst[off + 2u64] = a[2].to_u16(); dst[off + 3u64] = a[3].to_u16()
+    dst[off + 4u64] = a[4].to_u16(); dst[off + 5u64] = a[5].to_u16()
+    dst[off + 6u64] = a[6].to_u16(); dst[off + 7u64] = a[7].to_u16()
+}
+
+// Stores the low four lanes.
+@inline(always)
+@overflow(wrap)
+pub fn store_i16x8_low4(v: simd<i16, 8>, mut dst: [u16], off: u64) {
+    check_room(mut dst, off, 4u64)
+    let a = std.simd.i16x8.to_array(v)
+    dst[off] = a[0].to_u16(); dst[off + 1u64] = a[1].to_u16()
+    dst[off + 2u64] = a[2].to_u16(); dst[off + 3u64] = a[3].to_u16()
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn store_i32x4(v: simd<i32, 4>, mut dst: [u16], off: u64) {
+    check_room(mut dst, off, 4u64)
+    let a = std.simd.i32x4.to_array(v)
+    dst[off] = a[0].to_u16(); dst[off + 1u64] = a[1].to_u16()
+    dst[off + 2u64] = a[2].to_u16(); dst[off + 3u64] = a[3].to_u16()
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn store_i32x8(v: simd<i32, 8>, mut dst: [u16], off: u64) {
+    check_room(mut dst, off, 8u64)
+    let a = std.simd.i32x8.to_array(v)
+    dst[off] = a[0].to_u16(); dst[off + 1u64] = a[1].to_u16()
+    dst[off + 2u64] = a[2].to_u16(); dst[off + 3u64] = a[3].to_u16()
+    dst[off + 4u64] = a[4].to_u16(); dst[off + 5u64] = a[5].to_u16()
+    dst[off + 6u64] = a[6].to_u16(); dst[off + 7u64] = a[7].to_u16()
+}
