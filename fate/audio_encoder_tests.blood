@@ -75,3 +75,18 @@ test "mp3 encoder honours every MPEG-1 bitrate within 2 percent" {
         }
     }
 }
+
+test "mp3 encoder quality keeps rising with bitrate" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let src = test_pcm(48000u64, 1u64, 48000u32)
+        let prev = 0.0f64
+        for kbps in [64u32, 128u32, 192u32, 256u32] {
+            let mp3 = bffmpeg.avcodec.mp3.encode_mp3_file(src.view_of(), 48000u32, 1u16, kbps * 1000u32)?
+            let (pcm, _, _) = bffmpeg.avcodec.mp3.decode_mp3_file(mp3.view_of())?
+            let snr = snr_db(src.view_of(), pcm.view_of(), 1u64, 1057u64)
+            assert snr > prev + 1.0f64
+            prev = snr
+        }
+        assert prev > 50.0f64
+    }
+}

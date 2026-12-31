@@ -1387,8 +1387,9 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
                         gr_bigvals[g] = 0u32
                         continue
                     }
-                    let raw_g = 210.0f64 + 4.0f64 * std.f64.log2(max_abs / std.f64.pow(200.0f64, 4.0f64 / 3.0f64))
-                    let lo: u32 = std.f64.clamp(std.f64.ceil(raw_g), 100.0f64, 254.0f64).to_u32()
+                    // Smallest gain whose largest quantised value still fits 15 + 13 linbits
+                    let raw_g = 210.0f64 + 4.0f64 * std.f64.log2(max_abs / std.f64.pow(8191.0f64, 4.0f64 / 3.0f64))
+                    let lo: u32 = std.f64.clamp(std.f64.ceil(raw_g), 1.0f64, 254.0f64).to_u32()
                     let hi: u32 = 254u32
                     let best_gg = hi
 
