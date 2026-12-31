@@ -1,0 +1,255 @@
+namespace bffmpeg.avcodec.h264_enc
+
+// H.264 encoder, second pass: CAVLC slice data from a FrameRec (layout in h264_enc.blood).
+
+// Inverse of ITU-T H.264 Table 9-4 (coded_block_pattern -> codeNum), inter and Intra4x4
+priv const INTER_CBP_TO_GOLOMB: [u8; 48] = [
+    0u8, 2u8, 3u8, 7u8, 4u8, 8u8, 17u8, 13u8, 5u8, 18u8, 9u8, 14u8, 10u8, 15u8, 16u8, 11u8,
+    1u8, 32u8, 33u8, 36u8, 34u8, 37u8, 44u8, 40u8, 35u8, 45u8, 38u8, 41u8, 39u8, 42u8, 43u8, 19u8,
+    6u8, 24u8, 25u8, 20u8, 26u8, 21u8, 46u8, 28u8, 27u8, 47u8, 22u8, 29u8, 23u8, 30u8, 31u8, 12u8,
+]
+priv const INTRA_CBP_TO_GOLOMB: [u8; 48] = [
+    3u8, 29u8, 30u8, 17u8, 31u8, 18u8, 37u8, 8u8, 32u8, 38u8, 19u8, 9u8, 20u8, 10u8, 11u8, 2u8,
+    16u8, 33u8, 34u8, 21u8, 35u8, 22u8, 39u8, 4u8, 36u8, 40u8, 23u8, 5u8, 24u8, 6u8, 7u8, 1u8,
+    41u8, 42u8, 43u8, 25u8, 44u8, 26u8, 46u8, 12u8, 45u8, 47u8, 27u8, 13u8, 28u8, 14u8, 15u8, 0u8,
+]
+
+// nC of a block at (bx, by) in a grid of per-block level counts (single slice: only the picture edge is unavailable)
+@inline(always)
+pub fn block_nc(nz: [u8], bx: u64, by: u64, stride: u64) -> i32 {
+    let i = by * stride + bx
+    if bx > 0u64 && by > 0u64 { (nz[i - 1u64].to_i32() + nz[i - stride].to_i32() + 1i32) >> 1i32 }
+    else if bx > 0u64 { nz[i - 1u64].to_i32() }
+    else if by > 0u64 { nz[i - stride].to_i32() }
+    else { 0i32 }
+}
+
+// predIntra4x4PredMode of the block at (bx, by)
+pub fn pred_i4_mode(modes: [u8], bx: u64, by: u64, stride: u64) -> u8 {
+    if bx == 0u64 || by == 0u64 { return 2u8 }
+    let i = by * stride + bx
+    std.num.min(modes[i - 1u64], modes[i - stride])
+}
+
+priv fn write_pcm(mut bw: bffmpeg.avcodec.audio_dsp.BitWriterMsb, coef: [i16]) {
+    bffmpeg.avcodec.audio_dsp.bw_msb_align(mut bw)
+    for i in 0u64..384u64 { bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, coef[i].to_u32(), 8u32) }
+}
+
+priv fn write_chroma_ac(mut bw: bffmpeg.avcodec.audio_dsp.BitWriterMsb, nz: [u8], coef: [i16], mx: u64, my: u64, stride: u64) {
+    for b in 0u64..4u64 {
+        let nc = block_nc(nz, mx * 2u64 + (b & 1u64), my * 2u64 + (b >> 1u64), stride)
+        let _ = encode_cavlc_block(mut bw, nc, 15u64, coef[(b * 16u64)..(b * 16u64 + 16u64)], 1u64)
+    }
+}
+
+priv fn write_residual(mut bw: bffmpeg.avcodec.audio_dsp.BitWriterMsb, f: FrameRec, mx: u64, my: u64, mbi: u64) {
+    let co = mbi * MB_COEFS
+    let coef = f.coef.view_of()[co..(co + MB_COEFS)]
+    let cbp = f.cbp[mbi].to_u32()
+    let is_i16 = f.mb_type[mbi] == MB_I16
+    let bw4 = f.mb_w * 4u64
+    if is_i16 {
+        let nc = block_nc(f.nz_y.view_of(), mx * 4u64, my * 4u64, bw4)
+        let _ = encode_cavlc_block(mut bw, nc, 16u64, coef, COEF_LDC)
+    }
+    let first = if is_i16 { 1u64 } else { 0u64 }
+    for b in 0u64..16u64 {
+        if (cbp >> (b >> 2u64).to_u32()) & 1u32 == 0u32 { continue }
+        let nc = block_nc(f.nz_y.view_of(), mx * 4u64 + BLK4_X[b], my * 4u64 + BLK4_Y[b], bw4)
+        let _ = encode_cavlc_block(mut bw, nc, 16u64 - first, coef, b * 16u64 + first)
+    }
+    if cbp >= 16u32 {
+        let _ = encode_cavlc_block(mut bw, -1i32, 4u64, coef, COEF_CDC)
+        let _ = encode_cavlc_block(mut bw, -1i32, 4u64, coef, COEF_CDC + 4u64)
+    }
+    if cbp >= 32u32 {
+        write_chroma_ac(mut bw, f.nz_u.view_of(), coef[COEF_CAC..(COEF_CAC + 64u64)], mx, my, f.mb_w * 2u64)
+        write_chroma_ac(mut bw, f.nz_v.view_of(), coef[(COEF_CAC + 64u64)..MB_COEFS], mx, my, f.mb_w * 2u64)
+    }
+}
+
+priv fn write_mvd(mut bw: bffmpeg.avcodec.audio_dsp.BitWriterMsb, f: FrameRec, bx: u64, by: u64) {
+    let i = by * f.mb_w * 4u64 + bx
+    bffmpeg.avcodec.h264.write_se(mut bw, f.mvdx[i].to_i32())
+    bffmpeg.avcodec.h264.write_se(mut bw, f.mvdy[i].to_i32())
+}
+
+// slice_data() without its trailing bits
+pub fn write_slice_data(mut bw: bffmpeg.avcodec.audio_dsp.BitWriterMsb, f: FrameRec) {
+    let skip_run: u32 = 0u32
+    let bw4 = f.mb_w * 4u64
+    let prev_qp = f.qp
+    for my in 0u64..f.mb_h {
+        for mx in 0u64..f.mb_w {
+            let mbi = my * f.mb_w + mx
+            let t = f.mb_type[mbi]
+            let bx = mx * 4u64
+            let by = my * 4u64
+            if t == MB_P_SKIP {
+                skip_run += 1u32
+                continue
+            }
+            if !f.is_idr {
+                bffmpeg.avcodec.h264.write_ue(mut bw, skip_run)
+                skip_run = 0u32
+            }
+            let cbp = f.cbp[mbi]
+            let intra_base: u32 = if f.is_idr { 0u32 } else { 5u32 }
+            if t == MB_PCM {
+                bffmpeg.avcodec.h264.write_ue(mut bw, intra_base + 25u32)
+                write_pcm(mut bw, f.coef.view_of()[(mbi * MB_COEFS)..(mbi * MB_COEFS + 384u64)])
+                continue
+            } else if t == MB_I16 {
+                let ac: u32 = if (cbp & 15u8) != 0u8 { 12u32 } else { 0u32 }
+                bffmpeg.avcodec.h264.write_ue(mut bw, intra_base + 1u32 + f.i16_mode[mbi].to_u32() + 4u32 * (cbp >> 4u8).to_u32() + ac)
+                bffmpeg.avcodec.h264.write_ue(mut bw, f.chroma_mode[mbi].to_u32())
+            } else if t == MB_I4 {
+                bffmpeg.avcodec.h264.write_ue(mut bw, intra_base)
+                for b in 0u64..16u64 {
+                    let x = bx + BLK4_X[b]
+                    let y = by + BLK4_Y[b]
+                    let m = f.i4_mode[y * bw4 + x]
+                    let p = pred_i4_mode(f.i4_mode.view_of(), x, y, bw4)
+                    if m == p { bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 1u32, 1u32) }
+                    else { bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, (if m < p { m } else { m - 1u8 }).to_u32(), 4u32) }
+                }
+                bffmpeg.avcodec.h264.write_ue(mut bw, f.chroma_mode[mbi].to_u32())
+                bffmpeg.avcodec.h264.write_ue(mut bw, INTRA_CBP_TO_GOLOMB[cbp.to_u64()].to_u32())
+            } else {
+                bffmpeg.avcodec.h264.write_ue(mut bw, (t - MB_P16).to_u32())
+                if t == MB_P8X8 {
+                    for _ in 0u64..4u64 { bffmpeg.avcodec.h264.write_ue(mut bw, 0u32) } // sub_mb_type P_L0_8x8
+                }
+                write_mvd(mut bw, f, bx, by)
+                if t == MB_P8X16 || t == MB_P8X8 { write_mvd(mut bw, f, bx + 2u64, by) }
+                if t == MB_P16X8 || t == MB_P8X8 { write_mvd(mut bw, f, bx, by + 2u64) }
+                if t == MB_P8X8 { write_mvd(mut bw, f, bx + 2u64, by + 2u64) }
+                bffmpeg.avcodec.h264.write_ue(mut bw, INTER_CBP_TO_GOLOMB[cbp.to_u64()].to_u32())
+            }
+            if t == MB_I16 || cbp != 0u8 {
+                let qp = f.mb_qp[mbi].to_i32()
+                bffmpeg.avcodec.h264.write_se(mut bw, qp - prev_qp) // mb_qp_delta
+                prev_qp = qp
+                write_residual(mut bw, f, mx, my, mbi)
+            }
+        }
+    }
+    if skip_run > 0u32 { bffmpeg.avcodec.h264.write_ue(mut bw, skip_run) }
+}
+
+// Encode one CAVLC block (exact ITU-T H.264 encoder, zero heap allocations!)
+@overflow(wrap)
+priv fn encode_cavlc_block(
+    mut bw: bffmpeg.avcodec.audio_dsp.BitWriterMsb
+    nc: i32
+    max_coeff: u64
+    coeffs: [i16]
+    start_idx: u64
+) -> u32 {
+    let levels: [i32; 16] = [0i32; 16]
+    let runs: [u32; 16] = [0u32; 16]
+    let last_nz: i64 = -1i64
+    for i in 0u64..max_coeff {
+        if coeffs[start_idx + i] != 0i16 { last_nz = i.to_i64() }
+    }
+    let tc: u32 = 0u32
+    let total_zeros: u32 = 0u32
+    if last_nz >= 0i64 {
+        let cur_run: u32 = 0u32
+        let i = last_nz
+        while i >= 0i64 {
+            let v = coeffs[start_idx + i.to_u64()].to_i32()
+            if v != 0i32 {
+                if tc > 0u32 { runs[(tc - 1u32).to_u64()] = cur_run }
+                levels[tc.to_u64()] = v
+                tc += 1u32
+                cur_run = 0u32
+            } else {
+                cur_run += 1u32
+                total_zeros += 1u32
+            }
+            i -= 1i64
+        }
+        runs[(tc - 1u32).to_u64()] = cur_run
+    }
+
+    let t1: u32 = 0u32
+    while t1 < tc && t1 < 3u32 && (levels[t1.to_u64()] == 1i32 || levels[t1.to_u64()] == -1i32) {
+        t1 += 1u32
+    }
+
+    // 1. Write coeff_token
+    if nc == -1i32 {
+        let idx = (tc * 4u32 + t1).to_u64()
+        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, bffmpeg.avcodec.h264_tables.CHROMA_DC_CT_BITS[idx].to_u32(), bffmpeg.avcodec.h264_tables.CHROMA_DC_CT_LEN[idx].to_u32())
+    } else if nc >= 8i32 {
+        let code = if tc == 0u32 { 3u32 } else { ((tc - 1u32) << 2u32) | t1 }
+        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, code, 6u32)
+    } else {
+        let tid: u64 = if nc < 2i32 { 0u64 } else if nc < 4i32 { 1u64 } else { 2u64 }
+        let idx = tid * 68u64 + (tc * 4u32 + t1).to_u64()
+        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, bffmpeg.avcodec.h264_tables.COEFF_TOKEN_BITS[idx].to_u32(), bffmpeg.avcodec.h264_tables.COEFF_TOKEN_LEN[idx].to_u32())
+    }
+    if tc == 0u32 { return 0u32 }
+
+    // 2. Trailing ones signs
+    for i in 0u64..t1.to_u64() {
+        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, if levels[i] < 0i32 { 1u32 } else { 0u32 }, 1u32)
+    }
+
+    // 3. Remaining levels
+    let suffix_len: u32 = if tc > 10u32 && t1 < 3u32 { 1u32 } else { 0u32 }
+    for i in t1.to_u64()..tc.to_u64() {
+        let lv = levels[i]
+        let lcode: u32 = if lv > 0i32 { (2i32 * lv - 2i32).to_u32() } else { (-2i32 * lv - 1i32).to_u32() }
+        if i == t1.to_u64() && t1 < 3u32 { lcode -= 2u32 }
+        let pfx = lcode >> suffix_len
+        if pfx < 14u32 || (pfx == 14u32 && suffix_len > 0u32) {
+            if pfx > 0u32 { bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, pfx) }
+            bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 1u32, 1u32)
+            if suffix_len > 0u32 {
+                bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, lcode & ((1u32 << suffix_len) - 1u32), suffix_len)
+            }
+        } else if suffix_len == 0u32 && lcode < 30u32 {
+            bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 14u32)
+            bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 1u32, 1u32)
+            bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, lcode - 14u32, 4u32)
+        } else {
+            let base = (15u32 << suffix_len) + (if suffix_len == 0u32 { 15u32 } else { 0u32 })
+            let rem = if lcode >= base { lcode - base } else { 0u32 }
+            bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 15u32)
+            bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 1u32, 1u32)
+            bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, rem, 12u32)
+        }
+        if suffix_len == 0u32 { suffix_len = 1u32 }
+        let alv = if lv < 0i32 { -lv } else { lv }
+        if alv > (3i32 << (suffix_len - 1u32).to_i32()) && suffix_len < 6u32 {
+            suffix_len += 1u32
+        }
+    }
+
+    // 4. Total zeros
+    if tc.to_u64() < max_coeff {
+        if max_coeff == 4u64 {
+            let idx = (tc - 1u32).to_u64() * 4u64 + total_zeros.to_u64()
+            bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, bffmpeg.avcodec.h264_tables.CHROMA_DC_TZ_BITS[idx].to_u32(), bffmpeg.avcodec.h264_tables.CHROMA_DC_TZ_LEN[idx].to_u32())
+        } else {
+            let idx = (tc - 1u32).to_u64() * 16u64 + total_zeros.to_u64()
+            bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, bffmpeg.avcodec.h264_tables.TOTAL_ZEROS_BITS[idx].to_u32(), bffmpeg.avcodec.h264_tables.TOTAL_ZEROS_LEN[idx].to_u32())
+        }
+    }
+
+    // 5. Run before
+    let zleft = total_zeros
+    for i in 0u64..(tc.to_u64() - 1u64) {
+        if zleft == 0u32 { break }
+        let rtab: u64 = if zleft > 6u32 { 6u64 } else { (zleft - 1u32).to_u64() }
+        let rb = runs[i]
+        let idx = rtab * 16u64 + rb.to_u64()
+        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, bffmpeg.avcodec.h264_tables.RUN_BITS[idx].to_u32(), bffmpeg.avcodec.h264_tables.RUN_LEN[idx].to_u32())
+        zleft -= rb
+    }
+    tc
+}
+

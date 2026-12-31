@@ -1,0 +1,418 @@
+namespace bffmpeg.avcodec.h264_enc
+
+// H.264 / AVC encoder: frame records, parameter sets, GOP driver.
+//
+// Encoding a frame is two passes that share nothing but the frame record:
+//   1. analyse_frame (h264_enc_mb.blood) chooses modes and motion, quantises, reconstructs into
+//      `Enc.rec_*` and fills `Enc.f` (a FrameRec). It never writes a bit of the stream.
+//   2. an entropy writer (h264_enc_cavlc.blood: write_slice_data) turns the FrameRec into slice data.
+//      It reads the record only: no pixels, no decisions.
+// Between reconstruction and use as a reference, `finish_reconstruction` is the hook for in-loop filtering.
+//
+// ---- FrameRec layout ----
+// Per macroblock, index mbi = my * mb_w + mx:
+//   mb_type      MB_* below. MB_P_SKIP needs no other syntax than its place in the skip run.
+//   mb_qp        luma QP of the macroblock (a macroblock with no residual still holds the QP the filter must use).
+//   cbp          coded_block_pattern: bits 0..3 luma 8x8 blocks, bits 4..5 chroma (0 none, 1 DC, 2 DC + AC).
+//                For MB_I16 the luma bits are 0 or 15 (AC present).
+//   i16_mode     Intra16x16PredMode 0..3 (MB_I16).
+//   chroma_mode  intra_chroma_pred_mode 0..3 (all intra types but PCM).
+// Per 4x4 luma block, raster over the whole picture, index by * (mb_w * 4) + bx:
+//   i4_mode      Intra4x4PredMode 0..8 for MB_I4; 2 (DC) for every other type, which is what the
+//                predIntra4x4PredMode derivation wants (unavailable neighbours are the reader's job).
+//   ref_idx      0 for inter blocks, -1 for intra.
+//   mvx, mvy     motion vector in quarter samples, repeated over the partition; 0 for intra.
+//   mvdx, mvdy   the coded mvd of the partition holding the block, repeated likewise; 0 for skip and intra.
+//   nz_y         number of non-zero levels in the block (for MB_I16 the AC levels only, 16 for PCM).
+// Per 4x4 chroma block, raster, index by * (mb_w * 2) + bx:
+//   nz_u, nz_v   number of non-zero AC levels.
+// Levels, MB_COEFS i16 per macroblock from mbi * MB_COEFS, all in zig-zag order, luma blocks in blkIdx order:
+//   [0, 256)     16 luma blocks x 16 (for MB_I16 position 0 of each is 0)
+//   [256, 272)   Intra16x16 DC
+//   [272, 276)   Cb DC   [276, 280) Cr DC
+//   [280, 344)   4 Cb blocks x 16, position 0 unused   [344, 408) 4 Cr blocks x 16
+//   Levels are meaningful only where mb_type and cbp say they are coded: the rest may be stale.
+//   For MB_PCM, [0, 384) holds the 256 luma, 64 Cb and 64 Cr samples.
+
+pub const MB_P_SKIP: u8 = 0u8
+pub const MB_P16: u8 = 1u8      // one 16x16 partition
+pub const MB_P16X8: u8 = 2u8    // two partitions, top and bottom
+pub const MB_P8X16: u8 = 3u8    // two partitions, left and right
+pub const MB_P8X8: u8 = 4u8     // four 8x8 sub-macroblocks, each one 8x8 partition
+pub const MB_I16: u8 = 5u8
+pub const MB_I4: u8 = 6u8
+pub const MB_PCM: u8 = 7u8
+
+pub const MB_COEFS: u64 = 408u64
+pub const COEF_LDC: u64 = 256u64
+pub const COEF_CDC: u64 = 272u64
+pub const COEF_CAC: u64 = 280u64
+
+// Reference pictures are extended by this many luma samples on each side (half of it for chroma).
+pub const PAD: u64 = 32u64
+
+pub const ZIGZAG4X4: [u64; 16] = [
+    0u64, 1u64, 4u64, 8u64, 5u64, 2u64, 3u64, 6u64,
+    9u64, 12u64, 13u64, 10u64, 7u64, 11u64, 14u64, 15u64
+]
+// 4x4 block (x, y) of blkIdx 0..15
+pub const BLK4_X: [u64; 16] = [
+    0u64, 1u64, 0u64, 1u64, 2u64, 3u64, 2u64, 3u64,
+    0u64, 1u64, 0u64, 1u64, 2u64, 3u64, 2u64, 3u64
+]
+pub const BLK4_Y: [u64; 16] = [
+    0u64, 0u64, 1u64, 1u64, 0u64, 0u64, 1u64, 1u64,
+    2u64, 2u64, 3u64, 3u64, 2u64, 2u64, 3u64, 3u64
+]
+
+pub struct FrameRec {
+    pub mb_w: u64
+    pub mb_h: u64
+    pub is_idr: bool
+    pub qp: i32 // slice QP
+    pub mb_type: Vec<u8>
+    pub mb_qp: Vec<u8>
+    pub cbp: Vec<u8>
+    pub i16_mode: Vec<u8>
+    pub chroma_mode: Vec<u8>
+    pub i4_mode: Vec<u8>
+    pub ref_idx: Vec<i8>
+    pub mvx: Vec<i16>
+    pub mvy: Vec<i16>
+    pub mvdx: Vec<i16>
+    pub mvdy: Vec<i16>
+    pub nz_y: Vec<u8>
+    pub nz_u: Vec<u8>
+    pub nz_v: Vec<u8>
+    pub coef: Vec<i16>
+}
+
+// A finished reference picture, extended at the edges. Sample (x, y) of luma is
+// y[(y + PAD) * ys + x + PAD]; of chroma u[(y + PAD / 2) * cs + x + PAD / 2].
+pub struct RefPic {
+    pub ys: u64
+    pub cs: u64
+    pub y: Vec<u8>
+    pub u: Vec<u8>
+    pub v: Vec<u8>
+}
+
+// One macroblock being tried: prediction, then reconstruction, with room for the neighbouring samples
+// the intra predictors read. Luma has stride 32 with its origin at (4, 1), chroma stride 16 at (4, 1).
+pub struct MbBuf {
+    pub y: Vec<u8>
+    pub u: Vec<u8>
+    pub v: Vec<u8>
+    pub coef: Vec<i16>
+    pub nz: [u8; 24] // levels per block: 16 luma in blkIdx order, 4 Cb, 4 Cr (AC)
+    pub cbp: u8
+}
+
+pub const YO: u64 = 36u64
+pub const YS: u64 = 32u64
+pub const CO: u64 = 20u64
+pub const CS: u64 = 16u64
+
+// Source macroblock: luma stride 16 at 0, Cb stride 8 at 256, Cr stride 8 at 320.
+pub const SRC_U: u64 = 256u64
+pub const SRC_V: u64 = 320u64
+
+@derive(Copy)
+pub struct Cfg {
+    pub w: u32
+    pub h: u32
+    pub qp_i: i32
+    pub qp_p: i32
+    pub lossless: bool
+}
+
+pub struct Enc {
+    pub cfg: Cfg
+    pub pw: u64
+    pub ph: u64
+    pub cw: u64
+    pub ch: u64
+    pub src_y: Vec<u8>
+    pub src_u: Vec<u8>
+    pub src_v: Vec<u8>
+    pub rec_y: Vec<u8>
+    pub rec_u: Vec<u8>
+    pub rec_v: Vec<u8>
+    pub f: FrameRec
+    pub r: RefPic
+    pub fenc: Vec<u8>
+    pub cur: MbBuf
+}
+
+priv fn mbbuf_new() -> MbBuf {
+    MbBuf {
+        y: Vec.filled<u8>(YS * 17u64, 128u8), u: Vec.filled<u8>(CS * 9u64, 128u8), v: Vec.filled<u8>(CS * 9u64, 128u8)
+        coef: Vec.filled<i16>(MB_COEFS, 0i16), nz: [0u8; 24], cbp: 0u8
+    }
+}
+
+priv fn enc_new(cfg: Cfg) -> Enc {
+    let mb_w = ((cfg.w + 15u32) / 16u32).to_u64()
+    let mb_h = ((cfg.h + 15u32) / 16u32).to_u64()
+    let n = mb_w * mb_h
+    let pw = mb_w * 16u64
+    let ph = mb_h * 16u64
+    let cw = mb_w * 8u64
+    let ch = mb_h * 8u64
+    let ys = pw + 2u64 * PAD
+    let cs = cw + PAD
+    let f = FrameRec {
+        mb_w: mb_w, mb_h: mb_h, is_idr: true, qp: cfg.qp_i
+        mb_type: Vec.filled<u8>(n, 0u8), mb_qp: Vec.filled<u8>(n, 0u8), cbp: Vec.filled<u8>(n, 0u8)
+        i16_mode: Vec.filled<u8>(n, 0u8), chroma_mode: Vec.filled<u8>(n, 0u8)
+        i4_mode: Vec.filled<u8>(n * 16u64, 2u8), ref_idx: Vec.filled<i8>(n * 16u64, 0i8)
+        mvx: Vec.filled<i16>(n * 16u64, 0i16), mvy: Vec.filled<i16>(n * 16u64, 0i16)
+        mvdx: Vec.filled<i16>(n * 16u64, 0i16), mvdy: Vec.filled<i16>(n * 16u64, 0i16)
+        nz_y: Vec.filled<u8>(n * 16u64, 0u8), nz_u: Vec.filled<u8>(n * 4u64, 0u8), nz_v: Vec.filled<u8>(n * 4u64, 0u8)
+        coef: Vec.filled<i16>(n * MB_COEFS, 0i16)
+    }
+    let r = RefPic {
+        ys: ys, cs: cs
+        y: Vec.filled<u8>(ys * (ph + 2u64 * PAD), 128u8)
+        u: Vec.filled<u8>(cs * (ch + PAD), 128u8), v: Vec.filled<u8>(cs * (ch + PAD), 128u8)
+    }
+    Enc {
+        cfg: cfg, pw: pw, ph: ph, cw: cw, ch: ch
+        src_y: Vec.filled<u8>(pw * ph, 128u8), src_u: Vec.filled<u8>(cw * ch, 128u8), src_v: Vec.filled<u8>(cw * ch, 128u8)
+        rec_y: Vec.filled<u8>(pw * ph, 128u8), rec_u: Vec.filled<u8>(cw * ch, 128u8), rec_v: Vec.filled<u8>(cw * ch, 128u8)
+        f: f, r: r, fenc: Vec.filled<u8>(384u64, 0u8), cur: mbbuf_new()
+    }
+}
+
+// ---- Parameter sets ----
+
+pub fn build_sps_rbsp(width: u32, height: u32) -> Vec<u8> {
+    let mb_w = (width + 15u32) / 16u32
+    let mb_h = (height + 15u32) / 16u32
+    let crop_r = (mb_w * 16u32 - width) / 2u32
+    let crop_b = (mb_h * 16u32 - height) / 2u32
+    let bw = bffmpeg.avcodec.audio_dsp.bw_msb_new(32u64)
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0x67u32, 8u32) // SPS NAL
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 66u32, 8u32)   // Baseline profile
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0xc0u32, 8u32) // constraint_set0 + set1
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 31u32, 8u32)   // level 3.1
+    bffmpeg.avcodec.h264.write_ue(mut bw, 0u32) // sps_id
+    bffmpeg.avcodec.h264.write_ue(mut bw, 0u32) // log2_max_frame_num_minus4 = 0
+    bffmpeg.avcodec.h264.write_ue(mut bw, 2u32) // pic_order_cnt_type = 2 (no POC in slice header)
+    bffmpeg.avcodec.h264.write_ue(mut bw, 1u32) // max_num_ref_frames = 1
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 1u32) // gaps = 0
+    bffmpeg.avcodec.h264.write_ue(mut bw, mb_w - 1u32)
+    bffmpeg.avcodec.h264.write_ue(mut bw, mb_h - 1u32)
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 1u32, 1u32) // frame_mbs_only = 1
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 1u32, 1u32) // direct_8x8 = 1
+    if crop_r > 0u32 || crop_b > 0u32 {
+        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 1u32, 1u32)
+        bffmpeg.avcodec.h264.write_ue(mut bw, 0u32)
+        bffmpeg.avcodec.h264.write_ue(mut bw, crop_r)
+        bffmpeg.avcodec.h264.write_ue(mut bw, 0u32)
+        bffmpeg.avcodec.h264.write_ue(mut bw, crop_b)
+    } else {
+        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 1u32)
+    }
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 1u32) // vui = 0
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 1u32, 1u32) // rbsp trailing bit
+    bffmpeg.avcodec.audio_dsp.bw_msb_finish(mut bw)
+}
+
+pub fn build_pps_rbsp(qp: i32) -> Vec<u8> {
+    let bw = bffmpeg.avcodec.audio_dsp.bw_msb_new(16u64)
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0x68u32, 8u32) // PPS NAL
+    bffmpeg.avcodec.h264.write_ue(mut bw, 0u32) // pps_id
+    bffmpeg.avcodec.h264.write_ue(mut bw, 0u32) // sps_id
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 1u32) // CAVLC
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 1u32) // bottom_field = 0
+    bffmpeg.avcodec.h264.write_ue(mut bw, 0u32) // num_slice_groups_minus1 = 0
+    bffmpeg.avcodec.h264.write_ue(mut bw, 0u32) // ref_l0
+    bffmpeg.avcodec.h264.write_ue(mut bw, 0u32) // ref_l1
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 3u32) // weighted_pred=0, bipred=0
+    bffmpeg.avcodec.h264.write_se(mut bw, qp - 26i32) // pic_init_qp_minus26
+    bffmpeg.avcodec.h264.write_se(mut bw, 0i32)       // pic_init_qs_minus26
+    bffmpeg.avcodec.h264.write_se(mut bw, 0i32)       // chroma_qp_index_offset
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 4u32, 3u32) // deblock_ctrl=1, constrained=0, redundant=0
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 1u32, 1u32) // rbsp trailing bit
+    bffmpeg.avcodec.audio_dsp.bw_msb_finish(mut bw)
+}
+
+priv fn push_annexb_nal(mut out: std.bytes.Bytes, rbsp: [u8]) {
+    out.push_u32_be(1u32)
+    let esc = bffmpeg.avcodec.h264.rbsp_escape(rbsp)
+    out.push_bytes(esc.view_of())
+}
+
+// ---- Frame driver ----
+
+// Copy one source frame into the macroblock-aligned planes, repeating the last column and row.
+@overflow(wrap)
+priv fn pad_plane(src: [u8], ow: u64, oh: u64, mut dst: [u8], pw: u64, ph: u64) {
+    for y in 0u64..ph {
+        let sy = if y < oh { y } else { oh - 1u64 }
+        let dr = y * pw
+        let sr = sy * ow
+        let _ = std.slice.copy_bytes(mut dst[dr..(dr + ow)], src[sr..(sr + ow)])
+        let edge = src[sr + ow - 1u64]
+        for x in ow..pw { dst[dr + x] = edge }
+    }
+}
+
+priv fn load_source(mut e: Enc, yuv: [u8]) {
+    let ow = e.cfg.w.to_u64()
+    let oh = e.cfg.h.to_u64()
+    let ocw = (ow + 1u64) / 2u64
+    let och = (oh + 1u64) / 2u64
+    let yn = ow * oh
+    let cn = ocw * och
+    pad_plane(yuv[0u64..yn], ow, oh, mut e.src_y.items.slice_mut(0u64, e.pw * e.ph), e.pw, e.ph)
+    pad_plane(yuv[yn..(yn + cn)], ocw, och, mut e.src_u.items.slice_mut(0u64, e.cw * e.ch), e.cw, e.ch)
+    pad_plane(yuv[(yn + cn)..(yn + 2u64 * cn)], ocw, och, mut e.src_v.items.slice_mut(0u64, e.cw * e.ch), e.cw, e.ch)
+}
+
+@overflow(wrap)
+priv fn extend_plane(src: [u8], w: u64, h: u64, mut dst: [u8], stride: u64, pad: u64) {
+    for y in 0u64..(h + 2u64 * pad) {
+        let sy = if y < pad { 0u64 } else if y - pad >= h { h - 1u64 } else { y - pad }
+        let d = y * stride
+        let s = sy * w
+        std.slice.fill<u8>(mut dst[d..(d + pad)], src[s])
+        let _ = std.slice.copy_bytes(mut dst[(d + pad)..(d + pad + w)], src[s..(s + w)])
+        std.slice.fill<u8>(mut dst[(d + pad + w)..(d + 2u64 * pad + w)], src[s + w - 1u64])
+    }
+}
+
+// Runs once per frame when every macroblock is reconstructed in e.rec_* and recorded in e.f, and before
+// anything uses the frame as a reference. Intra prediction is over by now, so an in-loop filter belongs
+// at the top of this function: filter e.rec_y / rec_u / rec_v (strides e.pw, e.cw) in place from e.f
+// (mb_type, mb_qp, nz_y, ref_idx, mvx, mvy), and set disable_deblocking_filter_idc in write_slice to match.
+priv fn finish_reconstruction(mut e: Enc, is_reference: bool) {
+    if !is_reference { return }
+    extend_plane(e.rec_y.view_of(), e.pw, e.ph, mut e.r.y.items.slice_mut(0u64, e.r.ys * (e.ph + 2u64 * PAD)), e.r.ys, PAD)
+    extend_plane(e.rec_u.view_of(), e.cw, e.ch, mut e.r.u.items.slice_mut(0u64, e.r.cs * (e.ch + PAD)), e.r.cs, PAD / 2u64)
+    extend_plane(e.rec_v.view_of(), e.cw, e.ch, mut e.r.v.items.slice_mut(0u64, e.r.cs * (e.ch + PAD)), e.r.cs, PAD / 2u64)
+}
+
+priv fn write_slice(f: FrameRec, pic_init_qp: i32, frame_num: u32, idr_pic_id: u32) -> Vec<u8> {
+    let bw = bffmpeg.avcodec.audio_dsp.bw_msb_new(65536u64)
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, if f.is_idr { 0x65u32 } else { 0x41u32 }, 8u32) // IDR, or non-IDR reference
+    bffmpeg.avcodec.h264.write_ue(mut bw, 0u32) // first_mb_in_slice
+    bffmpeg.avcodec.h264.write_ue(mut bw, if f.is_idr { 7u32 } else { 5u32 }) // slice_type = all I / all P
+    bffmpeg.avcodec.h264.write_ue(mut bw, 0u32) // pps_id
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, frame_num & 15u32, 4u32)
+    if f.is_idr {
+        bffmpeg.avcodec.h264.write_ue(mut bw, idr_pic_id)
+        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 2u32) // no_output=0, long_term=0
+    } else {
+        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 1u32) // num_ref_idx_active_override = 0
+        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 1u32) // ref_pic_list_mod_l0 = 0
+        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 1u32) // adaptive_ref_pic_marking = 0
+    }
+    bffmpeg.avcodec.h264.write_se(mut bw, f.qp - pic_init_qp) // slice_qp_delta
+    bffmpeg.avcodec.h264.write_ue(mut bw, 1u32) // disable_deblocking_filter_idc = 1
+    write_slice_data(mut bw, f)
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 1u32, 1u32) // rbsp trailing stop bit
+    bffmpeg.avcodec.audio_dsp.bw_msb_finish(mut bw)
+}
+
+priv fn encode_gop(yuv_frames: [bffmpeg.avutil.frame.VideoFrame], g_start: u64, g_end: u64, gop_idx: u64, cfg: Cfg) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(65536u64)
+    let e = enc_new(cfg)
+    for fi in g_start..g_end {
+        let local_i = fi - g_start
+        load_source(mut e, yuv_frames[fi].data.view_of())
+        e.f.is_idr = local_i == 0u64 || cfg.lossless
+        e.f.qp = if cfg.lossless { 26i32 } else if e.f.is_idr { cfg.qp_i } else { cfg.qp_p }
+        analyse_frame(mut e)
+        finish_reconstruction(mut e, !cfg.lossless && fi + 1u64 < g_end)
+        let frame_num = if e.f.is_idr { 0u32 } else { (local_i & 15u64).to_u32() }
+        let rbsp = write_slice(e.f, pps_qp(cfg), frame_num, ((gop_idx + local_i) & 0xffffu64).to_u32())
+        push_annexb_nal(mut out, rbsp.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---- Public API (bffmpeg.avcodec.h264.encode_annexb*) ----
+
+priv fn pps_qp(cfg: Cfg) -> i32 { if cfg.lossless { 26i32 } else { cfg.qp_i } }
+
+priv fn make_cfg(w: u32, h: u32, crf: i32) -> Cfg {
+    if crf <= 0i32 { return Cfg { w: w, h: h, qp_i: 0i32, qp_p: 0i32, lossless: true } }
+    let qi = if crf + 10i32 > 51i32 { 51i32 } else { crf + 10i32 }
+    let qp = if qi + 3i32 > 51i32 { 51i32 } else { qi + 3i32 }
+    Cfg { w: w, h: h, qp_i: qi, qp_p: qp, lossless: false }
+}
+
+priv fn gop_length(cfg: Cfg) -> u64 { if cfg.lossless { 4u64 } else { 15u64 } }
+
+priv fn assemble(cfg: Cfg, gops: Vec<Vec<u8>>) -> Vec<u8> {
+    let total: u64 = 128u64
+    for g in gops { total += g.len() }
+    let out = std.bytes.Bytes.with_capacity(total)
+    push_annexb_nal(mut out, build_sps_rbsp(cfg.w, cfg.h).view_of())
+    push_annexb_nal(mut out, build_pps_rbsp(pps_qp(cfg)).view_of())
+    for g in gops { out.push_bytes(g.view_of()) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn ensure_yuv420p_frames(frames: Vec<bffmpeg.avutil.frame.VideoFrame>, w: u32, h: u32) -> Option<Vec<bffmpeg.avutil.frame.VideoFrame>> fails { bffmpeg.avutil.error.AvError } {
+    let all_yuv = true
+    for fi in 0u64..frames.len() {
+        if frames[fi].fmt != bffmpeg.avutil.frame.PixFmt.Yuv420p { all_yuv = false; break }
+    }
+    if all_yuv { return .None }
+    let out: Vec<bffmpeg.avutil.frame.VideoFrame> = Vec.with_capacity<bffmpeg.avutil.frame.VideoFrame>(frames.len())
+    for fi in 0u64..frames.len() {
+        if frames[fi].fmt == bffmpeg.avutil.frame.PixFmt.Yuv420p {
+            out.push(bffmpeg.avutil.frame.VideoFrame { width: w, height: h, fmt: bffmpeg.avutil.frame.PixFmt.Yuv420p, pts: frames[fi].pts, data: frames[fi].data.clone() })
+        } else if frames[fi].fmt == bffmpeg.avutil.frame.PixFmt.Rgb24 {
+            let d = bffmpeg.hwaccel.hwaccel.rgb24_to_yuv420p_simd(frames[fi].data.view_of(), w, h)
+            out.push(bffmpeg.avutil.frame.VideoFrame { width: w, height: h, fmt: bffmpeg.avutil.frame.PixFmt.Yuv420p, pts: frames[fi].pts, data: d })
+        } else {
+            out.push(bffmpeg.swscale.scale.convert_pix_fmt(frames[fi], bffmpeg.avutil.frame.PixFmt.Yuv420p)?)
+        }
+    }
+    .Some(out)
+}
+
+priv fn encode_gops(yuv: [bffmpeg.avutil.frame.VideoFrame], cfg: Cfg) -> Vec<u8> {
+    let n = yuv.len()
+    let gl = gop_length(cfg)
+    let gops: Vec<Vec<u8>> = []
+    for gi in 0u64..((n + gl - 1u64) / gl) {
+        gops.push(encode_gop(yuv, gi * gl, std.num.min(gi * gl + gl, n), gi, cfg))
+    }
+    assemble(cfg, gops)
+}
+
+priv fn encode_gops_par(yuv: [bffmpeg.avutil.frame.VideoFrame], cfg: Cfg) -> Vec<u8> needs { std.tasks.Tasks } {
+    let n = yuv.len()
+    let gl = gop_length(cfg)
+    let n_gops = (n + gl - 1u64) / gl
+    if n_gops <= 1u64 || std.tasks.Tasks.width() <= 1u64 { return encode_gops(yuv, cfg) }
+    let gops: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(n_gops)
+    for _ in 0u64..n_gops { gops.push([]) }
+    std.tasks.par_for_chunks_mut<Vec<u8>>(mut gops.items.slice_mut(0u64, n_gops), 1u64, { gi, mut slot =>
+        slot[0] = encode_gop(yuv, gi * gl, std.num.min(gi * gl + gl, n), gi, cfg)
+    })
+    assemble(cfg, gops)
+}
+
+pub fn encode_annexb_par(frames: Vec<bffmpeg.avutil.frame.VideoFrame>, crf: i32) -> Vec<u8> needs { std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError } {
+    if frames.len() == 0u64 {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "no frames for H.264 encode" }
+    }
+    let cfg = make_cfg(frames[0].width, frames[0].height, crf)
+    if ensure_yuv420p_frames(frames, cfg.w, cfg.h)? is .Some(cf) { return encode_gops_par(cf.view_of(), cfg) }
+    encode_gops_par(frames.view_of(), cfg)
+}
+
+pub fn encode_annexb(frames: Vec<bffmpeg.avutil.frame.VideoFrame>, crf: i32) -> Vec<u8> fails { bffmpeg.avutil.error.AvError } {
+    if frames.len() == 0u64 {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "no frames for H.264 encode" }
+    }
+    let cfg = make_cfg(frames[0].width, frames[0].height, crf)
+    if ensure_yuv420p_frames(frames, cfg.w, cfg.h)? is .Some(cf) { return encode_gops(cf.view_of(), cfg) }
+    encode_gops(frames.view_of(), cfg)
+}
