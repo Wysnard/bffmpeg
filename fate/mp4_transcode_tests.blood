@@ -158,3 +158,210 @@ test "fate-mp4-decode options that cannot be honoured are refused" {
         }
     }
 }
+
+// ---- MP4 output with encoded tracks ----
+
+priv fn stream_facts(file: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let _ = bffmpeg.fate.harness.run_ffmpeg(argv("-v error -xerror -i ${file} -f null -"))?
+    bffmpeg.fate.harness.run_ffprobe(argv("-v error -count_frames -select_streams v -show_entries stream=codec_name,width,height,avg_frame_rate,start_time,duration,nb_read_frames -of csv=p=0 ${file}"))?.stdout
+}
+
+// "time hash" of each shown frame, or only the times.
+priv fn shown_frames(before: str, file: str, after: str, hashes: bool) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let text = bffmpeg.fate.harness.run_ffmpeg(argv("-v error ${before} -i ${file} ${after} -an -vsync passthrough -enc_time_base 1:12800 -f framemd5 -"))?.stdout
+    let out: Vec<str> = []
+    for line in times_and_hashes(text).lines() {
+        let c = line.split(" ")
+        out.push(if hashes { line.clone() } else { c[0].clone() })
+    }
+    out
+}
+
+// Samples by which `got` lags `want`, searched over two AAC frames; both are 48 kHz stereo.
+priv fn audio_delay(want: [u8], got: [u8]) -> i64 {
+    let best: i64 = 9999i64
+    let least = std.f64.MAX
+    for d in -2048i64..=2048i64 {
+        let sum = 0.0f64
+        let k: i64 = 6000i64
+        while k < 24000i64 {
+            let a = bffmpeg.fate.harness.s16le_at(want, (k * 4i64).to_u64())
+            let b = bffmpeg.fate.harness.s16le_at(got, ((k + d) * 4i64).to_u64())
+            sum += ((a - b) * (a - b)).to_f64()
+            k += 41i64
+        }
+        if sum < least { least = sum; best = d }
+    }
+    best
+}
+
+priv fn decoded_audio(before: str, file: str, after: str) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    // Placed by timestamp, so that a late start counts.
+    bffmpeg.fate.harness.run_ffmpeg(argv("-v error ${before} -i ${file} ${after} -vn -af aresample=async=1:first_pts=0 -ac 2 -f s16le -"))?.stdout_bytes
+}
+
+// A sweep has no period that could hide a delay.
+priv fn make_sweep(dir: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    make_sources(dir)?
+    let _ = bffmpeg.fate.harness.run_ffmpeg(argv("-v error -y -f lavfi -i aevalsrc=0.4*sin(2*PI*(200*t+150*t*t)):s=48000:d=3 -ac 2 $dir/sweep.wav"))?
+    for name in ["bf3", "vfr", "cut"] {
+        let _ = bffmpeg.fate.harness.run_ffmpeg(argv("-v error -y -i $dir/$name.mp4 -i $dir/sweep.wav -map 0:v -map 1:a -c:v copy -c:a aac $dir/s_$name.mp4"))?
+    }
+    let _ = bffmpeg.fate.harness.run_ffmpeg(argv("-v error -y -i $dir/bf3.mp4 -itsoffset 0.5 -i $dir/sweep.wav -map 0:v -map 1:a -c:v copy -c:a aac $dir/s_late.mp4"))?
+}
+
+priv fn check_encoded(names: [str]) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("fate_mp4_trans_")?
+    defer { std.r#test.TempDir.close_quiet(move tmp) }
+    let dir = tmp.path()
+    make_sweep(dir)?
+    for name in names {
+        for range in [("", ""), ("-ss 0.53 -t 1.5", ""), ("", "-ss 0.61 -t 1.2")] {
+            let (before, after) = range
+            let f = "$dir/s_$name.mp4"
+            let label = "$name [$before] [$after]"
+            let _ = bffmpeg.fate.harness.run_bffmpeg(argv("-v error -y ${before} -i ${f} ${after} -c:v h264 -crf 20 -c:a aac -b:a 128k $dir/o.mp4"))?
+            let facts = stream_facts("$dir/o.mp4")?
+            if name == "vfr" {
+                std.test.assert_eq_str("$label times", std.text.join(shown_frames("", "$dir/o.mp4", "", false)?, " "), std.text.join(shown_frames(before, f, after, false)?, " "))
+            } else {
+                let _ = bffmpeg.fate.harness.run_ffmpeg(argv("-v error -y ${before} -i ${f} ${after} -c:v libx264 -c:a aac $dir/ref.mp4"))?
+                std.test.assert_eq_str(label, facts, stream_facts("$dir/ref.mp4")?)
+            }
+            let d = audio_delay(decoded_audio(before, f, after)?.view_of(), decoded_audio("", "$dir/o.mp4", "")?.view_of())
+            std.test.assert_msg(d == 0i64, "$label audio delay $d")
+        }
+    }
+}
+
+test "fate-mp4-transcode mp4 to mp4 keeps frames, timing and audio position" {
+    provide { std.sys.Host } { check_encoded(["bf3", "late"])? }
+}
+
+test "fate-mp4-transcode mp4 to mp4 handles cut and VFR files" {
+    provide { std.sys.Host } { check_encoded(["cut", "vfr"])? }
+}
+
+test "fate-mp4-transcode scales, changes the rate and writes moov first" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fate_mp4_scale_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+        make_sources(dir)?
+        let _ = bffmpeg.fate.harness.run_bffmpeg(argv("-v error -y -i $dir/bf3.mp4 -vf scale=80:60 -r 10 -movflags +faststart -c:v libx264 -an $dir/r.mp4"))?
+        assert stream_facts("$dir/r.mp4")?.starts_with("h264,80,60,10/1,0.000000,")
+        let bytes = bffmpeg.fate.harness.read_file_bytes("$dir/r.mp4")?
+        assert (bffmpeg.fate.harness.find_subslice(bytes.view_of(), b"moov", 0u64) ?? 0u64) < (bffmpeg.fate.harness.find_subslice(bytes.view_of(), b"mdat", 0u64) ?? 0u64)
+    }
+}
+
+priv fn check_mixed(names: [str]) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("fate_mp4_mixed_")?
+    defer { std.r#test.TempDir.close_quiet(move tmp) }
+    let dir = tmp.path()
+    make_sweep(dir)?
+    for name in names {
+        // 0.52 and 0.6 s are frame times, so that both sides count from the same frame.
+        for range in [("", ""), ("-ss 0.52 -t 1.52", ""), ("", "-ss 0.6 -t 1.2")] {
+            let (before, after) = range
+            let f = "$dir/s_$name.mp4"
+            let label = "$name [$before] [$after]"
+            let _ = bffmpeg.fate.harness.run_bffmpeg(argv("-v error -y ${before} -i ${f} ${after} -c:v copy -c:a aac $dir/v.mp4"))?
+            let _ = stream_facts("$dir/v.mp4")?
+            std.test.assert_eq_str("$label copied video", std.text.join(shown_frames("", "$dir/v.mp4", "", true)?, "\n"), std.text.join(shown_frames(before, f, after, true)?, "\n"))
+            let _ = bffmpeg.fate.harness.run_bffmpeg(argv("-v error -y ${before} -i ${f} ${after} -c:v h264 -c:a copy $dir/a.mp4"))?
+            let _ = stream_facts("$dir/a.mp4")?
+            let want = decoded_audio(before, f, after)?
+            for out in ["v", "a"] {
+                let d = audio_delay(want.view_of(), decoded_audio("", "$dir/$out.mp4", "")?.view_of())
+                std.test.assert_msg(d == 0i64, "$label $out audio delay $d")
+            }
+        }
+    }
+}
+
+test "fate-mp4-transcode copies one track next to an encoded one" {
+    provide { std.sys.Host } { check_mixed(["bf3", "late"])? }
+}
+
+test "fate-mp4-transcode copies one track of cut and VFR files" {
+    provide { std.sys.Host } { check_mixed(["cut", "vfr"])? }
+}
+
+test "fate-mp4-transcode y4m, wav and flac to mp4" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fate_mp4_from_raw_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+        let _ = bffmpeg.fate.harness.run_ffmpeg(argv("-v error -y -f lavfi -i testsrc2=duration=4:size=96x64:rate=30000/1001 -pix_fmt yuv420p $dir/v.y4m"))?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(argv("-v error -y -f lavfi -i aevalsrc=0.4*sin(2*PI*(200*t+150*t*t)):s=48000:d=3 -ac 2 $dir/a.wav"))?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(argv("-v error -y -i $dir/a.wav $dir/a.flac"))?
+        let _ = bffmpeg.fate.harness.run_bffmpeg(argv("-v error -y -i $dir/v.y4m -c:v h264 $dir/v.mp4"))?
+        std.test.assert_eq_str("y4m", stream_facts("$dir/v.mp4")?, "h264,96,64,30000/1001,0.000000,4.004000,120")
+        // The raw stream holds the same access units and states the frame rate.
+        let _ = bffmpeg.fate.harness.run_bffmpeg(argv("-v error -y -i $dir/v.y4m -c:v h264 $dir/v.h264"))?
+        std.test.assert_eq_str(
+            "h264 rate"
+            bffmpeg.fate.harness.run_ffprobe(argv("-v error -count_frames -show_entries stream=avg_frame_rate,nb_read_frames -of csv=p=0 $dir/v.h264"))?.stdout
+            "30000/1001,120"
+        )
+        let _ = bffmpeg.fate.harness.run_bffmpeg(argv("-v error -y -ss 1 -i $dir/v.y4m -t 2 -r 25 $dir/c.mp4"))?
+        std.test.assert_eq_str("y4m trim and rate", stream_facts("$dir/c.mp4")?, "h264,96,64,25/1,0.000000,2.000000,50")
+
+        let want = decoded_audio("", "$dir/a.wav", "")?
+        for spec in ["a.wav o.m4a", "a.flac o.mp4"] {
+            let names = spec.split(" ")
+            let _ = bffmpeg.fate.harness.run_bffmpeg(argv("-v error -y -i $dir/${names[0]} -c:a aac -b:a 128k $dir/${names[1]}"))?
+            let _ = bffmpeg.fate.harness.run_ffmpeg(argv("-v error -xerror -i $dir/${names[1]} -f null -"))?
+            let got = decoded_audio("", "$dir/${names[1]}", "")?
+            std.test.assert_eq("$spec delay", audio_delay(want.view_of(), got.view_of()), 0i64)
+            std.test.assert_msg(got.len() >= want.len() && got.len() < want.len() + 4096u64, "$spec length ${got.len()} for ${want.len()}")
+        }
+    }
+}
+
+test "fate-mp4-transcode encoding in batches gives the packets of the whole stream" {
+    provide { std.tasks.PoolTasks } {
+        let pcm: Vec<u8> = []
+        for i in 0u64..(200000u64 * 2u64) {
+            let v = (9000.0f64 * std.f64.sin(i.to_f64() * (0.01f64 + i.to_f64() * 0.0000001f64))).to_i32()
+            pcm.push((v & 0xffi32).to_u8())
+            pcm.push(((v >> 8i32) & 0xffi32).to_u8())
+        }
+        let whole = bffmpeg.avcodec.aac.encode_aac_stream(pcm.view_of(), 48000u32, 2u16, 128000u32)?
+        let t = bffmpeg.cli.encode_tracks.aac_track_new(48000u32, 2u16, 128000u32)?
+        let at: u64 = 0u64
+        while at < pcm.len() {
+            let to = std.num.min(at + 44444u64, pcm.len())
+            bffmpeg.cli.encode_tracks.aac_track_push(mut t, pcm.view_of()[at..to])?
+            at = to
+        }
+        let track = bffmpeg.cli.encode_tracks.aac_track_take(mut t)?
+        std.test.assert_eq("AAC samples", track.total_samples, 200000u64)
+        std.test.assert_eq("AAC frames", track.packets.len(), whole.frames.len())
+        for i in 0u64..whole.frames.len() { assert track.packets[i].data == whole.frames[i] }
+
+        // 2.5 s of noise that gets heavier, so the batches reach different levels.
+        let enc = bffmpeg.cli.encode_tracks.h264_track_new(4i32, 25u32, 25i64, 1i64)
+        let seed: u32 = 1u32
+        for fi in 0u64..70u64 {
+            let data: Vec<u8> = Vec.filled<u8>(176u64 * 144u64 * 3u64 / 2u64, 128u8)
+            if fi >= 30u64 {
+                for i in 0u64..data.len() { seed = (seed * 1103u32 + 12345u32) & 0xfffffu32; data[i] = ((seed >> 8u32) & 0xffu32).to_u8() }
+            }
+            let f = bffmpeg.avutil.frame.VideoFrame { width: 176u32, height: 144u32, fmt: bffmpeg.avutil.frame.PixFmt.Yuv420p, pts: 0i64, data }
+            bffmpeg.cli.encode_tracks.h264_track_push(mut enc, move f, fi.to_i64())?
+            // Close a batch early, whatever the number of cores.
+            if fi == 29u64 && enc.batch.len() > 0u64 { bffmpeg.cli.encode_tracks.h264_track_finish(mut enc)? }
+        }
+        let quiet = enc.sps[3]
+        bffmpeg.cli.encode_tracks.h264_track_finish(mut enc)?
+        assert enc.batches > 1u64
+        std.test.assert_eq("H.264 units", enc.units.len(), 70u64)
+        assert enc.sps[3] > quiet
+        for i in 0u64..70u64 { assert enc.keys[i] == (i % 15u64 == 0u64) }
+        let stream = bffmpeg.cli.encode_tracks.h264_track_config(enc)
+        for u in enc.units { for b in u { stream.push(b) } }
+        std.test.assert_eq("decoded frames", bffmpeg.avcodec.h264.decode_annexb(stream.view_of())?.len(), 70u64)
+    }
+}

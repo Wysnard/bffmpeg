@@ -1071,6 +1071,7 @@ pub fn run_transcode(opts: bffmpeg.cli.args.CliOptions) needs { std.sys.Fs, std.
     if is_stdin_path(opts.input_path) {
         fail bffmpeg.avutil.error.AvError.Unsupported { msg: "reading from stdin ('${opts.input_path}') is not implemented in Milestone 1; pass a file path" }
     }
+    bffmpeg.cli.args.warn_ignored(opts)
     let out_fmt = resolve_output_fmt(opts)
     if opts.inputs.len() >= 2u64 {
         bffmpeg.cli.pipeline_m2.run_multi_input(opts, out_fmt)?
@@ -1102,6 +1103,14 @@ pub fn run_transcode(opts: bffmpeg.cli.args.CliOptions) needs { std.sys.Fs, std.
 
     if opts.log_level >= 48i32 {
         std.sys.Stdio.eprintln("bffmpeg: debug: input='${opts.input_path}' (${file_size} B) -> output='${opts.output_path}' (fmt='${out_fmt}')")
+    }
+
+    // MP4 input has its own message. Raw video and FFV1 are always rebuilt frame by frame.
+    let copies_video = opts.codec_video == "copy" || (opts.codec_video.is_empty() && opts.codec_all == "copy")
+    if copies_video && (!opts.out_fps_spec.is_empty() || !opts.in_fps_spec.is_empty()) && opts.log_level >= 24i32
+        && kind != InputKind.Mp4 && kind != InputKind.Y4m && kind != InputKind.Avi && kind != InputKind.Image
+    {
+        std.sys.Stdio.eprintln("bffmpeg: warning: -r ignored: copied packets keep their timing")
     }
 
     match kind {
@@ -1242,13 +1251,17 @@ pub fn run_transcode(opts: bffmpeg.cli.args.CliOptions) needs { std.sys.Fs, std.
         }
         InputKind.Y4m => {
             validate_single_stream_map(opts.map_specs, true)?
-            let can_stream_fps = out_fmt == "y4m" || out_fmt == "yuv4mpegpipe" || out_fmt == "rawvideo"
-            let need_m2_fps = (!opts.out_fps_spec.is_empty() || !opts.in_fps_spec.is_empty()) && !can_stream_fps
-            if out_fmt == "mkv" || out_fmt == "matroska" || out_fmt == "webm" || out_fmt == "h264" || out_fmt == "264" || out_fmt == "ivf" || out_fmt == "vp9" || out_fmt == "av1" || need_m2_fps || opts.ffv1_level == 0i32 || opts.ffv1_level == 1i32 {
-                let (frames, fnum, fden) = bffmpeg.cli.pipeline_m2.read_all_y4m_frames(opts.input_path)?
-                bffmpeg.cli.pipeline_m2.emit_video_frames(frames, fnum, fden, out_fmt, opts)?
+            if out_fmt == "h264" || out_fmt == "264" || bffmpeg.cli.encode_tracks.is_mp4_format(out_fmt) {
+                run_y4m_h264(fd, file_size, head.view_of(), out_fmt, opts, sig_w)?
             } else {
-                run_y4m_source(fd, file_size, head.view_of(), opts, sig_w)?
+                let can_stream_fps = out_fmt == "y4m" || out_fmt == "yuv4mpegpipe" || out_fmt == "rawvideo"
+                let need_m2_fps = (!opts.out_fps_spec.is_empty() || !opts.in_fps_spec.is_empty()) && !can_stream_fps
+                if out_fmt == "mkv" || out_fmt == "matroska" || out_fmt == "webm" || out_fmt == "ivf" || out_fmt == "vp9" || out_fmt == "av1" || need_m2_fps || opts.ffv1_level == 0i32 || opts.ffv1_level == 1i32 {
+                    let (frames, fnum, fden) = bffmpeg.cli.pipeline_m2.read_all_y4m_frames(opts.input_path)?
+                    bffmpeg.cli.pipeline_m2.emit_video_frames(frames, fnum, fden, out_fmt, opts)?
+                } else {
+                    run_y4m_source(fd, file_size, head.view_of(), opts, sig_w)?
+                }
             }
         }
         InputKind.Avi => {
@@ -2078,9 +2091,17 @@ priv fn build_audio_plan(
         fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "invalid input audio parameters (sample_rate=$in_rate, channels=$in_ch; supported: 1..1536000 Hz, 1..32 channels)" }
     }
     let req_codec = if !opts.codec_audio.is_empty() { opts.codec_audio.clone() } else { opts.codec_all.clone() }
-    validate_requested_codec(req_codec, true)?
-
     let out_fmt_str = resolve_output_fmt(opts)
+    let is_mp4 = bffmpeg.cli.encode_tracks.is_mp4_format(out_fmt_str)
+    if is_mp4 {
+        if req_codec == "copy" {
+            fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "stream copy (-c copy) cannot copy this audio into '$out_fmt_str'; use -c:a aac" }
+        }
+        if !req_codec.is_empty() && std.text.ascii_lower_str(req_codec) != "aac" {
+            fail bffmpeg.avutil.error.AvError.Unsupported { msg: "audio codec '$req_codec' cannot be written to '$out_fmt_str' output (supported here: aac)" }
+        }
+    } else { validate_requested_codec(req_codec, true)? }
+
     let is_hash_pre = out_fmt_str == "crc" || out_fmt_str == "md5" || out_fmt_str == "framecrc" || out_fmt_str == "framemd5" || out_fmt_str == "null"
     if req_codec == "copy" && (!opts.audio_filter.is_empty() || opts.sample_rate > 0u32 || opts.channels > 0u16) {
         fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "filtering or resampling (-af/-ar/-ac) cannot be combined with stream copy (-c copy); omit -c copy to re-encode" }
@@ -2191,7 +2212,9 @@ priv fn build_audio_plan(
         fail bffmpeg.avutil.error.AvError.Unsupported { msg: "downmixing ${in_ch}-channel surround audio to ${out_ch} channels is not implemented in Milestone 1 (supported: mono <-> stereo remix or explicit -af pan channel maps)" }
     }
 
-    let dst_fmt = if is_flac_out {
+    let dst_fmt = if is_mp4 {
+        bffmpeg.avutil.frame.SampleFmt.S16le
+    } else if is_flac_out {
         match in_fmt {
             bffmpeg.avutil.frame.SampleFmt.S24le | bffmpeg.avutil.frame.SampleFmt.S24be => bffmpeg.avutil.frame.SampleFmt.S24le
             bffmpeg.avutil.frame.SampleFmt.S32le | bffmpeg.avutil.frame.SampleFmt.S32be => bffmpeg.avutil.frame.SampleFmt.S32le
@@ -2206,7 +2229,7 @@ priv fn build_audio_plan(
     let is_hash = out_fmt_str == "crc" || out_fmt_str == "md5" || out_fmt_str == "framecrc" || out_fmt_str == "framemd5" || out_fmt_str == "null"
     let is_pcm = out_fmt_str == "wav" || out_fmt_str == "aiff" || out_fmt_str == "au"
         || bffmpeg.avutil.frame.parse_pcm_codec(out_fmt_str).is_some() || out_fmt_str == "raw" || out_fmt_str == "pcm"
-    if !is_hash && !is_pcm && !is_flac_out {
+    if !is_hash && !is_pcm && !is_flac_out && !is_mp4 {
         fail bffmpeg.avutil.error.AvError.Unsupported { msg: "audio output format '$out_fmt_str' is not implemented in Milestone 1 (supported: wav, flac, aiff, au, raw PCM, crc, md5, framecrc, framemd5, null)" }
     }
     if is_pcm {
@@ -2632,6 +2655,20 @@ priv fn write_audio_container_header(plan: AudioPlan, data_bytes: u32, mut hdr: 
     }
 }
 
+priv fn finish_audio_mp4(
+    plan: AudioPlan
+    mut sc: AudioBlockScratch
+    mut enc: bffmpeg.cli.encode_tracks.AacTrack
+    opts: bffmpeg.cli.args.CliOptions
+) needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    flush_audio_processor(plan, mut sc)
+    bffmpeg.cli.encode_tracks.aac_track_push(mut enc, sc.conv_buf.view_of())?
+    if enc.total == 0u64 {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "nothing to encode: no audio lies inside the requested -ss/-t range" }
+    }
+    bffmpeg.cli.encode_tracks.write_mp4(opts.output_path, [bffmpeg.cli.encode_tracks.aac_track_take(mut enc)?], opts.faststart)?
+}
+
 priv fn run_audio_pcm_source(
     fd: std.os.Fd
     file_size: u64
@@ -2781,6 +2818,24 @@ priv fn run_audio_pcm_source(
         flush_audio_processor(plan, mut sc)
         hash_sink_push(mut hs, sc.conv_buf.view_of())
         hash_sink_finish(mut hs, opts.output_path)?
+        return
+    }
+
+    if bffmpeg.cli.encode_tracks.is_mp4_format(plan.out_fmt_str) {
+        let enc = bffmpeg.cli.encode_tracks.aac_track_new(plan.out_rate, plan.out_ch, opts.audio_bitrate)?
+        let pos = slice_offset
+        let rem = slice_bytes
+        while rem > 0u64 {
+            check_signal_interrupted(sig_w)?
+            raw_buf.clear()
+            let n = std.sys.Fs.read_at(fd, pos, std.num.min(rem, chunk_sz), mut raw_buf)?
+            if n == 0u64 { break }
+            process_audio_block(plan, raw_buf.view_of(), mut sc)?
+            bffmpeg.cli.encode_tracks.aac_track_push(mut enc, sc.conv_buf.view_of())?
+            pos += n
+            rem -= n
+        }
+        finish_audio_mp4(plan, mut sc, mut enc, opts)?
         return
     }
 
@@ -3490,6 +3545,17 @@ priv fn run_audio_flac_source(
         flush_audio_processor(plan, mut sc)
         hash_sink_push(mut hs, sc.conv_buf.view_of())
         hash_sink_finish(mut hs, opts.output_path)?
+        return
+    }
+
+    if bffmpeg.cli.encode_tracks.is_mp4_format(plan.out_fmt_str) {
+        let enc = bffmpeg.cli.encode_tracks.aac_track_new(plan.out_rate, plan.out_ch, opts.audio_bitrate)?
+        while flac_reader_next_slice(fd, file_size, plan, mut fr)? is .Some((b0, b1)) {
+            check_signal_interrupted(sig_w)?
+            process_audio_block(plan, fr.frame_pcm.view_of()[b0..b1], mut sc)?
+            bffmpeg.cli.encode_tracks.aac_track_push(mut enc, sc.conv_buf.view_of())?
+        }
+        finish_audio_mp4(plan, mut sc, mut enc, opts)?
         return
     }
 
@@ -4587,6 +4653,7 @@ priv struct Mp4VideoStream {
     pub prev: Vec<bffmpeg.avutil.frame.VideoFrame> // at most one
     pub want: i64
     pub want_prev: i64
+    pub cur_dur: i64 // duration of the last frame taken in, in input ticks
     pub eof: bool
     pub flushed: bool
     pub shape_w: u32 // output size and format, known once one frame has been decoded
@@ -4659,6 +4726,7 @@ priv fn mp4_video_stream_new(
         prev: []
         want: 0i64
         want_prev: 0i64
+        cur_dur: 0i64
         eof: false
         flushed: false
         shape_w: 0u32
@@ -4716,6 +4784,7 @@ priv fn mp4_stream_next(
             if vs.in_trim.ended || vs.out_trim.ended { vs.eof = true }
             continue
         }
+        vs.cur_dur = dur
         let (count, repeats) = frame_sync_step(mut vs.sync, pts, dur)
         vs.cur.push(mp4_filter_frame(vs, t.frame)?)
         vs.want = count
@@ -4853,6 +4922,7 @@ priv struct Mp4AudioStream {
     pub offset: i64
     pub pos: i64 // sample position expected next
     pub has_pos: bool
+    pub out_at: i64 // output position of the samples appended last
     pub in_trim: AudioTrim
     pub out_trim: AudioTrim
     pub trims_ready: bool // they need the decoder's real sample rate
@@ -4893,6 +4963,7 @@ priv fn mp4_audio_stream_new(
         offset: mp4_rescale(0i64 - start_us - opts.in_ss_us, tr.timescale.to_i64(), 1000000i64)
         pos: 0i64
         has_pos: false
+        out_at: 0i64
         in_trim: audio_trim_new(false, 0i64, -1i64, 1i64)
         out_trim: audio_trim_new(false, 0i64, -1i64, 1i64)
         trims_ready: false
@@ -4963,6 +5034,7 @@ priv fn mp4_audio_next(
         st.out_trim.ended = true
         return true
     }
+    st.out_at = pos + a0 + b0 - mp4_rescale(opts.out_ss_us, rate, 1000000i64)
     out.push_bytes(st.block.view_of()[(from.to_u64() * stride)..((from + b1 - b0).to_u64() * stride)])
     true
 }
@@ -5062,6 +5134,14 @@ priv fn mp4_encode_video(
     opts: bffmpeg.cli.args.CliOptions
     sig_w: std.sys.SignalWatcher
 ) needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    if out_fmt == "h264" || out_fmt == "264" {
+        let (enc, _) = mp4_encode_h264(fd, mp4, track, out_fmt, opts, sig_w)?
+        if enc.units.len() == 0u64 {
+            fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "nothing to encode: no video frame lies inside the requested -ss/-t range" }
+        }
+        bffmpeg.cli.encode_tracks.write_h264(opts.output_path, enc)?
+        return
+    }
     let vs = mp4_video_stream_new(mp4, track, out_fmt, opts)?
     let frames: Vec<bffmpeg.avutil.frame.VideoFrame> = []
     while mp4_stream_next(mut vs, fd, mp4.tracks[track])? is .Some(f) {
@@ -5174,18 +5254,341 @@ priv fn mp4_can_decode(tr: bffmpeg.avformat.mp4.Mp4Track) -> bool {
     tr.handler_type == "soun" && tr.codec_tag == "mp4a"
 }
 
-// MP4 -> MP4 with at least one re-encoded track. `mp4_video_stream_new`/`mp4_stream_next` give the output
-// frames and `mp4_audio_stream_new`/`mp4_audio_next` the PCM, both already trimmed; what is missing is the
-// muxer (bffmpeg.avformat.mp4_write.mux_mp4) and per-frame packets from the H.264 encoder.
-priv fn run_mp4_transcode(
-    _fd: std.os.Fd
-    _mp4: bffmpeg.avformat.mp4.Mp4File
-    _selected: Vec<u64>
+// ---------- MP4 -> MP4 WITH ENCODED TRACKS ----------
+
+// Decodes and encodes one video track. Without `-r`, tracks with an irregular frame rate keep their own
+// timestamps when the output can hold them. Also returns the duration of the last frame.
+priv fn mp4_encode_h264(
+    fd: std.os.Fd
+    mp4: bffmpeg.avformat.mp4.Mp4File
+    track: u64
     out_fmt: str
-    _opts: bffmpeg.cli.args.CliOptions
-    _sig_w: std.sys.SignalWatcher
+    opts: bffmpeg.cli.args.CliOptions
+    sig_w: std.sys.SignalWatcher
+) -> (bffmpeg.cli.encode_tracks.H264Track, i64) needs { std.sys.Fs, std.sys.Signals, std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    bffmpeg.cli.encode_tracks.check_encode_options(opts)?
+    let tr = mp4.tracks[track]
+    let vs = mp4_video_stream_new(mp4, track, out_fmt, opts)?
+    let source_times = bffmpeg.cli.encode_tracks.is_mp4_format(out_fmt) && opts.out_fps_spec.is_empty() && !vs.fixed_rate && !mp4_rate_is_constant(vs)
+    let timescale = tr.timescale
+    let step: i64 = 1i64
+    if source_times {
+        vs.sync = frame_sync_new(FrameSyncMode.Vfr, vs.sync.in_num, vs.sync.in_den, timescale.to_i64(), 1i64, opts.out_ss_us)
+    } else {
+        let (ts, st) = frame_timescale(vs.sync.fps_num, vs.sync.fps_den)?
+        timescale = ts
+        step = st
+    }
+    let enc = bffmpeg.cli.encode_tracks.h264_track_new(opts.crf, timescale, if source_times { 0i64 } else { vs.sync.fps_num }, vs.sync.fps_den)
+    while mp4_stream_next(mut vs, fd, tr)? is .Some(f) {
+        check_signal_interrupted(sig_w)?
+        let pts = f.pts * step
+        bffmpeg.cli.encode_tracks.h264_track_push(mut enc, move f, pts)?
+    }
+    bffmpeg.cli.encode_tracks.h264_track_finish(mut enc)?
+    (enc, if source_times { vs.cur_dur } else { step })
+}
+
+// Timescale and ticks per frame for a constant rate; at least 10000 ticks a second, as FFmpeg does.
+priv fn frame_timescale(fps_num: i64, fps_den: i64) -> (u32, i64) fails { bffmpeg.avutil.error.AvError } {
+    if fps_num <= 0i64 || fps_den <= 0i64 || fps_num > 0x7fffffffi64 || fps_den > 0x7fffffffi64 / 10000i64 {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "frame rate $fps_num/$fps_den is out of range for this output" }
+    }
+    let k: i64 = 1i64
+    while fps_num * k < 10000i64 { k *= 2i64 }
+    ((fps_num * k).to_u32(), fps_den * k)
+}
+
+// Whether every shown frame lies on the grid of the stream's frame rate, give or take rounding.
+priv fn mp4_rate_is_constant(vs: Mp4VideoStream) -> bool {
+    let times: Vec<i64> = []
+    for e in vs.vd.entries { if !e.discard { times.push(e.pts) } }
+    times.sort()
+    let step = vs.sync.in_den.to_f64() / vs.sync.in_num.to_f64() * vs.sync.fps_den.to_f64() / vs.sync.fps_num.to_f64()
+    let slack = 1.0f64 + step * 0.01f64
+    for i in 1u64..times.len() {
+        if std.f64.abs((times[i] - times[0]).to_f64() - i.to_f64() * step) > slack { return false }
+    }
+    true
+}
+
+priv fn i32_be(d: [u8], at: u64) -> i64 {
+    let v: i64 = 0i64
+    for k in 0u64..4u64 { v = v * 256i64 + d[at + k].to_i64() }
+    if v >= 0x80000000i64 { v - 0x100000000i64 } else { v }
+}
+
+// The source's rotation or flip for a picture of another size: the shown rectangle starts at (0, 0).
+priv fn mp4_matrix_for(tr: bffmpeg.avformat.mp4.Mp4Track, width: u32, height: u32) -> Vec<u8> {
+    let m = tr.tkhd_matrix.view_of()
+    if m.len() != 36u64 { return [] }
+    let out = std.bytes.Bytes.with_capacity(36u64)
+    out.push_bytes(m)
+    for axis in 0u64..2u64 {
+        let across = i32_be(m, axis * 4u64) * width.to_i64()
+        let down = i32_be(m, 12u64 + axis * 4u64) * height.to_i64()
+        let low = std.num.min(std.num.min(across, down), std.num.min(across + down, 0i64))
+        if low < -0x7fffffffi64 { return [] }
+        out.put_u32_be(24u64 + axis * 4u64, (0i64 - low).to_u32())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn mp4_encode_aac(
+    fd: std.os.Fd
+    mp4: bffmpeg.avformat.mp4.Mp4File
+    track: u64
+    opts: bffmpeg.cli.args.CliOptions
+    sig_w: std.sys.SignalWatcher
+) -> Option<bffmpeg.avformat.mp4_write.EncodedTrack> needs { std.sys.Fs, std.sys.Signals } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    let st = mp4_audio_stream_new(mp4, track, opts)?
+    let enc: Vec<bffmpeg.cli.encode_tracks.AacTrack> = [] // set up once the first block gives the real format
+    let pcm = std.bytes.Bytes.new()
+    loop {
+        check_signal_interrupted(sig_w)?
+        pcm.clear()
+        let more = mp4_audio_next(mut st, fd, mp4.tracks[track], opts, mut pcm)?
+        if pcm.len() > 0u64 {
+            if enc.len() == 0u64 {
+                let fresh = bffmpeg.cli.encode_tracks.aac_track_new(st.rate, st.channels, opts.audio_bitrate)?
+                fresh.start = std.num.max(st.out_at, 0i64)
+                enc.push(fresh)
+            }
+            // Packets are contiguous, so fill holes in the source with silence and drop overlaps.
+            let gap = st.out_at - enc[0].start - enc[0].total.to_i64()
+            if gap > 3600i64 * st.rate.to_i64() {
+                fail bffmpeg.avutil.error.AvError.BadHeader { msg: "audio timestamps jump by more than an hour in '${opts.input_path}'" }
+            }
+            if gap > 0i64 { bffmpeg.cli.encode_tracks.aac_track_silence(mut enc[0], gap.to_u64())? }
+            let drop = if gap < 0i64 { std.num.min((0i64 - gap).to_u64() * st.channels.to_u64() * 2u64, pcm.len()) } else { 0u64 }
+            bffmpeg.cli.encode_tracks.aac_track_push(mut enc[0], pcm.view_of()[drop..pcm.len()])?
+        }
+        if !more { break }
+    }
+    if st.decoded == 0u64 && mp4.tracks[track].samples.len() > 0u64 && st.next > 0u64 {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "no audio frame could be decoded from '${opts.input_path}'" }
+    }
+    if enc.len() == 0u64 { return .None }
+    .Some(bffmpeg.cli.encode_tracks.aac_track_take(mut enc[0])?)
+}
+
+// Sample entry number `index` (from 1) of a track, as a whole box.
+priv fn mp4_sample_entry(stsd: [u8], index: u32) -> Vec<u8> {
+    let at: u64 = 8u64
+    for k in 1u32..=index {
+        if at + 8u64 > stsd.len() { return [] }
+        let size = (i32_be(stsd, at) & 0xffffffffi64).to_u64()
+        if size < 16u64 || at + size > stsd.len() { return [] }
+        if k == index { return stsd[at..(at + size)].to_vec() }
+        at += size
+    }
+    []
+}
+
+// Copies the packets of one track next to encoded ones. With `-ss`, packets needed to decode the first
+// shown one are kept but hidden by the edit list, so the copy starts exactly with the encoded tracks.
+priv fn mp4_copy_track(
+    fd: std.os.Fd
+    mp4: bffmpeg.avformat.mp4.Mp4File
+    track: u64
+    opts: bffmpeg.cli.args.CliOptions
+    sig_w: std.sys.SignalWatcher
+) -> Option<bffmpeg.avformat.mp4_write.EncodedTrack> needs { std.sys.Fs, std.sys.Signals } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    let tr = mp4.tracks[track]
+    if tr.timescale == 0u32 { fail bffmpeg.avutil.error.AvError.BadHeader { msg: "MP4 track has a zero timescale" } }
+    let is_video = tr.handler_type == "vide"
+    let ts = tr.timescale.to_i64()
+    let tl = mp4_build_timeline(tr, mp4.timescale, 0i64)
+    let start_us = mp4_file_start_us(mp4)
+    let first: u64 = 0u64
+    let skip = tl.skip
+    if (opts.in_ss_set || opts.out_ss_set) && tl.entries.len() > 0u64 {
+        first = mp4_seek_entry(mp4, track, tl, start_us + opts.ss_us)
+        skip = std.num.max(skip - (tl.entries[first].dts - tl.entries[0].dts), 0i64)
+    }
+    let offset = mp4_rescale(0i64 - start_us - opts.ss_us, ts, 1000000i64)
+    let end = if opts.duration_us >= 0i64 { mp4_rescale(opts.duration_us, ts, 1000000i64) } else { std.i64.MAX }
+
+    let packets: Vec<bffmpeg.avformat.mp4_write.EncodedPacket> = []
+    let sdi: u32 = 0u32
+    let shown: i64 = 0i64
+    let kept: u64 = 0u64 // packets up to the last one that is shown
+    let hole: u64 = std.u64.MAX // first packet that may not be shown although its time is
+    let data = std.bytes.Bytes.new()
+    for i in first..tl.entries.len() {
+        check_signal_interrupted(sig_w)?
+        let e = tl.entries[i]
+        let pts = e.pts + offset
+        if e.dts + offset >= end || (is_video && opts.max_frames >= 0i64 && shown >= opts.max_frames) { break }
+        let smp = tr.samples[e.sample]
+        if e.discard {
+            if pts >= 0i64 && hole == std.u64.MAX && (is_video || kept > 0u64) { hole = packets.len() }
+        } else {
+            if sdi != 0u32 && smp.sdi != sdi {
+                fail bffmpeg.avutil.error.AvError.Unsupported { msg: "cannot copy a track that changes its codec settings midway next to an encoded track; encode it as well" }
+            }
+            sdi = smp.sdi
+            if pts + e.dur > 0i64 { shown += 1i64 }
+        }
+        data.clear()
+        let n = std.sys.Fs.read_at(fd, smp.offset, smp.size.to_u64(), mut data)?
+        if n < smp.size.to_u64() { fail bffmpeg.avutil.error.AvError.Truncated { msg: "sample data ends early in '${opts.input_path}'" } }
+        packets.push(bffmpeg.avformat.mp4_write.EncodedPacket {
+            data: data.view_of().to_vec(), pts, dts: e.dts + offset, duration: std.num.clamp(e.dur, 1i64, 0xffffffffi64).to_u32(), is_key: e.key
+        })
+        if !e.discard { kept = packets.len() }
+    }
+    while packets.len() > kept { let _ = packets.pop() catch { NotFound => break } }
+    if shown == 0i64 { return .None }
+    if hole < kept {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "cannot copy a track whose edit list skips parts of it next to an encoded track; encode it as well" }
+    }
+
+    let total: u64 = 0u64
+    if is_video {
+        if end != std.i64.MAX { total = end.to_u64() }
+    } else {
+        // Where the audio ends: `-t` or the end of the source's edit list.
+        let edit_end: i64 = 0i64
+        for (ticks, _) in mp4_parse_edits(tr, mp4.timescale) { edit_end = std.num.min(edit_end + ticks, 0x3fffffffffffffi64) }
+        let stop = if edit_end > 0i64 && edit_end < 0x3fffffffffffffi64 { std.num.min(end, edit_end + offset) } else { end }
+        let origin = packets[0].pts
+        if stop != std.i64.MAX {
+            if stop <= origin + skip { return .None }
+            total = (stop - origin - skip).to_u64()
+        }
+        // The muxer takes a first pts of 0 or more as the time of the first sample after the priming.
+        if origin >= 0i64 { for i in 0u64..packets.len() { packets[i].pts += skip; packets[i].dts += skip } }
+    }
+
+    let entry = mp4_sample_entry(tr.stsd_payload.view_of(), if sdi > 0u32 { sdi } else { 1u32 })
+    if entry.len() == 0u64 { fail bffmpeg.avutil.error.AvError.BadHeader { msg: "bad sample description in '${opts.input_path}'" } }
+    let config: Vec<u8> = []
+    if tr.codec_tag == "mp4a" { config = bffmpeg.avformat.mp4.extract_esds_asc(tr.stsd_payload.view_of()) }
+    if config.len() >= 2u64 && tr.channels > 0u16 {
+        // Written afresh, because QuickTime files use another layout for this entry.
+        entry = []
+    } else if !is_video && entry.len() > 18u64 && (entry[16] != 0u8 || entry[17] != 0u8) {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "cannot copy a QuickTime '${tr.codec_tag}' audio track next to an encoded track; encode it as well" }
+    }
+    .Some(bffmpeg.avformat.mp4_write.EncodedTrack {
+        is_video, timescale: tr.timescale, width: tr.width, height: tr.height, sample_rate: tr.timescale, channels: tr.channels
+        codec_config: config, priming: std.num.min(skip, 0x7fffffffi64).to_u32(), total_samples: total, sample_entry: entry, matrix: tr.tkhd_matrix.clone(), packets
+    })
+}
+
+// Without -map, FFmpeg takes one video and one audio track: the largest picture and the most channels.
+priv fn mp4_pick_tracks(
+    mp4: bffmpeg.avformat.mp4.Mp4File
+    selected: Vec<u64>
+    opts: bffmpeg.cli.args.CliOptions
+) -> Vec<u64> needs { std.sys.Stdio } fails { bffmpeg.avutil.error.AvError } {
+    let video = mp4.tracks.len()
+    let audio = mp4.tracks.len()
+    for ti in selected {
+        let tr = mp4.tracks[ti]
+        if tr.handler_type == "vide" {
+            if video == mp4.tracks.len() || tr.width.to_u64() * tr.height.to_u64() > mp4.tracks[video].width.to_u64() * mp4.tracks[video].height.to_u64() { video = ti }
+        } else if tr.handler_type == "soun" {
+            if audio == mp4.tracks.len() || tr.channels > mp4.tracks[audio].channels { audio = ti }
+        } else if opts.map_specs.len() > 0u64 {
+            fail bffmpeg.avutil.error.AvError.Unsupported { msg: "track 0:$ti ('${tr.codec_tag}') can only be written by a full stream copy (-c copy), not next to encoded tracks" }
+        }
+    }
+    if opts.map_specs.len() > 0u64 { return selected.clone() }
+    let out: Vec<u64> = []
+    for ti in selected { if ti == video || ti == audio { out.push(ti) } }
+    if out.len() == 0u64 { fail bffmpeg.avutil.error.AvError.Unsupported { msg: "no video or audio track to encode in '${opts.input_path}'" } }
+    if out.len() < selected.len() && opts.log_level >= 24i32 {
+        std.sys.Stdio.eprintln("bffmpeg: warning: ${selected.len() - out.len()} other track(s) of '${opts.input_path}' are not written; choose tracks with -map")
+    }
+    out
+}
+
+// Encoder options given for a track that is copied or absent.
+priv fn mp4_warn_unused(opts: bffmpeg.cli.args.CliOptions, encodes_video: bool, encodes_audio: bool) needs { std.sys.Stdio } {
+    let names: Vec<str> = []
+    if !encodes_video {
+        if opts.crf_set { names.push("-crf") }
+        if opts.video_bitrate_set { names.push("-b:v") }
+        if opts.gop_size_set { names.push("-g") }
+        if !opts.out_fps_spec.is_empty() || !opts.in_fps_spec.is_empty() { names.push("-r") }
+    }
+    if !encodes_audio && opts.audio_bitrate_set { names.push("-b:a") }
+    if names.len() > 0u64 && opts.log_level >= 24i32 {
+        std.sys.Stdio.eprintln("bffmpeg: warning: ${std.text.join(names, ", ")} ignored: copied packets are not re-encoded (choose an encoder with -c:v h264 or -c:a aac)")
+    }
+}
+
+priv fn mp4_check_track_codec(tr: bffmpeg.avformat.mp4.Mp4Track, codec: str, out_fmt: str) fails { bffmpeg.avutil.error.AvError } {
+    if codec == "copy" { return }
+    let is_video = tr.handler_type == "vide"
+    let known = if is_video { codec == "h264" || codec == "libx264" } else { codec == "aac" }
+    let kind = if is_video { "video" } else { "audio" }
+    if !codec.is_empty() && !known {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "$kind codec '$codec' cannot be written to '$out_fmt' output from MP4 (supported here: ${if is_video { "h264, libx264" } else { "aac" }}, copy)" }
+    }
+    if !mp4_can_decode(tr) {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "the $kind track ('${tr.codec_tag}') cannot be decoded; copy it with ${if is_video { "-c:v copy" } else { "-c:a copy" }} or drop it with ${if is_video { "-vn" } else { "-an" }}" }
+    }
+}
+
+// MP4 -> MP4 with at least one encoded track. Tracks without a codec are encoded too, as in FFmpeg.
+priv fn run_mp4_transcode(
+    fd: std.os.Fd
+    mp4: bffmpeg.avformat.mp4.Mp4File
+    selected: Vec<u64>
+    out_fmt: str
+    opts: bffmpeg.cli.args.CliOptions
+    sig_w: std.sys.SignalWatcher
 ) needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
-    fail bffmpeg.avutil.error.AvError.Unsupported { msg: "re-encoding, filtering or changing the rate of tracks for '$out_fmt' output from MP4 is not supported yet; use `-c copy` alone for a lossless remux/trim, or write one track to .h264, .y4m, .wav, .aac, .mp3 or .opus" }
+    if is_stdout_path(opts.output_path) {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "MP4 muxer does not support non-seekable stdout output ('${opts.output_path}')" }
+    }
+    if !opts.audio_filter.is_empty() {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "audio filters (-af '${opts.audio_filter}') are not supported on MP4 input" }
+    }
+    if opts.sample_rate > 0u32 || opts.channels > 0u16 {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "audio resampling/remix (-ar/-ac) is not supported on MP4 input" }
+    }
+    let vcodec = mp4_requested_codec(opts.codec_video, opts.codec_all)
+    let acodec = mp4_requested_codec(opts.codec_audio, opts.codec_all)
+    let chosen = mp4_pick_tracks(mp4, selected, opts)?
+    let encodes_video = false
+    let encodes_audio = false
+    for ti in chosen {
+        let is_video = mp4.tracks[ti].handler_type == "vide"
+        let codec = if is_video { vcodec } else { acodec }
+        mp4_check_track_codec(mp4.tracks[ti], codec, out_fmt)?
+        if codec != "copy" { if is_video { encodes_video = true } else { encodes_audio = true } }
+    }
+    if !encodes_video && (!opts.video_filter.is_empty() || !opts.pix_fmt.is_empty()) {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "-vf/-s/-pix_fmt need a video track that is encoded (-c:v h264)" }
+    }
+    mp4_warn_unused(opts, encodes_video, encodes_audio)
+
+    let tracks: Vec<bffmpeg.avformat.mp4_write.EncodedTrack> = []
+    for ti in chosen {
+        let is_video = mp4.tracks[ti].handler_type == "vide"
+        let before = tracks.len()
+        if (if is_video { vcodec } else { acodec }) == "copy" {
+            if mp4_copy_track(fd, mp4, ti, opts, sig_w)? is .Some(t) { tracks.push(t) }
+        } else if is_video {
+            let (enc, last) = mp4_encode_h264(fd, mp4, ti, out_fmt, opts, sig_w)?
+            if enc.units.len() > 0u64 {
+                let matrix = mp4_matrix_for(mp4.tracks[ti], enc.width, enc.height)
+                tracks.push(bffmpeg.cli.encode_tracks.h264_track_take(mut enc, last, matrix))
+            }
+        } else if mp4_encode_aac(fd, mp4, ti, opts, sig_w)? is .Some(t) { tracks.push(t) }
+        if tracks.len() == before && opts.log_level >= 24i32 {
+            std.sys.Stdio.eprintln("bffmpeg: warning: track 0:$ti is not written: nothing of it lies inside the requested -ss/-t range")
+        }
+    }
+    if tracks.len() == 0u64 {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "nothing to encode: no packet lies inside the requested -ss/-t range" }
+    }
+    check_signal_interrupted(sig_w)?
+    bffmpeg.cli.encode_tracks.write_mp4(opts.output_path, move tracks, opts.faststart)?
 }
 
 priv fn run_mp4_source(
@@ -5201,13 +5604,16 @@ priv fn run_mp4_source(
     let acodec = mp4_requested_codec(opts.codec_audio, opts.codec_all)
     let any_copy = opts.codec_all == "copy" || opts.codec_video == "copy" || opts.codec_audio == "copy"
     let all_copy_or_unset = (vcodec.is_empty() || vcodec == "copy") && (acodec.is_empty() || acodec == "copy")
-    let is_mp4_out = out_fmt_str == "mp4" || out_fmt_str == "mov" || out_fmt_str == "m4a" || out_fmt_str == "m4v"
-    let changes_data = !opts.video_filter.is_empty() || !opts.audio_filter.is_empty() || !opts.pix_fmt.is_empty() || opts.sample_rate > 0u32 || opts.channels > 0u16
+    let is_mp4_out = bffmpeg.cli.encode_tracks.is_mp4_format(out_fmt_str)
+    let changes_video = !opts.video_filter.is_empty() || !opts.pix_fmt.is_empty()
+    let changes_audio = !opts.audio_filter.is_empty() || opts.sample_rate > 0u32 || opts.channels > 0u16
+    let changes_data = changes_video || changes_audio
 
-    if is_mp4_out && any_copy && all_copy_or_unset && changes_data {
+    if is_mp4_out && ((changes_video && vcodec == "copy") || (changes_audio && acodec == "copy")) {
         fail bffmpeg.avutil.error.AvError.Unsupported { msg: "-vf/-af/-pix_fmt/-ar/-ac cannot be combined with stream copy (-c copy): copied packets are not decoded" }
     }
-    if is_mp4_out && (!all_copy_or_unset || changes_data || (!any_copy && (!opts.out_fps_spec.is_empty() || !opts.in_fps_spec.is_empty()))) {
+    let changes_rate = vcodec != "copy" && (!opts.out_fps_spec.is_empty() || !opts.in_fps_spec.is_empty())
+    if is_mp4_out && (!all_copy_or_unset || changes_data || changes_rate) {
         run_mp4_transcode(fd, mp4, selected, out_fmt_str, opts, sig_w)?
         return
     }
@@ -5218,6 +5624,7 @@ priv fn run_mp4_source(
         if !any_copy && opts.log_level >= 24i32 {
             std.sys.Stdio.eprintln("bffmpeg: note: no codec specified for MP4 output; stream-copying packets (-c copy)")
         }
+        mp4_warn_unused(opts, false, false)
         bffmpeg.avformat.mp4.remux_stream_copy(fd, mp4, selected, opts.ss_us, opts.duration_us, opts.max_frames, opts.output_path, sig_w)?
         return
     }
@@ -6018,6 +6425,80 @@ priv fn run_y4m_source(
         write_text_output(opts.output_path, line.view_of())?
     } else if out_fmt_str == "framecrc" || out_fmt_str == "framemd5" {
         write_text_output(opts.output_path, text_out.view_of())?
+    }
+}
+
+// Y4M -> H.264, raw or in MP4, holding only one batch of raw frames.
+priv fn run_y4m_h264(
+    fd: std.os.Fd
+    file_size: u64
+    head: [u8]
+    out_fmt: str
+    opts: bffmpeg.cli.args.CliOptions
+    sig_w: std.sys.SignalWatcher
+) needs { std.sys.Fs, std.sys.Signals, std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    if opts.disable_video {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "output contains no streams (-vn disabled the only video stream)" }
+    }
+    let codec = mp4_requested_codec(opts.codec_video, opts.codec_all)
+    if !codec.is_empty() && codec != "h264" && codec != "libx264" {
+        if codec == "copy" {
+            fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "stream copy (-c copy) cannot copy uncompressed video into '$out_fmt'; use -c:v h264" }
+        }
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "video codec '$codec' cannot be written to '$out_fmt' output (supported here: h264, libx264)" }
+    }
+    bffmpeg.cli.encode_tracks.check_encode_options(opts)?
+    let hdr = bffmpeg.avformat.y4m.parse_header(head)?
+    let filters = bffmpeg.avfilter.video.parse_chain(opts.video_filter)?
+    let in_fps = if !opts.in_fps_spec.is_empty() { bffmpeg.avfilter.fps.parse_frame_rate(opts.in_fps_spec)? }
+        else if hdr.fps_num > 0i64 && hdr.fps_den > 0i64 { bffmpeg.avutil.rational.make(hdr.fps_num, hdr.fps_den)? }
+        else { bffmpeg.avutil.rational.make(25i64, 1i64)? }
+    let out_fps = if !opts.out_fps_spec.is_empty() { bffmpeg.avfilter.fps.parse_frame_rate(opts.out_fps_spec)? } else { in_fps }
+    let converts = in_fps.num != out_fps.num || in_fps.den != out_fps.den
+    let (skip, limit, _) = compute_video_trim(in_fps.num, in_fps.den, opts)
+    let in_limit: i64 = -1i64 // source frames taken after the skipped ones
+    if converts {
+        // Output limits count output frames; an input limit counts source frames.
+        let out_skip = skip - us_to_frames_round(opts.in_ss_us, in_fps.num, in_fps.den)
+        if opts.in_dur_us >= 0i64 { in_limit = std.num.max(us_to_frames_round(opts.in_dur_us, in_fps.num, in_fps.den) - out_skip, 0i64) }
+        limit = opts.max_frames
+        if opts.out_dur_us >= 0i64 {
+            let n = us_to_frames_round(opts.out_dur_us, out_fps.num, out_fps.den)
+            if limit < 0i64 || n < limit { limit = n }
+        }
+    }
+    let (timescale, step) = frame_timescale(out_fps.num, out_fps.den)?
+    let enc = bffmpeg.cli.encode_tracks.h264_track_new(opts.crf, timescale, out_fps.num, out_fps.den)
+    let buf = std.bytes.Bytes.with_capacity(hdr.frame_bytes + 64u64)
+    let pos = hdr.header_end
+    let index: i64 = 0i64
+    let emitted: i64 = 0i64
+    while (limit < 0i64 || emitted < limit) && (in_limit < 0i64 || index < skip + in_limit) {
+        check_signal_interrupted(sig_w)?
+        let .Some((at, next)) = read_y4m_frame_into(fd, file_size, pos, hdr.frame_bytes, mut buf)? else { break }
+        pos = next
+        index += 1i64
+        if index <= skip { continue }
+        let copies = if converts { bffmpeg.avfilter.fps.cfr_emit_count((index - 1i64 - skip).to_u64(), in_fps, out_fps, emitted.to_u64()) } else { 1u64 }
+        if copies == 0u64 { continue }
+        let raw = bffmpeg.avutil.frame.VideoFrame {
+            width: hdr.width, height: hdr.height, fmt: hdr.pix_fmt, pts: emitted, data: buf.view_of()[at..(at + hdr.frame_bytes)].to_vec()
+        }
+        let frame = if filters.len() > 0u64 { bffmpeg.avfilter.video.apply_chain(filters, move raw)? } else { raw }
+        for _ in 0u64..copies {
+            if limit >= 0i64 && emitted >= limit { break }
+            bffmpeg.cli.encode_tracks.h264_track_push(mut enc, frame.clone(), emitted * step)?
+            emitted += 1i64
+        }
+    }
+    if emitted == 0i64 {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "nothing to encode: no video frame lies inside the requested -ss/-t range" }
+    }
+    bffmpeg.cli.encode_tracks.h264_track_finish(mut enc)?
+    if bffmpeg.cli.encode_tracks.is_mp4_format(out_fmt) {
+        bffmpeg.cli.encode_tracks.write_mp4(opts.output_path, [bffmpeg.cli.encode_tracks.h264_track_take(mut enc, step, [])], opts.faststart)?
+    } else {
+        bffmpeg.cli.encode_tracks.write_h264(opts.output_path, enc)?
     }
 }
 

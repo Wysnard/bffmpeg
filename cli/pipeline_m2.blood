@@ -1552,7 +1552,7 @@ pub fn emit_video_frames_at(
             }
             if same_dims {
                 if out_fmt == "h264" || out_fmt == "264" {
-                    let h264_bytes = bffmpeg.avcodec.h264.encode_annexb_par(frames, opts.crf)?
+                    let h264_bytes = encode_h264_at(frames, opts.crf, out_fps)?
                     write_all_file(opts.output_path, h264_bytes.view_of())?
                     return
                 }
@@ -1681,7 +1681,7 @@ pub fn emit_video_frames_at(
         return
     }
     if out_fmt == "h264" || out_fmt == "264" {
-        let h264_bytes = bffmpeg.avcodec.h264.encode_annexb_par(out_frames, opts.crf)?
+        let h264_bytes = encode_h264_at(out_frames, opts.crf, out_fps)?
         write_all_file(opts.output_path, h264_bytes.view_of())?
         return
     }
@@ -1822,6 +1822,11 @@ pub fn emit_video_frames_at(
         return
     }
     fail bffmpeg.avutil.error.AvError.Unsupported { msg: "video output format '$out_fmt' not supported for this stream" }
+}
+
+priv fn encode_h264_at(frames: Vec<bffmpeg.avutil.frame.VideoFrame>, crf: i32, fps: bffmpeg.avutil.rational.Rational) -> Vec<u8> needs { std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError } {
+    let known = fps.num > 0i64 && fps.den > 0i64 && fps.num < 0x7fffffffi64 && fps.den < 0x7fffffffi64
+    bffmpeg.avcodec.h264_enc.encode_annexb_par_fps(frames, crf, if known { fps.num.to_u32() } else { 0u32 }, if known { fps.den.to_u32() } else { 1u32 })?
 }
 
 // Read all frames from a Y4M file into memory (used for -r / FFV1 v0/v1 / MKV / multi-input).

@@ -1,0 +1,293 @@
+namespace bffmpeg.cli.encode_tracks
+
+// Incremental encoders for MP4 and .h264 output: frames and PCM go in as they are decoded, and only
+// compressed packets are kept. All timestamps are in ticks of the track's timescale.
+
+// The H.264 encoder makes independent closed GOPs of this length, so a batch of whole GOPs encodes to
+// the same pictures as the whole stream would.
+priv const GOP_FRAMES: u64 = 15u64
+// Raw frames held per batch, unless two GOPs need more.
+priv const BATCH_BYTES: u64 = 190000000u64
+
+pub struct H264Track {
+    pub crf: i32
+    pub timescale: u32
+    pub fps_num: u32 // 0 when the rate varies
+    pub fps_den: u32
+    pub width: u32
+    pub height: u32
+    pub sps: Vec<u8> // NAL units without start codes
+    pub pps: Vec<u8>
+    pub units: Vec<Vec<u8>> // one Annex-B access unit per frame
+    pub keys: Vec<bool>
+    pub pts: Vec<i64>
+    pub batches: u64
+    pub batch: Vec<bffmpeg.avutil.frame.VideoFrame>
+}
+
+// `fps_num` 0 means a variable rate: no frame rate is then written to the stream.
+pub fn h264_track_new(crf: i32, timescale: u32, fps_num: i64, fps_den: i64) -> H264Track {
+    let known = fps_num > 0i64 && fps_den > 0i64 && fps_num < 0x7fffffffi64 && fps_den < 0x7fffffffi64
+    H264Track {
+        crf, timescale, fps_num: if known { fps_num.to_u32() } else { 0u32 }, fps_den: if known { fps_den.to_u32() } else { 1u32 }
+        width: 0u32, height: 0u32, sps: [], pps: [], units: [], keys: [], pts: [], batches: 0u64, batch: []
+    }
+}
+
+pub fn h264_track_push(mut t: H264Track, move frame: bffmpeg.avutil.frame.VideoFrame, pts: i64) needs { std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError } {
+    if t.width == 0u32 {
+        if frame.width % 2u32 != 0u32 || frame.height % 2u32 != 0u32 {
+            fail bffmpeg.avutil.error.AvError.Unsupported { msg: "H.264 output needs an even width and height, not ${frame.width}x${frame.height}; add -vf scale or crop" }
+        }
+        t.width = frame.width
+        t.height = frame.height
+    }
+    t.pts.push(pts)
+    if frame.width != t.width || frame.height != t.height {
+        t.batch.push(bffmpeg.swscale.scale.scale_frame_sws_bicubic(frame, t.width, t.height)?)
+    } else {
+        t.batch.push(frame)
+    }
+    let gop_bytes = std.num.max(t.batch[0].data.len(), 1u64) * GOP_FRAMES
+    let gops = std.num.max(std.num.min(std.tasks.Tasks.width(), BATCH_BYTES / gop_bytes), 2u64)
+    if t.batch.len() >= gops * GOP_FRAMES { encode_batch(mut t)? }
+}
+
+priv fn encode_batch(mut t: H264Track) needs { std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError } {
+    if t.batch.len() == 0u64 { return }
+    let stream = bffmpeg.avcodec.h264_enc.encode_annexb_par_fps(t.batch, t.crf, t.fps_num, t.fps_den)?
+    let expected = t.units.len() + t.batch.len()
+    t.batch.clear()
+    t.batches += 1u64
+    for nal in bffmpeg.avcodec.h264.split_annexb_nalus(stream.view_of()) {
+        let kind = nal[0] & 0x1fu8
+        if kind == 7u8 { keep_sps(mut t, nal)?; continue }
+        if kind == 8u8 {
+            if t.pps.len() > 0u64 && t.pps != nal { fail changed("PPS") }
+            t.pps = nal.clone()
+            continue
+        }
+        // first_mb_in_slice is 0, coded as a single 1 bit, in the first slice of a picture.
+        let is_slice = kind == 1u8 || kind == 5u8
+        if !is_slice || nal.len() < 2u64 || nal[1] < 0x80u8 {
+            fail bffmpeg.avutil.error.AvError.Unsupported { msg: "H.264 encoder produced an unexpected NAL unit (type $kind)" }
+        }
+        let unit = std.bytes.Bytes.with_capacity(nal.len() + 4u64)
+        unit.push_u32_be(1u32)
+        unit.push_bytes(nal.view_of())
+        t.units.push(std.bytes.Bytes.into_vec(move unit))
+        t.keys.push(kind == 5u8)
+    }
+    if t.units.len() != expected {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "H.264 encoder produced ${t.units.len()} pictures for $expected frames" }
+    }
+}
+
+priv fn changed(what: str) -> bffmpeg.avutil.error.AvError {
+    bffmpeg.avutil.error.AvError.Unsupported { msg: "H.264 $what differs between encoded batches" }
+}
+
+// Batches may differ only in level_idc (byte 3), which the encoder takes from the bit rate it reached.
+// A decoder for the highest level can decode them all.
+priv fn keep_sps(mut t: H264Track, nal: Vec<u8>) fails { bffmpeg.avutil.error.AvError } {
+    if nal.len() < 4u64 { fail changed("SPS") }
+    if t.sps.len() == 0u64 { t.sps = nal.clone(); return }
+    let level = std.num.max(t.sps[3], nal[3])
+    t.sps[3] = nal[3]
+    if t.sps != nal { fail changed("SPS") }
+    t.sps[3] = level
+}
+
+// Encodes the remaining frames and settles the level.
+pub fn h264_track_finish(mut t: H264Track) needs { std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError } {
+    encode_batch(mut t)?
+    // The encoder knew the rate and saw the whole stream, so its own level holds.
+    if t.units.len() == 0u64 || (t.batches == 1u64 && t.fps_num > 0u32) { return }
+    // Busiest second, which may span two batches.
+    let tail: u64 = 0u64
+    let bytes: u64 = 0u64
+    let peak_bytes: u64 = 0u64
+    let peak_frames: u64 = 0u64
+    for i in 0u64..t.units.len() {
+        bytes += t.units[i].len()
+        while t.pts[i] - t.pts[tail] >= t.timescale.to_i64() { bytes -= t.units[tail].len(); tail += 1u64 }
+        peak_bytes = std.num.max(peak_bytes, bytes)
+        peak_frames = std.num.max(peak_frames, i + 1u64 - tail)
+    }
+    let (num, den) = if t.fps_num > 0u32 { (t.fps_num, t.fps_den) } else { (peak_frames.to_u32(), 1u32) }
+    let whole = bffmpeg.avcodec.h264_enc.build_sps(t.width, t.height, num, den, peak_bytes * 8u64 / 1000u64)
+    t.sps[3] = std.num.max(t.sps[3], whole[3])
+}
+
+// SPS and PPS as Annex-B.
+pub fn h264_track_config(t: H264Track) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_u32_be(1u32)
+    out.push_bytes(t.sps.view_of())
+    out.push_u32_be(1u32)
+    out.push_bytes(t.pps.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// Moves the finished packets out. `last_ticks` is the duration of the last frame.
+pub fn h264_track_take(mut t: H264Track, last_ticks: i64, matrix: Vec<u8>) -> bffmpeg.avformat.mp4_write.EncodedTrack {
+    let packets: Vec<bffmpeg.avformat.mp4_write.EncodedPacket> = Vec.with_capacity<bffmpeg.avformat.mp4_write.EncodedPacket>(t.units.len())
+    for i in 0u64..t.units.len() {
+        let ticks = if i + 1u64 < t.units.len() { t.pts[i + 1u64] - t.pts[i] } else { last_ticks }
+        packets.push(bffmpeg.avformat.mp4_write.EncodedPacket {
+            data: std.mem.replace<Vec<u8>>(mut t.units[i], []), pts: t.pts[i], dts: t.pts[i]
+            duration: std.num.clamp(ticks, 1i64, 0xffffffffi64).to_u32(), is_key: t.keys[i]
+        })
+    }
+    bffmpeg.avformat.mp4_write.EncodedTrack {
+        is_video: true, timescale: t.timescale, width: t.width, height: t.height, sample_rate: 0u32, channels: 0u16
+        codec_config: h264_track_config(t), priming: 0u32, total_samples: 0u64, sample_entry: [], matrix: matrix.clone(), packets
+    }
+}
+
+// ---- AAC ----
+
+priv const AAC_FRAME: u64 = 1024u64
+priv const AAC_BATCH: u64 = 64u64 // frames encoded at a time
+
+// The AAC encoder keeps no state between frames but the previous 1024 samples, so encoding a stream in
+// pieces that overlap by one frame gives the packets of the whole stream.
+pub struct AacTrack {
+    pub rate: u32
+    pub channels: u16
+    pub bit_rate: u32
+    pub start: i64 // sample position of the first input sample
+    pub total: u64 // samples per channel pushed
+    pub pending: std.bytes.Bytes // s16le; starts with an already encoded frame when `overlap`
+    pub overlap: bool
+    pub config: Vec<u8>
+    pub priming: u32
+    pub packets: Vec<bffmpeg.avformat.mp4_write.EncodedPacket>
+}
+
+pub fn aac_track_new(rate: u32, channels: u16, bit_rate: u32) -> AacTrack fails { bffmpeg.avutil.error.AvError } {
+    if channels != 1u16 && channels != 2u16 {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "the AAC encoder takes 1 or 2 channels, but this track has $channels" }
+    }
+    if bit_rate < 32000u32 {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "the AAC encoder needs at least 32 kbit/s (-b:a 32k)" }
+    }
+    // Refuses rates AAC has no code for before any work is done.
+    let probe = bffmpeg.avcodec.aac.encode_aac_stream([], rate, channels, bit_rate) catch {
+        _ => fail bffmpeg.avutil.error.AvError.Unsupported { msg: "AAC cannot carry $rate Hz audio; use a standard rate up to 96000 Hz (such as -ar 48000)" }
+    }
+    AacTrack {
+        rate, channels, bit_rate, start: 0i64, total: 0u64, pending: std.bytes.Bytes.new(), overlap: false
+        config: probe.config.clone(), priming: probe.priming, packets: []
+    }
+}
+
+pub fn aac_track_push(mut t: AacTrack, pcm: [u8]) fails { bffmpeg.avutil.error.AvError } {
+    t.total += pcm.len() / (2u64 * t.channels.to_u64())
+    t.pending.push_bytes(pcm)
+    aac_drain(mut t, false)?
+}
+
+pub fn aac_track_silence(mut t: AacTrack, samples: u64) fails { bffmpeg.avutil.error.AvError } {
+    let stride = 2u64 * t.channels.to_u64()
+    let zeros = Vec.filled<u8>(AAC_FRAME * stride, 0u8)
+    let left = samples
+    while left > 0u64 {
+        let n = std.num.min(left, AAC_FRAME)
+        aac_track_push(mut t, zeros.view_of()[0u64..(n * stride)])?
+        left -= n
+    }
+}
+
+priv fn aac_drain(mut t: AacTrack, last: bool) fails { bffmpeg.avutil.error.AvError } {
+    let block = AAC_FRAME * 2u64 * t.channels.to_u64()
+    loop {
+        let skip = if t.overlap { 1u64 } else { 0u64 }
+        let blocks = AAC_BATCH + skip
+        let rest = last && t.pending.len() <= blocks * block
+        if !rest && t.pending.len() < blocks * block { return }
+        let take = if rest { t.pending.len() } else { blocks * block }
+        let s = bffmpeg.avcodec.aac.encode_aac_stream(t.pending.view_of()[0u64..take], t.rate, t.channels, t.bit_rate)?
+        // One frame per block and one to flush the encoder's delay.
+        if s.frames.len() != (take + block - 1u64) / block + 1u64 {
+            fail bffmpeg.avutil.error.AvError.Unsupported { msg: "AAC encoder produced ${s.frames.len()} frames for ${take / block} blocks" }
+        }
+        let end = if rest { s.frames.len() } else { blocks }
+        for i in skip..end {
+            let at = t.start + (t.packets.len() * AAC_FRAME).to_i64()
+            t.packets.push(bffmpeg.avformat.mp4_write.EncodedPacket { data: s.frames[i].clone(), pts: at, dts: at, duration: AAC_FRAME.to_u32(), is_key: true })
+        }
+        if rest { t.pending.clear(); return }
+        let kept = t.pending.view_of()[(take - block)..t.pending.len()].to_vec()
+        t.pending.clear()
+        t.pending.push_bytes(kept.view_of())
+        t.overlap = true
+    }
+}
+
+// Encodes what is left and moves the packets out.
+pub fn aac_track_take(mut t: AacTrack) -> bffmpeg.avformat.mp4_write.EncodedTrack fails { bffmpeg.avutil.error.AvError } {
+    if t.total > 0u64 { aac_drain(mut t, true)? }
+    bffmpeg.avformat.mp4_write.EncodedTrack {
+        is_video: false, timescale: t.rate, width: 0u32, height: 0u32, sample_rate: t.rate, channels: t.channels
+        codec_config: t.config.clone(), priming: t.priming, total_samples: t.total, sample_entry: [], matrix: []
+        packets: std.mem.replace<Vec<bffmpeg.avformat.mp4_write.EncodedPacket>>(mut t.packets, [])
+    }
+}
+
+// ---- Output ----
+
+pub fn is_mp4_format(fmt: str) -> bool { fmt == "mp4" || fmt == "mov" || fmt == "m4a" || fmt == "m4v" }
+
+// Refuses the options that neither encoder can honour, instead of ignoring them.
+pub fn check_encode_options(opts: bffmpeg.cli.args.CliOptions) fails { bffmpeg.avutil.error.AvError } {
+    if opts.video_bitrate_set {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "-b:v is not supported for H.264 output; use -crf to choose the quality" }
+    }
+    if opts.gop_size_set {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "-g is not supported for H.264 output: the encoder chooses its own key frame interval" }
+    }
+    if !opts.pix_fmt.is_empty() && std.text.ascii_lower_str(opts.pix_fmt) != "yuv420p" {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "the H.264 encoder writes yuv420p only, not -pix_fmt ${opts.pix_fmt}" }
+    }
+}
+
+priv fn is_special(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+    st.kind != std.sys.FileKind.File
+}
+
+// Writes the parts to `path` in order. A regular file appears only once it is complete.
+pub fn write_parts(path: str, parts: Vec<Vec<u8>>) needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    if path == "-" || path == "pipe:" || path == "pipe:1" || path == "/dev/stdout" {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "this output requires a file path (not stdout)" }
+    }
+    let special = is_special(path) // a device or a symbolic link: written in place
+    let target = if special { path.clone() } else { "${path}.bffmpeg.tmp" }
+    let done = special
+    defer {
+        if !done { std.sys.Fs.remove(target) catch { std.sys.IoError { .. } => {} } }
+    }
+    {
+        let fd = std.sys.Fs.open(target, std.sys.OpenHow.Truncate) catch {
+            std.sys.IoError { kind, .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "cannot write output '$path': $kind" }
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        for p in parts { std.sys.Fs.write_all(fd, p.view_of())? }
+    }
+    if !special {
+        std.sys.Fs.rename(target, path)?
+        done = true
+    }
+}
+
+pub fn write_mp4(path: str, move tracks: Vec<bffmpeg.avformat.mp4_write.EncodedTrack>, faststart: bool) needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    let file = bffmpeg.avformat.mp4_write.mux_mp4(tracks, faststart)?
+    write_parts(path, [file])?
+}
+
+pub fn write_h264(path: str, t: H264Track) needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    let parts: Vec<Vec<u8>> = [h264_track_config(t)]
+    for u in t.units { parts.push(u.clone()) }
+    write_parts(path, parts)?
+}
