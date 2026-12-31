@@ -1041,6 +1041,61 @@ priv fn analyze_channel(mut st: CeltEncState, ch: u64) {
     }
 }
 
+// Extra bits per line for bands that stand out from their neighbours, such as strong tones, which the
+// fixed allocation curve underfeeds. The reference is an envelope that may rise 9 dB and fall 12 dB
+// per band, but never drops far below the local median.
+priv fn choose_band_boosts(st: CeltEncState, transient: bool) -> [f64; 21] {
+    let out: [f64; 21] = [0.0f64; 21]
+    let last = CELT_MAX_BANDS - 1u64
+    let env: [[f64; 21]; 2] = [[0.0f64; 21]; 2]
+    let mean_e = bffmpeg.avcodec.opus_tables.CELT_MEAN_ENERGY
+    for c in 0u64..st.channels {
+        let e: [f64; 21] = [0.0f64; 21]
+        for b in 0u64..CELT_MAX_BANDS { e[b] = st.energy[c * CELT_MAX_BANDS + b].to_f64() }
+        let f = e
+        // The last band that rises over its lower neighbour bounds the backward pass, so the edge of
+        // a band-limited signal is not taken for a peak
+        let top: u64 = 0u64
+        for b in 1u64..CELT_MAX_BANDS {
+            if e[b] > e[b - 1u64] + 0.5f64 { top = b }
+            f[b] = std.f64.min(f[b - 1u64] + 1.5f64, e[b])
+        }
+        for k in 0u64..top {
+            let b = top - 1u64 - k
+            f[b] = std.f64.min(f[b], f[b + 1u64] + 2.0f64)
+        }
+        for b in 0u64..CELT_MAX_BANDS {
+            let lo = if b < 2u64 { 0u64 } else if b + 2u64 > last { last - 2u64 } else { b - 2u64 }
+            let hi = if b < 2u64 { 2u64 } else if b + 2u64 > last { last } else { b + 2u64 }
+            let window = e[lo..(hi + 1u64)].to_vec()
+            window.sort_by() { x, y => if x < y { .Less } else if x > y { .Greater } else { .Equal } }
+            f[b] = std.f64.max(f[b], window[(hi - lo) / 2u64] - 1.0f64)
+            // Hearing threshold and 16-bit noise floor
+            let floor = bffmpeg.avcodec.opus_tables.CELT_LOG_FREQ_RANGE[b].to_f64() / 16.0f64 - 6.5f64 - mean_e[b].to_f64() + 0.0062f64 * ((b + 5u64) * (b + 5u64)).to_f64()
+            env[c][b] = std.f64.max(f[b], floor)
+        }
+    }
+    for b in 0u64..CELT_MAX_BANDS {
+        let over = 0.0f64
+        for c in 0u64..st.channels {
+            // The other channel masks this one 24 dB down
+            let f = if st.channels == 2u64 { std.f64.max(env[c][b], env[1u64 - c][b] - 4.0f64) } else { env[c][b] }
+            over += std.f64.max(0.0f64, st.energy[c * CELT_MAX_BANDS + b].to_f64() - f) / st.channels.to_f64()
+        }
+        if !transient { over = over * 0.5f64 }
+        if b < 8u64 { over = over * 2.0f64 } else if b >= 12u64 { over = over * 0.5f64 }
+        out[b] = std.f64.min(over, 4.0f64)
+    }
+    // Never hand out more than two thirds of the frame this way
+    let left = st.framebits.to_f64() * 2.0f64 / 3.0f64
+    for b in 0u64..CELT_MAX_BANDS {
+        let lines = (bffmpeg.avcodec.opus_tables.CELT_FREQ_RANGE[b].to_u64() * 8u64 * st.channels).to_f64()
+        out[b] = std.f64.min(out[b], left / lines)
+        left -= out[b] * lines
+    }
+    out
+}
+
 @overflow(wrap)
 priv fn celt_encode_one_frame(
     mut st: CeltEncState
@@ -1131,7 +1186,7 @@ priv fn celt_encode_one_frame(
     }
     encode_tf_changes(mut st, transient, tf_row)
 
-    // 5. Bit allocation (exact mirror of celt_bitalloc with spread=0, boost=0)
+    // 5. Bit allocation (exact mirror of celt_bitalloc with spread=0)
     if rc_enc_tell(st.rc).to_i32() + 4i32 <= st.framebits {
         rc_enc_cdf(mut st.rc, 0u32, bffmpeg.avcodec.opus_tables.CELT_MODEL_SPREAD)
     }
@@ -1143,9 +1198,28 @@ priv fn celt_encode_one_frame(
     }
 
     let tbits_8ths = st.framebits << 3i32
+    let wanted = choose_band_boosts(st, transient)
+    let boost: [i32; 21] = [0i32; 21]
+    let last_boosted: u64 = 0u64
+    let first_cost: u32 = 6u32
     for i in 0u64..CELT_MAX_BANDS {
-        if rc_enc_tell_frac(st.rc).to_i32() + (6i32 << 3i32) < tbits_8ths && 0i32 < st.caps[i] {
-            rc_enc_log(mut st.rc, 0u32, 6u32)
+        let lines = (fr[i].to_i32() << 3i32) * ch_cnt.to_i32()
+        let quanta = std.num.min(lines << 3i32, std.num.max(lines, 48i32))
+        // A step is worth `quanta` eighth-bits; one unit of boost means one bit per line.
+        let steps = (wanted[i] * (lines * 8i32).to_f64() / quanta.to_f64()).to_i32()
+        let cost = first_cost
+        while rc_enc_tell_frac(st.rc).to_i32() + (cost.to_i32() << 3i32) < tbits_8ths && boost[i] < st.caps[i] {
+            let more = steps > 0i32
+            rc_enc_log(mut st.rc, if more { 1u32 } else { 0u32 }, cost)
+            if !more { break }
+            steps -= 1i32
+            boost[i] += quanta
+            tbits_8ths -= quanta
+            cost = 1u32
+        }
+        if boost[i] != 0i32 {
+            last_boosted = i
+            if first_cost > 2u32 { first_cost -= 1u32 }
         }
     }
 
@@ -1210,6 +1284,7 @@ priv fn celt_encode_one_frame(
                 bb = bb + trim_offset[u]
                 if bb < 0i32 { bb = 0i32 }
             }
+            bb += boost[u]
             if bb >= threshold[u] || done {
                 done = true
                 total += if bb < st.caps[u] { bb } else { st.caps[u] }
@@ -1232,6 +1307,8 @@ priv fn celt_encode_one_frame(
         }
         if b1 != 0i32 { b1 = if b1 + trim_offset[i] > 0i32 { b1 + trim_offset[i] } else { 0i32 } }
         if b2 != 0i32 { b2 = if b2 + trim_offset[i] > 0i32 { b2 + trim_offset[i] } else { 0i32 } }
+        if low != 0i32 { b1 += boost[i] }
+        b2 += boost[i]
         bits1[i] = b1
         bits2[i] = if b2 > b1 { b2 - b1 } else { 0i32 }
     }
@@ -1279,7 +1356,7 @@ priv fn celt_encode_one_frame(
     st.coded_bands = CELT_MAX_BANDS
     loop {
         let j = st.coded_bands - 1u64
-        if j == 0u64 {
+        if j == last_boosted {
             tbits_8ths += skip_bit
             break
         }

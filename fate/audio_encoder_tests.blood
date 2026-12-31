@@ -225,3 +225,16 @@ test "opus short blocks keep noise from spreading ahead of an attack" {
         assert peak < 300.0f64
     }
 }
+
+test "opus feeds tones that stand out of their band neighbourhood" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let out = std.bytes.Bytes.with_capacity(96000u64)
+        for i in 0u64..48000u64 {
+            let t = i.to_f64() / 48000.0f64
+            let v = 6000.0f64 * std.f64.sin(std.f64.TAU * 440.0f64 * t) + 4000.0f64 * std.f64.sin(std.f64.TAU * 3300.0f64 * t)
+            let s = std.f64.round(v).to_i32()
+            out.push_u16_le((if s < 0i32 { s + 65536i32 } else { s }).to_u16())
+        }
+        assert opus_snr(out.view_of(), 1u64, 96000u32)? > 34.0f64
+    }
+}
