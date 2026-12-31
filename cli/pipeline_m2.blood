@@ -499,6 +499,69 @@ pub fn run_mkv_source(
         return
     }
 
+    // Decode first video track if VP9 (V_VP9) or AV1 (V_AV1)
+    for t in kept_tracks {
+        if t.track_type == bffmpeg.avformat.mkv.TRACK_VIDEO && t.codec_id == "V_VP9" {
+            let fps_num: i64 = if t.default_duration_ns > 0u64 { (1000000000u64 / t.default_duration_ns).to_i64() } else { 25i64 }
+            let dec = bffmpeg.avcodec.vp9_dec.make_decoder()
+            let frames: Vec<bffmpeg.avutil.frame.VideoFrame> = []
+            for p in mkv.packets {
+                if p.track_number != t.track_number { continue }
+                bffmpeg.avcodec.vp9_dec.decode_packet(mut dec, p.data.view_of(), mut frames)?
+                if opts.max_frames >= 0i64 && frames.len().to_i64() >= opts.max_frames { break }
+            }
+            emit_video_frames(frames, fps_num, 1i64, out_fmt, opts)?
+            return
+        }
+        if t.track_type == bffmpeg.avformat.mkv.TRACK_VIDEO && t.codec_id == "V_AV1" {
+            let fps_num: i64 = if t.default_duration_ns > 0u64 { (1000000000u64 / t.default_duration_ns).to_i64() } else { 25i64 }
+            let dec = bffmpeg.avcodec.av1_dec.av1_decoder_new()
+            let frames: Vec<bffmpeg.avutil.frame.VideoFrame> = []
+            for p in mkv.packets {
+                if p.track_number != t.track_number { continue }
+                bffmpeg.avcodec.av1_dec.av1_decoder_push_packet(mut dec, p.data.view_of(), mut frames)
+                if opts.max_frames >= 0i64 && frames.len().to_i64() >= opts.max_frames { break }
+            }
+            if opts.max_frames < 0i64 || frames.len().to_i64() < opts.max_frames {
+                bffmpeg.avcodec.av1_dec.av1_decoder_flush(mut dec, mut frames)
+            }
+            emit_video_frames(frames, fps_num, 1i64, out_fmt, opts)?
+            return
+        }
+        if t.track_type == bffmpeg.avformat.mkv.TRACK_VIDEO && t.codec_id == "V_MPEG4/ISO/AVC" {
+            let fps_num: i64 = if t.default_duration_ns > 0u64 { (1000000000u64 / t.default_duration_ns).to_i64() } else { 25i64 }
+            let dec = bffmpeg.avcodec.h264_dec.h264_decoder_new()
+            let nal_len_size: u64 = 4u64
+            if t.codec_private.len() >= 7u64 {
+                let (nls, cfg_nalus) = bffmpeg.avcodec.h264.parse_avcc_bytes(t.codec_private.view_of())?
+                nal_len_size = nls
+                for k in 0u64..cfg_nalus.len() {
+                    bffmpeg.avcodec.h264_dec.h264_feed_nalu(mut dec, cfg_nalus[k])
+                }
+            }
+            let frames: Vec<bffmpeg.avutil.frame.VideoFrame> = []
+            for p in mkv.packets {
+                if p.track_number != t.track_number { continue }
+                let pkt_nalus: Vec<Vec<u8>> = []
+                bffmpeg.avcodec.h264.append_avcc_sample_nalus(p.data.view_of(), nal_len_size, mut pkt_nalus)
+                bffmpeg.avcodec.h264_dec.h264_feed_packet(mut dec, pkt_nalus)
+                bffmpeg.avcodec.h264_dec.h264_take_frames(mut dec, mut frames)
+                if opts.max_frames >= 0i64 && frames.len().to_i64() >= opts.max_frames { break }
+            }
+            if opts.max_frames < 0i64 || frames.len().to_i64() < opts.max_frames {
+                let tail = bffmpeg.avcodec.h264_dec.h264_decoder_flush(mut dec)
+                for k in 0u64..tail.len() { frames.push(tail[k].clone()) }
+            }
+            if opts.max_frames >= 0i64 && frames.len().to_i64() > opts.max_frames {
+                let trimmed: Vec<bffmpeg.avutil.frame.VideoFrame> = []
+                for k in 0u64..opts.max_frames.to_u64() { trimmed.push(frames[k].clone()) }
+                frames = trimmed
+            }
+            emit_video_frames(frames, fps_num, 1i64, out_fmt, opts)?
+            return
+        }
+    }
+
     // Decode first video track if FFV1 (V_FFV1 or V_MS/VFW/FOURCC with biCompression="FFV1")
     for t in kept_tracks {
         let is_vfw_ffv1 = t.codec_id == "V_MS/VFW/FOURCC" && t.codec_private.len() >= 40u64
@@ -728,6 +791,23 @@ pub fn run_mkv_source(
                 emit_hash_or_wav(pcm.view_of(), sr, ch, bits, out_fmt, opts.output_path, opts)?
                 return
             }
+            if t.codec_id == "A_OPUS" {
+                let dec = bffmpeg.avcodec.opus.make_decoder_from_extradata(t.codec_private.view_of(), ch, 0u16)?
+                if dec.pre_skip == 0u64 && t.codec_delay_ns > 0u64 {
+                    dec.pre_skip = (t.codec_delay_ns * 48u64 + 500000u64) / 1000000u64
+                }
+                let pcm = std.bytes.Bytes.new()
+                for pi in 0u64..mkv.packets.len() {
+                    let p = mkv.packets[pi]
+                    if p.track_number != t.track_number { continue }
+                    let dp_ns = if pi < mkv.discard_padding_ns.len() { mkv.discard_padding_ns[pi] } else { 0i64 }
+                    let discard_s: u64 = if dp_ns > 0i64 { ((dp_ns.to_u64() * 48u64) + 500000u64) / 1000000u64 } else { 0u64 }
+                    bffmpeg.avcodec.opus.decode_packet_with_discard(mut dec, p.data.view_of(), discard_s, mut pcm)
+                }
+                bffmpeg.avcodec.opus.flush_decoder(mut dec, mut pcm)
+                emit_hash_or_wav(pcm.view_of(), 48000u32, dec.channels, 16u16, out_fmt, opts.output_path, opts)?
+                return
+            }
             if t.codec_id == "A_FLAC" {
                 let dec = flac.Decoder.from_stream_header(t.codec_private.view_of()) catch {
                     e => fail bffmpeg.avutil.error.AvError.BadHeader { msg: "MKV FLAC header: $e" }
@@ -816,7 +896,25 @@ pub fn run_ogg_source(
     }
 
     if s.codec_name == "opus" {
-        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "Opus decoding is not yet implemented (OggOpus probe and -c copy stream copy are supported)" }
+        if s.packets.len() < 1u64 {
+            fail bffmpeg.avutil.error.AvError.BadHeader { msg: "OggOpus requires OpusHead packet" }
+        }
+        let dec = bffmpeg.avcodec.opus.make_decoder_from_extradata(s.packets[0].data.view_of(), s.channels, s.pre_skip)?
+        let pcm = std.bytes.Bytes.new()
+        let start_idx: u64 = if s.packets.len() >= 2u64 { 2u64 } else { 1u64 }
+        for i in start_idx..s.packets.len() {
+            bffmpeg.avcodec.opus.decode_packet(mut dec, s.packets[i].data.view_of(), mut pcm)
+        }
+        bffmpeg.avcodec.opus.flush_decoder(mut dec, mut pcm)
+        let bytes = pcm.view_of()
+        let stride = dec.channels.to_u64() * 2u64
+        let eff_len = bytes.len()
+        if s.total_granules > dec.pre_skip.to_i64() {
+            let max_bytes = (s.total_granules.to_u64() - dec.pre_skip) * stride
+            if max_bytes < eff_len { eff_len = max_bytes }
+        }
+        emit_hash_or_wav(bytes[0u64..eff_len], 48000u32, dec.channels, 16u16, out_fmt, opts.output_path, opts)?
+        return
     }
 
     fail bffmpeg.avutil.error.AvError.Unsupported { msg: "Ogg codec '${s.codec_name}' decode not supported" }
@@ -957,17 +1055,91 @@ pub fn run_ivf_source(opts: bffmpeg.cli.args.CliOptions, out_fmt: str) needs { s
     let raw = read_all_file(opts.input_path)?
     let ivf = bffmpeg.avformat.ivf.parse_ivf(raw.view_of())?
     let frames: Vec<bffmpeg.avutil.frame.VideoFrame> = []
-    for f in ivf.frames {
-        if ivf.fourcc == "VP90" {
-            frames.push(bffmpeg.avcodec.vp9.decode_vp9_frame(f.data.view_of())?)
-        } else if ivf.fourcc == "AV01" {
-            let (_, vf) = bffmpeg.avcodec.av1.decode_av1_packet(f.data.view_of())?
-            frames.push(vf)
-        } else {
-            fail bffmpeg.avutil.error.AvError.Unsupported { msg: "IVF codec '${ivf.fourcc}' not supported (supported: VP90, AV01)" }
+    if ivf.fourcc == "VP90" {
+        let dec = bffmpeg.avcodec.vp9_dec.make_decoder()
+        for f in ivf.frames {
+            bffmpeg.avcodec.vp9_dec.decode_packet(mut dec, f.data.view_of(), mut frames)?
+            if opts.max_frames >= 0i64 && frames.len().to_i64() >= opts.max_frames { break }
         }
+    } else if ivf.fourcc == "AV01" {
+        let dec = bffmpeg.avcodec.av1_dec.av1_decoder_new()
+        for f in ivf.frames {
+            bffmpeg.avcodec.av1_dec.av1_decoder_push_packet(mut dec, f.data.view_of(), mut frames)
+            if opts.max_frames >= 0i64 && frames.len().to_i64() >= opts.max_frames { break }
+        }
+        if opts.max_frames < 0i64 || frames.len().to_i64() < opts.max_frames {
+            bffmpeg.avcodec.av1_dec.av1_decoder_flush(mut dec, mut frames)
+        }
+    } else {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "IVF codec '${ivf.fourcc}' not supported (supported: VP90, AV01)" }
     }
     emit_video_frames(frames, ivf.fps_num.to_i64(), ivf.fps_den.to_i64(), out_fmt, opts)?
+}
+
+pub fn probe_obu(path: str, file_size: u64, json_output: bool) -> std.bytes.Bytes needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError } {
+    let raw = read_all_file(path)?
+    let spans = bffmpeg.avcodec.av1_dec.av1_split_obus_auto(raw.view_of())
+    let w: u32 = 0u32
+    let h: u32 = 0u32
+    for sp in spans {
+        if sp.obu_type == bffmpeg.avcodec.av1_dec.OBU_SEQ_HDR && w == 0u32 {
+            let gb = bffmpeg.avcodec.av1_dec.av1_gb_init(sp.payload_start, sp.payload_end)
+            if bffmpeg.avcodec.av1_dec.av1_parse_seq_hdr(mut gb, raw.view_of()) is .Some(sh) {
+                w = sh.max_width.to_u32()
+                h = sh.max_height.to_u32()
+            }
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    if json_output {
+        out.push_str("{\"format\":{\"filename\":")
+        push_json_str(mut out, path)
+        out.push_str(",\"format_name\":\"obu\",\"size\":\"")
+        out.push_u64(file_size)
+        out.push_str("\",\"nb_streams\":1},\"streams\":[{\"index\":0,\"codec_type\":\"video\",\"codec_name\":\"av1\",\"width\":")
+        out.push_u64(w.to_u64())
+        out.push_str(",\"height\":")
+        out.push_u64(h.to_u64())
+        out.push_str("}]}\n")
+    } else {
+        out.push_str("Input #0, obu, from '$path':\n  Stream #0:0: Video: av1, ${w}x${h}\n")
+    }
+    out
+}
+
+pub fn run_obu_source(opts: bffmpeg.cli.args.CliOptions, out_fmt: str) needs { std.sys.Fs, std.sys.Stdio } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    let raw = read_all_file(opts.input_path)?
+    let dec = bffmpeg.avcodec.av1_dec.av1_decoder_new()
+    let frames: Vec<bffmpeg.avutil.frame.VideoFrame> = []
+    bffmpeg.avcodec.av1_dec.av1_decoder_push_packet(mut dec, raw.view_of(), mut frames)
+    bffmpeg.avcodec.av1_dec.av1_decoder_flush(mut dec, mut frames)
+    emit_video_frames(frames, 25i64, 1i64, out_fmt, opts)?
+}
+
+pub fn run_mxf_source(opts: bffmpeg.cli.args.CliOptions, out_fmt: str) needs { std.sys.Fs, std.sys.Stdio } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    let raw = read_all_file(opts.input_path)?
+    let pkts = bffmpeg.avformat.mxf.extract_mxf_video_packets(raw.view_of())
+    if pkts.len() == 0u64 {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "no decodable video track found in MXF file '${opts.input_path}'" }
+    }
+    let dec = bffmpeg.avcodec.h264_dec.h264_decoder_new()
+    let frames: Vec<bffmpeg.avutil.frame.VideoFrame> = []
+    for i in 0u64..pkts.len() {
+        let pkt_nalus = bffmpeg.avcodec.h264.split_annexb_nalus(pkts[i].view_of())
+        bffmpeg.avcodec.h264_dec.h264_feed_packet(mut dec, pkt_nalus)
+        bffmpeg.avcodec.h264_dec.h264_take_frames(mut dec, mut frames)
+        if opts.max_frames >= 0i64 && frames.len().to_i64() >= opts.max_frames { break }
+    }
+    if opts.max_frames < 0i64 || frames.len().to_i64() < opts.max_frames {
+        let tail = bffmpeg.avcodec.h264_dec.h264_decoder_flush(mut dec)
+        for k in 0u64..tail.len() { frames.push(tail[k].clone()) }
+    }
+    if opts.max_frames >= 0i64 && frames.len().to_i64() > opts.max_frames {
+        let trimmed: Vec<bffmpeg.avutil.frame.VideoFrame> = []
+        for k in 0u64..opts.max_frames.to_u64() { trimmed.push(frames[k].clone()) }
+        frames = trimmed
+    }
+    emit_video_frames(frames, 25i64, 1i64, out_fmt, opts)?
 }
 
 pub fn run_aac_source(opts: bffmpeg.cli.args.CliOptions, out_fmt: str) needs { std.sys.Fs, std.sys.Stdio } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
@@ -1013,6 +1185,8 @@ pub fn emit_video_frames(
     // Apply filters + pix_fmt + CFR -r duplication/dropping
     let out_frames: Vec<bffmpeg.avutil.frame.VideoFrame> = []
     let emitted: u64 = 0u64
+    let stream_w: u32 = 0u32
+    let stream_h: u32 = 0u32
     for i in 0u64..frames.len() {
         let copies = if do_fps {
             bffmpeg.avfilter.fps.cfr_emit_count(i, in_fps, out_fps, emitted)
@@ -1028,7 +1202,16 @@ pub fn emit_video_frames(
             data: frames[i].data.clone()
         }
         let filtered = if filters.len() > 0u64 { bffmpeg.avfilter.video.apply_chain(filters, move base)? } else { base }
-        let final_f = if target_pix is .Some(tpf) { bffmpeg.swscale.scale.convert_pix_fmt(filtered, tpf)? } else { filtered }
+        let converted = if target_pix is .Some(tpf) { bffmpeg.swscale.scale.convert_pix_fmt(filtered, tpf)? } else { filtered }
+        if stream_w == 0u32 {
+            stream_w = converted.width
+            stream_h = converted.height
+        }
+        let final_f = if converted.width != stream_w || converted.height != stream_h {
+            bffmpeg.swscale.scale.scale_frame_sws_bicubic(converted, stream_w, stream_h)?
+        } else {
+            converted
+        }
         for _ in 0u64..copies {
             if opts.max_frames >= 0i64 && emitted.to_i64() >= opts.max_frames { break }
             out_frames.push(bffmpeg.avutil.frame.VideoFrame {
@@ -1046,6 +1229,32 @@ pub fn emit_video_frames(
         fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "no output video frames produced" }
     }
 
+    if out_fmt == "framemd5" || out_fmt == "framecrc" {
+        let f0 = out_frames[0]
+        let hk = if out_fmt == "framemd5" {
+            bffmpeg.avformat.hash_muxer.FrameHashKind.FrameMd5
+        } else {
+            bffmpeg.avformat.hash_muxer.FrameHashKind.FrameCrc
+        }
+        let text_out = std.bytes.Bytes.with_capacity(2048u64)
+        bffmpeg.avformat.hash_muxer.write_framehash_video_header(
+            mut text_out, hk, opts.bitexact, out_fps.den, out_fps.num, "rawvideo", f0.width, f0.height, 1i64, 1i64
+        )
+        for fi in 0u64..out_frames.len() {
+            let f = out_frames[fi]
+            if out_fmt == "framemd5" {
+                bffmpeg.avformat.hash_muxer.write_framemd5_packet(mut text_out, 0u64, fi.to_i64(), fi.to_i64(), 1i64, f.data.view_of())
+            } else {
+                bffmpeg.avformat.hash_muxer.write_framecrc_packet(mut text_out, 0u64, fi.to_i64(), fi.to_i64(), 1i64, f.data.view_of())
+            }
+        }
+        if opts.output_path == "-" || opts.output_path.is_empty() {
+            std.sys.Stdio.write_out(text_out.view_of())?
+        } else {
+            write_all_file(opts.output_path, text_out.view_of())?
+        }
+        return
+    }
     if out_fmt == "null" { return }
     if out_fmt == "crc" {
         let crc: u32 = 1u32

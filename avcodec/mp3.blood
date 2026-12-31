@@ -463,9 +463,16 @@ priv fn decode_mp3_file_fmt(data: [u8], as_f32: bool) -> (Vec<u8>, u32, u16) fai
             pos += 1u64
             continue
         }
-        if pos + hdr.frame_bytes > n { break }
-        let frame = data[pos..(pos + hdr.frame_bytes)]
-        pos += hdr.frame_bytes
+        let side_off: u64 = if hdr.has_crc { 6u64 } else { 4u64 }
+        let side_bytes: u64 = if hdr.mpeg_version == 1u8 {
+            if hdr.channels == 1u16 { 17u64 } else { 32u64 }
+        } else {
+            if hdr.channels == 1u16 { 9u64 } else { 17u64 }
+        }
+        if pos + side_off + side_bytes > n { break }
+        let frame_end = if pos + hdr.frame_bytes <= n { pos + hdr.frame_bytes } else { n }
+        let frame = data[pos..frame_end]
+        pos = frame_end
 
         if !got_any {
             out_sr = hdr.sample_rate
@@ -474,12 +481,6 @@ priv fn decode_mp3_file_fmt(data: [u8], as_f32: bool) -> (Vec<u8>, u32, u16) fai
             if is_xing_or_info_frame(frame) { continue }
         }
 
-        let side_off: u64 = if hdr.has_crc { 6u64 } else { 4u64 }
-        let side_bytes: u64 = if hdr.mpeg_version == 1u8 {
-            if hdr.channels == 1u16 { 17u64 } else { 32u64 }
-        } else {
-            if hdr.channels == 1u16 { 9u64 } else { 17u64 }
-        }
         if side_off + side_bytes > frame.len() { continue }
 
         let sbr = bffmpeg.avcodec.audio_dsp.br_msb_new(side_bytes)
@@ -561,16 +562,8 @@ priv fn decode_mp3_file_fmt(data: [u8], as_f32: bool) -> (Vec<u8>, u32, u16) fai
         for bi in main_off..frame.len() {
             reservoir.push(frame[bi])
         }
-        if main_data_begin > prev_res_len {
-            // Not enough reservoir yet (first frame after seek); keep tail and continue
-            if reservoir.len() > 2048u64 {
-                let keep = reservoir.slice(reservoir.len() - 2048u64, reservoir.len())
-                reservoir = keep
-            }
-            continue
-        }
-        let main_start = prev_res_len - main_data_begin
-        let md = reservoir.view_of()[main_start..reservoir.len()]
+        let bit_offset: i64 = (prev_res_len.to_i64() - main_data_begin.to_i64()) * 8i64
+        let md = reservoir.view_of()
         let mbr = bffmpeg.avcodec.audio_dsp.br_msb_new(md.len())
 
         let sf_long = Vec.filled<u32>(2u64 * 22u64, 0u32)
@@ -580,10 +573,18 @@ priv fn decode_mp3_file_fmt(data: [u8], as_f32: bool) -> (Vec<u8>, u32, u16) fai
             let xr_ch0 = Vec.filled<f64>(576u64, 0.0f64)
             let xr_ch1 = Vec.filled<f64>(576u64, 0.0f64)
 
+            if bit_offset < 0i64 {
+                for ch in 0u64..hdr.channels.to_u64() {
+                    let gi = grs[gr * hdr.channels.to_u64() + ch]
+                    bit_offset += gi.part2_3_length.to_i64()
+                }
+            } else {
+            mbr.pos_bits = bit_offset.to_u64()
             for ch in 0u64..hdr.channels.to_u64() {
                 let gi = grs[gr * hdr.channels.to_u64() + ch]
                 let start_bit = mbr.pos_bits
                 let end_bit = start_bit + gi.part2_3_length.to_u64()
+                bit_offset += gi.part2_3_length.to_i64()
 
                 // 1. Read scalefactors (MPEG-1)
                 if hdr.mpeg_version == 1u8 {
@@ -769,6 +770,7 @@ priv fn decode_mp3_file_fmt(data: [u8], as_f32: bool) -> (Vec<u8>, u32, u16) fai
 
                 if ch == 0u64 { xr_ch0 = xr } else { xr_ch1 = xr }
             }
+            }
 
             // 4. Mid-Side stereo decoding (mode == 1 && (mode_ext & 2) != 0)
             if hdr.channels == 2u16 && hdr.mode == 1u8 && (hdr.mode_ext & 2u8) != 0u8 {
@@ -809,7 +811,7 @@ priv fn decode_mp3_file_fmt(data: [u8], as_f32: bool) -> (Vec<u8>, u32, u16) fai
                 let sb_time = Vec.filled<f64>(32u64 * 18u64, 0.0f64)
                 let out18 = Vec.filled<f64>(18u64, 0.0f64)
                 for sb in 0u64..32u64 {
-                    let bt = if gi.window_switching && gi.block_type == 2u32 && gi.mixed_block && sb < 2u64 {
+                    let bt = if gi.window_switching && gi.mixed_block && sb < 2u64 {
                         0u32
                     } else if gi.window_switching {
                         gi.block_type

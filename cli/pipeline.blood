@@ -23,6 +23,9 @@ priv enum InputKind {
     Aac
     H264
     Ivf
+    Av1Obu
+    MpegTs
+    Mxf
     Y4m
     Avi
     Image
@@ -63,7 +66,13 @@ priv fn detect_input_kind(forced_fmt: str, path: str, head: [u8]) -> InputKind f
         if f == "mp3" { return InputKind.Mp3 }
         if f == "aac" || f == "adts" { return InputKind.Aac }
         if f == "h264" || f == "264" { return InputKind.H264 }
-        if f == "ivf" || f == "vp9" || f == "av1" { return InputKind.Ivf }
+        if f == "mxf" { return InputKind.Mxf }
+        if f == "obu" { return InputKind.Av1Obu }
+        if f == "av1" {
+            if bffmpeg.avformat.ivf.is_ivf(head) { return InputKind.Ivf }
+            return InputKind.Av1Obu
+        }
+        if f == "ivf" || f == "vp9" { return InputKind.Ivf }
         if f == "yuv4mpegpipe" || f == "y4m" { return InputKind.Y4m }
         if f == "avi" { return InputKind.Avi }
         if f == "image2" || is_image_ext(f) { return InputKind.Image }
@@ -110,6 +119,14 @@ priv fn detect_input_kind(forced_fmt: str, path: str, head: [u8]) -> InputKind f
     if bffmpeg.avformat.ivf.is_ivf(head) {
         return InputKind.Ivf
     }
+    if bffmpeg.avformat.mxf.is_mxf(head) {
+        return InputKind.Mxf
+    }
+    let ext_pre = ext_lower(path)
+    if ext_pre == "obu" { return InputKind.Av1Obu }
+    if bffmpeg.avformat.mpegts.is_mpegts(head) {
+        return InputKind.MpegTs
+    }
     if bffmpeg.avcodec.h264.is_annexb_h264(head) {
         return InputKind.H264
     }
@@ -126,7 +143,8 @@ priv fn detect_input_kind(forced_fmt: str, path: str, head: [u8]) -> InputKind f
     let ext = ext_lower(path)
     if ext == "mp3" { return InputKind.Mp3 }
     if ext == "aac" { return InputKind.Aac }
-    if ext == "h264" || ext == "264" { return InputKind.H264 }
+    if ext == "h264" || ext == "264" || ext == "jsv" || ext == "26l" || ext == "avc" || ext == "jvt" { return InputKind.H264 }
+    if ext == "mxf" { return InputKind.Mxf }
     if ext == "ivf" { return InputKind.Ivf }
     if ext == "mkv" || ext == "webm" || ext == "mka" { return InputKind.Mkv }
     if ext == "ogg" || ext == "opus" || ext == "oga" || ext == "ogv" { return InputKind.Ogg }
@@ -778,12 +796,26 @@ pub fn run_probe(opts: bffmpeg.cli.args.CliOptions) needs { std.sys.Fs, std.sys.
             let b = bffmpeg.cli.pipeline_m2.probe_aac(opts.input_path, file_size, opts.json_output)?
             out.push_bytes(b.view_of())
         }
+        InputKind.MpegTs => {
+            let raw = bffmpeg.cli.pipeline_m2.read_all_file(opts.input_path)?
+            let ts = bffmpeg.avformat.mpegts.demux_mpegts(raw.view_of())?
+            out.push_str("Input #0, mpegts, from '${opts.input_path}':\n  Packets: ${ts.packet_count}\n")
+        }
+        InputKind.Mxf => {
+            let raw = bffmpeg.cli.pipeline_m2.read_all_file(opts.input_path)?
+            let pkts = bffmpeg.avformat.mxf.extract_mxf_video_packets(raw.view_of())
+            out.push_str("Input #0, mxf, from '${opts.input_path}':\n  Video packets: ${pkts.len()}\n")
+        }
         InputKind.H264 => {
             let b = bffmpeg.cli.pipeline_m2.probe_h264(opts.input_path, file_size, opts.json_output)?
             out.push_bytes(b.view_of())
         }
         InputKind.Ivf => {
             let b = bffmpeg.cli.pipeline_m2.probe_ivf(opts.input_path, file_size, opts.json_output)?
+            out.push_bytes(b.view_of())
+        }
+        InputKind.Av1Obu => {
+            let b = bffmpeg.cli.pipeline_m2.probe_obu(opts.input_path, file_size, opts.json_output)?
             out.push_bytes(b.view_of())
         }
         InputKind.RawPcm => {
@@ -1177,11 +1209,36 @@ pub fn run_transcode(opts: bffmpeg.cli.args.CliOptions) needs { std.sys.Fs, std.
         InputKind.Aac => {
             bffmpeg.cli.pipeline_m2.run_aac_source(opts, out_fmt)?
         }
+        InputKind.MpegTs => {
+            let raw = bffmpeg.cli.pipeline_m2.read_all_file(opts.input_path)?
+            let ts = bffmpeg.avformat.mpegts.demux_mpegts(raw.view_of())?
+            if ts.has_audio && (out_fmt == "wav" || out_fmt == "flac" || bffmpeg.avutil.frame.parse_pcm_codec(out_fmt).is_some()) {
+                let (pcm, sr, ch) = if ts.audio_type == bffmpeg.avformat.mpegts.STREAM_TYPE_AAC_LATM {
+                    bffmpeg.avcodec.aac.decode_aac_latm_stream(ts.audio_stream.view_of())?
+                } else if ts.audio_type == bffmpeg.avformat.mpegts.STREAM_TYPE_AAC {
+                    bffmpeg.avcodec.aac.decode_aac_adts(ts.audio_stream.view_of())?
+                } else {
+                    bffmpeg.avcodec.mp3.decode_mp3_file(ts.audio_stream.view_of())?
+                }
+                bffmpeg.cli.pipeline_m2.emit_hash_or_wav(pcm.view_of(), sr, ch, 16u16, out_fmt, opts.output_path, opts)?
+            } else if ts.has_video {
+                let frames = bffmpeg.avcodec.h264.decode_annexb(ts.video_stream.view_of())?
+                bffmpeg.cli.pipeline_m2.emit_video_frames(frames, 25i64, 1i64, out_fmt, opts)?
+            } else {
+                fail bffmpeg.avutil.error.AvError.Unsupported { msg: "MPEG-TS stream has no decodable track for output '$out_fmt'" }
+            }
+        }
         InputKind.H264 => {
             bffmpeg.cli.pipeline_m2.run_h264_source(opts, out_fmt)?
         }
+        InputKind.Mxf => {
+            bffmpeg.cli.pipeline_m2.run_mxf_source(opts, out_fmt)?
+        }
         InputKind.Ivf => {
             bffmpeg.cli.pipeline_m2.run_ivf_source(opts, out_fmt)?
+        }
+        InputKind.Av1Obu => {
+            bffmpeg.cli.pipeline_m2.run_obu_source(opts, out_fmt)?
         }
         InputKind.Y4m => {
             validate_single_stream_map(opts.map_specs, true)?
@@ -3964,22 +4021,76 @@ priv fn run_mp4_source(
         return
     }
 
-    if out_fmt_str == "y4m" || out_fmt_str == "yuv4mpegpipe" || out_fmt_str == "rawvideo" || out_fmt_str == "avi" || out_fmt_str == "mkv" || out_fmt_str == "matroska" {
+    if out_fmt_str == "y4m" || out_fmt_str == "yuv4mpegpipe" || out_fmt_str == "rawvideo" || out_fmt_str == "avi" || out_fmt_str == "mkv" || out_fmt_str == "matroska" || out_fmt_str == "framecrc" || out_fmt_str == "framemd5" {
         for ti in selected {
             let tr = mp4.tracks[ti]
             if tr.handler_type == "vide" && (tr.codec_tag == "avc1" || tr.codec_tag == "avc3") {
-                let (nal_len_size, nalus) = bffmpeg.avcodec.h264.parse_avcc_from_stsd(tr.stsd_payload.view_of())?
+                let entries = bffmpeg.avcodec.h264.parse_all_avcc_from_stsd(tr.stsd_payload.view_of())?
+                let dec = bffmpeg.avcodec.h264_dec.h264_decoder_new()
+                dec.container_w = tr.width.to_i32()
+                dec.container_h = tr.height.to_i32()
+                let frames: Vec<bffmpeg.avutil.frame.VideoFrame> = []
                 let sbuf = std.bytes.Bytes.with_capacity(65536u64)
-                let lim = if opts.max_frames >= 0i64 && opts.max_frames.to_u64() < tr.samples.len() { opts.max_frames.to_u64() } else { tr.samples.len() }
-                for si in 0u64..lim {
+                let active_sdi: u32 = 0u32
+                let nal_len_size: u64 = entries[0u64].nal_len_size
+                for si in 0u64..tr.samples.len() {
                     let smp = tr.samples[si]
+                    let sdi = if smp.sdi > 0u32 && smp.sdi.to_u64() <= entries.len() { smp.sdi } else { 1u32 }
+                    if sdi != active_sdi {
+                        active_sdi = sdi
+                        let ent = entries[(sdi - 1u32).to_u64()]
+                        nal_len_size = ent.nal_len_size
+                        for k in 0u64..ent.nalus.len() {
+                            bffmpeg.avcodec.h264_dec.h264_feed_nalu(mut dec, ent.nalus[k])
+                        }
+                    }
                     sbuf.clear()
                     let _ = std.sys.Fs.read_at(fd, smp.offset, smp.size.to_u64(), mut sbuf)?
-                    bffmpeg.avcodec.h264.append_avcc_sample_nalus(sbuf.view_of(), nal_len_size, mut nalus)
+                    let pkt_nalus: Vec<Vec<u8>> = []
+                    bffmpeg.avcodec.h264.append_avcc_sample_nalus(sbuf.view_of(), nal_len_size, mut pkt_nalus)
+                    for k in 0u64..pkt_nalus.len() {
+                        bffmpeg.avcodec.h264_dec.h264_feed_nalu(mut dec, pkt_nalus[k])
+                    }
+                    bffmpeg.avcodec.h264_dec.h264_take_frames(mut dec, mut frames)
+                    if opts.max_frames >= 0i64 && frames.len().to_i64() >= opts.max_frames { break }
                 }
-                let frames = bffmpeg.avcodec.h264.decode_nalus(nalus)?
+                if opts.max_frames < 0i64 || frames.len().to_i64() < opts.max_frames {
+                    let tail = bffmpeg.avcodec.h264_dec.h264_decoder_flush(mut dec)
+                    for k in 0u64..tail.len() { frames.push(tail[k].clone()) }
+                }
+                if opts.max_frames >= 0i64 && frames.len().to_i64() > opts.max_frames {
+                    let trimmed: Vec<bffmpeg.avutil.frame.VideoFrame> = []
+                    for k in 0u64..opts.max_frames.to_u64() { trimmed.push(frames[k].clone()) }
+                    frames = trimmed
+                }
                 let (fn_r, fd_r) = mp4_video_fps(tr)
                 bffmpeg.cli.pipeline_m2.emit_video_frames(frames, fn_r.to_i64(), fd_r.to_i64(), out_fmt_str, opts)?
+                return
+            }
+        }
+    }
+
+    if out_fmt_str == "wav" || out_fmt_str == "flac" || bffmpeg.avutil.frame.parse_pcm_codec(out_fmt_str).is_some() {
+        for ti in selected {
+            let tr = mp4.tracks[ti]
+            if tr.handler_type == "soun" && tr.codec_tag == "mp4a" {
+                let asc = bffmpeg.avformat.mp4.extract_esds_asc(tr.stsd_payload.view_of())
+                let dec = if asc.len() > 0u64 {
+                    bffmpeg.avcodec.aac.make_decoder_from_asc(asc.view_of())?
+                } else {
+                    bffmpeg.avcodec.aac.make_decoder(bffmpeg.avcodec.aac.find_sr_idx(tr.sample_rate), tr.channels)
+                }
+                let pcm = std.bytes.Bytes.new()
+                let sbuf = std.bytes.Bytes.with_capacity(8192u64)
+                for si in 0u64..tr.samples.len() {
+                    let smp = tr.samples[si]
+                    if smp.size == 0u32 { continue }
+                    sbuf.clear()
+                    let _ = std.sys.Fs.read_at(fd, smp.offset, smp.size.to_u64(), mut sbuf)?
+                    bffmpeg.avcodec.aac.decode_raw_frame(mut dec, sbuf.view_of(), mut pcm)
+                }
+                let pcm_vec = std.bytes.Bytes.into_vec(move pcm)
+                bffmpeg.cli.pipeline_m2.emit_hash_or_wav(pcm_vec.view_of(), dec.sample_rate, dec.channels, 16u16, out_fmt_str, opts.output_path, opts)?
                 return
             }
         }

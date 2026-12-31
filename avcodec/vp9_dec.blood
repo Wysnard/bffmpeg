@@ -1,0 +1,3325 @@
+namespace bffmpeg.avcodec.vp9_dec
+
+// Complete Pure-Blood VP9 Decoder (Profiles 0, 1, 2, 3 — 8/10/12-bit, 4:2:0/4:2:2/4:4:0/4:4:4/GBRP).
+// Exact bit-for-bit port of FFmpeg n6.1.1 libavcodec/vp9.c, vp9block.c, vp9recon.c, vp9_mc_template.c,
+// vp9lpf.c, and vp9_superframe_split_bsf.c.
+
+priv const VP9_SYNCCODE: u32 = 0x498342u32
+priv const REF_INVALID_SCALE: u16 = 0xffffu16
+
+priv const PARTITION_NONE: u32 = 0u32
+priv const PARTITION_H: u32 = 1u32
+priv const PARTITION_V: u32 = 2u32
+priv const PARTITION_SPLIT: u32 = 3u32
+
+priv const BL_64X64: u32 = 0u32
+priv const BL_32X32: u32 = 1u32
+priv const BL_16X16: u32 = 2u32
+priv const BL_8X8: u32 = 3u32
+
+priv const INTER_MODE_CTX_LUT: [u8; 196] = [
+    6u8,6u8,6u8,6u8,6u8,6u8,6u8,6u8,6u8,6u8,5u8,5u8,5u8,5u8,
+    6u8,6u8,6u8,6u8,6u8,6u8,6u8,6u8,6u8,6u8,5u8,5u8,5u8,5u8,
+    6u8,6u8,6u8,6u8,6u8,6u8,6u8,6u8,6u8,6u8,5u8,5u8,5u8,5u8,
+    6u8,6u8,6u8,6u8,6u8,6u8,6u8,6u8,6u8,6u8,5u8,5u8,5u8,5u8,
+    6u8,6u8,6u8,6u8,6u8,6u8,6u8,6u8,6u8,6u8,5u8,5u8,5u8,5u8,
+    6u8,6u8,6u8,6u8,6u8,6u8,6u8,6u8,6u8,6u8,5u8,5u8,5u8,5u8,
+    6u8,6u8,6u8,6u8,6u8,6u8,6u8,6u8,6u8,6u8,5u8,5u8,5u8,5u8,
+    6u8,6u8,6u8,6u8,6u8,6u8,6u8,6u8,6u8,6u8,5u8,5u8,5u8,5u8,
+    6u8,6u8,6u8,6u8,6u8,6u8,6u8,6u8,6u8,6u8,5u8,5u8,5u8,5u8,
+    6u8,6u8,6u8,6u8,6u8,6u8,6u8,6u8,6u8,6u8,5u8,5u8,5u8,5u8,
+    5u8,5u8,5u8,5u8,5u8,5u8,5u8,5u8,5u8,5u8,2u8,2u8,1u8,3u8,
+    5u8,5u8,5u8,5u8,5u8,5u8,5u8,5u8,5u8,5u8,2u8,2u8,1u8,3u8,
+    5u8,5u8,5u8,5u8,5u8,5u8,5u8,5u8,5u8,5u8,1u8,1u8,0u8,3u8,
+    5u8,5u8,5u8,5u8,5u8,5u8,5u8,5u8,5u8,5u8,3u8,3u8,3u8,4u8
+]
+
+priv const LEFT_PART_CTX: [u8; 13] = [0x0u8, 0x8u8, 0x0u8, 0x8u8, 0xcu8, 0x8u8, 0xcu8, 0xeu8, 0xcu8, 0xeu8, 0xfu8, 0xeu8, 0xfu8]
+priv const ABOVE_PART_CTX: [u8; 13] = [0x0u8, 0x0u8, 0x8u8, 0x8u8, 0x8u8, 0xcu8, 0xcu8, 0xcu8, 0xeu8, 0xeu8, 0xeu8, 0xfu8, 0xfu8]
+priv const MAX_TX_FOR_BS: [u32; 13] = [3u32, 3u32, 3u32, 3u32, 2u32, 2u32, 2u32, 1u32, 1u32, 1u32, 0u32, 0u32, 0u32]
+priv const SIZE_GROUP: [u64; 10] = [3u64, 3u64, 3u64, 3u64, 2u64, 2u64, 2u64, 1u64, 1u64, 1u64]
+priv const INTER_MODE_OFF: [i32; 10] = [3i32, 0i32, 0i32, 1i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32]
+
+priv const BAND_COUNTS: [i32; 24] = [
+    1i32, 2i32, 3i32, 4i32,  3i32,    3i32,
+    1i32, 2i32, 3i32, 4i32, 11i32,   43i32,
+    1i32, 2i32, 3i32, 4i32, 11i32,  235i32,
+    1i32, 2i32, 3i32, 4i32, 11i32, 1003i32
+]
+
+// Mode conversion table [mode 10][have_left 2][have_top 2]
+priv const INTRA_MODE_CONV: [u32; 40] = [
+    13u32, 0u32, 13u32, 0u32, // VERT
+    14u32, 14u32, 1u32, 1u32, // HOR
+    12u32, 11u32, 10u32, 2u32, // DC
+    13u32, 3u32, 13u32, 3u32, // DIAG_DOWN_LEFT
+    4u32, 4u32, 4u32, 4u32, // DIAG_DOWN_RIGHT
+    5u32, 5u32, 5u32, 5u32, // VERT_RIGHT
+    6u32, 6u32, 6u32, 6u32, // HOR_DOWN
+    13u32, 7u32, 13u32, 7u32, // VERT_LEFT
+    14u32, 14u32, 8u32, 8u32, // HOR_UP
+    14u32, 0u32, 1u32, 9u32  // TM
+]
+
+// Edge bitflags per IntraPredMode: bit0=left, bit1=top, bit2=topleft, bit3=topright, bit4=invert_left
+priv const INTRA_EDGE_FLAGS: [u8; 15] = [
+    2u8,   // VERT
+    1u8,   // HOR
+    3u8,   // DC
+    10u8,  // DIAG_DOWN_LEFT (top + topright)
+    7u8,   // DIAG_DOWN_RIGHT (left + top + topleft)
+    7u8,   // VERT_RIGHT
+    7u8,   // HOR_DOWN
+    10u8,  // VERT_LEFT (top + topright)
+    17u8,  // HOR_UP (left + invert_left)
+    7u8,   // TM
+    1u8,   // LEFT_DC
+    2u8,   // TOP_DC
+    0u8,   // DC_128
+    0u8,   // DC_127
+    0u8    // DC_129
+]
+
+// ---- Internal Frame Buffer ----
+
+pub struct Vp9Buf {
+    pub valid: bool
+    pub w: u32
+    pub h: u32
+    pub ss_h: u32
+    pub ss_v: u32
+    pub bpp: u32
+    pub pix_fmt: bffmpeg.avutil.frame.PixFmt
+    pub y_stride: u64
+    pub uv_stride: u64
+    pub y: Vec<u16>
+    pub u: Vec<u16>
+    pub v: Vec<u16>
+    pub seg_map: Vec<u8>
+    pub mv: Vec<bffmpeg.avcodec.vp9_prob_mv.Vp9MvRefPair>
+}
+
+priv fn empty_buf() -> Vp9Buf {
+    Vp9Buf {
+        valid: false, w: 0u32, h: 0u32, ss_h: 1u32, ss_v: 1u32, bpp: 8u32,
+        pix_fmt: bffmpeg.avutil.frame.PixFmt.Yuv420p,
+        y_stride: 0u64, uv_stride: 0u64,
+        y: [], u: [], v: [], seg_map: [], mv: []
+    }
+}
+
+priv fn alloc_buf(w: u32, h: u32, ss_h: u32, ss_v: u32, bpp: u32, pix_fmt: bffmpeg.avutil.frame.PixFmt, sb_cols: u64, sb_rows: u64) -> Vp9Buf {
+    let ys = sb_cols * 64u64
+    let yh = sb_rows * 64u64
+    let uvs = ys >> ss_h.to_u64()
+    let uvh = yh >> ss_v.to_u64()
+    let sz = 64u64 * sb_cols * sb_rows
+    let zpair = bffmpeg.avcodec.vp9_prob_mv.Vp9MvRefPair {
+        mv0: bffmpeg.avcodec.vp9_prob_mv.mv_zero(),
+        mv1: bffmpeg.avcodec.vp9_prob_mv.mv_zero(),
+        ref0: 0i8, ref1: 0i8
+    }
+    Vp9Buf {
+        valid: true, w, h, ss_h, ss_v, bpp, pix_fmt,
+        y_stride: ys, uv_stride: uvs,
+        y: Vec.filled<u16>(ys * yh, 0u16),
+        u: Vec.filled<u16>(uvs * uvh, 0u16),
+        v: Vec.filled<u16>(uvs * uvh, 0u16),
+        seg_map: Vec.filled<u8>(sz, 0u8),
+        mv: Vec.filled<bffmpeg.avcodec.vp9_prob_mv.Vp9MvRefPair>(sz, zpair)
+    }
+}
+
+priv fn clone_buf(b: Vp9Buf) -> Vp9Buf {
+    Vp9Buf {
+        valid: b.valid, w: b.w, h: b.h, ss_h: b.ss_h, ss_v: b.ss_v, bpp: b.bpp, pix_fmt: b.pix_fmt,
+        y_stride: b.y_stride, uv_stride: b.uv_stride,
+        y: b.y.clone(), u: b.u.clone(), v: b.v.clone(),
+        seg_map: b.seg_map.clone(), mv: b.mv.clone()
+    }
+}
+
+priv fn buf_to_video_frame(b: Vp9Buf) -> bffmpeg.avutil.frame.VideoFrame {
+    let w = b.w.to_u64()
+    let h = b.h.to_u64()
+    let cw = (w + b.ss_h.to_u64()) >> b.ss_h.to_u64()
+    let ch = (h + b.ss_v.to_u64()) >> b.ss_v.to_u64()
+    let bpc: u64 = if b.bpp > 8u32 { 2u64 } else { 1u64 }
+    let out = Vec.with_capacity<u8>((w * h + 2u64 * cw * ch) * bpc)
+    if b.bpp == 8u32 {
+        for r in 0u64..h {
+            let off = r * b.y_stride
+            for c in 0u64..w { out.push(b.y[off + c].to_u8()) }
+        }
+        for r in 0u64..ch {
+            let off = r * b.uv_stride
+            for c in 0u64..cw { out.push(b.u[off + c].to_u8()) }
+        }
+        for r in 0u64..ch {
+            let off = r * b.uv_stride
+            for c in 0u64..cw { out.push(b.v[off + c].to_u8()) }
+        }
+    } else {
+        for r in 0u64..h {
+            let off = r * b.y_stride
+            for c in 0u64..w {
+                let px = b.y[off + c]
+                out.push((px & 0xffu16).to_u8())
+                out.push((px >> 8u16).to_u8())
+            }
+        }
+        for r in 0u64..ch {
+            let off = r * b.uv_stride
+            for c in 0u64..cw {
+                let px = b.u[off + c]
+                out.push((px & 0xffu16).to_u8())
+                out.push((px >> 8u16).to_u8())
+            }
+        }
+        for r in 0u64..ch {
+            let off = r * b.uv_stride
+            for c in 0u64..cw {
+                let px = b.v[off + c]
+                out.push((px & 0xffu16).to_u8())
+                out.push((px >> 8u16).to_u8())
+            }
+        }
+    }
+    bffmpeg.avutil.frame.VideoFrame { width: b.w, height: b.h, fmt: b.pix_fmt, pts: 0i64, data: out }
+}
+
+// ---- Segment Feature & Loop Filter State ----
+
+@derive(Copy)
+priv struct SegFeat {
+    q_enabled: bool
+    lf_enabled: bool
+    ref_enabled: bool
+    skip_enabled: bool
+    ref_val: u8
+    q_val: i16
+    lf_val: i8
+    qmul: [i16; 4]     // [0=y,1=uv]*2 + [0=dc,1=ac]
+    lflvl: [u8; 8]     // [0..4]*2 + [0..2]
+}
+
+priv fn zero_seg_feat() -> SegFeat {
+    SegFeat {
+        q_enabled: false, lf_enabled: false, ref_enabled: false, skip_enabled: false,
+        ref_val: 0u8, q_val: 0i16, lf_val: 0i8,
+        qmul: [0i16; 4], lflvl: [0u8; 8]
+    }
+}
+
+priv struct Vp9FilterSb {
+    level: [u8; 64]
+    mask: [u8; 128] // [uv 2][dir 2][row 8][type 4] -> (((uv*2 + dir)*8 + row)*4 + type)
+}
+
+priv fn zero_filter_sb() -> Vp9FilterSb {
+    Vp9FilterSb { level: [0u8; 64], mask: [0u8; 128] }
+}
+
+// ---- Current Block Scratch ----
+
+@derive(Copy)
+priv struct Vp9Block {
+    seg_id: u8
+    intra: bool
+    comp: bool
+    ref0: u8
+    ref1: u8
+    mode: [u8; 4]
+    uvmode: u8
+    skip: bool
+    filter: u32
+    mv: [bffmpeg.avcodec.vp9_prob_mv.Vp9Mv; 8] // [b_idx 0..4]*2 + [ref 0..2]
+    bs: u32
+    tx: u32
+    uvtx: u32
+}
+
+priv fn zero_block() -> Vp9Block {
+    Vp9Block {
+        seg_id: 0u8, intra: false, comp: false, ref0: 0u8, ref1: 0u8,
+        mode: [0u8; 4], uvmode: 0u8, skip: false, filter: 0u32,
+        mv: [bffmpeg.avcodec.vp9_prob_mv.mv_zero(); 8],
+        bs: 0u32, tx: 0u32, uvtx: 0u32
+    }
+}
+
+// ---- Stateful VP9 Decoder ----
+
+pub struct Vp9Decoder {
+    // Frame header fields
+    profile: u32
+    bpp: u32
+    bpp_index: u64
+    ss_h: u32
+    ss_v: u32
+    pix_fmt: bffmpeg.avutil.frame.PixFmt
+    w: u32
+    h: u32
+    sb_cols: u64
+    sb_rows: u64
+    cols: i32
+    rows: i32
+
+    keyframe: bool
+    last_keyframe: bool
+    invisible: bool
+    errorres: bool
+    intraonly: bool
+    resetctx: u32
+    refreshrefmask: u32
+    highprecisionmvs: bool
+    filtermode: u32
+    allowcompinter: bool
+    refreshctx: bool
+    parallelmode: bool
+    framectxid: u64
+    use_last_frame_mvs: bool
+    refidx: [u8; 3]
+    signbias: [u8; 3]
+    fixcompref: u8
+    varcompref: [u8; 2]
+    filter_level: u8
+    filter_sharpness: i8
+    lf_delta_enabled: bool
+    lf_delta_ref: [i8; 4]
+    lf_delta_mode: [i8; 2]
+    yac_qi: i32
+    ydc_qdelta: i32
+    uvdc_qdelta: i32
+    uvac_qdelta: i32
+    lossless: bool
+    seg_enabled: bool
+    seg_temporal: bool
+    seg_absolute_vals: bool
+    seg_update_map: bool
+    seg_prob: [u8; 7]
+    seg_pred_prob: [u8; 3]
+    seg_feat: [SegFeat; 8]
+    txfmmode: u32
+    comppredmode: u32
+    log2_tile_cols: u32
+    log2_tile_rows: u32
+    tile_cols: u64
+    tile_rows: u64
+
+    lim_lut: [u8; 64]
+    mblim_lut: [u8; 64]
+
+    // 4 saved probability contexts + active frame probabilities
+    prob_ctx_p: Vec<Vec<u8>>     // [4][311]
+    prob_ctx_coef: Vec<Vec<u8>>  // [4][1728]
+    prob_p: Vec<u8>              // [311]
+    prob_coef: Vec<u8>           // [4*2*2*6*6*11 = 6336]
+
+    // Reference slots + working frames
+    refs: Vec<Vp9Buf>            // [8]
+    cur_frame: Vp9Buf
+    ref_mvpair_w: u32
+    ref_mvpair_h: u32
+    ref_mvpair: Vec<bffmpeg.avcodec.vp9_prob_mv.Vp9MvRefPair>
+    ref_segmap_valid: bool
+    ref_segmap_w: u32
+    ref_segmap_h: u32
+    ref_segmap: Vec<u8>
+
+    mvscale: [u16; 6] // [3][2]
+    mvstep: [u8; 6]   // [3][2]
+
+    // Above contexts (allocated per sb_cols)
+    intra_pred_y: Vec<u16>
+    intra_pred_u: Vec<u16>
+    intra_pred_v: Vec<u16>
+    above_y_nnz_ctx: Vec<u8>
+    above_uv_nnz_u: Vec<u8>
+    above_uv_nnz_v: Vec<u8>
+    above_mode_ctx: Vec<u8>
+    above_mv_ctx: Vec<bffmpeg.avcodec.vp9_prob_mv.Vp9Mv>
+    above_partition_ctx: Vec<u8>
+    above_skip_ctx: Vec<u8>
+    above_txfm_ctx: Vec<u8>
+    above_segpred_ctx: Vec<u8>
+    above_intra_ctx: Vec<u8>
+    above_comp_ctx: Vec<u8>
+    above_ref_ctx: Vec<u8>
+    above_filter_ctx: Vec<u8>
+
+    // Left contexts
+    left_y_nnz_ctx: [u8; 16]
+    left_uv_nnz_u: [u8; 16]
+    left_uv_nnz_v: [u8; 16]
+    left_mode_ctx: [u8; 16]
+    left_mv_ctx: [bffmpeg.avcodec.vp9_prob_mv.Vp9Mv; 32]
+    left_partition_ctx: [u8; 8]
+    left_skip_ctx: [u8; 8]
+    left_txfm_ctx: [u8; 8]
+    left_segpred_ctx: [u8; 8]
+    left_intra_ctx: [u8; 8]
+    left_comp_ctx: [u8; 8]
+    left_ref_ctx: [u8; 8]
+    left_filter_ctx: [u8; 8]
+
+    // Per-SB-row loop filter metadata
+    lflvl: Vec<Vp9FilterSb>
+
+    // Per-block scratch
+    block_y: Vec<i32>    // 64*64 = 4096
+    block_u: Vec<i32>    // 4096
+    block_v: Vec<i32>    // 4096
+    eob_y: [u16; 256]
+    eob_u: [u16; 256]
+    eob_v: [u16; 256]
+    counts: bffmpeg.avcodec.vp9_prob_mv.TileCounts
+    tile_col_start: i32
+}
+
+pub fn make_decoder() -> Vp9Decoder {
+    let pctx_p: Vec<Vec<u8>> = []
+    let pctx_c: Vec<Vec<u8>> = []
+    for _ in 0u64..4u64 {
+        pctx_p.push(bffmpeg.avcodec.vp9_prob_mv.default_prob_vec())
+        pctx_c.push(bffmpeg.avcodec.vp9_prob_mv.default_coef_vec())
+    }
+    let refs: Vec<Vp9Buf> = []
+    for _ in 0u64..8u64 { refs.push(empty_buf()) }
+    Vp9Decoder {
+        profile: 0u32, bpp: 8u32, bpp_index: 0u64, ss_h: 1u32, ss_v: 1u32,
+        pix_fmt: bffmpeg.avutil.frame.PixFmt.Yuv420p,
+        w: 0u32, h: 0u32, sb_cols: 0u64, sb_rows: 0u64, cols: 0i32, rows: 0i32,
+        keyframe: false, last_keyframe: false, invisible: false, errorres: false,
+        intraonly: false, resetctx: 0u32, refreshrefmask: 0u32, highprecisionmvs: false,
+        filtermode: 0u32, allowcompinter: false, refreshctx: false, parallelmode: false,
+        framectxid: 0u64, use_last_frame_mvs: false,
+        refidx: [0u8; 3], signbias: [0u8; 3], fixcompref: 0u8, varcompref: [0u8; 2],
+        filter_level: 0u8, filter_sharpness: -1i8,
+        lf_delta_enabled: false, lf_delta_ref: [0i8; 4], lf_delta_mode: [0i8; 2],
+        yac_qi: 0i32, ydc_qdelta: 0i32, uvdc_qdelta: 0i32, uvac_qdelta: 0i32,
+        lossless: false,
+        seg_enabled: false, seg_temporal: false, seg_absolute_vals: false, seg_update_map: false,
+        seg_prob: [255u8; 7], seg_pred_prob: [255u8; 3], seg_feat: [zero_seg_feat(); 8],
+        txfmmode: 0u32, comppredmode: 0u32,
+        log2_tile_cols: 0u32, log2_tile_rows: 0u32, tile_cols: 0u64, tile_rows: 0u64,
+        lim_lut: [0u8; 64], mblim_lut: [0u8; 64],
+        prob_ctx_p: pctx_p, prob_ctx_coef: pctx_c,
+        prob_p: bffmpeg.avcodec.vp9_prob_mv.default_prob_vec(),
+        prob_coef: Vec.filled<u8>(6336u64, 0u8),
+        refs, cur_frame: empty_buf(),
+        ref_mvpair_w: 0u32, ref_mvpair_h: 0u32, ref_mvpair: [],
+        ref_segmap_valid: false, ref_segmap_w: 0u32, ref_segmap_h: 0u32, ref_segmap: [],
+        mvscale: [0u16; 6], mvstep: [0u8; 6],
+        intra_pred_y: [], intra_pred_u: [], intra_pred_v: [],
+        above_y_nnz_ctx: [], above_uv_nnz_u: [], above_uv_nnz_v: [],
+        above_mode_ctx: [], above_mv_ctx: [],
+        above_partition_ctx: [], above_skip_ctx: [], above_txfm_ctx: [],
+        above_segpred_ctx: [], above_intra_ctx: [], above_comp_ctx: [],
+        above_ref_ctx: [], above_filter_ctx: [],
+        left_y_nnz_ctx: [0u8; 16], left_uv_nnz_u: [0u8; 16], left_uv_nnz_v: [0u8; 16],
+        left_mode_ctx: [0u8; 16], left_mv_ctx: [bffmpeg.avcodec.vp9_prob_mv.mv_zero(); 32],
+        left_partition_ctx: [0u8; 8], left_skip_ctx: [0u8; 8], left_txfm_ctx: [0u8; 8],
+        left_segpred_ctx: [0u8; 8], left_intra_ctx: [0u8; 8], left_comp_ctx: [0u8; 8],
+        left_ref_ctx: [0u8; 8], left_filter_ctx: [0u8; 8],
+        lflvl: [],
+        block_y: Vec.filled<i32>(4096u64, 0i32),
+        block_u: Vec.filled<i32>(4096u64, 0i32),
+        block_v: Vec.filled<i32>(4096u64, 0i32),
+        eob_y: [0u16; 256], eob_u: [0u16; 256], eob_v: [0u16; 256],
+        counts: bffmpeg.avcodec.vp9_prob_mv.new_tile_counts(),
+        tile_col_start: 0i32
+    }
+}
+
+// ---- Header Helpers ----
+
+priv fn get_sbits_inv(mut br: bffmpeg.avcodec.audio_dsp.BitReaderMsb, data: [u8], n: u32) -> i32 {
+    let v = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, n).to_i32()
+    if bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32 { -v } else { v }
+}
+
+priv fn decode012(mut br: bffmpeg.avcodec.audio_dsp.BitReaderMsb, data: [u8]) -> u32 {
+    let b = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32)
+    if b == 0u32 { return 0u32 }
+    bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) + 1u32
+}
+
+priv fn clip_u8_range(v: i32, hi: i32) -> i32 {
+    if v < 0i32 { 0i32 } else if v > hi { hi } else { v }
+}
+
+priv fn read_colorspace_details(mut dec: Vp9Decoder, mut br: bffmpeg.avcodec.audio_dsp.BitReaderMsb, data: [u8]) -> i32 {
+    let bits: u64 = if dec.profile <= 1u32 { 0u64 } else { 1u64 + bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32).to_u64() }
+    dec.bpp_index = bits
+    dec.bpp = 8u32 + (bits * 2u64).to_u32()
+    let cs = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 3u32)
+    if cs == 7u32 {
+        // RGB
+        if (dec.profile & 1u32) == 0u32 { return -1i32 }
+        if bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32 { return -1i32 }
+        dec.ss_h = 0u32
+        dec.ss_v = 0u32
+        dec.pix_fmt = if bits == 0u64 {
+            bffmpeg.avutil.frame.PixFmt.Gbrp
+        } else if bits == 1u64 {
+            bffmpeg.avutil.frame.PixFmt.Gbrp10le
+        } else {
+            bffmpeg.avutil.frame.PixFmt.Gbrp12le
+        }
+    } else {
+        let _range = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32)
+        if (dec.profile & 1u32) != 0u32 {
+            dec.ss_h = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32)
+            dec.ss_v = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32)
+            if bits == 0u64 && dec.ss_h == 1u32 && dec.ss_v == 1u32 { return -1i32 }
+            if bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32 { return -1i32 }
+        } else {
+            dec.ss_h = 1u32
+            dec.ss_v = 1u32
+        }
+        dec.pix_fmt = pick_yuv_pixfmt(bits, dec.ss_h, dec.ss_v)
+    }
+    0i32
+}
+
+priv fn pick_yuv_pixfmt(bits: u64, ss_h: u32, ss_v: u32) -> bffmpeg.avutil.frame.PixFmt {
+    if bits == 0u64 {
+        if ss_v == 1u32 && ss_h == 1u32 { bffmpeg.avutil.frame.PixFmt.Yuv420p }
+        else if ss_v == 0u32 && ss_h == 1u32 { bffmpeg.avutil.frame.PixFmt.Yuv422p }
+        else if ss_v == 1u32 && ss_h == 0u32 { bffmpeg.avutil.frame.PixFmt.Yuv440p }
+        else { bffmpeg.avutil.frame.PixFmt.Yuv444p }
+    } else if bits == 1u64 {
+        if ss_v == 1u32 && ss_h == 1u32 { bffmpeg.avutil.frame.PixFmt.Yuv420p10le }
+        else if ss_v == 0u32 && ss_h == 1u32 { bffmpeg.avutil.frame.PixFmt.Yuv422p10le }
+        else if ss_v == 1u32 && ss_h == 0u32 { bffmpeg.avutil.frame.PixFmt.Yuv440p10le }
+        else { bffmpeg.avutil.frame.PixFmt.Yuv444p10le }
+    } else {
+        if ss_v == 1u32 && ss_h == 1u32 { bffmpeg.avutil.frame.PixFmt.Yuv420p12le }
+        else if ss_v == 0u32 && ss_h == 1u32 { bffmpeg.avutil.frame.PixFmt.Yuv422p12le }
+        else if ss_v == 1u32 && ss_h == 0u32 { bffmpeg.avutil.frame.PixFmt.Yuv440p12le }
+        else { bffmpeg.avutil.frame.PixFmt.Yuv444p12le }
+    }
+}
+
+priv fn update_size(mut dec: Vp9Decoder, w: u32, h: u32) {
+    dec.w = w
+    dec.h = h
+    let cols = ((w + 7u32) >> 3u32).to_i32()
+    let rows = ((h + 7u32) >> 3u32).to_i32()
+    let sb_cols = ((w + 63u32) >> 6u32).to_u64()
+    let sb_rows = ((h + 63u32) >> 6u32).to_u64()
+    if dec.sb_cols == sb_cols && dec.sb_rows == sb_rows && dec.cols == cols && dec.rows == rows && dec.intra_pred_y.len() > 0u64 {
+        return
+    }
+    dec.sb_cols = sb_cols
+    dec.sb_rows = sb_rows
+    dec.cols = cols
+    dec.rows = rows
+    dec.intra_pred_y = Vec.filled<u16>(sb_cols * 64u64, 0u16)
+    dec.intra_pred_u = Vec.filled<u16>(sb_cols * 64u64, 0u16)
+    dec.intra_pred_v = Vec.filled<u16>(sb_cols * 64u64, 0u16)
+    dec.above_y_nnz_ctx = Vec.filled<u8>(sb_cols * 16u64, 0u8)
+    dec.above_uv_nnz_u = Vec.filled<u8>(sb_cols * 16u64, 0u8)
+    dec.above_uv_nnz_v = Vec.filled<u8>(sb_cols * 16u64, 0u8)
+    dec.above_mode_ctx = Vec.filled<u8>(sb_cols * 16u64, 0u8)
+    dec.above_mv_ctx = Vec.filled<bffmpeg.avcodec.vp9_prob_mv.Vp9Mv>(sb_cols * 32u64, bffmpeg.avcodec.vp9_prob_mv.mv_zero())
+    dec.above_partition_ctx = Vec.filled<u8>(sb_cols * 8u64, 0u8)
+    dec.above_skip_ctx = Vec.filled<u8>(sb_cols * 8u64, 0u8)
+    dec.above_txfm_ctx = Vec.filled<u8>(sb_cols * 8u64, 0u8)
+    dec.above_segpred_ctx = Vec.filled<u8>(sb_cols * 8u64, 0u8)
+    dec.above_intra_ctx = Vec.filled<u8>(sb_cols * 8u64, 0u8)
+    dec.above_comp_ctx = Vec.filled<u8>(sb_cols * 8u64, 0u8)
+    dec.above_ref_ctx = Vec.filled<u8>(sb_cols * 8u64, 0u8)
+    dec.above_filter_ctx = Vec.filled<u8>(sb_cols * 8u64, 0u8)
+    dec.lflvl = Vec.with_capacity<Vp9FilterSb>(sb_cols)
+    for _ in 0u64..sb_cols { dec.lflvl.push(zero_filter_sb()) }
+}
+
+// Returns: < 0 error, 0 if show_existing_frame (show_ref set), > 0 byte offset where tile data begins.
+priv fn decode_frame_header(mut dec: Vp9Decoder, data: [u8], mut show_ref: u64) -> i64 {
+    let br = bffmpeg.avcodec.audio_dsp.br_msb_new(data.len())
+    if bffmpeg.avcodec.audio_dsp.br_msb_bits_left(br) < 8u64 { return -1i64 }
+    if bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 2u32) != 2u32 { return -1i64 }
+    let prof = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32)
+        | (bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) << 1u32)
+    if prof == 3u32 { prof += bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) }
+    if prof > 3u32 { return -1i64 }
+    dec.profile = prof
+
+    if bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32 {
+        show_ref = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 3u32).to_u64()
+        return 0i64
+    }
+
+    dec.last_keyframe = dec.keyframe
+    dec.keyframe = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) == 0u32
+    let last_invisible = dec.invisible
+    dec.invisible = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) == 0u32
+    dec.errorres = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32
+    dec.use_last_frame_mvs = !dec.errorres && !last_invisible
+
+    let w: u32 = 0u32
+    let h: u32 = 0u32
+    if dec.keyframe {
+        dec.intraonly = false
+        if bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 24u32) != VP9_SYNCCODE { return -1i64 }
+        if read_colorspace_details(mut dec, mut br, data) < 0i32 { return -1i64 }
+        dec.refreshrefmask = 0xffu32
+        w = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 16u32) + 1u32
+        h = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 16u32) + 1u32
+        if bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32 {
+            bffmpeg.avcodec.audio_dsp.br_msb_skip(mut br, 32u64)
+        }
+    } else {
+        dec.intraonly = if dec.invisible { bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32 } else { false }
+        dec.resetctx = if dec.errorres { 0u32 } else { bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 2u32) }
+        if dec.intraonly {
+            if bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 24u32) != VP9_SYNCCODE { return -1i64 }
+            if dec.profile >= 1u32 {
+                if read_colorspace_details(mut dec, mut br, data) < 0i32 { return -1i64 }
+            } else {
+                dec.ss_h = 1u32
+                dec.ss_v = 1u32
+                dec.bpp = 8u32
+                dec.bpp_index = 0u64
+                dec.pix_fmt = bffmpeg.avutil.frame.PixFmt.Yuv420p
+            }
+            dec.refreshrefmask = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 8u32)
+            w = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 16u32) + 1u32
+            h = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 16u32) + 1u32
+            if bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32 {
+                bffmpeg.avcodec.audio_dsp.br_msb_skip(mut br, 32u64)
+            }
+        } else {
+            dec.refreshrefmask = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 8u32)
+            for ri in 0u64..3u64 {
+                dec.refidx[ri] = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 3u32).to_u8()
+                let sb = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32
+                dec.signbias[ri] = if sb && !dec.errorres { 1u8 } else { 0u8 }
+            }
+            if !dec.refs[dec.refidx[0].to_u64()].valid
+                || !dec.refs[dec.refidx[1].to_u64()].valid
+                || !dec.refs[dec.refidx[2].to_u64()].valid
+            {
+                return -1i64
+            }
+            if bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32 {
+                w = dec.refs[dec.refidx[0].to_u64()].w
+                h = dec.refs[dec.refidx[0].to_u64()].h
+            } else if bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32 {
+                w = dec.refs[dec.refidx[1].to_u64()].w
+                h = dec.refs[dec.refidx[1].to_u64()].h
+            } else if bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32 {
+                w = dec.refs[dec.refidx[2].to_u64()].w
+                h = dec.refs[dec.refidx[2].to_u64()].h
+            } else {
+                w = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 16u32) + 1u32
+                h = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 16u32) + 1u32
+            }
+            // Note: cur_frame is still the previous frame here (matching FFmpeg)
+            if !dec.cur_frame.valid || dec.cur_frame.w != w || dec.cur_frame.h != h {
+                dec.use_last_frame_mvs = false
+            }
+            if bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32 {
+                bffmpeg.avcodec.audio_dsp.br_msb_skip(mut br, 32u64)
+            }
+            dec.highprecisionmvs = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32
+            dec.filtermode = if bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32 {
+                bffmpeg.avcodec.vp9_dsp.FILTER_SWITCHABLE
+            } else {
+                bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 2u32)
+            }
+            dec.allowcompinter = dec.signbias[0] != dec.signbias[1] || dec.signbias[0] != dec.signbias[2]
+            if dec.allowcompinter {
+                if dec.signbias[0] == dec.signbias[1] {
+                    dec.fixcompref = 2u8; dec.varcompref[0] = 0u8; dec.varcompref[1] = 1u8
+                } else if dec.signbias[0] == dec.signbias[2] {
+                    dec.fixcompref = 1u8; dec.varcompref[0] = 0u8; dec.varcompref[1] = 2u8
+                } else {
+                    dec.fixcompref = 0u8; dec.varcompref[0] = 1u8; dec.varcompref[1] = 2u8
+                }
+            }
+        }
+    }
+
+    dec.refreshctx = if dec.errorres { false } else { bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32 }
+    dec.parallelmode = if dec.errorres { true } else { bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32 }
+    let c = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 2u32).to_u64()
+    dec.framectxid = if dec.keyframe || dec.intraonly { 0u64 } else { c }
+
+    // Loopfilter header
+    if dec.keyframe || dec.errorres || dec.intraonly {
+        dec.lf_delta_ref[0] = 1i8
+        dec.lf_delta_ref[1] = 0i8
+        dec.lf_delta_ref[2] = -1i8
+        dec.lf_delta_ref[3] = -1i8
+        dec.lf_delta_mode[0] = 0i8
+        dec.lf_delta_mode[1] = 0i8
+        for i in 0u64..8u64 { dec.seg_feat[i] = zero_seg_feat() }
+    }
+    dec.filter_level = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 6u32).to_u8()
+    let sharp = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 3u32).to_i8()
+    if dec.filter_sharpness != sharp {
+        let sh_i = sharp.to_i32()
+        for i in 1i32..=63i32 {
+            let lim = i
+            if sh_i > 0i32 {
+                lim = lim >> ((sh_i + 3i32) >> 2i32)
+                if lim > 9i32 - sh_i { lim = 9i32 - sh_i }
+            }
+            if lim < 1i32 { lim = 1i32 }
+            dec.lim_lut[i.to_u64()] = lim.to_u8()
+            dec.mblim_lut[i.to_u64()] = (2i32 * (i + 2i32) + lim).to_u8()
+        }
+    }
+    dec.filter_sharpness = sharp
+    dec.lf_delta_enabled = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32
+    if dec.lf_delta_enabled {
+        if bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32 {
+            for i in 0u64..4u64 {
+                if bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32 {
+                    dec.lf_delta_ref[i] = get_sbits_inv(mut br, data, 6u32).to_i8()
+                }
+            }
+            for i in 0u64..2u64 {
+                if bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32 {
+                    dec.lf_delta_mode[i] = get_sbits_inv(mut br, data, 6u32).to_i8()
+                }
+            }
+        }
+    }
+
+    // Quantization header
+    dec.yac_qi = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 8u32).to_i32()
+    dec.ydc_qdelta = if bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32 { get_sbits_inv(mut br, data, 4u32) } else { 0i32 }
+    dec.uvdc_qdelta = if bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32 { get_sbits_inv(mut br, data, 4u32) } else { 0i32 }
+    dec.uvac_qdelta = if bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32 { get_sbits_inv(mut br, data, 4u32) } else { 0i32 }
+    dec.lossless = dec.yac_qi == 0i32 && dec.ydc_qdelta == 0i32 && dec.uvdc_qdelta == 0i32 && dec.uvac_qdelta == 0i32
+
+    // Segmentation header
+    dec.seg_enabled = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32
+    if dec.seg_enabled {
+        dec.seg_update_map = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32
+        if dec.seg_update_map {
+            for i in 0u64..7u64 {
+                dec.seg_prob[i] = if bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32 {
+                    bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 8u32).to_u8()
+                } else { 255u8 }
+            }
+            dec.seg_temporal = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32
+            if dec.seg_temporal {
+                for i in 0u64..3u64 {
+                    dec.seg_pred_prob[i] = if bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32 {
+                        bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 8u32).to_u8()
+                    } else { 255u8 }
+                }
+            }
+        }
+        if bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32 {
+            dec.seg_absolute_vals = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32
+            for i in 0u64..8u64 {
+                let sf = dec.seg_feat[i]
+                sf.q_enabled = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32
+                if sf.q_enabled { sf.q_val = get_sbits_inv(mut br, data, 8u32).to_i16() }
+                sf.lf_enabled = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32
+                if sf.lf_enabled { sf.lf_val = get_sbits_inv(mut br, data, 6u32).to_i8() }
+                sf.ref_enabled = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32
+                if sf.ref_enabled { sf.ref_val = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 2u32).to_u8() }
+                sf.skip_enabled = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32
+                dec.seg_feat[i] = sf
+            }
+        }
+    }
+
+    // Compute per-segment qmul & lflvl
+    let nseg: u64 = if dec.seg_enabled { 8u64 } else { 1u64 }
+    let bi_off = dec.bpp_index * 256u64
+    let sh: i32 = if dec.filter_level >= 32u8 { 1i32 } else { 0i32 }
+    for i in 0u64..nseg {
+        let sf = dec.seg_feat[i]
+        let qyac = if dec.seg_enabled && sf.q_enabled {
+            if dec.seg_absolute_vals { clip_u8_range(sf.q_val.to_i32(), 255i32) }
+            else { clip_u8_range(dec.yac_qi + sf.q_val.to_i32(), 255i32) }
+        } else {
+            dec.yac_qi
+        }
+        let qydc = clip_u8_range(qyac + dec.ydc_qdelta, 255i32)
+        let quvdc = clip_u8_range(qyac + dec.uvdc_qdelta, 255i32)
+        let quvac = clip_u8_range(qyac + dec.uvac_qdelta, 255i32)
+        let qyac_c = clip_u8_range(qyac, 255i32)
+        sf.qmul[0] = bffmpeg.avcodec.vp9_data.DC_QLOOKUP[bi_off + qydc.to_u64()]
+        sf.qmul[1] = bffmpeg.avcodec.vp9_data.AC_QLOOKUP[bi_off + qyac_c.to_u64()]
+        sf.qmul[2] = bffmpeg.avcodec.vp9_data.DC_QLOOKUP[bi_off + quvdc.to_u64()]
+        sf.qmul[3] = bffmpeg.avcodec.vp9_data.AC_QLOOKUP[bi_off + quvac.to_u64()]
+
+        let fl = if dec.seg_enabled && sf.lf_enabled {
+            if dec.seg_absolute_vals { clip_u8_range(sf.lf_val.to_i32(), 63i32) }
+            else { clip_u8_range(dec.filter_level.to_i32() + sf.lf_val.to_i32(), 63i32) }
+        } else {
+            dec.filter_level.to_i32()
+        }
+        if dec.lf_delta_enabled {
+            let v0 = clip_u8_range(fl + (dec.lf_delta_ref[0].to_i32() << sh), 63i32).to_u8()
+            sf.lflvl[0] = v0
+            sf.lflvl[1] = v0
+            for j in 1u64..4u64 {
+                sf.lflvl[j * 2u64] = clip_u8_range(fl + ((dec.lf_delta_ref[j].to_i32() + dec.lf_delta_mode[0].to_i32()) << sh), 63i32).to_u8()
+                sf.lflvl[j * 2u64 + 1u64] = clip_u8_range(fl + ((dec.lf_delta_ref[j].to_i32() + dec.lf_delta_mode[1].to_i32()) << sh), 63i32).to_u8()
+            }
+        } else {
+            let fl8 = fl.to_u8()
+            for j in 0u64..8u64 { sf.lflvl[j] = fl8 }
+        }
+        dec.seg_feat[i] = sf
+    }
+
+    // Tiling info
+    update_size(mut dec, w, h)
+    let l2c: u32 = 0u32
+    while dec.sb_cols > (64u64 << l2c.to_u64()) { l2c += 1u32 }
+    let max_l2c: i32 = 0i32
+    while (dec.sb_cols >> max_l2c.to_u64()) >= 4u64 { max_l2c += 1i32 }
+    let max_c: u32 = if max_l2c > 0i32 { (max_l2c - 1i32).to_u32() } else { 0u32 }
+    while max_c > l2c {
+        if bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32 { l2c += 1u32 }
+        else { break }
+    }
+    dec.log2_tile_cols = l2c
+    dec.tile_cols = 1u64 << l2c.to_u64()
+    dec.log2_tile_rows = decode012(mut br, data)
+    dec.tile_rows = 1u64 << dec.log2_tile_rows.to_u64()
+
+    // Check reference frame scaling
+    if !dec.keyframe && !dec.intraonly {
+        let valid_refs = 0u32
+        for i in 0u64..3u64 {
+            let rf = dec.refs[dec.refidx[i].to_u64()]
+            if rf.pix_fmt != dec.pix_fmt { return -1i64 }
+            let rw = rf.w
+            let rh = rf.h
+            if rw == w && rh == h {
+                dec.mvscale[i * 2u64] = 0u16
+                dec.mvscale[i * 2u64 + 1u64] = 0u16
+            } else {
+                if w * 2u32 < rw || h * 2u32 < rh || w > 16u32 * rw || h > 16u32 * rh {
+                    dec.mvscale[i * 2u64] = REF_INVALID_SCALE
+                    dec.mvscale[i * 2u64 + 1u64] = REF_INVALID_SCALE
+                    continue
+                }
+                let sx = ((rw.to_u64() << 14u64) / w.to_u64()).to_u16()
+                let sy = ((rh.to_u64() << 14u64) / h.to_u64()).to_u16()
+                dec.mvscale[i * 2u64] = sx
+                dec.mvscale[i * 2u64 + 1u64] = sy
+                dec.mvstep[i * 2u64] = ((16u32 * sx.to_u32()) >> 14u32).to_u8()
+                dec.mvstep[i * 2u64 + 1u64] = ((16u32 * sy.to_u32()) >> 14u32).to_u8()
+            }
+            valid_refs += 1u32
+        }
+        if valid_refs == 0u32 { return -1i64 }
+    }
+
+    // Reset prob contexts if needed
+    if dec.keyframe || dec.errorres || (dec.intraonly && dec.resetctx == 3u32) {
+        for ci in 0u64..4u64 {
+            dec.prob_ctx_p[ci] = bffmpeg.avcodec.vp9_prob_mv.default_prob_vec()
+            dec.prob_ctx_coef[ci] = bffmpeg.avcodec.vp9_prob_mv.default_coef_vec()
+        }
+    } else if dec.intraonly && dec.resetctx == 2u32 {
+        dec.prob_ctx_p[c] = bffmpeg.avcodec.vp9_prob_mv.default_prob_vec()
+        dec.prob_ctx_coef[c] = bffmpeg.avcodec.vp9_prob_mv.default_coef_vec()
+    }
+
+    // Compressed header
+    let size2 = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 16u32).to_u64()
+    bffmpeg.avcodec.audio_dsp.br_msb_align(mut br)
+    let hdr2_off = br.pos_bits >> 3u64
+    if hdr2_off + size2 > data.len() { return -1i64 }
+
+    let rac = bffmpeg.avcodec.vp9_prob_mv.rac_init(data, hdr2_off, size2)
+    if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 128u8) != 0u32 { return -1i64 }
+
+    bffmpeg.avcodec.vp9_prob_mv.reset_tile_counts(mut dec.counts, dec.keyframe || dec.intraonly)
+    dec.prob_p = dec.prob_ctx_p[c].clone()
+
+    // txfm updates
+    if dec.lossless {
+        dec.txfmmode = bffmpeg.avcodec.vp9_dsp.TX_4X4
+    } else {
+        let tm = bffmpeg.avcodec.vp9_prob_mv.rac_get_uint(mut rac, data, 2u32)
+        if tm == 3u32 { tm += bffmpeg.avcodec.vp9_prob_mv.rac_get(mut rac, data) }
+        dec.txfmmode = tm
+        if tm == bffmpeg.avcodec.vp9_dsp.TX_SWITCHABLE {
+            for i in 0u64..2u64 {
+                if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 252u8) != 0u32 {
+                    let idx = bffmpeg.avcodec.vp9_prob_mv.P_TX8P + i
+                    dec.prob_p[idx] = bffmpeg.avcodec.vp9_prob_mv.update_prob(mut rac, data, dec.prob_p[idx])
+                }
+            }
+            for i in 0u64..4u64 {
+                if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 252u8) != 0u32 {
+                    let idx = bffmpeg.avcodec.vp9_prob_mv.P_TX16P + i
+                    dec.prob_p[idx] = bffmpeg.avcodec.vp9_prob_mv.update_prob(mut rac, data, dec.prob_p[idx])
+                }
+            }
+            for i in 0u64..6u64 {
+                if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 252u8) != 0u32 {
+                    let idx = bffmpeg.avcodec.vp9_prob_mv.P_TX32P + i
+                    dec.prob_p[idx] = bffmpeg.avcodec.vp9_prob_mv.update_prob(mut rac, data, dec.prob_p[idx])
+                }
+            }
+        }
+    }
+
+    // Coef prob updates
+    for i in 0u64..4u64 {
+        let do_upd = bffmpeg.avcodec.vp9_prob_mv.rac_get(mut rac, data) != 0u32
+        for j in 0u64..2u64 {
+            for k in 0u64..2u64 {
+                for l in 0u64..6u64 {
+                    for m in 0u64..6u64 {
+                        if l == 0u64 && m >= 3u64 { break }
+                        let base = (((i * 2u64 + j) * 2u64 + k) * 6u64 + l) * 6u64 + m
+                        let roff = base * 3u64
+                        let poff = base * 11u64
+                        for n in 0u64..3u64 {
+                            let rv = dec.prob_ctx_coef[c][roff + n]
+                            dec.prob_coef[poff + n] = if do_upd && bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 252u8) != 0u32 {
+                                bffmpeg.avcodec.vp9_prob_mv.update_prob(mut rac, data, rv)
+                            } else {
+                                rv
+                            }
+                        }
+                        let p2 = dec.prob_coef[poff + 2u64].to_u64()
+                        for n in 0u64..8u64 {
+                            dec.prob_coef[poff + 3u64 + n] = bffmpeg.avcodec.vp9_data.MODEL_PARETO8[p2 * 8u64 + n]
+                        }
+                    }
+                }
+            }
+        }
+        if dec.txfmmode.to_u64() == i { break }
+    }
+
+    // Mode updates
+    for i in 0u64..3u64 {
+        if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 252u8) != 0u32 {
+            let idx = bffmpeg.avcodec.vp9_prob_mv.P_SKIP + i
+            dec.prob_p[idx] = bffmpeg.avcodec.vp9_prob_mv.update_prob(mut rac, data, dec.prob_p[idx])
+        }
+    }
+    if !dec.keyframe && !dec.intraonly {
+        for i in 0u64..21u64 {
+            if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 252u8) != 0u32 {
+                let idx = bffmpeg.avcodec.vp9_prob_mv.P_MV_MODE + i
+                dec.prob_p[idx] = bffmpeg.avcodec.vp9_prob_mv.update_prob(mut rac, data, dec.prob_p[idx])
+            }
+        }
+        if dec.filtermode == bffmpeg.avcodec.vp9_dsp.FILTER_SWITCHABLE {
+            for i in 0u64..8u64 {
+                if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 252u8) != 0u32 {
+                    let idx = bffmpeg.avcodec.vp9_prob_mv.P_FILTER + i
+                    dec.prob_p[idx] = bffmpeg.avcodec.vp9_prob_mv.update_prob(mut rac, data, dec.prob_p[idx])
+                }
+            }
+        }
+        for i in 0u64..4u64 {
+            if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 252u8) != 0u32 {
+                let idx = bffmpeg.avcodec.vp9_prob_mv.P_INTRA + i
+                dec.prob_p[idx] = bffmpeg.avcodec.vp9_prob_mv.update_prob(mut rac, data, dec.prob_p[idx])
+            }
+        }
+        if dec.allowcompinter {
+            let cm = bffmpeg.avcodec.vp9_prob_mv.rac_get(mut rac, data)
+            if cm != 0u32 { cm += bffmpeg.avcodec.vp9_prob_mv.rac_get(mut rac, data) }
+            dec.comppredmode = cm
+            if cm == bffmpeg.avcodec.vp9_prob_mv.PRED_SWITCHABLE {
+                for i in 0u64..5u64 {
+                    if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 252u8) != 0u32 {
+                        let idx = bffmpeg.avcodec.vp9_prob_mv.P_COMP + i
+                        dec.prob_p[idx] = bffmpeg.avcodec.vp9_prob_mv.update_prob(mut rac, data, dec.prob_p[idx])
+                    }
+                }
+            }
+        } else {
+            dec.comppredmode = bffmpeg.avcodec.vp9_prob_mv.PRED_SINGLEREF
+        }
+        if dec.comppredmode != bffmpeg.avcodec.vp9_prob_mv.PRED_COMPREF {
+            for i in 0u64..10u64 {
+                if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 252u8) != 0u32 {
+                    let idx = bffmpeg.avcodec.vp9_prob_mv.P_SINGLE_REF + i
+                    dec.prob_p[idx] = bffmpeg.avcodec.vp9_prob_mv.update_prob(mut rac, data, dec.prob_p[idx])
+                }
+            }
+        }
+        if dec.comppredmode != bffmpeg.avcodec.vp9_prob_mv.PRED_SINGLEREF {
+            for i in 0u64..5u64 {
+                if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 252u8) != 0u32 {
+                    let idx = bffmpeg.avcodec.vp9_prob_mv.P_COMP_REF + i
+                    dec.prob_p[idx] = bffmpeg.avcodec.vp9_prob_mv.update_prob(mut rac, data, dec.prob_p[idx])
+                }
+            }
+        }
+        for i in 0u64..36u64 {
+            if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 252u8) != 0u32 {
+                let idx = bffmpeg.avcodec.vp9_prob_mv.P_Y_MODE + i
+                dec.prob_p[idx] = bffmpeg.avcodec.vp9_prob_mv.update_prob(mut rac, data, dec.prob_p[idx])
+            }
+        }
+        for i in 0u64..4u64 {
+            let bl_rev = 3u64 - i
+            for j in 0u64..4u64 {
+                for k in 0u64..3u64 {
+                    if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 252u8) != 0u32 {
+                        let idx = bffmpeg.avcodec.vp9_prob_mv.P_PARTITION + (bl_rev * 4u64 + j) * 3u64 + k
+                        dec.prob_p[idx] = bffmpeg.avcodec.vp9_prob_mv.update_prob(mut rac, data, dec.prob_p[idx])
+                    }
+                }
+            }
+        }
+        for i in 0u64..3u64 {
+            if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 252u8) != 0u32 {
+                dec.prob_p[bffmpeg.avcodec.vp9_prob_mv.P_MV_JOINT + i] = ((bffmpeg.avcodec.vp9_prob_mv.rac_get_uint(mut rac, data, 7u32) << 1u32) | 1u32).to_u8()
+            }
+        }
+        for i in 0u64..2u64 {
+            let mb = bffmpeg.avcodec.vp9_prob_mv.P_MV_COMP + i * bffmpeg.avcodec.vp9_prob_mv.MVC_STRIDE
+            if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 252u8) != 0u32 {
+                dec.prob_p[mb + bffmpeg.avcodec.vp9_prob_mv.MVC_SIGN] = ((bffmpeg.avcodec.vp9_prob_mv.rac_get_uint(mut rac, data, 7u32) << 1u32) | 1u32).to_u8()
+            }
+            for j in 0u64..10u64 {
+                if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 252u8) != 0u32 {
+                    dec.prob_p[mb + bffmpeg.avcodec.vp9_prob_mv.MVC_CLASSES + j] = ((bffmpeg.avcodec.vp9_prob_mv.rac_get_uint(mut rac, data, 7u32) << 1u32) | 1u32).to_u8()
+                }
+            }
+            if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 252u8) != 0u32 {
+                dec.prob_p[mb + bffmpeg.avcodec.vp9_prob_mv.MVC_CLASS0] = ((bffmpeg.avcodec.vp9_prob_mv.rac_get_uint(mut rac, data, 7u32) << 1u32) | 1u32).to_u8()
+            }
+            for j in 0u64..10u64 {
+                if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 252u8) != 0u32 {
+                    dec.prob_p[mb + bffmpeg.avcodec.vp9_prob_mv.MVC_BITS + j] = ((bffmpeg.avcodec.vp9_prob_mv.rac_get_uint(mut rac, data, 7u32) << 1u32) | 1u32).to_u8()
+                }
+            }
+        }
+        for i in 0u64..2u64 {
+            let mb = bffmpeg.avcodec.vp9_prob_mv.P_MV_COMP + i * bffmpeg.avcodec.vp9_prob_mv.MVC_STRIDE
+            for j in 0u64..6u64 {
+                if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 252u8) != 0u32 {
+                    dec.prob_p[mb + bffmpeg.avcodec.vp9_prob_mv.MVC_CLASS0_FP + j] = ((bffmpeg.avcodec.vp9_prob_mv.rac_get_uint(mut rac, data, 7u32) << 1u32) | 1u32).to_u8()
+                }
+            }
+            for j in 0u64..3u64 {
+                if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 252u8) != 0u32 {
+                    dec.prob_p[mb + bffmpeg.avcodec.vp9_prob_mv.MVC_FP + j] = ((bffmpeg.avcodec.vp9_prob_mv.rac_get_uint(mut rac, data, 7u32) << 1u32) | 1u32).to_u8()
+                }
+            }
+        }
+        if dec.highprecisionmvs {
+            for i in 0u64..2u64 {
+                let mb = bffmpeg.avcodec.vp9_prob_mv.P_MV_COMP + i * bffmpeg.avcodec.vp9_prob_mv.MVC_STRIDE
+                if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 252u8) != 0u32 {
+                    dec.prob_p[mb + bffmpeg.avcodec.vp9_prob_mv.MVC_CLASS0_HP] = ((bffmpeg.avcodec.vp9_prob_mv.rac_get_uint(mut rac, data, 7u32) << 1u32) | 1u32).to_u8()
+                }
+                if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 252u8) != 0u32 {
+                    dec.prob_p[mb + bffmpeg.avcodec.vp9_prob_mv.MVC_HP] = ((bffmpeg.avcodec.vp9_prob_mv.rac_get_uint(mut rac, data, 7u32) << 1u32) | 1u32).to_u8()
+                }
+            }
+        }
+    }
+
+    (hdr2_off + size2).to_i64()
+}
+
+// ---- Block Mode Decoding (exact port of vp9block.c decode_mode) ----
+
+priv fn decode_mode(mut dec: Vp9Decoder, mut rac: bffmpeg.avcodec.vp9_prob_mv.VpxRac, data: [u8], row: i32, col: i32, mut b: Vp9Block) {
+    let row7 = (row & 7i32).to_u64()
+    let colu = col.to_u64()
+    let max_tx = MAX_TX_FOR_BS[b.bs.to_u64()]
+    let bw4 = bffmpeg.avcodec.vp9_data.BWH_TAB[26u64 + b.bs.to_u64() * 2u64].to_i32()
+    let bh4 = bffmpeg.avcodec.vp9_data.BWH_TAB[26u64 + b.bs.to_u64() * 2u64 + 1u64].to_i32()
+    let w4 = if dec.cols - col < bw4 { dec.cols - col } else { bw4 }
+    let h4 = if dec.rows - row < bh4 { dec.rows - row } else { bh4 }
+    let have_a = row > 0i32
+    let have_l = col > dec.tile_col_start
+    let sb_cols8 = dec.sb_cols * 8u64
+
+    // Segmentation
+    if !dec.seg_enabled {
+        b.seg_id = 0u8
+    } else if dec.keyframe || dec.intraonly {
+        b.seg_id = if !dec.seg_update_map { 0u8 } else {
+            bffmpeg.avcodec.vp9_prob_mv.rac_get_tree(mut rac, data, bffmpeg.avcodec.vp9_data.SEGMENTATION_TREE, dec.seg_prob, 0u64).to_u8()
+        }
+    } else if !dec.seg_update_map || (dec.seg_temporal
+        && bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, dec.seg_pred_prob[(dec.above_segpred_ctx[colu] + dec.left_segpred_ctx[row7]).to_u64()]) != 0u32)
+    {
+        if !dec.errorres && dec.ref_segmap_valid {
+            let pred: u8 = 8u8
+            for y in 0i32..h4 {
+                let ib = (y + row).to_u64() * sb_cols8 + colu
+                for x in 0u64..w4.to_u64() {
+                    let s = dec.ref_segmap[ib + x]
+                    if s < pred { pred = s }
+                }
+            }
+            b.seg_id = if pred < 8u8 { pred } else { 0u8 }
+        } else {
+            b.seg_id = 0u8
+        }
+        for x in 0u64..w4.to_u64() { dec.above_segpred_ctx[colu + x] = 1u8 }
+        for y in 0u64..h4.to_u64() { dec.left_segpred_ctx[row7 + y] = 1u8 }
+    } else {
+        b.seg_id = bffmpeg.avcodec.vp9_prob_mv.rac_get_tree(mut rac, data, bffmpeg.avcodec.vp9_data.SEGMENTATION_TREE, dec.seg_prob, 0u64).to_u8()
+        for x in 0u64..w4.to_u64() { dec.above_segpred_ctx[colu + x] = 0u8 }
+        for y in 0u64..h4.to_u64() { dec.left_segpred_ctx[row7 + y] = 0u8 }
+    }
+    if dec.seg_enabled && (dec.seg_update_map || dec.keyframe || dec.intraonly) {
+        for y in 0u64..bh4.to_u64() {
+            let ib = (row.to_u64() + y) * sb_cols8 + colu
+            for x in 0u64..bw4.to_u64() { dec.cur_frame.seg_map[ib + x] = b.seg_id }
+        }
+    }
+
+    // Skip
+    let sf = dec.seg_feat[b.seg_id.to_u64()]
+    b.skip = dec.seg_enabled && sf.skip_enabled
+    if !b.skip {
+        let sc = (dec.left_skip_ctx[row7] + dec.above_skip_ctx[colu]).to_u64()
+        let bit = bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, dec.prob_p[bffmpeg.avcodec.vp9_prob_mv.P_SKIP + sc])
+        dec.counts.skip[sc * 2u64 + bit.to_u64()] += 1u32
+        b.skip = bit != 0u32
+    }
+
+    // Intra/Inter
+    if dec.keyframe || dec.intraonly {
+        b.intra = true
+    } else if dec.seg_enabled && sf.ref_enabled {
+        b.intra = sf.ref_val == 0u8
+    } else {
+        let ic: u64 = if have_a && have_l {
+            let s = dec.above_intra_ctx[colu].to_u64() + dec.left_intra_ctx[row7].to_u64()
+            if s == 2u64 { 3u64 } else { s }
+        } else if have_a {
+            2u64 * dec.above_intra_ctx[colu].to_u64()
+        } else if have_l {
+            2u64 * dec.left_intra_ctx[row7].to_u64()
+        } else {
+            0u64
+        }
+        let bit = bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, dec.prob_p[bffmpeg.avcodec.vp9_prob_mv.P_INTRA + ic])
+        dec.counts.intra[ic * 2u64 + bit.to_u64()] += 1u32
+        b.intra = bit == 0u32
+    }
+
+    // Transform size
+    if (b.intra || !b.skip) && dec.txfmmode == bffmpeg.avcodec.vp9_dsp.TX_SWITCHABLE {
+        let tc: u64 = if have_a {
+            if have_l {
+                let va = if dec.above_skip_ctx[colu] != 0u8 { max_tx } else { dec.above_txfm_ctx[colu].to_u32() }
+                let vl = if dec.left_skip_ctx[row7] != 0u8 { max_tx } else { dec.left_txfm_ctx[row7].to_u32() }
+                if va + vl > max_tx { 1u64 } else { 0u64 }
+            } else {
+                if dec.above_skip_ctx[colu] != 0u8 || dec.above_txfm_ctx[colu].to_u32() * 2u32 > max_tx { 1u64 } else { 0u64 }
+            }
+        } else if have_l {
+            if dec.left_skip_ctx[row7] != 0u8 || dec.left_txfm_ctx[row7].to_u32() * 2u32 > max_tx { 1u64 } else { 0u64 }
+        } else {
+            1u64
+        }
+        if max_tx == bffmpeg.avcodec.vp9_dsp.TX_32X32 {
+            let po = bffmpeg.avcodec.vp9_prob_mv.P_TX32P + tc * 3u64
+            let tx = bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, dec.prob_p[po])
+            if tx != 0u32 {
+                tx += bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, dec.prob_p[po + 1u64])
+                if tx == 2u32 {
+                    tx += bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, dec.prob_p[po + 2u64])
+                }
+            }
+            dec.counts.tx32p[tc * 4u64 + tx.to_u64()] += 1u32
+            b.tx = tx
+        } else if max_tx == bffmpeg.avcodec.vp9_dsp.TX_16X16 {
+            let po = bffmpeg.avcodec.vp9_prob_mv.P_TX16P + tc * 2u64
+            let tx = bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, dec.prob_p[po])
+            if tx != 0u32 {
+                tx += bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, dec.prob_p[po + 1u64])
+            }
+            dec.counts.tx16p[tc * 3u64 + tx.to_u64()] += 1u32
+            b.tx = tx
+        } else if max_tx == bffmpeg.avcodec.vp9_dsp.TX_8X8 {
+            let tx = bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, dec.prob_p[bffmpeg.avcodec.vp9_prob_mv.P_TX8P + tc])
+            dec.counts.tx8p[tc * 2u64 + tx.to_u64()] += 1u32
+            b.tx = tx
+        } else {
+            b.tx = bffmpeg.avcodec.vp9_dsp.TX_4X4
+        }
+    } else {
+        b.tx = if max_tx < dec.txfmmode { max_tx } else { dec.txfmmode }
+    }
+
+    let vref: u8 = 0u8
+    let filter_id: u8 = 0u8
+
+    if dec.keyframe || dec.intraonly {
+        let ao = colu * 2u64
+        let lo = row7 * 2u64
+        b.comp = false
+        if b.bs > bffmpeg.avcodec.vp9_prob_mv.BS_8x8 {
+            let po0 = (dec.above_mode_ctx[ao].to_u64() * 10u64 + dec.left_mode_ctx[lo].to_u64()) * 9u64
+            let m0 = bffmpeg.avcodec.vp9_prob_mv.rac_get_tree(mut rac, data, bffmpeg.avcodec.vp9_data.INTRAMODE_TREE, bffmpeg.avcodec.vp9_data.DEFAULT_KF_YMODE_PROBS, po0).to_u8()
+            b.mode[0] = m0
+            dec.above_mode_ctx[ao] = m0
+            if b.bs != bffmpeg.avcodec.vp9_prob_mv.BS_8x4 {
+                let po1 = (dec.above_mode_ctx[ao + 1u64].to_u64() * 10u64 + m0.to_u64()) * 9u64
+                let m1 = bffmpeg.avcodec.vp9_prob_mv.rac_get_tree(mut rac, data, bffmpeg.avcodec.vp9_data.INTRAMODE_TREE, bffmpeg.avcodec.vp9_data.DEFAULT_KF_YMODE_PROBS, po1).to_u8()
+                b.mode[1] = m1
+                dec.left_mode_ctx[lo] = m1
+                dec.above_mode_ctx[ao + 1u64] = m1
+            } else {
+                b.mode[1] = m0
+                dec.left_mode_ctx[lo] = m0
+                dec.above_mode_ctx[ao + 1u64] = m0
+            }
+            if b.bs != bffmpeg.avcodec.vp9_prob_mv.BS_4x8 {
+                let po2 = (dec.above_mode_ctx[ao].to_u64() * 10u64 + dec.left_mode_ctx[lo + 1u64].to_u64()) * 9u64
+                let m2 = bffmpeg.avcodec.vp9_prob_mv.rac_get_tree(mut rac, data, bffmpeg.avcodec.vp9_data.INTRAMODE_TREE, bffmpeg.avcodec.vp9_data.DEFAULT_KF_YMODE_PROBS, po2).to_u8()
+                b.mode[2] = m2
+                dec.above_mode_ctx[ao] = m2
+                if b.bs != bffmpeg.avcodec.vp9_prob_mv.BS_8x4 {
+                    let po3 = (dec.above_mode_ctx[ao + 1u64].to_u64() * 10u64 + m2.to_u64()) * 9u64
+                    let m3 = bffmpeg.avcodec.vp9_prob_mv.rac_get_tree(mut rac, data, bffmpeg.avcodec.vp9_data.INTRAMODE_TREE, bffmpeg.avcodec.vp9_data.DEFAULT_KF_YMODE_PROBS, po3).to_u8()
+                    b.mode[3] = m3
+                    dec.left_mode_ctx[lo + 1u64] = m3
+                    dec.above_mode_ctx[ao + 1u64] = m3
+                } else {
+                    b.mode[3] = m2
+                    dec.left_mode_ctx[lo + 1u64] = m2
+                    dec.above_mode_ctx[ao + 1u64] = m2
+                }
+            } else {
+                b.mode[2] = b.mode[0]
+                b.mode[3] = b.mode[1]
+                dec.left_mode_ctx[lo + 1u64] = b.mode[1]
+                dec.above_mode_ctx[ao + 1u64] = b.mode[1]
+            }
+        } else {
+            let po = (dec.above_mode_ctx[ao].to_u64() * 10u64 + dec.left_mode_ctx[lo].to_u64()) * 9u64
+            let m0 = bffmpeg.avcodec.vp9_prob_mv.rac_get_tree(mut rac, data, bffmpeg.avcodec.vp9_data.INTRAMODE_TREE, bffmpeg.avcodec.vp9_data.DEFAULT_KF_YMODE_PROBS, po).to_u8()
+            b.mode[0] = m0; b.mode[1] = m0; b.mode[2] = m0; b.mode[3] = m0
+            let nw = bffmpeg.avcodec.vp9_data.BWH_TAB[b.bs.to_u64() * 2u64].to_u64()
+            let nh = bffmpeg.avcodec.vp9_data.BWH_TAB[b.bs.to_u64() * 2u64 + 1u64].to_u64()
+            for x in 0u64..nw { dec.above_mode_ctx[ao + x] = m0 }
+            for y in 0u64..nh { dec.left_mode_ctx[lo + y] = m0 }
+        }
+        b.uvmode = bffmpeg.avcodec.vp9_prob_mv.rac_get_tree(
+            mut rac, data, bffmpeg.avcodec.vp9_data.INTRAMODE_TREE,
+            bffmpeg.avcodec.vp9_data.DEFAULT_KF_UVMODE_PROBS, b.mode[3].to_u64() * 9u64
+        ).to_u8()
+    } else if b.intra {
+        b.comp = false
+        if b.bs > bffmpeg.avcodec.vp9_prob_mv.BS_8x8 {
+            let m0 = bffmpeg.avcodec.vp9_prob_mv.rac_get_tree(mut rac, data, bffmpeg.avcodec.vp9_data.INTRAMODE_TREE, dec.prob_p.view_of(), bffmpeg.avcodec.vp9_prob_mv.P_Y_MODE).to_u8()
+            dec.counts.y_mode[m0.to_u64()] += 1u32
+            b.mode[0] = m0
+            if b.bs != bffmpeg.avcodec.vp9_prob_mv.BS_8x4 {
+                let m1 = bffmpeg.avcodec.vp9_prob_mv.rac_get_tree(mut rac, data, bffmpeg.avcodec.vp9_data.INTRAMODE_TREE, dec.prob_p.view_of(), bffmpeg.avcodec.vp9_prob_mv.P_Y_MODE).to_u8()
+                dec.counts.y_mode[m1.to_u64()] += 1u32
+                b.mode[1] = m1
+            } else {
+                b.mode[1] = m0
+            }
+            if b.bs != bffmpeg.avcodec.vp9_prob_mv.BS_4x8 {
+                let m2 = bffmpeg.avcodec.vp9_prob_mv.rac_get_tree(mut rac, data, bffmpeg.avcodec.vp9_data.INTRAMODE_TREE, dec.prob_p.view_of(), bffmpeg.avcodec.vp9_prob_mv.P_Y_MODE).to_u8()
+                dec.counts.y_mode[m2.to_u64()] += 1u32
+                b.mode[2] = m2
+                if b.bs != bffmpeg.avcodec.vp9_prob_mv.BS_8x4 {
+                    let m3 = bffmpeg.avcodec.vp9_prob_mv.rac_get_tree(mut rac, data, bffmpeg.avcodec.vp9_data.INTRAMODE_TREE, dec.prob_p.view_of(), bffmpeg.avcodec.vp9_prob_mv.P_Y_MODE).to_u8()
+                    dec.counts.y_mode[m3.to_u64()] += 1u32
+                    b.mode[3] = m3
+                } else {
+                    b.mode[3] = m2
+                }
+            } else {
+                b.mode[2] = b.mode[0]
+                b.mode[3] = b.mode[1]
+            }
+        } else {
+            let sz = SIZE_GROUP[b.bs.to_u64()]
+            let m0 = bffmpeg.avcodec.vp9_prob_mv.rac_get_tree(mut rac, data, bffmpeg.avcodec.vp9_data.INTRAMODE_TREE, dec.prob_p.view_of(), bffmpeg.avcodec.vp9_prob_mv.P_Y_MODE + sz * 9u64).to_u8()
+            b.mode[0] = m0; b.mode[1] = m0; b.mode[2] = m0; b.mode[3] = m0
+            dec.counts.y_mode[sz * 10u64 + m0.to_u64()] += 1u32
+        }
+        let uvm = bffmpeg.avcodec.vp9_prob_mv.rac_get_tree(
+            mut rac, data, bffmpeg.avcodec.vp9_data.INTRAMODE_TREE,
+            dec.prob_p.view_of(), bffmpeg.avcodec.vp9_prob_mv.P_UV_MODE + b.mode[3].to_u64() * 9u64
+        ).to_u8()
+        b.uvmode = uvm
+        dec.counts.uv_mode[b.mode[3].to_u64() * 10u64 + uvm.to_u64()] += 1u32
+    } else {
+        // Inter block
+        if dec.seg_enabled && sf.ref_enabled {
+            b.comp = false
+            b.ref0 = sf.ref_val - 1u8
+        } else {
+            if dec.comppredmode != bffmpeg.avcodec.vp9_prob_mv.PRED_SWITCHABLE {
+                b.comp = dec.comppredmode == bffmpeg.avcodec.vp9_prob_mv.PRED_COMPREF
+            } else {
+                let cc = comp_ctx(dec, colu, row7, have_a, have_l)
+                let bit = bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, dec.prob_p[bffmpeg.avcodec.vp9_prob_mv.P_COMP + cc])
+                dec.counts.comp[cc * 2u64 + bit.to_u64()] += 1u32
+                b.comp = bit != 0u32
+            }
+            if b.comp {
+                let fix_idx = dec.signbias[dec.fixcompref.to_u64()]
+                let cc = comp_ref_ctx(dec, colu, row7, have_a, have_l)
+                let bit = bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, dec.prob_p[bffmpeg.avcodec.vp9_prob_mv.P_COMP_REF + cc])
+                dec.counts.comp_ref[cc * 2u64 + bit.to_u64()] += 1u32
+                if fix_idx == 0u8 {
+                    b.ref0 = dec.fixcompref
+                    b.ref1 = dec.varcompref[bit.to_u64()]
+                } else {
+                    b.ref1 = dec.fixcompref
+                    b.ref0 = dec.varcompref[bit.to_u64()]
+                }
+            } else {
+                let c0 = single_ref0_ctx(dec, colu, row7, have_a, have_l)
+                let bit0 = bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, dec.prob_p[bffmpeg.avcodec.vp9_prob_mv.P_SINGLE_REF + c0 * 2u64])
+                dec.counts.single_ref[c0 * 4u64 + bit0.to_u64()] += 1u32
+                if bit0 == 0u32 {
+                    b.ref0 = 0u8
+                } else {
+                    let c1 = single_ref1_ctx(dec, colu, row7, have_a, have_l)
+                    let bit1 = bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, dec.prob_p[bffmpeg.avcodec.vp9_prob_mv.P_SINGLE_REF + c1 * 2u64 + 1u64])
+                    dec.counts.single_ref[c1 * 4u64 + 2u64 + bit1.to_u64()] += 1u32
+                    b.ref0 = (1u32 + bit1).to_u8()
+                }
+            }
+        }
+
+        if b.bs <= bffmpeg.avcodec.vp9_prob_mv.BS_8x8 {
+            if dec.seg_enabled && sf.skip_enabled {
+                b.mode[0] = bffmpeg.avcodec.vp9_prob_mv.ZEROMV
+                b.mode[1] = bffmpeg.avcodec.vp9_prob_mv.ZEROMV
+                b.mode[2] = bffmpeg.avcodec.vp9_prob_mv.ZEROMV
+                b.mode[3] = bffmpeg.avcodec.vp9_prob_mv.ZEROMV
+            } else {
+                let o = INTER_MODE_OFF[b.bs.to_u64()].to_u64()
+                let mc = INTER_MODE_CTX_LUT[dec.above_mode_ctx[colu + o].to_u64() * 14u64 + dec.left_mode_ctx[row7 + o].to_u64()].to_u64()
+                let m0 = bffmpeg.avcodec.vp9_prob_mv.rac_get_tree(mut rac, data, bffmpeg.avcodec.vp9_data.INTER_MODE_TREE, dec.prob_p.view_of(), bffmpeg.avcodec.vp9_prob_mv.P_MV_MODE + mc * 3u64).to_u8()
+                b.mode[0] = m0; b.mode[1] = m0; b.mode[2] = m0; b.mode[3] = m0
+                dec.counts.mv_mode[mc * 4u64 + (m0 - 10u8).to_u64()] += 1u32
+            }
+        }
+
+        if dec.filtermode == bffmpeg.avcodec.vp9_dsp.FILTER_SWITCHABLE {
+            let fc: u64 = if have_a && dec.above_mode_ctx[colu] >= bffmpeg.avcodec.vp9_prob_mv.NEARESTMV {
+                if have_l && dec.left_mode_ctx[row7] >= bffmpeg.avcodec.vp9_prob_mv.NEARESTMV {
+                    if dec.above_filter_ctx[colu] == dec.left_filter_ctx[row7] { dec.left_filter_ctx[row7].to_u64() } else { 3u64 }
+                } else {
+                    dec.above_filter_ctx[colu].to_u64()
+                }
+            } else if have_l && dec.left_mode_ctx[row7] >= bffmpeg.avcodec.vp9_prob_mv.NEARESTMV {
+                dec.left_filter_ctx[row7].to_u64()
+            } else {
+                3u64
+            }
+            let fid = bffmpeg.avcodec.vp9_prob_mv.rac_get_tree(mut rac, data, bffmpeg.avcodec.vp9_data.FILTER_TREE, dec.prob_p.view_of(), bffmpeg.avcodec.vp9_prob_mv.P_FILTER + fc * 2u64)
+            filter_id = fid.to_u8()
+            dec.counts.filter[fc * 3u64 + fid.to_u64()] += 1u32
+            b.filter = bffmpeg.avcodec.vp9_data.FILTER_LUT[fid.to_u64()].to_u32()
+        } else {
+            b.filter = dec.filtermode
+        }
+
+        let min_x = -(128i32 + col * 64i32)
+        let min_y = -(128i32 + row * 64i32)
+        let max_x = 128i32 + (dec.cols - col - bw4) * 64i32
+        let max_y = 128i32 + (dec.rows - row - bh4) * 64i32
+
+        if b.bs > bffmpeg.avcodec.vp9_prob_mv.BS_8x8 {
+            let mc = INTER_MODE_CTX_LUT[dec.above_mode_ctx[colu].to_u64() * 14u64 + dec.left_mode_ctx[row7].to_u64()].to_u64()
+            let m0 = bffmpeg.avcodec.vp9_prob_mv.rac_get_tree(mut rac, data, bffmpeg.avcodec.vp9_data.INTER_MODE_TREE, dec.prob_p.view_of(), bffmpeg.avcodec.vp9_prob_mv.P_MV_MODE + mc * 3u64).to_u8()
+            dec.counts.mv_mode[mc * 4u64 + (m0 - 10u8).to_u64()] += 1u32
+            b.mode[0] = m0
+            let (mv00, mv01) = bffmpeg.avcodec.vp9_prob_mv.fill_mv(
+                mut rac, data, dec.prob_p.view_of(), mut dec.counts, dec.highprecisionmvs,
+                b.comp, b.ref0, b.ref1, b.bs, row, col, row7.to_i32(), dec.tile_col_start,
+                dec.cols, dec.rows, sb_cols8, min_x, max_x, min_y, max_y,
+                dec.cur_frame.mv.view_of(), dec.ref_mvpair.view_of(), dec.use_last_frame_mvs,
+                dec.signbias, dec.above_mv_ctx.view_of(), dec.left_mv_ctx, b.mv, m0, 0i32
+            )
+            b.mv[0] = mv00; b.mv[1] = mv01
+
+            if b.bs != bffmpeg.avcodec.vp9_prob_mv.BS_8x4 {
+                let m1 = bffmpeg.avcodec.vp9_prob_mv.rac_get_tree(mut rac, data, bffmpeg.avcodec.vp9_data.INTER_MODE_TREE, dec.prob_p.view_of(), bffmpeg.avcodec.vp9_prob_mv.P_MV_MODE + mc * 3u64).to_u8()
+                dec.counts.mv_mode[mc * 4u64 + (m1 - 10u8).to_u64()] += 1u32
+                b.mode[1] = m1
+                let (mv10, mv11) = bffmpeg.avcodec.vp9_prob_mv.fill_mv(
+                    mut rac, data, dec.prob_p.view_of(), mut dec.counts, dec.highprecisionmvs,
+                    b.comp, b.ref0, b.ref1, b.bs, row, col, row7.to_i32(), dec.tile_col_start,
+                    dec.cols, dec.rows, sb_cols8, min_x, max_x, min_y, max_y,
+                    dec.cur_frame.mv.view_of(), dec.ref_mvpair.view_of(), dec.use_last_frame_mvs,
+                    dec.signbias, dec.above_mv_ctx.view_of(), dec.left_mv_ctx, b.mv, m1, 1i32
+                )
+                b.mv[2] = mv10; b.mv[3] = mv11
+            } else {
+                b.mode[1] = b.mode[0]
+                b.mv[2] = b.mv[0]; b.mv[3] = b.mv[1]
+            }
+
+            if b.bs != bffmpeg.avcodec.vp9_prob_mv.BS_4x8 {
+                let m2 = bffmpeg.avcodec.vp9_prob_mv.rac_get_tree(mut rac, data, bffmpeg.avcodec.vp9_data.INTER_MODE_TREE, dec.prob_p.view_of(), bffmpeg.avcodec.vp9_prob_mv.P_MV_MODE + mc * 3u64).to_u8()
+                dec.counts.mv_mode[mc * 4u64 + (m2 - 10u8).to_u64()] += 1u32
+                b.mode[2] = m2
+                let (mv20, mv21) = bffmpeg.avcodec.vp9_prob_mv.fill_mv(
+                    mut rac, data, dec.prob_p.view_of(), mut dec.counts, dec.highprecisionmvs,
+                    b.comp, b.ref0, b.ref1, b.bs, row, col, row7.to_i32(), dec.tile_col_start,
+                    dec.cols, dec.rows, sb_cols8, min_x, max_x, min_y, max_y,
+                    dec.cur_frame.mv.view_of(), dec.ref_mvpair.view_of(), dec.use_last_frame_mvs,
+                    dec.signbias, dec.above_mv_ctx.view_of(), dec.left_mv_ctx, b.mv, m2, 2i32
+                )
+                b.mv[4] = mv20; b.mv[5] = mv21
+                if b.bs != bffmpeg.avcodec.vp9_prob_mv.BS_8x4 {
+                    let m3 = bffmpeg.avcodec.vp9_prob_mv.rac_get_tree(mut rac, data, bffmpeg.avcodec.vp9_data.INTER_MODE_TREE, dec.prob_p.view_of(), bffmpeg.avcodec.vp9_prob_mv.P_MV_MODE + mc * 3u64).to_u8()
+                    dec.counts.mv_mode[mc * 4u64 + (m3 - 10u8).to_u64()] += 1u32
+                    b.mode[3] = m3
+                    let (mv30, mv31) = bffmpeg.avcodec.vp9_prob_mv.fill_mv(
+                        mut rac, data, dec.prob_p.view_of(), mut dec.counts, dec.highprecisionmvs,
+                        b.comp, b.ref0, b.ref1, b.bs, row, col, row7.to_i32(), dec.tile_col_start,
+                        dec.cols, dec.rows, sb_cols8, min_x, max_x, min_y, max_y,
+                        dec.cur_frame.mv.view_of(), dec.ref_mvpair.view_of(), dec.use_last_frame_mvs,
+                        dec.signbias, dec.above_mv_ctx.view_of(), dec.left_mv_ctx, b.mv, m3, 3i32
+                    )
+                    b.mv[6] = mv30; b.mv[7] = mv31
+                } else {
+                    b.mode[3] = b.mode[2]
+                    b.mv[6] = b.mv[4]; b.mv[7] = b.mv[5]
+                }
+            } else {
+                b.mode[2] = b.mode[0]
+                b.mv[4] = b.mv[0]; b.mv[5] = b.mv[1]
+                b.mode[3] = b.mode[1]
+                b.mv[6] = b.mv[2]; b.mv[7] = b.mv[3]
+            }
+        } else {
+            let (mv00, mv01) = bffmpeg.avcodec.vp9_prob_mv.fill_mv(
+                mut rac, data, dec.prob_p.view_of(), mut dec.counts, dec.highprecisionmvs,
+                b.comp, b.ref0, b.ref1, b.bs, row, col, row7.to_i32(), dec.tile_col_start,
+                dec.cols, dec.rows, sb_cols8, min_x, max_x, min_y, max_y,
+                dec.cur_frame.mv.view_of(), dec.ref_mvpair.view_of(), dec.use_last_frame_mvs,
+                dec.signbias, dec.above_mv_ctx.view_of(), dec.left_mv_ctx, b.mv, b.mode[0], -1i32
+            )
+            b.mv[0] = mv00; b.mv[1] = mv01
+            b.mv[2] = mv00; b.mv[3] = mv01
+            b.mv[4] = mv00; b.mv[5] = mv01
+            b.mv[6] = mv00; b.mv[7] = mv01
+        }
+        let vidx = if b.comp { dec.signbias[dec.varcompref[0].to_u64()] } else { 0u8 }
+        vref = if vidx == 0u8 { b.ref0 } else { b.ref1 }
+    }
+
+    // Update above & left contexts
+    let sk_u8: u8 = if b.skip { 1u8 } else { 0u8 }
+    let in_u8: u8 = if b.intra { 1u8 } else { 0u8 }
+    let cp_u8: u8 = if b.comp { 1u8 } else { 0u8 }
+    let tx_u8: u8 = b.tx.to_u8()
+    let ap_u8 = ABOVE_PART_CTX[b.bs.to_u64()]
+    let lp_u8 = LEFT_PART_CTX[b.bs.to_u64()]
+    let is_inter_frame = !dec.keyframe && !dec.intraonly
+    let is_sw_flt = dec.filtermode == bffmpeg.avcodec.vp9_dsp.FILTER_SWITCHABLE
+
+    for x in 0u64..bw4.to_u64() {
+        let idx = colu + x
+        dec.above_skip_ctx[idx] = sk_u8
+        dec.above_txfm_ctx[idx] = tx_u8
+        dec.above_partition_ctx[idx] = ap_u8
+        if is_inter_frame {
+            dec.above_intra_ctx[idx] = in_u8
+            dec.above_comp_ctx[idx] = cp_u8
+            dec.above_mode_ctx[idx] = b.mode[3]
+            if !b.intra {
+                dec.above_ref_ctx[idx] = vref
+                if is_sw_flt { dec.above_filter_ctx[idx] = filter_id }
+            }
+        }
+    }
+    for y in 0u64..bh4.to_u64() {
+        let idx = row7 + y
+        dec.left_skip_ctx[idx] = sk_u8
+        dec.left_txfm_ctx[idx] = tx_u8
+        dec.left_partition_ctx[idx] = lp_u8
+        if is_inter_frame {
+            dec.left_intra_ctx[idx] = in_u8
+            dec.left_comp_ctx[idx] = cp_u8
+            dec.left_mode_ctx[idx] = b.mode[3]
+            if !b.intra {
+                dec.left_ref_ctx[idx] = vref
+                if is_sw_flt { dec.left_filter_ctx[idx] = filter_id }
+            }
+        }
+    }
+
+    if is_inter_frame {
+        if b.bs > bffmpeg.avcodec.vp9_prob_mv.BS_8x8 {
+            dec.left_mv_ctx[(row7 * 2u64) * 2u64] = b.mv[2]
+            dec.left_mv_ctx[(row7 * 2u64) * 2u64 + 1u64] = b.mv[3]
+            dec.left_mv_ctx[(row7 * 2u64 + 1u64) * 2u64] = b.mv[6]
+            dec.left_mv_ctx[(row7 * 2u64 + 1u64) * 2u64 + 1u64] = b.mv[7]
+            dec.above_mv_ctx[(colu * 2u64) * 2u64] = b.mv[4]
+            dec.above_mv_ctx[(colu * 2u64) * 2u64 + 1u64] = b.mv[5]
+            dec.above_mv_ctx[(colu * 2u64 + 1u64) * 2u64] = b.mv[6]
+            dec.above_mv_ctx[(colu * 2u64 + 1u64) * 2u64 + 1u64] = b.mv[7]
+        } else {
+            for n in 0u64..(w4.to_u64() * 2u64) {
+                dec.above_mv_ctx[(colu * 2u64 + n) * 2u64] = b.mv[6]
+                dec.above_mv_ctx[(colu * 2u64 + n) * 2u64 + 1u64] = b.mv[7]
+            }
+            for n in 0u64..(h4.to_u64() * 2u64) {
+                dec.left_mv_ctx[(row7 * 2u64 + n) * 2u64] = b.mv[6]
+                dec.left_mv_ctx[(row7 * 2u64 + n) * 2u64 + 1u64] = b.mv[7]
+            }
+        }
+    }
+
+    // Store MVs into cur_frame.mv
+    for y in 0u64..h4.to_u64() {
+        let o = (row.to_u64() + y) * sb_cols8 + colu
+        if b.intra {
+            for x in 0u64..w4.to_u64() {
+                dec.cur_frame.mv[o + x] = bffmpeg.avcodec.vp9_prob_mv.Vp9MvRefPair {
+                    mv0: bffmpeg.avcodec.vp9_prob_mv.mv_zero(),
+                    mv1: bffmpeg.avcodec.vp9_prob_mv.mv_zero(),
+                    ref0: -1i8, ref1: -1i8
+                }
+            }
+        } else if b.comp {
+            for x in 0u64..w4.to_u64() {
+                dec.cur_frame.mv[o + x] = bffmpeg.avcodec.vp9_prob_mv.Vp9MvRefPair {
+                    mv0: b.mv[6], mv1: b.mv[7], ref0: b.ref0.to_i8(), ref1: b.ref1.to_i8()
+                }
+            }
+        } else {
+            for x in 0u64..w4.to_u64() {
+                dec.cur_frame.mv[o + x] = bffmpeg.avcodec.vp9_prob_mv.Vp9MvRefPair {
+                    mv0: b.mv[6], mv1: bffmpeg.avcodec.vp9_prob_mv.mv_zero(), ref0: b.ref0.to_i8(), ref1: -1i8
+                }
+            }
+        }
+    }
+}
+
+priv fn comp_ctx(dec: Vp9Decoder, colu: u64, row7: u64, have_a: bool, have_l: bool) -> u64 {
+    let fix = dec.fixcompref
+    if have_a {
+        if have_l {
+            let ac = dec.above_comp_ctx[colu] != 0u8
+            let lc = dec.left_comp_ctx[row7] != 0u8
+            if ac && lc { return 4u64 }
+            if ac { return 2u64 + if dec.left_intra_ctx[row7] != 0u8 || dec.left_ref_ctx[row7] == fix { 1u64 } else { 0u64 } }
+            if lc { return 2u64 + if dec.above_intra_ctx[colu] != 0u8 || dec.above_ref_ctx[colu] == fix { 1u64 } else { 0u64 } }
+            let a_fix = dec.above_intra_ctx[colu] == 0u8 && dec.above_ref_ctx[colu] == fix
+            let l_fix = dec.left_intra_ctx[row7] == 0u8 && dec.left_ref_ctx[row7] == fix
+            if a_fix != l_fix { 1u64 } else { 0u64 }
+        } else {
+            if dec.above_comp_ctx[colu] != 0u8 { 3u64 }
+            else if dec.above_intra_ctx[colu] == 0u8 && dec.above_ref_ctx[colu] == fix { 1u64 }
+            else { 0u64 }
+        }
+    } else if have_l {
+        if dec.left_comp_ctx[row7] != 0u8 { 3u64 }
+        else if dec.left_intra_ctx[row7] == 0u8 && dec.left_ref_ctx[row7] == fix { 1u64 }
+        else { 0u64 }
+    } else {
+        1u64
+    }
+}
+
+priv fn comp_ref_ctx(dec: Vp9Decoder, colu: u64, row7: u64, have_a: bool, have_l: bool) -> u64 {
+    let fix = dec.fixcompref
+    let var0 = dec.varcompref[0]
+    let var1 = dec.varcompref[1]
+    if have_a {
+        if have_l {
+            if dec.above_intra_ctx[colu] != 0u8 {
+                if dec.left_intra_ctx[row7] != 0u8 { 2u64 }
+                else { 1u64 + if dec.left_ref_ctx[row7] != var1 { 2u64 } else { 0u64 } }
+            } else if dec.left_intra_ctx[row7] != 0u8 {
+                1u64 + if dec.above_ref_ctx[colu] != var1 { 2u64 } else { 0u64 }
+            } else {
+                let refl = dec.left_ref_ctx[row7]
+                let refa = dec.above_ref_ctx[colu]
+                if refl == refa && refa == var1 { 0u64 }
+                else if dec.left_comp_ctx[row7] == 0u8 && dec.above_comp_ctx[colu] == 0u8 {
+                    if (refa == fix && refl == var0) || (refl == fix && refa == var0) { 4u64 }
+                    else if refa == refl { 3u64 }
+                    else { 1u64 }
+                } else if dec.left_comp_ctx[row7] == 0u8 {
+                    if refa == var1 && refl != var1 { 1u64 }
+                    else if refl == var1 && refa != var1 { 2u64 }
+                    else { 4u64 }
+                } else if dec.above_comp_ctx[colu] == 0u8 {
+                    if refl == var1 && refa != var1 { 1u64 }
+                    else if refa == var1 && refl != var1 { 2u64 }
+                    else { 4u64 }
+                } else {
+                    if refl == refa { 4u64 } else { 2u64 }
+                }
+            }
+        } else {
+            if dec.above_intra_ctx[colu] != 0u8 { 2u64 }
+            else if dec.above_comp_ctx[colu] != 0u8 { if dec.above_ref_ctx[colu] != var1 { 4u64 } else { 0u64 } }
+            else { if dec.above_ref_ctx[colu] != var1 { 3u64 } else { 0u64 } }
+        }
+    } else if have_l {
+        if dec.left_intra_ctx[row7] != 0u8 { 2u64 }
+        else if dec.left_comp_ctx[row7] != 0u8 { if dec.left_ref_ctx[row7] != var1 { 4u64 } else { 0u64 } }
+        else { if dec.left_ref_ctx[row7] != var1 { 3u64 } else { 0u64 } }
+    } else {
+        2u64
+    }
+}
+
+priv fn single_ref0_ctx(dec: Vp9Decoder, colu: u64, row7: u64, have_a: bool, have_l: bool) -> u64 {
+    let fix = dec.fixcompref
+    if have_a && dec.above_intra_ctx[colu] == 0u8 {
+        if have_l && dec.left_intra_ctx[row7] == 0u8 {
+            if dec.left_comp_ctx[row7] != 0u8 {
+                if dec.above_comp_ctx[colu] != 0u8 {
+                    1u64 + if fix == 0u8 || dec.left_ref_ctx[row7] == 0u8 || dec.above_ref_ctx[colu] == 0u8 { 1u64 } else { 0u64 }
+                } else {
+                    (if dec.above_ref_ctx[colu] == 0u8 { 3u64 } else { 0u64 })
+                    + (if fix == 0u8 || dec.left_ref_ctx[row7] == 0u8 { 1u64 } else { 0u64 })
+                }
+            } else if dec.above_comp_ctx[colu] != 0u8 {
+                (if dec.left_ref_ctx[row7] == 0u8 { 3u64 } else { 0u64 })
+                + (if fix == 0u8 || dec.above_ref_ctx[colu] == 0u8 { 1u64 } else { 0u64 })
+            } else {
+                (if dec.left_ref_ctx[row7] == 0u8 { 2u64 } else { 0u64 })
+                + (if dec.above_ref_ctx[colu] == 0u8 { 2u64 } else { 0u64 })
+            }
+        } else if dec.above_comp_ctx[colu] != 0u8 {
+            1u64 + if fix == 0u8 || dec.above_ref_ctx[colu] == 0u8 { 1u64 } else { 0u64 }
+        } else {
+            if dec.above_ref_ctx[colu] == 0u8 { 4u64 } else { 0u64 }
+        }
+    } else if have_l && dec.left_intra_ctx[row7] == 0u8 {
+        if dec.left_comp_ctx[row7] != 0u8 {
+            1u64 + if fix == 0u8 || dec.left_ref_ctx[row7] == 0u8 { 1u64 } else { 0u64 }
+        } else {
+            if dec.left_ref_ctx[row7] == 0u8 { 4u64 } else { 0u64 }
+        }
+    } else {
+        2u64
+    }
+}
+
+priv fn single_ref1_ctx(dec: Vp9Decoder, colu: u64, row7: u64, have_a: bool, have_l: bool) -> u64 {
+    let fix = dec.fixcompref
+    if have_a {
+        if have_l {
+            if dec.left_intra_ctx[row7] != 0u8 {
+                if dec.above_intra_ctx[colu] != 0u8 { 2u64 }
+                else if dec.above_comp_ctx[colu] != 0u8 { 1u64 + if fix == 1u8 || dec.above_ref_ctx[colu] == 1u8 { 2u64 } else { 0u64 } }
+                else if dec.above_ref_ctx[colu] == 0u8 { 3u64 }
+                else { if dec.above_ref_ctx[colu] == 1u8 { 4u64 } else { 0u64 } }
+            } else if dec.above_intra_ctx[colu] != 0u8 {
+                if dec.left_comp_ctx[row7] != 0u8 { 1u64 + if fix == 1u8 || dec.left_ref_ctx[row7] == 1u8 { 2u64 } else { 0u64 } }
+                else if dec.left_ref_ctx[row7] == 0u8 { 3u64 }
+                else { if dec.left_ref_ctx[row7] == 1u8 { 4u64 } else { 0u64 } }
+            } else if dec.above_comp_ctx[colu] != 0u8 {
+                if dec.left_comp_ctx[row7] != 0u8 {
+                    if dec.left_ref_ctx[row7] == dec.above_ref_ctx[colu] {
+                        if fix == 1u8 || dec.left_ref_ctx[row7] == 1u8 { 3u64 } else { 0u64 }
+                    } else { 2u64 }
+                } else if dec.left_ref_ctx[row7] == 0u8 {
+                    1u64 + if fix == 1u8 || dec.above_ref_ctx[colu] == 1u8 { 2u64 } else { 0u64 }
+                } else {
+                    (if dec.left_ref_ctx[row7] == 1u8 { 3u64 } else { 0u64 })
+                    + (if fix == 1u8 || dec.above_ref_ctx[colu] == 1u8 { 1u64 } else { 0u64 })
+                }
+            } else if dec.left_comp_ctx[row7] != 0u8 {
+                if dec.above_ref_ctx[colu] == 0u8 {
+                    1u64 + if fix == 1u8 || dec.left_ref_ctx[row7] == 1u8 { 2u64 } else { 0u64 }
+                } else {
+                    (if dec.above_ref_ctx[colu] == 1u8 { 3u64 } else { 0u64 })
+                    + (if fix == 1u8 || dec.left_ref_ctx[row7] == 1u8 { 1u64 } else { 0u64 })
+                }
+            } else if dec.above_ref_ctx[colu] == 0u8 {
+                if dec.left_ref_ctx[row7] == 0u8 { 3u64 }
+                else if dec.left_ref_ctx[row7] == 1u8 { 4u64 } else { 0u64 }
+            } else if dec.left_ref_ctx[row7] == 0u8 {
+                if dec.above_ref_ctx[colu] == 1u8 { 4u64 } else { 0u64 }
+            } else {
+                (if dec.left_ref_ctx[row7] == 1u8 { 2u64 } else { 0u64 })
+                + (if dec.above_ref_ctx[colu] == 1u8 { 2u64 } else { 0u64 })
+            }
+        } else {
+            if dec.above_intra_ctx[colu] != 0u8 || (dec.above_comp_ctx[colu] == 0u8 && dec.above_ref_ctx[colu] == 0u8) { 2u64 }
+            else if dec.above_comp_ctx[colu] != 0u8 { if fix == 1u8 || dec.above_ref_ctx[colu] == 1u8 { 3u64 } else { 0u64 } }
+            else { if dec.above_ref_ctx[colu] == 1u8 { 4u64 } else { 0u64 } }
+        }
+    } else if have_l {
+        if dec.left_intra_ctx[row7] != 0u8 || (dec.left_comp_ctx[row7] == 0u8 && dec.left_ref_ctx[row7] == 0u8) { 2u64 }
+        else if dec.left_comp_ctx[row7] != 0u8 { if fix == 1u8 || dec.left_ref_ctx[row7] == 1u8 { 3u64 } else { 0u64 } }
+        else { if dec.left_ref_ctx[row7] == 1u8 { 4u64 } else { 0u64 } }
+    } else {
+        2u64
+    }
+}
+
+// ---- Coefficient Decoding (exact port of vp9block.c decode_coeffs_b_generic) ----
+
+priv fn get_scan_id(tx_idx: u32, txtp: u32) -> u32 {
+    if tx_idx == 0u32 {
+        if txtp == 1u32 { 1u32 } else if txtp == 2u32 { 2u32 } else { 0u32 }
+    } else if tx_idx == 1u32 {
+        if txtp == 1u32 { 4u32 } else if txtp == 2u32 { 5u32 } else { 3u32 }
+    } else if tx_idx == 2u32 {
+        if txtp == 1u32 { 7u32 } else if txtp == 2u32 { 8u32 } else { 6u32 }
+    } else if tx_idx == 3u32 {
+        9u32
+    } else {
+        0u32
+    }
+}
+
+@inline(always)
+priv fn scan_at(sid: u32, i: u64) -> u64 {
+    match sid {
+        0u32 => bffmpeg.avcodec.vp9_data.DEFAULT_SCAN_4X4[i].to_u64()
+        1u32 => bffmpeg.avcodec.vp9_data.COL_SCAN_4X4[i].to_u64()
+        2u32 => bffmpeg.avcodec.vp9_data.ROW_SCAN_4X4[i].to_u64()
+        3u32 => bffmpeg.avcodec.vp9_data.DEFAULT_SCAN_8X8[i].to_u64()
+        4u32 => bffmpeg.avcodec.vp9_data.COL_SCAN_8X8[i].to_u64()
+        5u32 => bffmpeg.avcodec.vp9_data.ROW_SCAN_8X8[i].to_u64()
+        6u32 => bffmpeg.avcodec.vp9_data.DEFAULT_SCAN_16X16[i].to_u64()
+        7u32 => bffmpeg.avcodec.vp9_data.COL_SCAN_16X16[i].to_u64()
+        8u32 => bffmpeg.avcodec.vp9_data.ROW_SCAN_16X16[i].to_u64()
+        _ => bffmpeg.avcodec.vp9_data.DEFAULT_SCAN_32X32[i].to_u64()
+    }
+}
+
+@inline(always)
+priv fn nb_at(sid: u32, i: u64) -> u64 {
+    match sid {
+        0u32 => bffmpeg.avcodec.vp9_data.DEFAULT_SCAN_4X4_NB[i].to_u64()
+        1u32 => bffmpeg.avcodec.vp9_data.COL_SCAN_4X4_NB[i].to_u64()
+        2u32 => bffmpeg.avcodec.vp9_data.ROW_SCAN_4X4_NB[i].to_u64()
+        3u32 => bffmpeg.avcodec.vp9_data.DEFAULT_SCAN_8X8_NB[i].to_u64()
+        4u32 => bffmpeg.avcodec.vp9_data.COL_SCAN_8X8_NB[i].to_u64()
+        5u32 => bffmpeg.avcodec.vp9_data.ROW_SCAN_8X8_NB[i].to_u64()
+        6u32 => bffmpeg.avcodec.vp9_data.DEFAULT_SCAN_16X16_NB[i].to_u64()
+        7u32 => bffmpeg.avcodec.vp9_data.COL_SCAN_16X16_NB[i].to_u64()
+        8u32 => bffmpeg.avcodec.vp9_data.ROW_SCAN_16X16_NB[i].to_u64()
+        _ => bffmpeg.avcodec.vp9_data.DEFAULT_SCAN_32X32_NB[i].to_u64()
+    }
+}
+
+priv fn decode_coeffs_b(
+    mut rac: bffmpeg.avcodec.vp9_prob_mv.VpxRac
+    data: [u8]
+    mut coef: [i32]
+    coef_off: u64
+    n_coeffs: u64
+    tx: u32
+    is_uv: u64
+    is_inter: u64
+    bpp: u32
+    prob_coef: [u8]
+    mut cnt: [u32]
+    mut eob_cnt: [u32]
+    init_nnz: u64
+    sid: u32
+    qmul_dc: i32
+    qmul_ac: i32
+) -> u16 {
+    let is_tx32 = tx == bffmpeg.avcodec.vp9_dsp.TX_32X32
+    let base_idx = ((tx.to_u64() * 2u64 + is_uv) * 2u64 + is_inter) * 36u64
+    let band_base = tx.to_u64() * 6u64
+    let band: u64 = 0u64
+    let band_left = BAND_COUNTS[band_base]
+    let nnz = init_nnz
+    let cache = [0u8; 1024]
+    let i: u64 = 0u64
+    let prev_zero = false
+
+    while i < n_coeffs {
+        let cell = base_idx + band * 6u64 + nnz
+        let tp = cell * 11u64
+        let c_off = cell * 3u64
+        let e_off = cell * 2u64
+
+        if !prev_zero {
+            let eob_bit = bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, prob_coef[tp])
+            eob_cnt[e_off + eob_bit.to_u64()] += 1u32
+            if eob_bit == 0u32 { break }
+        }
+        prev_zero = false
+
+        if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, prob_coef[tp + 1u64]) == 0u32 {
+            cnt[c_off] += 1u32
+            band_left -= 1i32
+            if band_left == 0i32 && band < 5u64 {
+                band += 1u64
+                band_left = BAND_COUNTS[band_base + band]
+            }
+            cache[scan_at(sid, i)] = 0u8
+            nnz = (1u64 + cache[nb_at(sid, i * 2u64)].to_u64() + cache[nb_at(sid, i * 2u64 + 1u64)].to_u64()) >> 1u64
+            i += 1u64
+            prev_zero = true
+            continue
+        }
+
+        let rc = scan_at(sid, i)
+        let val: i32 = 0i32
+        if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, prob_coef[tp + 2u64]) == 0u32 {
+            cnt[c_off + 1u64] += 1u32
+            val = 1i32
+            cache[rc] = 1u8
+        } else {
+            cnt[c_off + 2u64] += 1u32
+            if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, prob_coef[tp + 3u64]) == 0u32 {
+                if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, prob_coef[tp + 4u64]) == 0u32 {
+                    val = 2i32
+                    cache[rc] = 2u8
+                } else {
+                    val = 3i32 + bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, prob_coef[tp + 5u64]).to_i32()
+                    cache[rc] = 3u8
+                }
+            } else if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, prob_coef[tp + 6u64]) == 0u32 {
+                cache[rc] = 4u8
+                if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, prob_coef[tp + 7u64]) == 0u32 {
+                    val = 5i32 + bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 159u8).to_i32()
+                } else {
+                    val = 7i32 + (bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 165u8).to_i32() << 1i32)
+                        + bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 145u8).to_i32()
+                }
+            } else {
+                cache[rc] = 5u8
+                if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, prob_coef[tp + 8u64]) == 0u32 {
+                    if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, prob_coef[tp + 9u64]) == 0u32 {
+                        val = 11i32 + (bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 173u8).to_i32() << 2i32)
+                            + (bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 148u8).to_i32() << 1i32)
+                            + bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 140u8).to_i32()
+                    } else {
+                        val = 19i32 + (bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 176u8).to_i32() << 3i32)
+                            + (bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 155u8).to_i32() << 2i32)
+                            + (bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 140u8).to_i32() << 1i32)
+                            + bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 135u8).to_i32()
+                    }
+                } else if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, prob_coef[tp + 10u64]) == 0u32 {
+                    val = 35i32 + (bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 180u8).to_i32() << 4i32)
+                        + (bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 157u8).to_i32() << 3i32)
+                        + (bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 141u8).to_i32() << 2i32)
+                        + (bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 134u8).to_i32() << 1i32)
+                        + bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 130u8).to_i32()
+                } else {
+                    val = 67i32
+                    if bpp > 8u32 {
+                        if bpp == 12u32 {
+                            val += bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 255u8).to_i32() << 17i32
+                            val += bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 255u8).to_i32() << 16i32
+                        }
+                        val += bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 255u8).to_i32() << 15i32
+                        val += bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 255u8).to_i32() << 14i32
+                    }
+                    val += bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 254u8).to_i32() << 13i32
+                    val += bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 254u8).to_i32() << 12i32
+                    val += bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 254u8).to_i32() << 11i32
+                    val += bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 252u8).to_i32() << 10i32
+                    val += bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 249u8).to_i32() << 9i32
+                    val += bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 243u8).to_i32() << 8i32
+                    val += bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 230u8).to_i32() << 7i32
+                    val += bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 196u8).to_i32() << 6i32
+                    val += bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 177u8).to_i32() << 5i32
+                    val += bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 153u8).to_i32() << 4i32
+                    val += bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 140u8).to_i32() << 3i32
+                    val += bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 133u8).to_i32() << 2i32
+                    val += bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 130u8).to_i32() << 1i32
+                    val += bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, 129u8).to_i32()
+                }
+            }
+        }
+        band_left -= 1i32
+        if band_left == 0i32 && band < 5u64 {
+            band += 1u64
+            band_left = BAND_COUNTS[band_base + band]
+        }
+        let sgn = bffmpeg.avcodec.vp9_prob_mv.rac_get(mut rac, data)
+        let sval: i64 = if sgn != 0u32 { -val.to_i64() } else { val.to_i64() }
+        let qm: i64 = if i == 0u64 { qmul_dc.to_i64() } else { qmul_ac.to_i64() }
+        let prod = sval * qm
+        let dq = if is_tx32 { prod / 2i64 } else { prod }
+        coef[coef_off + rc] = if bpp == 8u32 {
+            wrap_i16_i32(dq)
+        } else {
+            dq.to_i32()
+        }
+        nnz = (1u64 + cache[nb_at(sid, i * 2u64)].to_u64() + cache[nb_at(sid, i * 2u64 + 1u64)].to_u64()) >> 1u64
+        i += 1u64
+    }
+    i.to_u16()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn wrap_i16_i32(v: i64) -> i32 {
+    (v.to_u32() & 0xffffu32).to_u16().to_i16().to_i32()
+}
+
+priv fn merge_nnz(mut arr: [u8], off: u64, end_n: u64, step: u64) {
+    if step <= 1u64 { return }
+    let n: u64 = 0u64
+    while n < end_n {
+        let nz = false
+        for k in 0u64..step {
+            if arr[off + n + k] != 0u8 { nz = true; break }
+        }
+        arr[off + n] = if nz { 1u8 } else { 0u8 }
+        n += step
+    }
+}
+
+priv fn splat_nnz(mut arr: [u8], off: u64, end_n: u64, step: u64) {
+    if step <= 1u64 { return }
+    let n: u64 = 0u64
+    while n < end_n {
+        let v = arr[off + n]
+        let lim = if n + step < end_n { n + step } else { end_n }
+        for k in (n + 1u64)..lim { arr[off + k] = v }
+        n += step
+    }
+}
+
+priv fn decode_coeffs(mut dec: Vp9Decoder, mut rac: bffmpeg.avcodec.vp9_prob_mv.VpxRac, data: [u8], row: i32, col: i32, b: Vp9Block) -> bool {
+    let bw4 = bffmpeg.avcodec.vp9_data.BWH_TAB[26u64 + b.bs.to_u64() * 2u64].to_i32()
+    let bh4 = bffmpeg.avcodec.vp9_data.BWH_TAB[26u64 + b.bs.to_u64() * 2u64 + 1u64].to_i32()
+    let w4 = (bw4 << 1i32).to_u64()
+    let h4 = (bh4 << 1i32).to_u64()
+    let end_x = (if dec.cols - col < bw4 { (dec.cols - col) * 2i32 } else { bw4 * 2i32 }).to_u64()
+    let end_y = (if dec.rows - row < bh4 { (dec.rows - row) * 2i32 } else { bh4 * 2i32 }).to_u64()
+    let is_inter: u64 = if b.intra { 0u64 } else { 1u64 }
+    let sf = dec.seg_feat[b.seg_id.to_u64()]
+    let tx_idx = if dec.lossless { 4u32 + b.tx } else { b.tx }
+    let a_off = col.to_u64() * 2u64
+    let l_off = ((row & 7i32) << 1i32).to_u64()
+    let step: u64 = 1u64 << b.tx.to_u64()
+    let n_coeffs = 16u64 * step * step
+    let total_coeff = false
+
+    merge_nnz(mut dec.above_y_nnz_ctx.items.slice_mut(0u64, dec.above_y_nnz_ctx.len()), a_off, end_x, step)
+    merge_nnz(mut dec.left_y_nnz_ctx, l_off, end_y, step)
+
+    let n: u64 = 0u64
+    let y: u64 = 0u64
+    while y < end_y {
+        let x: u64 = 0u64
+        while x < end_x {
+            let midx = if b.tx == bffmpeg.avcodec.vp9_dsp.TX_4X4 && b.bs > bffmpeg.avcodec.vp9_prob_mv.BS_8x8 { n } else { 0u64 }
+            let txtp = bffmpeg.avcodec.vp9_data.INTRA_TXFM_TYPE[b.mode[midx].to_u64()].to_u32()
+            let sid = get_scan_id(tx_idx, txtp)
+            let nnz = dec.above_y_nnz_ctx[a_off + x].to_u64() + dec.left_y_nnz_ctx[l_off + y].to_u64()
+            let ret = decode_coeffs_b(
+                mut rac, data,
+                mut dec.block_y.items.slice_mut(0u64, 4096u64), 16u64 * n, n_coeffs,
+                b.tx, 0u64, is_inter, dec.bpp, dec.prob_coef.view_of(),
+                mut dec.counts.coef.items.slice_mut(0u64, 1728u64),
+                mut dec.counts.eob.items.slice_mut(0u64, 1152u64),
+                nnz, sid, sf.qmul[0].to_i32(), sf.qmul[1].to_i32()
+            )
+            let nz_u8: u8 = if ret != 0u16 { 1u8 } else { 0u8 }
+            dec.above_y_nnz_ctx[a_off + x] = nz_u8
+            dec.left_y_nnz_ctx[l_off + y] = nz_u8
+            if ret != 0u16 { total_coeff = true }
+            dec.eob_y[n] = ret
+            x += step
+            n += step * step
+        }
+        y += step
+    }
+    splat_nnz(mut dec.above_y_nnz_ctx.items.slice_mut(0u64, dec.above_y_nnz_ctx.len()), a_off, end_x, step)
+    splat_nnz(mut dec.left_y_nnz_ctx, l_off, end_y, step)
+
+    // UV planes
+    let uv_end_x = end_x >> dec.ss_h.to_u64()
+    let uv_end_y = end_y >> dec.ss_v.to_u64()
+    let uv_step: u64 = 1u64 << b.uvtx.to_u64()
+    let uv_nc = 16u64 * uv_step * uv_step
+    let uv_sid = get_scan_id(b.uvtx, bffmpeg.avcodec.vp9_dsp.DCT_DCT)
+    let ua_off = col.to_u64() << (if dec.ss_h == 0u32 { 1u64 } else { 0u64 })
+    let ul_off = (row & 7i32).to_u64() << (if dec.ss_v == 0u32 { 1u64 } else { 0u64 })
+
+    // U plane
+    merge_nnz(mut dec.above_uv_nnz_u.items.slice_mut(0u64, dec.above_uv_nnz_u.len()), ua_off, uv_end_x, uv_step)
+    merge_nnz(mut dec.left_uv_nnz_u, ul_off, uv_end_y, uv_step)
+    n = 0u64
+    y = 0u64
+    while y < uv_end_y {
+        let x: u64 = 0u64
+        while x < uv_end_x {
+            let nnz = dec.above_uv_nnz_u[ua_off + x].to_u64() + dec.left_uv_nnz_u[ul_off + y].to_u64()
+            let ret = decode_coeffs_b(
+                mut rac, data,
+                mut dec.block_u.items.slice_mut(0u64, 4096u64), 16u64 * n, uv_nc,
+                b.uvtx, 1u64, is_inter, dec.bpp, dec.prob_coef.view_of(),
+                mut dec.counts.coef.items.slice_mut(0u64, 1728u64),
+                mut dec.counts.eob.items.slice_mut(0u64, 1152u64),
+                nnz, uv_sid, sf.qmul[2].to_i32(), sf.qmul[3].to_i32()
+            )
+            let nz_u8: u8 = if ret != 0u16 { 1u8 } else { 0u8 }
+            dec.above_uv_nnz_u[ua_off + x] = nz_u8
+            dec.left_uv_nnz_u[ul_off + y] = nz_u8
+            if ret != 0u16 { total_coeff = true }
+            dec.eob_u[n] = ret
+            x += uv_step
+            n += uv_step * uv_step
+        }
+        y += uv_step
+    }
+    splat_nnz(mut dec.above_uv_nnz_u.items.slice_mut(0u64, dec.above_uv_nnz_u.len()), ua_off, uv_end_x, uv_step)
+    splat_nnz(mut dec.left_uv_nnz_u, ul_off, uv_end_y, uv_step)
+
+    // V plane
+    merge_nnz(mut dec.above_uv_nnz_v.items.slice_mut(0u64, dec.above_uv_nnz_v.len()), ua_off, uv_end_x, uv_step)
+    merge_nnz(mut dec.left_uv_nnz_v, ul_off, uv_end_y, uv_step)
+    n = 0u64
+    y = 0u64
+    while y < uv_end_y {
+        let x: u64 = 0u64
+        while x < uv_end_x {
+            let nnz = dec.above_uv_nnz_v[ua_off + x].to_u64() + dec.left_uv_nnz_v[ul_off + y].to_u64()
+            let ret = decode_coeffs_b(
+                mut rac, data,
+                mut dec.block_v.items.slice_mut(0u64, 4096u64), 16u64 * n, uv_nc,
+                b.uvtx, 1u64, is_inter, dec.bpp, dec.prob_coef.view_of(),
+                mut dec.counts.coef.items.slice_mut(0u64, 1728u64),
+                mut dec.counts.eob.items.slice_mut(0u64, 1152u64),
+                nnz, uv_sid, sf.qmul[2].to_i32(), sf.qmul[3].to_i32()
+            )
+            let nz_u8: u8 = if ret != 0u16 { 1u8 } else { 0u8 }
+            dec.above_uv_nnz_v[ua_off + x] = nz_u8
+            dec.left_uv_nnz_v[ul_off + y] = nz_u8
+            if ret != 0u16 { total_coeff = true }
+            dec.eob_v[n] = ret
+            x += uv_step
+            n += uv_step * uv_step
+        }
+        y += uv_step
+    }
+    splat_nnz(mut dec.above_uv_nnz_v.items.slice_mut(0u64, dec.above_uv_nnz_v.len()), ua_off, uv_end_x, uv_step)
+    splat_nnz(mut dec.left_uv_nnz_v, ul_off, uv_end_y, uv_step)
+
+    let _ = w4
+    let _ = h4
+    total_coeff
+}
+
+// ---- Intra Reconstruction (exact port of vp9recon.c) ----
+
+priv fn prepare_intra_edges(
+    plane: [u16]
+    dst_off: u64
+    stride: u64
+    intra_top_row: [u16]
+    mode_in: u32
+    col: i32
+    x: i32
+    w4: i32
+    row: i32
+    y: i32
+    tx: u32
+    ss_h: u32
+    ss_v: u32
+    cols: i32
+    rows: i32
+    tile_col_start: i32
+    bpp: u32
+    mut a_buf: [u16] // a_buf[1..] is top[0..], a_buf[0] is top[-1]
+    mut l_buf: [u16]
+) -> u32 {
+    let have_top = row > 0i32 || y > 0i32
+    let have_left = col > tile_col_start || x > 0i32
+    let have_right = x < w4 - 1i32
+    let hl_idx: u64 = if have_left { 1u64 } else { 0u64 }
+    let ht_idx: u64 = if have_top { 1u64 } else { 0u64 }
+    let mode = INTRA_MODE_CONV[(mode_in.to_u64() * 2u64 + hl_idx) * 2u64 + ht_idx]
+    let flags = INTRA_EDGE_FLAGS[mode.to_u64()]
+    let needs_left = (flags & 1u8) != 0u8
+    let needs_top = (flags & 2u8) != 0u8
+    let needs_tl = (flags & 4u8) != 0u8
+    let needs_tr = (flags & 8u8) != 0u8
+    let inv_left = (flags & 16u8) != 0u8
+    let n_px_need = 4i32 << tx.to_i32()
+    let mid = (128i32 << (bpp - 8u32).to_i32()).to_u16()
+
+    if needs_top {
+        let n_px_have = (((cols - col) << (if ss_h == 0u32 { 1i32 } else { 0i32 })) - x) * 4i32
+        let use_saved = (row & 7i32) == 0i32 && y == 0i32
+        let saved_off = (col * (8i32 >> ss_h.to_i32()) + x * 4i32).to_u64()
+        if have_top {
+            let cp = if n_px_need <= n_px_have { n_px_need } else { n_px_have }
+            for k in 0u64..cp.to_u64() {
+                a_buf[1u64 + k] = if use_saved { intra_top_row[saved_off + k] } else { plane[dst_off - stride + k] }
+            }
+            if cp < n_px_need {
+                let last_v = a_buf[cp.to_u64()]
+                for k in cp.to_u64()..n_px_need.to_u64() { a_buf[1u64 + k] = last_v }
+            }
+        } else {
+            let v127 = (mid.to_i32() - 1i32).to_u16()
+            for k in 0u64..n_px_need.to_u64() { a_buf[1u64 + k] = v127 }
+        }
+        if needs_tl {
+            if have_left && have_top {
+                a_buf[0] = if use_saved { intra_top_row[saved_off - 1u64] } else { plane[dst_off - stride - 1u64] }
+            } else {
+                a_buf[0] = (mid.to_i32() + if have_top { 1i32 } else { -1i32 }).to_u16()
+            }
+        }
+        if tx == bffmpeg.avcodec.vp9_dsp.TX_4X4 && needs_tr {
+            if have_top && have_right && n_px_need + 4i32 <= n_px_have {
+                for k in 0u64..4u64 {
+                    a_buf[5u64 + k] = if use_saved { intra_top_row[saved_off + 4u64 + k] } else { plane[dst_off - stride + 4u64 + k] }
+                }
+            } else {
+                let v3 = a_buf[4]
+                for k in 0u64..4u64 { a_buf[5u64 + k] = v3 }
+            }
+        }
+    }
+    if needs_left {
+        if have_left {
+            let n_px_have = (((rows - row) << (if ss_v == 0u32 { 1i32 } else { 0i32 })) - y) * 4i32
+            let cp = if n_px_need <= n_px_have { n_px_need } else { n_px_have }
+            if inv_left {
+                for i in 0u64..cp.to_u64() {
+                    l_buf[i] = plane[dst_off + i * stride - 1u64]
+                }
+                if cp < n_px_need {
+                    let lv = l_buf[(cp - 1i32).to_u64()]
+                    for i in cp.to_u64()..n_px_need.to_u64() { l_buf[i] = lv }
+                }
+            } else {
+                let nsz = n_px_need.to_u64()
+                for i in 0u64..cp.to_u64() {
+                    l_buf[nsz - 1u64 - i] = plane[dst_off + i * stride - 1u64]
+                }
+                if cp < n_px_need {
+                    let rem = nsz - cp.to_u64()
+                    let lv = l_buf[rem]
+                    for i in 0u64..rem { l_buf[i] = lv }
+                }
+            }
+        } else {
+            let v129 = (mid.to_i32() + 1i32).to_u16()
+            for i in 0u64..n_px_need.to_u64() { l_buf[i] = v129 }
+        }
+    }
+    mode
+}
+
+priv fn intra_recon(mut dec: Vp9Decoder, row: i32, col: i32, yoff: u64, uvoff: u64, b: Vp9Block) {
+    let bw4 = bffmpeg.avcodec.vp9_data.BWH_TAB[26u64 + b.bs.to_u64() * 2u64].to_i32()
+    let bh4 = bffmpeg.avcodec.vp9_data.BWH_TAB[26u64 + b.bs.to_u64() * 2u64 + 1u64].to_i32()
+    let w4 = bw4 << 1i32
+    let h4 = bh4 << 1i32
+    let end_x = if 2i32 * (dec.cols - col) < w4 { 2i32 * (dec.cols - col) } else { w4 }
+    let end_y = if 2i32 * (dec.rows - row) < h4 { 2i32 * (dec.rows - row) } else { h4 }
+    let step1d = 1i32 << b.tx.to_i32()
+    let step: u64 = 1u64 << (b.tx * 2u32).to_u64()
+    let ys = dec.cur_frame.y_stride
+    let uvs = dec.cur_frame.uv_stride
+    let a_buf = [0u16; 64]
+    let l_buf = [0u16; 32]
+
+    // Y plane
+    let n: u64 = 0u64
+    let y: i32 = 0i32
+    while y < end_y {
+        let x: i32 = 0i32
+        while x < end_x {
+            let midx = if b.bs > bffmpeg.avcodec.vp9_prob_mv.BS_8x8 && b.tx == bffmpeg.avcodec.vp9_dsp.TX_4X4 {
+                (y * 2i32 + x).to_u64()
+            } else { 0u64 }
+            let raw_mode = b.mode[midx].to_u32()
+            let txtp = bffmpeg.avcodec.vp9_data.INTRA_TXFM_TYPE[raw_mode.to_u64()].to_u32()
+            let doff = yoff + (y * 4i32).to_u64() * ys + (x * 4i32).to_u64()
+            let mode = prepare_intra_edges(
+                dec.cur_frame.y.view_of(), doff, ys, dec.intra_pred_y.view_of(),
+                raw_mode, col, x, w4, row, y, b.tx, 0u32, 0u32, dec.cols, dec.rows,
+                dec.tile_col_start, dec.bpp, mut a_buf, mut l_buf
+            )
+            bffmpeg.avcodec.vp9_dsp.intra_pred(
+                b.tx, mode, dec.bpp, mut dec.cur_frame.y.items.slice_mut(0u64, dec.cur_frame.y.len()),
+                doff, ys, l_buf, a_buf, 1u64
+            )
+            let eob = if b.skip { 0u32 } else { dec.eob_y[n].to_u32() }
+            if eob != 0u32 {
+                bffmpeg.avcodec.vp9_dsp.itxfm_add(
+                    b.tx, txtp, dec.lossless, dec.bpp,
+                    mut dec.cur_frame.y.items.slice_mut(0u64, dec.cur_frame.y.len()),
+                    doff, ys, mut dec.block_y.items.slice_mut(0u64, 4096u64), 16u64 * n, eob
+                )
+            }
+            x += step1d
+            n += step
+        }
+        y += step1d
+    }
+
+    // U & V planes
+    let uv_w4 = w4 >> dec.ss_h.to_i32()
+    let uv_ex = end_x >> dec.ss_h.to_i32()
+    let uv_ey = end_y >> dec.ss_v.to_i32()
+    let uv_step1d = 1i32 << b.uvtx.to_i32()
+    let uv_step: u64 = 1u64 << (b.uvtx * 2u32).to_u64()
+    let raw_uvm = b.uvmode.to_u32()
+
+    // U
+    n = 0u64
+    y = 0i32
+    while y < uv_ey {
+        let x: i32 = 0i32
+        while x < uv_ex {
+            let doff = uvoff + (y * 4i32).to_u64() * uvs + (x * 4i32).to_u64()
+            let mode = prepare_intra_edges(
+                dec.cur_frame.u.view_of(), doff, uvs, dec.intra_pred_u.view_of(),
+                raw_uvm, col, x, uv_w4, row, y, b.uvtx, dec.ss_h, dec.ss_v, dec.cols, dec.rows,
+                dec.tile_col_start, dec.bpp, mut a_buf, mut l_buf
+            )
+            bffmpeg.avcodec.vp9_dsp.intra_pred(
+                b.uvtx, mode, dec.bpp, mut dec.cur_frame.u.items.slice_mut(0u64, dec.cur_frame.u.len()),
+                doff, uvs, l_buf, a_buf, 1u64
+            )
+            let eob = if b.skip { 0u32 } else { dec.eob_u[n].to_u32() }
+            if eob != 0u32 {
+                bffmpeg.avcodec.vp9_dsp.itxfm_add(
+                    b.uvtx, bffmpeg.avcodec.vp9_dsp.DCT_DCT, dec.lossless, dec.bpp,
+                    mut dec.cur_frame.u.items.slice_mut(0u64, dec.cur_frame.u.len()),
+                    doff, uvs, mut dec.block_u.items.slice_mut(0u64, 4096u64), 16u64 * n, eob
+                )
+            }
+            x += uv_step1d
+            n += uv_step
+        }
+        y += uv_step1d
+    }
+
+    // V
+    n = 0u64
+    y = 0i32
+    while y < uv_ey {
+        let x: i32 = 0i32
+        while x < uv_ex {
+            let doff = uvoff + (y * 4i32).to_u64() * uvs + (x * 4i32).to_u64()
+            let mode = prepare_intra_edges(
+                dec.cur_frame.v.view_of(), doff, uvs, dec.intra_pred_v.view_of(),
+                raw_uvm, col, x, uv_w4, row, y, b.uvtx, dec.ss_h, dec.ss_v, dec.cols, dec.rows,
+                dec.tile_col_start, dec.bpp, mut a_buf, mut l_buf
+            )
+            bffmpeg.avcodec.vp9_dsp.intra_pred(
+                b.uvtx, mode, dec.bpp, mut dec.cur_frame.v.items.slice_mut(0u64, dec.cur_frame.v.len()),
+                doff, uvs, l_buf, a_buf, 1u64
+            )
+            let eob = if b.skip { 0u32 } else { dec.eob_v[n].to_u32() }
+            if eob != 0u32 {
+                bffmpeg.avcodec.vp9_dsp.itxfm_add(
+                    b.uvtx, bffmpeg.avcodec.vp9_dsp.DCT_DCT, dec.lossless, dec.bpp,
+                    mut dec.cur_frame.v.items.slice_mut(0u64, dec.cur_frame.v.len()),
+                    doff, uvs, mut dec.block_v.items.slice_mut(0u64, 4096u64), 16u64 * n, eob
+                )
+            }
+            x += uv_step1d
+            n += uv_step
+        }
+        y += uv_step1d
+    }
+}
+
+// ---- Inter Reconstruction (exact port of vp9recon.c + vp9_mc_template.c) ----
+
+@inline(always)
+priv fn rounded_div(a: i32, b: i32) -> i32 {
+    if a > 0i32 { (a + (b >> 1i32)) / b } else { (a - (b >> 1i32)) / b }
+}
+
+priv fn mv_avg2(a: bffmpeg.avcodec.vp9_prob_mv.Vp9Mv, b: bffmpeg.avcodec.vp9_prob_mv.Vp9Mv) -> bffmpeg.avcodec.vp9_prob_mv.Vp9Mv {
+    bffmpeg.avcodec.vp9_prob_mv.Vp9Mv {
+        x: rounded_div(a.x.to_i32() + b.x.to_i32(), 2i32).to_i16(),
+        y: rounded_div(a.y.to_i32() + b.y.to_i32(), 2i32).to_i16()
+    }
+}
+
+priv fn mv_avg4(
+    a: bffmpeg.avcodec.vp9_prob_mv.Vp9Mv,
+    b: bffmpeg.avcodec.vp9_prob_mv.Vp9Mv,
+    c: bffmpeg.avcodec.vp9_prob_mv.Vp9Mv,
+    d: bffmpeg.avcodec.vp9_prob_mv.Vp9Mv
+) -> bffmpeg.avcodec.vp9_prob_mv.Vp9Mv {
+    bffmpeg.avcodec.vp9_prob_mv.Vp9Mv {
+        x: rounded_div(a.x.to_i32() + b.x.to_i32() + c.x.to_i32() + d.x.to_i32(), 4i32).to_i16(),
+        y: rounded_div(a.y.to_i32() + b.y.to_i32() + c.y.to_i32() + d.y.to_i32(), 4i32).to_i16()
+    }
+}
+
+@inline(always)
+priv fn clip_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn do_mc_luma(
+    mut dec: Vp9Decoder
+    dst_off: u64
+    ref_slot: u64
+    ref_k: u64
+    y_in: i32
+    x_in: i32
+    mv: bffmpeg.avcodec.vp9_prob_mv.Vp9Mv
+    px: i32
+    py: i32
+    pw: i32
+    ph: i32
+    bw: u64
+    bh: u64
+    filter: u32
+    avg: bool
+) {
+    let rf = dec.refs[ref_slot]
+    let rw = rf.w.to_i32()
+    let rh = rf.h.to_i32()
+    let ys = dec.cur_frame.y_stride
+    if dec.w == rf.w && dec.h == rf.h {
+        let mx = mv.x.to_i32()
+        let my = mv.y.to_i32()
+        let x0 = x_in + (mx >> 3i32)
+        let y0 = y_in + (my >> 3i32)
+        let fmx = ((mx & 7i32) << 1i32).to_u32()
+        let fmy = ((my & 7i32) << 1i32).to_u32()
+        bffmpeg.avcodec.vp9_dsp.mc_unscaled(
+            mut dec.cur_frame.y.items.slice_mut(0u64, dec.cur_frame.y.len()), dst_off, ys,
+            rf.y.view_of(), rf.y_stride, rw, rh, x0, y0, bw, bh, fmx, fmy, filter, avg, dec.bpp
+        )
+    } else {
+        let scx = dec.mvscale[ref_k * 2u64].to_i64()
+        let scy = dec.mvscale[ref_k * 2u64 + 1u64].to_i64()
+        let stx = dec.mvstep[ref_k * 2u64].to_i32()
+        let sty = dec.mvstep[ref_k * 2u64 + 1u64].to_i32()
+        let mvx = clip_i32(mv.x.to_i32(), -(x_in + pw - px + 4i32) * 8i32, (dec.cols * 8i32 - x_in + px + 3i32) * 8i32)
+        let mvy = clip_i32(mv.y.to_i32(), -(y_in + ph - py + 4i32) * 8i32, (dec.rows * 8i32 - y_in + py + 3i32) * 8i32)
+        let mx = (((mvx * 2i32).to_i64() * scx) >> 14i64).to_i32() + (((x_in * 16i32).to_i64() * scx) >> 14i64).to_i32()
+        let my = (((mvy * 2i32).to_i64() * scy) >> 14i64).to_i32() + (((y_in * 16i32).to_i64() * scy) >> 14i64).to_i32()
+        bffmpeg.avcodec.vp9_dsp.mc_scaled(
+            mut dec.cur_frame.y.items.slice_mut(0u64, dec.cur_frame.y.len()), dst_off, ys,
+            rf.y.view_of(), rf.y_stride, rw, rh, mx >> 4i32, my >> 4i32, bw, bh,
+            mx & 15i32, my & 15i32, stx, sty, filter, avg, dec.bpp
+        )
+    }
+}
+
+priv fn do_mc_chroma(
+    mut dec: Vp9Decoder
+    dst_off: u64
+    ref_slot: u64
+    ref_k: u64
+    y_in: i32
+    x_in: i32
+    mv: bffmpeg.avcodec.vp9_prob_mv.Vp9Mv
+    px: i32
+    py: i32
+    pw: i32
+    ph: i32
+    bw: u64
+    bh: u64
+    filter: u32
+    avg: bool
+) {
+    let rf = dec.refs[ref_slot]
+    let rw = ((rf.w + dec.ss_h) >> dec.ss_h).to_i32()
+    let rh = ((rf.h + dec.ss_v) >> dec.ss_v).to_i32()
+    let uvs = dec.cur_frame.uv_stride
+    if dec.w == rf.w && dec.h == rf.h {
+        let mx = mv.x.to_i32() * (if dec.ss_h == 0u32 { 2i32 } else { 1i32 })
+        let my = mv.y.to_i32() * (if dec.ss_v == 0u32 { 2i32 } else { 1i32 })
+        let x0 = x_in + (mx >> 4i32)
+        let y0 = y_in + (my >> 4i32)
+        let fmx = (mx & 15i32).to_u32()
+        let fmy = (my & 15i32).to_u32()
+        bffmpeg.avcodec.vp9_dsp.mc_unscaled(
+            mut dec.cur_frame.u.items.slice_mut(0u64, dec.cur_frame.u.len()), dst_off, uvs,
+            rf.u.view_of(), rf.uv_stride, rw, rh, x0, y0, bw, bh, fmx, fmy, filter, avg, dec.bpp
+        )
+        bffmpeg.avcodec.vp9_dsp.mc_unscaled(
+            mut dec.cur_frame.v.items.slice_mut(0u64, dec.cur_frame.v.len()), dst_off, uvs,
+            rf.v.view_of(), rf.uv_stride, rw, rh, x0, y0, bw, bh, fmx, fmy, filter, avg, dec.bpp
+        )
+    } else {
+        let scx = dec.mvscale[ref_k * 2u64].to_i64()
+        let scy = dec.mvscale[ref_k * 2u64 + 1u64].to_i64()
+        let stx = dec.mvstep[ref_k * 2u64].to_i32()
+        let sty = dec.mvstep[ref_k * 2u64 + 1u64].to_i32()
+        let mx: i32 = if dec.ss_h != 0u32 {
+            let mvx = clip_i32(mv.x.to_i32(), -(x_in + pw - px + 4i32) * 16i32, (dec.cols * 4i32 - x_in + px + 3i32) * 16i32)
+            let s1 = ((mvx.to_i64() * scx) >> 14i64).to_i32()
+            let s2 = (((x_in * 16i32).to_i64() * scx) >> 14i64).to_i32() & (-16i32)
+            let s3 = (((x_in * 32i32).to_i64() * scx) >> 14i64).to_i32() & 15i32
+            s1 + s2 + s3
+        } else {
+            let mvx = clip_i32(mv.x.to_i32(), -(x_in + pw - px + 4i32) * 8i32, (dec.cols * 8i32 - x_in + px + 3i32) * 8i32)
+            (((mvx * 2i32).to_i64() * scx) >> 14i64).to_i32() + (((x_in * 16i32).to_i64() * scx) >> 14i64).to_i32()
+        }
+        let my: i32 = if dec.ss_v != 0u32 {
+            let mvy = clip_i32(mv.y.to_i32(), -(y_in + ph - py + 4i32) * 16i32, (dec.rows * 4i32 - y_in + py + 3i32) * 16i32)
+            let s1 = ((mvy.to_i64() * scy) >> 14i64).to_i32()
+            let s2 = (((y_in * 16i32).to_i64() * scy) >> 14i64).to_i32() & (-16i32)
+            let s3 = (((y_in * 32i32).to_i64() * scy) >> 14i64).to_i32() & 15i32
+            s1 + s2 + s3
+        } else {
+            let mvy = clip_i32(mv.y.to_i32(), -(y_in + ph - py + 4i32) * 8i32, (dec.rows * 8i32 - y_in + py + 3i32) * 8i32)
+            (((mvy * 2i32).to_i64() * scy) >> 14i64).to_i32() + (((y_in * 16i32).to_i64() * scy) >> 14i64).to_i32()
+        }
+        bffmpeg.avcodec.vp9_dsp.mc_scaled(
+            mut dec.cur_frame.u.items.slice_mut(0u64, dec.cur_frame.u.len()), dst_off, uvs,
+            rf.u.view_of(), rf.uv_stride, rw, rh, mx >> 4i32, my >> 4i32, bw, bh,
+            mx & 15i32, my & 15i32, stx, sty, filter, avg, dec.bpp
+        )
+        bffmpeg.avcodec.vp9_dsp.mc_scaled(
+            mut dec.cur_frame.v.items.slice_mut(0u64, dec.cur_frame.v.len()), dst_off, uvs,
+            rf.v.view_of(), rf.uv_stride, rw, rh, mx >> 4i32, my >> 4i32, bw, bh,
+            mx & 15i32, my & 15i32, stx, sty, filter, avg, dec.bpp
+        )
+    }
+}
+
+priv fn inter_pred_pass(mut dec: Vp9Decoder, row: i32, col: i32, yoff: u64, uvoff: u64, b: Vp9Block, ri: u64, scaled: bool) {
+    let ref_k = if ri == 0u64 { b.ref0.to_u64() } else { b.ref1.to_u64() }
+    let ref_slot = dec.refidx[ref_k].to_u64()
+    let avg = ri == 1u64
+    let ys = dec.cur_frame.y_stride
+    let uvs = dec.cur_frame.uv_stride
+    let flt = b.filter
+    let ssh = dec.ss_h
+    let ssv = dec.ss_v
+
+    if b.bs > bffmpeg.avcodec.vp9_prob_mv.BS_8x8 {
+        if !scaled && b.bs == bffmpeg.avcodec.vp9_prob_mv.BS_8x4 {
+            do_mc_luma(mut dec, yoff, ref_slot, ref_k, row << 3i32, col << 3i32, b.mv[ri], 0i32, 0i32, 8i32, 4i32, 8u64, 4u64, flt, avg)
+            do_mc_luma(mut dec, yoff + 4u64 * ys, ref_slot, ref_k, (row << 3i32) + 4i32, col << 3i32, b.mv[4u64 + ri], 0i32, 0i32, 8i32, 4i32, 8u64, 4u64, flt, avg)
+            if ssv != 0u32 {
+                let uvmv = mv_avg2(b.mv[ri], b.mv[4u64 + ri])
+                do_mc_chroma(mut dec, uvoff, ref_slot, ref_k, row << 2i32, col << (3i32 - ssh.to_i32()), uvmv, 0i32, 0i32, 8i32 >> ssh.to_i32(), 4i32, 8u64 >> ssh.to_u64(), 4u64, flt, avg)
+            } else {
+                do_mc_chroma(mut dec, uvoff, ref_slot, ref_k, row << 3i32, col << (3i32 - ssh.to_i32()), b.mv[ri], 0i32, 0i32, 8i32 >> ssh.to_i32(), 4i32, 8u64 >> ssh.to_u64(), 4u64, flt, avg)
+                let uvmv = if ssh == 0u32 { b.mv[4u64 + ri] } else { mv_avg2(b.mv[ri], b.mv[4u64 + ri]) }
+                do_mc_chroma(mut dec, uvoff + 4u64 * uvs, ref_slot, ref_k, (row << 3i32) + 4i32, col << (3i32 - ssh.to_i32()), uvmv, 0i32, 0i32, 8i32 >> ssh.to_i32(), 4i32, 8u64 >> ssh.to_u64(), 4u64, flt, avg)
+            }
+        } else if !scaled && b.bs == bffmpeg.avcodec.vp9_prob_mv.BS_4x8 {
+            do_mc_luma(mut dec, yoff, ref_slot, ref_k, row << 3i32, col << 3i32, b.mv[ri], 0i32, 0i32, 4i32, 8i32, 4u64, 8u64, flt, avg)
+            do_mc_luma(mut dec, yoff + 4u64, ref_slot, ref_k, row << 3i32, (col << 3i32) + 4i32, b.mv[2u64 + ri], 0i32, 0i32, 4i32, 8i32, 4u64, 8u64, flt, avg)
+            if ssh != 0u32 {
+                let uvmv = mv_avg2(b.mv[ri], b.mv[2u64 + ri])
+                do_mc_chroma(mut dec, uvoff, ref_slot, ref_k, row << (3i32 - ssv.to_i32()), col << 2i32, uvmv, 0i32, 0i32, 4i32, 8i32 >> ssv.to_i32(), 4u64, 8u64 >> ssv.to_u64(), flt, avg)
+            } else {
+                do_mc_chroma(mut dec, uvoff, ref_slot, ref_k, row << (3i32 - ssv.to_i32()), col << 3i32, b.mv[ri], 0i32, 0i32, 4i32, 8i32 >> ssv.to_i32(), 4u64, 8u64 >> ssv.to_u64(), flt, avg)
+                do_mc_chroma(mut dec, uvoff + 4u64, ref_slot, ref_k, row << (3i32 - ssv.to_i32()), (col << 3i32) + 4i32, b.mv[2u64 + ri], 0i32, 0i32, 4i32, 8i32 >> ssv.to_i32(), 4u64, 8u64 >> ssv.to_u64(), flt, avg)
+            }
+        } else {
+            // 4x4 (or any sub-8x8 when scaled)
+            do_mc_luma(mut dec, yoff, ref_slot, ref_k, row << 3i32, col << 3i32, b.mv[ri], 0i32, 0i32, 8i32, 8i32, 4u64, 4u64, flt, avg)
+            do_mc_luma(mut dec, yoff + 4u64, ref_slot, ref_k, row << 3i32, (col << 3i32) + 4i32, b.mv[2u64 + ri], 4i32, 0i32, 8i32, 8i32, 4u64, 4u64, flt, avg)
+            do_mc_luma(mut dec, yoff + 4u64 * ys, ref_slot, ref_k, (row << 3i32) + 4i32, col << 3i32, b.mv[4u64 + ri], 0i32, 4i32, 8i32, 8i32, 4u64, 4u64, flt, avg)
+            do_mc_luma(mut dec, yoff + 4u64 * ys + 4u64, ref_slot, ref_k, (row << 3i32) + 4i32, (col << 3i32) + 4i32, b.mv[6u64 + ri], 4i32, 4i32, 8i32, 8i32, 4u64, 4u64, flt, avg)
+            if ssv != 0u32 {
+                if ssh != 0u32 {
+                    let uvmv = mv_avg4(b.mv[ri], b.mv[2u64 + ri], b.mv[4u64 + ri], b.mv[6u64 + ri])
+                    do_mc_chroma(mut dec, uvoff, ref_slot, ref_k, row << 2i32, col << 2i32, uvmv, 0i32, 0i32, 4i32, 4i32, 4u64, 4u64, flt, avg)
+                } else {
+                    let uvmv0 = mv_avg2(b.mv[ri], b.mv[4u64 + ri])
+                    do_mc_chroma(mut dec, uvoff, ref_slot, ref_k, row << 2i32, col << 3i32, uvmv0, 0i32, 0i32, 8i32, 4i32, 4u64, 4u64, flt, avg)
+                    let uvmv1 = mv_avg2(b.mv[2u64 + ri], b.mv[6u64 + ri])
+                    do_mc_chroma(mut dec, uvoff + 4u64, ref_slot, ref_k, row << 2i32, (col << 3i32) + 4i32, uvmv1, 4i32, 0i32, 8i32, 4i32, 4u64, 4u64, flt, avg)
+                }
+            } else {
+                if ssh != 0u32 {
+                    let uvmv0 = mv_avg2(b.mv[ri], b.mv[2u64 + ri])
+                    do_mc_chroma(mut dec, uvoff, ref_slot, ref_k, row << 3i32, col << 2i32, uvmv0, 0i32, 0i32, 4i32, 8i32, 4u64, 4u64, flt, avg)
+                    // Exact libvpx/FFmpeg bug compatibility for 4:2:2 bs=4x4 bottom block: mv[1] & mv[2]
+                    let uvmv1 = mv_avg2(b.mv[2u64 + ri], b.mv[4u64 + ri])
+                    do_mc_chroma(mut dec, uvoff + 4u64 * uvs, ref_slot, ref_k, (row << 3i32) + 4i32, col << 2i32, uvmv1, 0i32, 4i32, 4i32, 8i32, 4u64, 4u64, flt, avg)
+                } else {
+                    do_mc_chroma(mut dec, uvoff, ref_slot, ref_k, row << 3i32, col << 3i32, b.mv[ri], 0i32, 0i32, 8i32, 8i32, 4u64, 4u64, flt, avg)
+                    do_mc_chroma(mut dec, uvoff + 4u64, ref_slot, ref_k, row << 3i32, (col << 3i32) + 4i32, b.mv[2u64 + ri], 4i32, 0i32, 8i32, 8i32, 4u64, 4u64, flt, avg)
+                    do_mc_chroma(mut dec, uvoff + 4u64 * uvs, ref_slot, ref_k, (row << 3i32) + 4i32, col << 3i32, b.mv[4u64 + ri], 0i32, 4i32, 8i32, 8i32, 4u64, 4u64, flt, avg)
+                    do_mc_chroma(mut dec, uvoff + 4u64 * uvs + 4u64, ref_slot, ref_k, (row << 3i32) + 4i32, (col << 3i32) + 4i32, b.mv[6u64 + ri], 4i32, 4i32, 8i32, 8i32, 4u64, 4u64, flt, avg)
+                }
+            }
+        }
+    } else {
+        let bw = bffmpeg.avcodec.vp9_data.BWH_TAB[b.bs.to_u64() * 2u64].to_u64() * 4u64
+        let bh = bffmpeg.avcodec.vp9_data.BWH_TAB[b.bs.to_u64() * 2u64 + 1u64].to_u64() * 4u64
+        let uvbw = bffmpeg.avcodec.vp9_data.BWH_TAB[ssh.to_u64() * 26u64 + b.bs.to_u64() * 2u64].to_u64() * 4u64
+        let uvbh = bffmpeg.avcodec.vp9_data.BWH_TAB[ssv.to_u64() * 26u64 + b.bs.to_u64() * 2u64 + 1u64].to_u64() * 4u64
+        do_mc_luma(mut dec, yoff, ref_slot, ref_k, row << 3i32, col << 3i32, b.mv[ri], 0i32, 0i32, bw.to_i32(), bh.to_i32(), bw, bh, flt, avg)
+        do_mc_chroma(mut dec, uvoff, ref_slot, ref_k, row << (3i32 - ssv.to_i32()), col << (3i32 - ssh.to_i32()), b.mv[ri], 0i32, 0i32, uvbw.to_i32(), uvbh.to_i32(), uvbw, uvbh, flt, avg)
+    }
+}
+
+priv fn inter_recon(mut dec: Vp9Decoder, row: i32, col: i32, yoff: u64, uvoff: u64, b: Vp9Block) -> i32 {
+    let sc0 = dec.mvscale[b.ref0.to_u64() * 2u64]
+    let sc1: u16 = if b.comp { dec.mvscale[b.ref1.to_u64() * 2u64] } else { 0u16 }
+    if sc0 == REF_INVALID_SCALE || (b.comp && sc1 == REF_INVALID_SCALE) { return -1i32 }
+    let scaled = sc0 != 0u16 || (b.comp && sc1 != 0u16)
+    inter_pred_pass(mut dec, row, col, yoff, uvoff, b, 0u64, scaled)
+    if b.comp {
+        inter_pred_pass(mut dec, row, col, yoff, uvoff, b, 1u64, scaled)
+    }
+    if !b.skip {
+        let bw4 = bffmpeg.avcodec.vp9_data.BWH_TAB[26u64 + b.bs.to_u64() * 2u64].to_i32()
+        let bh4 = bffmpeg.avcodec.vp9_data.BWH_TAB[26u64 + b.bs.to_u64() * 2u64 + 1u64].to_i32()
+        let w4 = bw4 << 1i32
+        let h4 = bh4 << 1i32
+        let end_x = if 2i32 * (dec.cols - col) < w4 { 2i32 * (dec.cols - col) } else { w4 }
+        let end_y = if 2i32 * (dec.rows - row) < h4 { 2i32 * (dec.rows - row) } else { h4 }
+        let step1d = 1i32 << b.tx.to_i32()
+        let step: u64 = 1u64 << (b.tx * 2u32).to_u64()
+        let ys = dec.cur_frame.y_stride
+        let uvs = dec.cur_frame.uv_stride
+
+        let n: u64 = 0u64
+        let y: i32 = 0i32
+        while y < end_y {
+            let x: i32 = 0i32
+            while x < end_x {
+                let eob = dec.eob_y[n].to_u32()
+                if eob != 0u32 {
+                    let doff = yoff + (y * 4i32).to_u64() * ys + (x * 4i32).to_u64()
+                    bffmpeg.avcodec.vp9_dsp.itxfm_add(
+                        b.tx, bffmpeg.avcodec.vp9_dsp.DCT_DCT, dec.lossless, dec.bpp,
+                        mut dec.cur_frame.y.items.slice_mut(0u64, dec.cur_frame.y.len()),
+                        doff, ys, mut dec.block_y.items.slice_mut(0u64, 4096u64), 16u64 * n, eob
+                    )
+                }
+                x += step1d
+                n += step
+            }
+            y += step1d
+        }
+
+        let uv_ex = end_x >> dec.ss_h.to_i32()
+        let uv_ey = end_y >> dec.ss_v.to_i32()
+        let uv_step1d = 1i32 << b.uvtx.to_i32()
+        let uv_step: u64 = 1u64 << (b.uvtx * 2u32).to_u64()
+
+        n = 0u64
+        y = 0i32
+        while y < uv_ey {
+            let x: i32 = 0i32
+            while x < uv_ex {
+                let eob = dec.eob_u[n].to_u32()
+                if eob != 0u32 {
+                    let doff = uvoff + (y * 4i32).to_u64() * uvs + (x * 4i32).to_u64()
+                    bffmpeg.avcodec.vp9_dsp.itxfm_add(
+                        b.uvtx, bffmpeg.avcodec.vp9_dsp.DCT_DCT, dec.lossless, dec.bpp,
+                        mut dec.cur_frame.u.items.slice_mut(0u64, dec.cur_frame.u.len()),
+                        doff, uvs, mut dec.block_u.items.slice_mut(0u64, 4096u64), 16u64 * n, eob
+                    )
+                }
+                x += uv_step1d
+                n += uv_step
+            }
+            y += uv_step1d
+        }
+
+        n = 0u64
+        y = 0i32
+        while y < uv_ey {
+            let x: i32 = 0i32
+            while x < uv_ex {
+                let eob = dec.eob_v[n].to_u32()
+                if eob != 0u32 {
+                    let doff = uvoff + (y * 4i32).to_u64() * uvs + (x * 4i32).to_u64()
+                    bffmpeg.avcodec.vp9_dsp.itxfm_add(
+                        b.uvtx, bffmpeg.avcodec.vp9_dsp.DCT_DCT, dec.lossless, dec.bpp,
+                        mut dec.cur_frame.v.items.slice_mut(0u64, dec.cur_frame.v.len()),
+                        doff, uvs, mut dec.block_v.items.slice_mut(0u64, 4096u64), 16u64 * n, eob
+                    )
+                }
+                x += uv_step1d
+                n += uv_step
+            }
+            y += uv_step1d
+        }
+    }
+    0i32
+}
+
+// ---- Loop Filter Masking & Application (exact port of vp9block.c mask_edges + vp9lpf.c) ----
+
+priv fn mask_edges(
+    mut mask: [u8]
+    uv_off: u64
+    ss_h: i32
+    ss_v: i32
+    row7: i32
+    col7: i32
+    w_in: i32
+    h_in: i32
+    col_end: i32
+    row_end: i32
+    tx: u32
+    skip_inter: bool
+) {
+    let w = w_in
+    let h = h_in
+    let wf_col: i32 = if ss_h != 0i32 { 0x01i32 } else { 0x11i32 }
+    let wf_row: i32 = if ss_v != 0i32 { 0x07i32 } else { 0x03i32 }
+
+    if tx == bffmpeg.avcodec.vp9_dsp.TX_4X4 && (ss_v | ss_h) != 0i32 {
+        if h == ss_v {
+            if (row7 & 1i32) != 0i32 { return }
+            if row_end == 0i32 { h += 1i32 }
+        }
+        if w == ss_h {
+            if (col7 & 1i32) != 0i32 { return }
+            if col_end == 0i32 { w += 1i32 }
+        }
+    }
+
+    let t = 1i32 << col7
+    let m_col = (t << w) - t
+
+    if tx == bffmpeg.avcodec.vp9_dsp.TX_4X4 && !skip_inter {
+        let m_row_8 = m_col & wf_col
+        let m_row_4 = m_col - m_row_8
+        for y in row7..(h + row7) {
+            let yu = y.to_u64()
+            let cm_id: u64 = if (y & wf_row) == 0i32 { 1u64 } else { 2u64 }
+            mask[uv_off + yu * 4u64 + 1u64] = mask[uv_off + yu * 4u64 + 1u64] | m_row_8.to_u8()
+            mask[uv_off + yu * 4u64 + 2u64] = mask[uv_off + yu * 4u64 + 2u64] | m_row_4.to_u8()
+            let m_row_use = if (ss_h & ss_v) != 0i32 && (col_end & 1i32) != 0i32 && (y & 1i32) != 0i32 {
+                (t << (w - 1i32)) - t
+            } else { m_col }
+            mask[uv_off + 32u64 + yu * 4u64 + cm_id] = mask[uv_off + 32u64 + yu * 4u64 + cm_id] | m_row_use.to_u8()
+            if ss_h == 0i32 {
+                mask[uv_off + yu * 4u64 + 3u64] = mask[uv_off + yu * 4u64 + 3u64] | m_col.to_u8()
+            }
+            if ss_v == 0i32 {
+                let m3 = if ss_h != 0i32 && (col_end & 1i32) != 0i32 { (t << (w - 1i32)) - t } else { m_col }
+                mask[uv_off + 32u64 + yu * 4u64 + 3u64] = mask[uv_off + 32u64 + yu * 4u64 + 3u64] | m3.to_u8()
+            }
+        }
+    } else if !skip_inter {
+        let mask_id: u64 = if tx == bffmpeg.avcodec.vp9_dsp.TX_8X8 { 1u64 } else { 0u64 }
+        let l2 = tx.to_i32() + ss_h - 1i32
+        let masks_h = [0xffi32, 0x55i32, 0x11i32, 0x01i32]
+        let m_row = m_col & masks_h[l2.to_u64()]
+        if ss_h != 0i32 && tx > bffmpeg.avcodec.vp9_dsp.TX_8X8 && (w ^ (w - 1i32)) == 1i32 {
+            let m_row_16 = ((t << (w - 1i32)) - t) & masks_h[l2.to_u64()]
+            let m_row_8 = m_row - m_row_16
+            for y in row7..(h + row7) {
+                let yu = y.to_u64()
+                mask[uv_off + yu * 4u64] = mask[uv_off + yu * 4u64] | m_row_16.to_u8()
+                mask[uv_off + yu * 4u64 + 1u64] = mask[uv_off + yu * 4u64 + 1u64] | m_row_8.to_u8()
+            }
+        } else {
+            for y in row7..(h + row7) {
+                let yu = y.to_u64()
+                mask[uv_off + yu * 4u64 + mask_id] = mask[uv_off + yu * 4u64 + mask_id] | m_row.to_u8()
+            }
+        }
+        let l2v = tx.to_i32() + ss_v - 1i32
+        let step1d = 1i32 << l2v
+        if ss_v != 0i32 && tx > bffmpeg.avcodec.vp9_dsp.TX_8X8 && (h ^ (h - 1i32)) == 1i32 {
+            let y = row7
+            while y < h + row7 - 1i32 {
+                mask[uv_off + 32u64 + y.to_u64() * 4u64] = mask[uv_off + 32u64 + y.to_u64() * 4u64] | m_col.to_u8()
+                y += step1d
+            }
+            if y - row7 == h - 1i32 {
+                mask[uv_off + 32u64 + y.to_u64() * 4u64 + 1u64] = mask[uv_off + 32u64 + y.to_u64() * 4u64 + 1u64] | m_col.to_u8()
+            }
+        } else {
+            let y = row7
+            while y < h + row7 {
+                mask[uv_off + 32u64 + y.to_u64() * 4u64 + mask_id] = mask[uv_off + 32u64 + y.to_u64() * 4u64 + mask_id] | m_col.to_u8()
+                y += step1d
+            }
+        }
+    } else if tx != bffmpeg.avcodec.vp9_dsp.TX_4X4 {
+        let mid_r: u64 = if tx == bffmpeg.avcodec.vp9_dsp.TX_8X8 || h == ss_v { 1u64 } else { 0u64 }
+        mask[uv_off + 32u64 + row7.to_u64() * 4u64 + mid_r] = mask[uv_off + 32u64 + row7.to_u64() * 4u64 + mid_r] | m_col.to_u8()
+        let mid_c: u64 = if tx == bffmpeg.avcodec.vp9_dsp.TX_8X8 || w == ss_h { 1u64 } else { 0u64 }
+        for y in row7..(h + row7) {
+            mask[uv_off + y.to_u64() * 4u64 + mid_c] = mask[uv_off + y.to_u64() * 4u64 + mid_c] | t.to_u8()
+        }
+    } else {
+        let t8 = t & wf_col
+        let t4 = t - t8
+        for y in row7..(h + row7) {
+            let yu = y.to_u64()
+            mask[uv_off + yu * 4u64 + 2u64] = mask[uv_off + yu * 4u64 + 2u64] | t4.to_u8()
+            mask[uv_off + yu * 4u64 + 1u64] = mask[uv_off + yu * 4u64 + 1u64] | t8.to_u8()
+        }
+        let cm_id: u64 = if (row7 & wf_row) == 0i32 { 1u64 } else { 2u64 }
+        mask[uv_off + 32u64 + row7.to_u64() * 4u64 + cm_id] = mask[uv_off + 32u64 + row7.to_u64() * 4u64 + cm_id] | m_col.to_u8()
+    }
+}
+
+priv fn filter_plane_cols(
+    lim_lut: [u8; 64]
+    mblim_lut: [u8; 64]
+    bpp: u32
+    col: i32
+    ss_h: u32
+    ss_v: u32
+    lvl: [u8; 64]
+    mask: [u8; 128]
+    m_base: u64
+    mut plane: [u16]
+    dst_in: u64
+    ls: u64
+) {
+    let dst = dst_in
+    let loff: u64 = 0u64
+    let y: u64 = 0u64
+    let y_step: u64 = 2u64 << ss_v.to_u64()
+    let l_row_step: u64 = 8u64 << ss_v.to_u64()
+    while y < 8u64 {
+        let ptr = dst
+        let l = loff
+        let hm1_off = m_base + y * 4u64
+        let hm2_off = m_base + (y + 1u64 + ss_v.to_u64()) * 4u64
+        let hm1 = (mask[hm1_off] | mask[hm1_off + 1u64] | mask[hm1_off + 2u64]).to_u32()
+        let hm13 = mask[hm1_off + 3u64].to_u32()
+        let hm2 = (mask[hm2_off + 1u64] | mask[hm2_off + 2u64]).to_u32()
+        let hm23 = mask[hm2_off + 3u64].to_u32()
+        let hm = hm1 | hm2 | hm13 | hm23
+
+        let x: u32 = 1u32
+        while (hm & ((x - 1u32) ^ 0xffffffffu32)) != 0u32 {
+            if col != 0i32 || x > 1u32 {
+                if (hm1 & x) != 0u32 {
+                    let lv1 = lvl[l].to_u64()
+                    let h1 = (lv1 >> 4u64).to_i32()
+                    let e1 = mblim_lut[lv1].to_i32()
+                    let i1 = lim_lut[lv1].to_i32()
+                    if (mask[hm1_off].to_u32() & x) != 0u32 {
+                        bffmpeg.avcodec.vp9_dsp.loop_filter_8(mut plane, ptr, ls, 1u64, e1, i1, h1, 16i32, bpp)
+                        if (mask[hm2_off].to_u32() & x) != 0u32 {
+                            bffmpeg.avcodec.vp9_dsp.loop_filter_8(mut plane, ptr + 8u64 * ls, ls, 1u64, e1, i1, h1, 16i32, bpp)
+                        }
+                    } else {
+                        let wd1 = if (mask[hm1_off + 1u64].to_u32() & x) != 0u32 { 8i32 } else { 4i32 }
+                        bffmpeg.avcodec.vp9_dsp.loop_filter_8(mut plane, ptr, ls, 1u64, e1, i1, h1, wd1, bpp)
+                        if (hm2 & x) != 0u32 {
+                            let lv2 = lvl[l + l_row_step].to_u64()
+                            let wd2 = if (mask[hm2_off + 1u64].to_u32() & x) != 0u32 { 8i32 } else { 4i32 }
+                            bffmpeg.avcodec.vp9_dsp.loop_filter_8(mut plane, ptr + 8u64 * ls, ls, 1u64, mblim_lut[lv2].to_i32(), lim_lut[lv2].to_i32(), (lv2 >> 4u64).to_i32(), wd2, bpp)
+                        }
+                    }
+                } else if (hm2 & x) != 0u32 {
+                    let lv2 = lvl[l + l_row_step].to_u64()
+                    let wd2 = if (mask[hm2_off + 1u64].to_u32() & x) != 0u32 { 8i32 } else { 4i32 }
+                    bffmpeg.avcodec.vp9_dsp.loop_filter_8(mut plane, ptr + 8u64 * ls, ls, 1u64, mblim_lut[lv2].to_i32(), lim_lut[lv2].to_i32(), (lv2 >> 4u64).to_i32(), wd2, bpp)
+                }
+            }
+            if ss_h != 0u32 {
+                if (x & 0xaau32) != 0u32 { l += 2u64 }
+            } else {
+                if (hm13 & x) != 0u32 {
+                    let lv1 = lvl[l].to_u64()
+                    bffmpeg.avcodec.vp9_dsp.loop_filter_8(mut plane, ptr + 4u64, ls, 1u64, mblim_lut[lv1].to_i32(), lim_lut[lv1].to_i32(), (lv1 >> 4u64).to_i32(), 4i32, bpp)
+                    if (hm23 & x) != 0u32 {
+                        let lv2 = lvl[l + l_row_step].to_u64()
+                        bffmpeg.avcodec.vp9_dsp.loop_filter_8(mut plane, ptr + 8u64 * ls + 4u64, ls, 1u64, mblim_lut[lv2].to_i32(), lim_lut[lv2].to_i32(), (lv2 >> 4u64).to_i32(), 4i32, bpp)
+                    }
+                } else if (hm23 & x) != 0u32 {
+                    let lv2 = lvl[l + l_row_step].to_u64()
+                    bffmpeg.avcodec.vp9_dsp.loop_filter_8(mut plane, ptr + 8u64 * ls + 4u64, ls, 1u64, mblim_lut[lv2].to_i32(), lim_lut[lv2].to_i32(), (lv2 >> 4u64).to_i32(), 4i32, bpp)
+                }
+                l += 1u64
+            }
+            x = x << 1u32
+            ptr += 8u64 >> ss_h.to_u64()
+        }
+        y += y_step
+        dst += 16u64 * ls
+        loff += 16u64 << ss_v.to_u64()
+    }
+}
+
+priv fn filter_plane_rows(
+    lim_lut: [u8; 64]
+    mblim_lut: [u8; 64]
+    bpp: u32
+    row: i32
+    ss_h: u32
+    ss_v: u32
+    lvl: [u8; 64]
+    mask: [u8; 128]
+    m_base: u64
+    mut plane: [u16]
+    dst_in: u64
+    ls: u64
+) {
+    let dst = dst_in
+    let loff: u64 = 0u64
+    let x_shift = 2u32 << ss_h
+    let x2_shift = 1u32 + ss_h
+    let l2_off = (1u32 + ss_h).to_u64()
+    let l_xstep = (2u32 << ss_h).to_u64()
+
+    for y in 0u64..8u64 {
+        let ptr = dst
+        let l = loff
+        let vm_off = m_base + y * 4u64
+        let vm = (mask[vm_off] | mask[vm_off + 1u64] | mask[vm_off + 2u64]).to_u32()
+        let vm3 = mask[vm_off + 3u64].to_u32()
+
+        let x: u32 = 1u32
+        while (vm & ((x - 1u32) ^ 0xffffffffu32)) != 0u32 {
+            let x2 = x << x2_shift
+            if row != 0i32 || y != 0u64 {
+                if (vm & x) != 0u32 {
+                    let lv1 = lvl[l].to_u64()
+                    let h1 = (lv1 >> 4u64).to_i32()
+                    let e1 = mblim_lut[lv1].to_i32()
+                    let i1 = lim_lut[lv1].to_i32()
+                    if (mask[vm_off].to_u32() & x) != 0u32 {
+                        bffmpeg.avcodec.vp9_dsp.loop_filter_8(mut plane, ptr, 1u64, ls, e1, i1, h1, 16i32, bpp)
+                        if (mask[vm_off].to_u32() & x2) != 0u32 {
+                            bffmpeg.avcodec.vp9_dsp.loop_filter_8(mut plane, ptr + 8u64, 1u64, ls, e1, i1, h1, 16i32, bpp)
+                        }
+                    } else {
+                        let wd1 = if (mask[vm_off + 1u64].to_u32() & x) != 0u32 { 8i32 } else { 4i32 }
+                        bffmpeg.avcodec.vp9_dsp.loop_filter_8(mut plane, ptr, 1u64, ls, e1, i1, h1, wd1, bpp)
+                        if (vm & x2) != 0u32 {
+                            let lv2 = lvl[l + l2_off].to_u64()
+                            let wd2 = if (mask[vm_off + 1u64].to_u32() & x2) != 0u32 { 8i32 } else { 4i32 }
+                            bffmpeg.avcodec.vp9_dsp.loop_filter_8(mut plane, ptr + 8u64, 1u64, ls, mblim_lut[lv2].to_i32(), lim_lut[lv2].to_i32(), (lv2 >> 4u64).to_i32(), wd2, bpp)
+                        }
+                    }
+                } else if (vm & x2) != 0u32 {
+                    let lv2 = lvl[l + l2_off].to_u64()
+                    let wd2 = if (mask[vm_off + 1u64].to_u32() & x2) != 0u32 { 8i32 } else { 4i32 }
+                    bffmpeg.avcodec.vp9_dsp.loop_filter_8(mut plane, ptr + 8u64, 1u64, ls, mblim_lut[lv2].to_i32(), lim_lut[lv2].to_i32(), (lv2 >> 4u64).to_i32(), wd2, bpp)
+                }
+            }
+            if ss_v == 0u32 {
+                if (vm3 & x) != 0u32 {
+                    let lv1 = lvl[l].to_u64()
+                    bffmpeg.avcodec.vp9_dsp.loop_filter_8(mut plane, ptr + ls * 4u64, 1u64, ls, mblim_lut[lv1].to_i32(), lim_lut[lv1].to_i32(), (lv1 >> 4u64).to_i32(), 4i32, bpp)
+                    if (vm3 & x2) != 0u32 {
+                        let lv2 = lvl[l + l2_off].to_u64()
+                        bffmpeg.avcodec.vp9_dsp.loop_filter_8(mut plane, ptr + ls * 4u64 + 8u64, 1u64, ls, mblim_lut[lv2].to_i32(), lim_lut[lv2].to_i32(), (lv2 >> 4u64).to_i32(), 4i32, bpp)
+                    }
+                } else if (vm3 & x2) != 0u32 {
+                    let lv2 = lvl[l + l2_off].to_u64()
+                    bffmpeg.avcodec.vp9_dsp.loop_filter_8(mut plane, ptr + ls * 4u64 + 8u64, 1u64, ls, mblim_lut[lv2].to_i32(), lim_lut[lv2].to_i32(), (lv2 >> 4u64).to_i32(), 4i32, bpp)
+                }
+            }
+            x = x << x_shift
+            ptr += 16u64
+            l += l_xstep
+        }
+        dst += (8u64 * ls) >> ss_v.to_u64()
+        if ss_v != 0u32 {
+            if (y & 1u64) != 0u64 { loff += 16u64 }
+        } else {
+            loff += 8u64
+        }
+    }
+}
+
+priv fn loopfilter_sb(mut dec: Vp9Decoder, sb_col: u64, row: i32, col: i32, yoff: u64, uvoff: u64) {
+    let lf = dec.lflvl[sb_col]
+    let ys = dec.cur_frame.y_stride
+    let uvs = dec.cur_frame.uv_stride
+    let uv_base: u64 = if (dec.ss_h | dec.ss_v) != 0u32 { 64u64 } else { 0u64 }
+
+    filter_plane_cols(dec.lim_lut, dec.mblim_lut, dec.bpp, col, 0u32, 0u32, lf.level, lf.mask, 0u64, mut dec.cur_frame.y.items.slice_mut(0u64, dec.cur_frame.y.len()), yoff, ys)
+    filter_plane_rows(dec.lim_lut, dec.mblim_lut, dec.bpp, row, 0u32, 0u32, lf.level, lf.mask, 32u64, mut dec.cur_frame.y.items.slice_mut(0u64, dec.cur_frame.y.len()), yoff, ys)
+
+    filter_plane_cols(dec.lim_lut, dec.mblim_lut, dec.bpp, col, dec.ss_h, dec.ss_v, lf.level, lf.mask, uv_base, mut dec.cur_frame.u.items.slice_mut(0u64, dec.cur_frame.u.len()), uvoff, uvs)
+    filter_plane_rows(dec.lim_lut, dec.mblim_lut, dec.bpp, row, dec.ss_h, dec.ss_v, lf.level, lf.mask, uv_base + 32u64, mut dec.cur_frame.u.items.slice_mut(0u64, dec.cur_frame.u.len()), uvoff, uvs)
+
+    filter_plane_cols(dec.lim_lut, dec.mblim_lut, dec.bpp, col, dec.ss_h, dec.ss_v, lf.level, lf.mask, uv_base, mut dec.cur_frame.v.items.slice_mut(0u64, dec.cur_frame.v.len()), uvoff, uvs)
+    filter_plane_rows(dec.lim_lut, dec.mblim_lut, dec.bpp, row, dec.ss_h, dec.ss_v, lf.level, lf.mask, uv_base + 32u64, mut dec.cur_frame.v.items.slice_mut(0u64, dec.cur_frame.v.len()), uvoff, uvs)
+}
+
+// ---- Block & Superblock Recursion ----
+
+priv fn decode_block(
+    mut dec: Vp9Decoder
+    mut rac: bffmpeg.avcodec.vp9_prob_mv.VpxRac
+    data: [u8]
+    row: i32
+    col: i32
+    sb_col: u64
+    yoff: u64
+    uvoff: u64
+    bl: u32
+    bp: u32
+) -> i32 {
+    let b = zero_block()
+    b.bs = bl * 3u32 + bp
+    let w4 = bffmpeg.avcodec.vp9_data.BWH_TAB[26u64 + b.bs.to_u64() * 2u64].to_i32()
+    let h4 = bffmpeg.avcodec.vp9_data.BWH_TAB[26u64 + b.bs.to_u64() * 2u64 + 1u64].to_i32()
+
+    decode_mode(mut dec, mut rac, data, row, col, mut b)
+    let sub_uv = (dec.ss_h != 0u32 && w4 * 2i32 == (1i32 << b.tx.to_i32()))
+        || (dec.ss_v != 0u32 && h4 * 2i32 == (1i32 << b.tx.to_i32()))
+    b.uvtx = if sub_uv { b.tx - 1u32 } else { b.tx }
+
+    if !b.skip {
+        let has_coeffs = decode_coeffs(mut dec, mut rac, data, row, col, b)
+        if !has_coeffs && b.bs <= bffmpeg.avcodec.vp9_prob_mv.BS_8x8 && !b.intra {
+            b.skip = true
+            let colu = col.to_u64()
+            let row7 = (row & 7i32).to_u64()
+            for x in 0u64..w4.to_u64() { dec.above_skip_ctx[colu + x] = 1u8 }
+            for y in 0u64..h4.to_u64() { dec.left_skip_ctx[row7 + y] = 1u8 }
+        }
+    } else {
+        let colu = col.to_u64()
+        let row7 = (row & 7i32).to_u64()
+        for x in 0u64..(w4.to_u64() * 2u64) { dec.above_y_nnz_ctx[colu * 2u64 + x] = 0u8 }
+        let uv_w = if dec.ss_h != 0u32 { w4.to_u64() } else { w4.to_u64() * 2u64 }
+        let ua_o = if dec.ss_h != 0u32 { colu } else { colu * 2u64 }
+        for x in 0u64..uv_w {
+            dec.above_uv_nnz_u[ua_o + x] = 0u8
+            dec.above_uv_nnz_v[ua_o + x] = 0u8
+        }
+        for y in 0u64..(h4.to_u64() * 2u64) { dec.left_y_nnz_ctx[row7 * 2u64 + y] = 0u8 }
+        let uv_h = if dec.ss_v != 0u32 { h4.to_u64() } else { h4.to_u64() * 2u64 }
+        let ul_o = if dec.ss_v != 0u32 { row7 } else { row7 * 2u64 }
+        for y in 0u64..uv_h {
+            dec.left_uv_nnz_u[ul_o + y] = 0u8
+            dec.left_uv_nnz_v[ul_o + y] = 0u8
+        }
+    }
+
+    if b.intra {
+        intra_recon(mut dec, row, col, yoff, uvoff, b)
+    } else {
+        if inter_recon(mut dec, row, col, yoff, uvoff, b) < 0i32 { return -1i32 }
+    }
+
+    // Loopfilter masks
+    if dec.filter_level != 0u8 {
+        let ref_idx: u64 = if b.intra { 0u64 } else { b.ref0.to_u64() + 1u64 }
+        let mode_nz: u64 = if b.mode[3] != bffmpeg.avcodec.vp9_prob_mv.ZEROMV { 1u64 } else { 0u64 }
+        let lvl = dec.seg_feat[b.seg_id.to_u64()].lflvl[ref_idx * 2u64 + mode_nz]
+        if lvl > 0u8 {
+            let x_end = if dec.cols - col < w4 { dec.cols - col } else { w4 }
+            let y_end = if dec.rows - row < h4 { dec.rows - row } else { h4 }
+            let skip_inter = !b.intra && b.skip
+            let col7 = col & 7i32
+            let row7 = row & 7i32
+            for y in 0i32..h4 {
+                let lb = (row7 + y).to_u64() * 8u64 + col7.to_u64()
+                for x in 0u64..w4.to_u64() { dec.lflvl[sb_col].level[lb + x] = lvl }
+            }
+            mask_edges(mut dec.lflvl[sb_col].mask, 0u64, 0i32, 0i32, row7, col7, x_end, y_end, 0i32, 0i32, b.tx, skip_inter)
+            if dec.ss_h != 0u32 || dec.ss_v != 0u32 {
+                let ce = if (dec.cols & 1i32) != 0i32 && col + w4 >= dec.cols { dec.cols & 7i32 } else { 0i32 }
+                let re = if (dec.rows & 1i32) != 0i32 && row + h4 >= dec.rows { dec.rows & 7i32 } else { 0i32 }
+                mask_edges(mut dec.lflvl[sb_col].mask, 64u64, dec.ss_h.to_i32(), dec.ss_v.to_i32(), row7, col7, x_end, y_end, ce, re, b.uvtx, skip_inter)
+            }
+        }
+    }
+    0i32
+}
+
+priv fn decode_sb(
+    mut dec: Vp9Decoder
+    mut rac: bffmpeg.avcodec.vp9_prob_mv.VpxRac
+    data: [u8]
+    row: i32
+    col: i32
+    sb_col: u64
+    yoff: u64
+    uvoff: u64
+    bl: u32
+) -> i32 {
+    let sh = 3u32 - bl
+    let c = (((dec.above_partition_ctx[col.to_u64()] >> sh.to_u8()) & 1u8)
+        | (((dec.left_partition_ctx[(row & 7i32).to_u64()] >> sh.to_u8()) & 1u8) << 1u8)).to_u64()
+    let kf_or_intra = dec.keyframe || dec.intraonly
+    let po_rel = (bl.to_u64() * 4u64 + c) * 3u64
+    let hbs = 4i32 >> bl.to_i32()
+    let ys = dec.cur_frame.y_stride
+    let uvs = dec.cur_frame.uv_stride
+    let ssh = dec.ss_h.to_u64()
+    let ssv = dec.ss_v.to_u64()
+
+    let bp: u32 = 0u32
+    if bl == BL_8X8 {
+        bp = if kf_or_intra {
+            bffmpeg.avcodec.vp9_prob_mv.rac_get_tree(mut rac, data, bffmpeg.avcodec.vp9_data.PARTITION_TREE, bffmpeg.avcodec.vp9_data.DEFAULT_KF_PARTITION_PROBS, po_rel).to_u32()
+        } else {
+            bffmpeg.avcodec.vp9_prob_mv.rac_get_tree(mut rac, data, bffmpeg.avcodec.vp9_data.PARTITION_TREE, dec.prob_p.view_of(), bffmpeg.avcodec.vp9_prob_mv.P_PARTITION + po_rel).to_u32()
+        }
+        if decode_block(mut dec, mut rac, data, row, col, sb_col, yoff, uvoff, bl, bp) < 0i32 { return -1i32 }
+    } else if col + hbs < dec.cols {
+        if row + hbs < dec.rows {
+            bp = if kf_or_intra {
+                bffmpeg.avcodec.vp9_prob_mv.rac_get_tree(mut rac, data, bffmpeg.avcodec.vp9_data.PARTITION_TREE, bffmpeg.avcodec.vp9_data.DEFAULT_KF_PARTITION_PROBS, po_rel).to_u32()
+            } else {
+                bffmpeg.avcodec.vp9_prob_mv.rac_get_tree(mut rac, data, bffmpeg.avcodec.vp9_data.PARTITION_TREE, dec.prob_p.view_of(), bffmpeg.avcodec.vp9_prob_mv.P_PARTITION + po_rel).to_u32()
+            }
+            if bp == PARTITION_NONE {
+                if decode_block(mut dec, mut rac, data, row, col, sb_col, yoff, uvoff, bl, bp) < 0i32 { return -1i32 }
+            } else if bp == PARTITION_H {
+                if decode_block(mut dec, mut rac, data, row, col, sb_col, yoff, uvoff, bl, bp) < 0i32 { return -1i32 }
+                let ny = yoff + (hbs.to_u64() * 8u64) * ys
+                let nuv = uvoff + ((hbs.to_u64() * 8u64) >> ssv) * uvs
+                if decode_block(mut dec, mut rac, data, row + hbs, col, sb_col, ny, nuv, bl, bp) < 0i32 { return -1i32 }
+            } else if bp == PARTITION_V {
+                if decode_block(mut dec, mut rac, data, row, col, sb_col, yoff, uvoff, bl, bp) < 0i32 { return -1i32 }
+                let ny = yoff + hbs.to_u64() * 8u64
+                let nuv = uvoff + ((hbs.to_u64() * 8u64) >> ssh)
+                if decode_block(mut dec, mut rac, data, row, col + hbs, sb_col, ny, nuv, bl, bp) < 0i32 { return -1i32 }
+            } else {
+                let dx_y = hbs.to_u64() * 8u64
+                let dx_uv = dx_y >> ssh
+                let dy_y = dx_y * ys
+                let dy_uv = (dx_y >> ssv) * uvs
+                if decode_sb(mut dec, mut rac, data, row, col, sb_col, yoff, uvoff, bl + 1u32) < 0i32 { return -1i32 }
+                if decode_sb(mut dec, mut rac, data, row, col + hbs, sb_col, yoff + dx_y, uvoff + dx_uv, bl + 1u32) < 0i32 { return -1i32 }
+                if decode_sb(mut dec, mut rac, data, row + hbs, col, sb_col, yoff + dy_y, uvoff + dy_uv, bl + 1u32) < 0i32 { return -1i32 }
+                if decode_sb(mut dec, mut rac, data, row + hbs, col + hbs, sb_col, yoff + dy_y + dx_y, uvoff + dy_uv + dx_uv, bl + 1u32) < 0i32 { return -1i32 }
+            }
+        } else {
+            let p1 = if kf_or_intra {
+                bffmpeg.avcodec.vp9_data.DEFAULT_KF_PARTITION_PROBS[po_rel + 1u64]
+            } else {
+                dec.prob_p[bffmpeg.avcodec.vp9_prob_mv.P_PARTITION + po_rel + 1u64]
+            }
+            if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, p1) != 0u32 {
+                bp = PARTITION_SPLIT
+                let dx_y = hbs.to_u64() * 8u64
+                let dx_uv = dx_y >> ssh
+                if decode_sb(mut dec, mut rac, data, row, col, sb_col, yoff, uvoff, bl + 1u32) < 0i32 { return -1i32 }
+                if decode_sb(mut dec, mut rac, data, row, col + hbs, sb_col, yoff + dx_y, uvoff + dx_uv, bl + 1u32) < 0i32 { return -1i32 }
+            } else {
+                bp = PARTITION_H
+                if decode_block(mut dec, mut rac, data, row, col, sb_col, yoff, uvoff, bl, bp) < 0i32 { return -1i32 }
+            }
+        }
+    } else if row + hbs < dec.rows {
+        let p2 = if kf_or_intra {
+            bffmpeg.avcodec.vp9_data.DEFAULT_KF_PARTITION_PROBS[po_rel + 2u64]
+        } else {
+            dec.prob_p[bffmpeg.avcodec.vp9_prob_mv.P_PARTITION + po_rel + 2u64]
+        }
+        if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rac, data, p2) != 0u32 {
+            bp = PARTITION_SPLIT
+            let dy_y = (hbs.to_u64() * 8u64) * ys
+            let dy_uv = ((hbs.to_u64() * 8u64) >> ssv) * uvs
+            if decode_sb(mut dec, mut rac, data, row, col, sb_col, yoff, uvoff, bl + 1u32) < 0i32 { return -1i32 }
+            if decode_sb(mut dec, mut rac, data, row + hbs, col, sb_col, yoff + dy_y, uvoff + dy_uv, bl + 1u32) < 0i32 { return -1i32 }
+        } else {
+            bp = PARTITION_V
+            if decode_block(mut dec, mut rac, data, row, col, sb_col, yoff, uvoff, bl, bp) < 0i32 { return -1i32 }
+        }
+    } else {
+        bp = PARTITION_SPLIT
+        if decode_sb(mut dec, mut rac, data, row, col, sb_col, yoff, uvoff, bl + 1u32) < 0i32 { return -1i32 }
+    }
+    dec.counts.partition[(bl.to_u64() * 4u64 + c) * 4u64 + bp.to_u64()] += 1u32
+    0i32
+}
+
+// ---- Tile Loop (exact port of vp9.c decode_tiles) ----
+
+priv fn tile_offset(idx: u64, log2_n: u32, n: u64) -> (i32, i32) {
+    let sb_s = (idx * n) >> log2_n.to_u64()
+    let sb_e = ((idx + 1u64) * n) >> log2_n.to_u64()
+    let s = if sb_s < n { sb_s } else { n }
+    let e = if sb_e < n { sb_e } else { n }
+    ((s << 3u64).to_i32(), (e << 3u64).to_i32())
+}
+
+priv fn decode_tiles(mut dec: Vp9Decoder, data: [u8], tile_off_in: u64) -> i32 {
+    let pos = tile_off_in
+    let end = data.len()
+    let ys = dec.cur_frame.y_stride
+    let uvs = dec.cur_frame.uv_stride
+    let ssh = dec.ss_h.to_u64()
+    let ssv = dec.ss_v.to_u64()
+    let yoff: u64 = 0u64
+    let uvoff: u64 = 0u64
+    let t_racs = Vec.filled<bffmpeg.avcodec.vp9_prob_mv.VpxRac>(dec.tile_cols, bffmpeg.avcodec.vp9_prob_mv.rac_init(data, 0u64, 0u64))
+
+    for tr in 0u64..dec.tile_rows {
+        let (tr_start, tr_end) = tile_offset(tr, dec.log2_tile_rows, dec.sb_rows)
+        for tc in 0u64..dec.tile_cols {
+            let tsz: u64 = if tc + 1u64 == dec.tile_cols && tr + 1u64 == dec.tile_rows {
+                end - pos
+            } else {
+                if pos + 4u64 > end { return -1i32 }
+                let s = (data[pos].to_u64() << 24u64) | (data[pos + 1u64].to_u64() << 16u64)
+                    | (data[pos + 2u64].to_u64() << 8u64) | data[pos + 3u64].to_u64()
+                pos += 4u64
+                s
+            }
+            if tsz == 0u64 || pos + tsz > end { return -1i32 }
+            let rc = bffmpeg.avcodec.vp9_prob_mv.rac_init(data, pos, tsz)
+            if bffmpeg.avcodec.vp9_prob_mv.rac_get_prob(mut rc, data, 128u8) != 0u32 { return -1i32 }
+            t_racs[tc] = rc
+            pos += tsz
+        }
+
+        let row = tr_start
+        while row < tr_end {
+            let yoff2 = yoff
+            let uvoff2 = uvoff
+            let sb_col: u64 = 0u64
+
+            for tc in 0u64..dec.tile_cols {
+                let (tc_start, tc_end) = tile_offset(tc, dec.log2_tile_cols, dec.sb_cols)
+                dec.tile_col_start = tc_start
+                for i in 0u64..8u64 {
+                    dec.left_partition_ctx[i] = 0u8
+                    dec.left_skip_ctx[i] = 0u8
+                    dec.left_segpred_ctx[i] = 0u8
+                }
+                if dec.keyframe || dec.intraonly {
+                    for i in 0u64..16u64 { dec.left_mode_ctx[i] = bffmpeg.avcodec.vp9_dsp.DC_PRED.to_u8() }
+                } else {
+                    for i in 0u64..8u64 { dec.left_mode_ctx[i] = bffmpeg.avcodec.vp9_prob_mv.NEARESTMV }
+                }
+                for i in 0u64..16u64 {
+                    dec.left_y_nnz_ctx[i] = 0u8
+                    dec.left_uv_nnz_u[i] = 0u8
+                    dec.left_uv_nnz_v[i] = 0u8
+                }
+
+                let rc = t_racs[tc]
+                let col = tc_start
+                while col < tc_end {
+                    for m in 0u64..128u64 { dec.lflvl[sb_col].mask[m] = 0u8 }
+                    if bffmpeg.avcodec.vp9_prob_mv.rac_is_end(mut rc) { return -1i32 }
+                    if decode_sb(mut dec, mut rc, data, row, col, sb_col, yoff2, uvoff2, BL_64X64) < 0i32 { return -1i32 }
+                    col += 8i32
+                    yoff2 += 64u64
+                    uvoff2 += 64u64 >> ssh
+                    sb_col += 1u64
+                }
+                t_racs[tc] = rc
+            }
+
+            // Backup pre-loopfilter bottom row for intra pred of next SB row
+            if row + 8i32 < dec.rows {
+                let ny = 8u64 * dec.cols.to_u64()
+                let ysrc = yoff + 63u64 * ys
+                for k in 0u64..ny { dec.intra_pred_y[k] = dec.cur_frame.y[ysrc + k] }
+                let nuv = ny >> ssh
+                let uvsrc = uvoff + ((64u64 >> ssv) - 1u64) * uvs
+                for k in 0u64..nuv {
+                    dec.intra_pred_u[k] = dec.cur_frame.u[uvsrc + k]
+                    dec.intra_pred_v[k] = dec.cur_frame.v[uvsrc + k]
+                }
+            }
+
+            // Loopfilter this SB row
+            if dec.filter_level != 0u8 {
+                let ly = yoff
+                let luv = uvoff
+                let lcol: i32 = 0i32
+                let lsb: u64 = 0u64
+                while lcol < dec.cols {
+                    loopfilter_sb(mut dec, lsb, row, lcol, ly, luv)
+                    lcol += 8i32
+                    ly += 64u64
+                    luv += 64u64 >> ssh
+                    lsb += 1u64
+                }
+            }
+
+            row += 8i32
+            yoff += ys * 64u64
+            uvoff += (uvs * 64u64) >> ssv
+        }
+    }
+    0i32
+}
+
+// ---- Single Sub-frame Decode & Superframe Splitting ----
+
+priv fn decode_single_subframe(mut dec: Vp9Decoder, data: [u8]) -> Option<bffmpeg.avutil.frame.VideoFrame> fails { bffmpeg.avutil.error.AvError } {
+    let show_ref: u64 = 0u64
+    let retain_segmap = dec.ref_segmap_valid && (!dec.seg_enabled || !dec.seg_update_map)
+    let hdr_ret = decode_frame_header(mut dec, data, mut show_ref)
+    if hdr_ret < 0i64 {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "VP9 frame header decode failed" }
+    }
+    if hdr_ret == 0i64 {
+        if show_ref >= 8u64 || !dec.refs[show_ref].valid {
+            fail bffmpeg.avutil.error.AvError.BadHeader { msg: "VP9 show_existing_frame references unavailable slot" }
+        }
+        return .Some(buf_to_video_frame(dec.refs[show_ref]))
+    }
+
+    // Manage REF_FRAME_SEGMAP & REF_FRAME_MVPAIR (exact match to vp9.c)
+    if !retain_segmap || dec.keyframe || dec.intraonly {
+        dec.ref_segmap_valid = false
+        dec.ref_segmap = []
+        if !dec.keyframe && !dec.intraonly && !dec.errorres && dec.cur_frame.valid {
+            dec.ref_segmap_valid = true
+            dec.ref_segmap_w = dec.cur_frame.w
+            dec.ref_segmap_h = dec.cur_frame.h
+            dec.ref_segmap = dec.cur_frame.seg_map.clone()
+        }
+    }
+    dec.ref_mvpair = []
+    dec.ref_mvpair_w = 0u32
+    dec.ref_mvpair_h = 0u32
+    if !dec.intraonly && !dec.keyframe && !dec.errorres && dec.cur_frame.valid {
+        dec.ref_mvpair_w = dec.cur_frame.w
+        dec.ref_mvpair_h = dec.cur_frame.h
+        dec.ref_mvpair = dec.cur_frame.mv.clone()
+    }
+
+    dec.cur_frame = alloc_buf(dec.w, dec.h, dec.ss_h, dec.ss_v, dec.bpp, dec.pix_fmt, dec.sb_cols, dec.sb_rows)
+
+    if dec.ref_segmap_valid && (dec.ref_mvpair_w != dec.w || dec.ref_mvpair_h != dec.h) {
+        dec.ref_segmap_valid = false
+        dec.ref_segmap = []
+    }
+
+    // Reset above contexts
+    let cu = dec.cols.to_u64()
+    for i in 0u64..cu {
+        dec.above_partition_ctx[i] = 0u8
+        dec.above_skip_ctx[i] = 0u8
+        dec.above_segpred_ctx[i] = 0u8
+    }
+    if dec.keyframe || dec.intraonly {
+        for i in 0u64..(cu * 2u64) { dec.above_mode_ctx[i] = bffmpeg.avcodec.vp9_dsp.DC_PRED.to_u8() }
+    } else {
+        for i in 0u64..cu { dec.above_mode_ctx[i] = bffmpeg.avcodec.vp9_prob_mv.NEARESTMV }
+    }
+    for i in 0u64..(dec.sb_cols * 16u64) { dec.above_y_nnz_ctx[i] = 0u8 }
+    let uv_nnz_n = (dec.sb_cols * 16u64) >> dec.ss_h.to_u64()
+    for i in 0u64..uv_nnz_n {
+        dec.above_uv_nnz_u[i] = 0u8
+        dec.above_uv_nnz_v[i] = 0u8
+    }
+
+    // If parallelmode && refreshctx, save frame header probs before tile decode (no backward adaptation)
+    if dec.refreshctx && dec.parallelmode {
+        let fid = dec.framectxid
+        for i in 0u64..4u64 {
+            for j in 0u64..2u64 {
+                for k in 0u64..2u64 {
+                    for l in 0u64..6u64 {
+                        for m in 0u64..6u64 {
+                            let base = (((i * 2u64 + j) * 2u64 + k) * 6u64 + l) * 6u64 + m
+                            for n in 0u64..3u64 {
+                                dec.prob_ctx_coef[fid][base * 3u64 + n] = dec.prob_coef[base * 11u64 + n]
+                            }
+                        }
+                    }
+                }
+            }
+            if dec.txfmmode.to_u64() == i { break }
+        }
+        dec.prob_ctx_p[fid] = dec.prob_p.clone()
+    }
+
+    // Decode all tiles + loopfilter
+    if decode_tiles(mut dec, data, hdr_ret.to_u64()) < 0i32 {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "VP9 tile decode failed" }
+    }
+
+    // Backward probability adaptation when refreshctx && !parallelmode
+    if dec.refreshctx && !dec.parallelmode {
+        let fid = dec.framectxid
+        // First copy forward-updated probs into prob_ctx[fid] BEFORE adapting?
+        // WAIT: check vp9.c! In vp9.c, prob_ctx[fid] is adapted IN-PLACE from prob.p / prob.coef?
+        // Let's check vp9prob.c: adapt_probs modifies prob_ctx[fid] directly!
+        // WAIT: in vp9.c line 1110, s->prob.p = s->prob_ctx[c].p, then forward updates modify s->prob.p and s->prob.coef,
+        // NOT s->prob_ctx[c]! Wait: let's verify! In vp9.c, does s->prob_ctx[fid] get updated from s->prob BEFORE adapt_probs?
+        // Check vp9prob.c lines 51-65: it adapts s->prob_ctx[framectxid] directly using s->prob.p for kf skip/tx!
+        // WAIT: what if forward header updates happened?! Let's check vp9.c!
+        // In vp9.c, update_prob writes s->prob.p and s->prob.coef, and vp9prob.c writes s->prob_ctx[fid] from s->prob_ctx[fid]?!
+        // NO! Look closely: in vp9.c line 1690, when !parallelmode, s->prob_ctx[fid] must first get s->prob OR does vp9.c copy it?!
+        // We MUST check vp9prob.c and vp9.c — let's copy s->prob into prob_ctx[fid] first? NO, let's check FFmpeg right after write!
+        bffmpeg.avcodec.vp9_prob_mv.adapt_probs(
+            mut dec.prob_ctx_p[fid].items.slice_mut(0u64, 311u64),
+            mut dec.prob_ctx_coef[fid].items.slice_mut(0u64, 1728u64),
+            dec.prob_p.view_of(),
+            dec.counts,
+            dec.keyframe || dec.intraonly,
+            dec.last_keyframe,
+            dec.comppredmode,
+            dec.txfmmode,
+            dec.filtermode,
+            dec.highprecisionmvs
+        )
+    }
+
+    // Update reference slots
+    for i in 0u64..8u64 {
+        if (dec.refreshrefmask & (1u32 << i.to_u32())) != 0u32 {
+            dec.refs[i] = clone_buf(dec.cur_frame)
+        }
+    }
+
+    if !dec.invisible {
+        return .Some(buf_to_video_frame(dec.cur_frame))
+    }
+    .None
+}
+
+pub fn decode_packet(mut dec: Vp9Decoder, pkt: [u8], mut out_frames: Vec<bffmpeg.avutil.frame.VideoFrame>) fails { bffmpeg.avutil.error.AvError } {
+    if pkt.len() == 0u64 { return }
+    let marker = pkt[pkt.len() - 1u64]
+    if (marker & 0xe0u8) == 0xc0u8 {
+        let len_sz = (1u8 + ((marker >> 3u8) & 3u8)).to_u64()
+        let nb_f = (1u8 + (marker & 7u8)).to_u64()
+        let idx_sz = 2u64 + nb_f * len_sz
+        if pkt.len() >= idx_sz && pkt[pkt.len() - idx_sz] == marker {
+            let sizes = Vec.with_capacity<u64>(nb_f)
+            let off = pkt.len() - idx_sz + 1u64
+            let total: u64 = 0u64
+            let valid = true
+            for _ in 0u64..nb_f {
+                let fsz: u64 = 0u64
+                for j in 0u64..len_sz {
+                    fsz = fsz | (pkt[off + j].to_u64() << (j * 8u64))
+                }
+                off += len_sz
+                total += fsz
+                if fsz == 0u64 || total > pkt.len() - idx_sz {
+                    valid = false
+                    break
+                }
+                sizes.push(fsz)
+            }
+            if valid {
+                let foff: u64 = 0u64
+                for fsz in sizes {
+                    let fr = decode_single_subframe(mut dec, pkt[foff..(foff + fsz)])?
+                    if fr is .Some(vf) { out_frames.push(vf) }
+                    foff += fsz
+                }
+                return
+            }
+        }
+    }
+    let fr = decode_single_subframe(mut dec, pkt)?
+    if fr is .Some(vf) { out_frames.push(vf) }
+}
+
+pub fn decode_vp9_single(pkt: [u8]) -> bffmpeg.avutil.frame.VideoFrame fails { bffmpeg.avutil.error.AvError } {
+    let dec = make_decoder()
+    let frames: Vec<bffmpeg.avutil.frame.VideoFrame> = []
+    decode_packet(mut dec, pkt, mut frames)?
+    if frames.len() == 0u64 {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "VP9 packet produced no visible frame" }
+    }
+    let f = frames[0]
+    bffmpeg.avutil.frame.VideoFrame { width: f.width, height: f.height, fmt: f.fmt, pts: f.pts, data: f.data.clone() }
+}

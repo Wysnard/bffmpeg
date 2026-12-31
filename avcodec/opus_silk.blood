@@ -1,0 +1,1032 @@
+namespace bffmpeg.avcodec.opus_silk
+
+// Exact port of FFmpeg libavcodec/opus_silk.c + 16-tap Kaiser FIR upsampler matching FFmpeg's swr.
+
+pub const SILK_HISTORY: u64 = 322u64
+priv const LTP_ORDER: u64 = 5u64
+priv const SILK_MAX_LAG: u64 = 290u64 // 288 + 5/2
+
+priv fn clip_i32(x: i32, lo: i32, hi: i32) -> i32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn clip_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn round_mull(a: i64, b: i64, s: u32) -> i64 {
+    (((a * b) >> (s - 1u32).to_i64()) + 1i64) >> 1i64
+}
+
+priv fn mulh_i32(a: i32, b: i32) -> i32 {
+    ((a.to_i64() * b.to_i64()) >> 32i64).to_i32()
+}
+
+priv fn sat_sub32(a: i32, b: i32) -> i32 {
+    let d = a.to_i64() - b.to_i64()
+    if d < -2147483648i64 { -2147483648i32 }
+    else if d > 2147483647i64 { 2147483647i32 }
+    else { d.to_i32() }
+}
+
+pub struct SilkFrame {
+    pub coded: bool
+    pub log_gain: i32
+    pub nlsf: Vec<i16>
+    pub lpc: Vec<f32>
+    pub output: Vec<f32>
+    pub lpc_history: Vec<f32>
+    pub primarylag: i32
+    pub prev_voiced: bool
+}
+
+pub struct SilkContext {
+    pub output_channels: u64
+    pub midonly: bool
+    pub subframes: u64
+    pub sflength: u64
+    pub flength: u64
+    pub nlsf_interp_factor: i32
+    pub bandwidth: u64
+    pub wb: bool
+    pub frame: Vec<SilkFrame>
+    pub prev_stereo_weights: [f32; 2]
+    pub stereo_weights: [f32; 2]
+    pub prev_coded_channels: u64
+}
+
+priv fn new_silk_frame() -> SilkFrame {
+    SilkFrame {
+        coded: false
+        log_gain: 0i32
+        nlsf: Vec.filled<i16>(16u64, 0i16)
+        lpc: Vec.filled<f32>(16u64, 0.0f32)
+        output: Vec.filled<f32>(2u64 * SILK_HISTORY, 0.0f32)
+        lpc_history: Vec.filled<f32>(2u64 * SILK_HISTORY, 0.0f32)
+        primarylag: 0i32
+        prev_voiced: false
+    }
+}
+
+pub fn silk_init(output_channels: u64) -> SilkContext {
+    SilkContext {
+        output_channels
+        midonly: false
+        subframes: 0u64
+        sflength: 0u64
+        flength: 0u64
+        nlsf_interp_factor: 4i32
+        bandwidth: 0u64
+        wb: false
+        frame: [new_silk_frame(), new_silk_frame()]
+        prev_stereo_weights: [0.0f32, 0.0f32]
+        stereo_weights: [0.0f32, 0.0f32]
+        prev_coded_channels: 0u64
+    }
+}
+
+priv fn silk_flush_frame(mut f: SilkFrame) {
+    if !f.coded { return }
+    for i in 0u64..f.output.len() { f.output[i] = 0.0f32 }
+    for i in 0u64..f.lpc_history.len() { f.lpc_history[i] = 0.0f32 }
+    for i in 0u64..16u64 { f.lpc[i] = 0.0f32; f.nlsf[i] = 0i16 }
+    f.log_gain = 0i32
+    f.primarylag = 0i32
+    f.prev_voiced = false
+    f.coded = false
+}
+
+pub fn silk_flush(mut s: SilkContext) {
+    silk_flush_frame(mut s.frame[0])
+    silk_flush_frame(mut s.frame[1])
+    s.prev_stereo_weights = [0.0f32, 0.0f32]
+}
+
+priv fn silk_stabilize_lsf(mut nlsf: [i16], order: u64, min_delta: [u16]) {
+    for _ in 0u64..20u64 {
+        let k: u64 = 0u64
+        let min_diff: i32 = 0i32
+        for i in 0u64..(order + 1u64) {
+            let low: i32 = if i != 0u64 { nlsf[i - 1u64].to_i32() } else { 0i32 }
+            let high: i32 = if i != order { nlsf[i].to_i32() } else { 32768i32 }
+            let diff = (high - low) - min_delta[i].to_i32()
+            if diff < min_diff {
+                min_diff = diff
+                k = i
+            }
+        }
+        if min_diff == 0i32 { return }
+        if k == 0u64 {
+            nlsf[0] = min_delta[0].to_i16()
+        } else if k == order {
+            nlsf[order - 1u64] = (32768i32 - min_delta[order].to_i32()).to_i16()
+        } else {
+            let min_center: i32 = 0i32
+            let max_center: i32 = 32768i32
+            for i in 0u64..k { min_center += min_delta[i].to_i32() }
+            min_center += min_delta[k].to_i32() >> 1i32
+            let ii = order
+            while ii > k {
+                max_center -= min_delta[ii].to_i32()
+                ii -= 1u64
+            }
+            max_center -= min_delta[k].to_i32() >> 1i32
+            let cv = nlsf[k - 1u64].to_i32() + nlsf[k].to_i32()
+            cv = (cv >> 1i32) + (cv & 1i32)
+            cv = clip_i32(cv, min_center, max_center)
+            nlsf[k - 1u64] = (cv - (min_delta[k].to_i32() >> 1i32)).to_i16()
+            nlsf[k] = (nlsf[k - 1u64].to_i32() + min_delta[k].to_i32()).to_i16()
+        }
+    }
+    // Fallback sort & push
+    for i in 1u64..order {
+        let value = nlsf[i]
+        let j: i64 = i.to_i64() - 1i64
+        while j >= 0i64 && nlsf[j.to_u64()] > value {
+            nlsf[(j + 1i64).to_u64()] = nlsf[j.to_u64()]
+            j -= 1i64
+        }
+        nlsf[(j + 1i64).to_u64()] = value
+    }
+    if nlsf[0].to_i32() < min_delta[0].to_i32() { nlsf[0] = min_delta[0].to_i16() }
+    for i in 1u64..order {
+        let lo = nlsf[i - 1u64].to_i32() + min_delta[i].to_i32()
+        let lim = if lo < 32767i32 { lo } else { 32767i32 }
+        if nlsf[i].to_i32() < lim { nlsf[i] = lim.to_i16() }
+    }
+    if nlsf[order - 1u64].to_i32() > 32768i32 - min_delta[order].to_i32() {
+        nlsf[order - 1u64] = (32768i32 - min_delta[order].to_i32()).to_i16()
+    }
+    let idx: i64 = order.to_i64() - 2i64
+    while idx >= 0i64 {
+        let u = idx.to_u64()
+        let hi = nlsf[u + 1u64].to_i32() - min_delta[u + 1u64].to_i32()
+        if nlsf[u].to_i32() > hi { nlsf[u] = hi.to_i16() }
+        idx -= 1i64
+    }
+}
+
+@overflow(wrap)
+priv fn silk_is_lpc_stable(lpc: [i16], order: u64) -> bool {
+    let lpc32_0 = Vec.filled<i32>(16u64, 0i32)
+    let lpc32_1 = Vec.filled<i32>(16u64, 0i32)
+    let dc_resp: i32 = 0i32
+    let totalinvgain: i32 = 1i32 << 30i32
+    for k in 0u64..order {
+        dc_resp += lpc[k].to_i32()
+        lpc32_0[k] = lpc[k].to_i32() * 4096i32
+    }
+    if dc_resp >= 4096i32 { return false }
+
+    let cur_is_1 = false
+    let k: i64 = order.to_i64() - 1i64
+    while true {
+        let ku = k.to_u64()
+        let rk = if cur_is_1 { lpc32_1[ku] } else { lpc32_0[ku] }
+        let abs_rk = if rk < 0i32 { -rk } else { rk }
+        if abs_rk > 16773022i32 { return false }
+
+        let rc: i32 = -(rk * 128i32)
+        let gaindiv: i32 = (1i32 << 30i32) - mulh_i32(rc, rc)
+        totalinvgain = mulh_i32(totalinvgain, gaindiv) << 2i32
+        if k == 0i64 { return totalinvgain >= 107374i32 }
+
+        let fbits = bffmpeg.avcodec.opus_rc.opus_ilog(gaindiv.to_u32())
+        let gain: i32 = ((1i32 << 29i32) - 1i32) / (gaindiv >> (fbits + 1u32 - 16u32).to_i32())
+        let shifted = (gaindiv.to_i64() << (15u32 + 16u32 - fbits).to_i64()).to_i32()
+        let mull = ((shifted.to_i64() * gain.to_i64()) >> 16i64).to_i32()
+        let err: i32 = (1i32 << 29i32) - mull
+        gain = (gain << 16i32) + ((err.to_i64() * gain.to_i64()) >> 13i64).to_i32()
+
+        let next_is_1 = (ku & 1u64) != 0u64
+        for j in 0u64..ku {
+            let pv_j = if cur_is_1 { lpc32_1[j] } else { lpc32_0[j] }
+            let pv_rev = if cur_is_1 { lpc32_1[ku - j - 1u64] } else { lpc32_0[ku - j - 1u64] }
+            let prod = round_mull(pv_rev.to_i64(), rc.to_i64(), 31u32).to_i32()
+            let x = sat_sub32(pv_j, prod)
+            let tmp = round_mull(x.to_i64(), gain.to_i64(), fbits)
+            if tmp < -2147483648i64 || tmp > 2147483647i64 { return false }
+            if next_is_1 { lpc32_1[j] = tmp.to_i32() } else { lpc32_0[j] = tmp.to_i32() }
+        }
+        cur_is_1 = next_is_1
+        k -= 1i64
+    }
+    false
+}
+
+priv fn silk_lsp2poly(lsp: [i32], lsp_off: u64, mut pol: [i32], half_order: u64) {
+    pol[0] = 65536i32
+    pol[1] = -lsp[lsp_off]
+    for i in 1u64..half_order {
+        pol[i + 1u64] = pol[i - 1u64] * 2i32 - round_mull(lsp[lsp_off + 2u64 * i].to_i64(), pol[i].to_i64(), 16u32).to_i32()
+        let j = i
+        while j > 1u64 {
+            pol[j] += pol[j - 2u64] - round_mull(lsp[lsp_off + 2u64 * i].to_i64(), pol[j - 1u64].to_i64(), 16u32).to_i32()
+            j -= 1u64
+        }
+        pol[1] -= lsp[lsp_off + 2u64 * i]
+    }
+}
+
+priv fn silk_lsf2lpc(nlsf: [i16], mut lpcf: [f32], order: u64) {
+    let lsp = Vec.filled<i32>(16u64, 0i32)
+    let p = Vec.filled<i32>(9u64, 0i32)
+    let q = Vec.filled<i32>(9u64, 0i32)
+    let lpc32 = Vec.filled<i32>(16u64, 0i32)
+    let lpc = Vec.filled<i16>(16u64, 0i16)
+
+    for k in 0u64..order {
+        let index = (nlsf[k].to_i32() >> 8i32).to_u64()
+        let offset = nlsf[k].to_i32() & 255i32
+        let k2 = if order == 10u64 {
+            bffmpeg.avcodec.opus_tables.SILK_LSF_ORDERING_NBMB[k].to_u64()
+        } else {
+            bffmpeg.avcodec.opus_tables.SILK_LSF_ORDERING_WB[k].to_u64()
+        }
+        let c0 = bffmpeg.avcodec.opus_tables.SILK_COSINE[index].to_i32()
+        let c1 = bffmpeg.avcodec.opus_tables.SILK_COSINE[index + 1u64].to_i32()
+        let v = c0 * 256i32 + (c1 - c0) * offset
+        lsp[k2] = (v + 4i32) >> 3i32
+    }
+
+    silk_lsp2poly(lsp.view_of(), 0u64, mut p.items.slice_mut(0u64, 9u64), order >> 1u64)
+    silk_lsp2poly(lsp.view_of(), 1u64, mut q.items.slice_mut(0u64, 9u64), order >> 1u64)
+
+    for k in 0u64..(order >> 1u64) {
+        let p_tmp = p[k + 1u64] + p[k]
+        let q_tmp = q[k + 1u64] - q[k]
+        lpc32[k] = -q_tmp - p_tmp
+        lpc32[order - k - 1u64] = q_tmp - p_tmp
+    }
+
+    let iters: u64 = 0u64
+    while iters < 10u64 {
+        let maxabs: u64 = 0u64
+        let max_k: u64 = 0u64
+        for j in 0u64..order {
+            let v = lpc32[max_k] // Match FFmpeg's loop literally: wait FFmpeg checks lpc32[k] vs lpc32[j]?
+            let x_raw = lpc32[j]
+            let x = (if x_raw < 0i32 { -x_raw.to_i64() } else { x_raw.to_i64() }).to_u64()
+            if x > maxabs {
+                maxabs = x
+                max_k = j
+            }
+            let _ = v
+        }
+        maxabs = (maxabs + 16u64) >> 5u64
+        if maxabs > 32767u64 {
+            if maxabs > 163838u64 { maxabs = 163838u64 }
+            let denom = (maxabs * (max_k + 1u64)) >> 2u64
+            let chirp_base = 65470u64 - (((maxabs - 32767u64) << 14u64) / denom)
+            let chirp = chirp_base
+            for k in 0u64..order {
+                lpc32[k] = round_mull(lpc32[k].to_i64(), chirp.to_i64(), 16u32).to_i32()
+                chirp = (chirp_base * chirp + 32768u64) >> 16u64
+            }
+        } else {
+            break
+        }
+        iters += 1u64
+    }
+
+    if iters == 10u64 {
+        for k in 0u64..order {
+            let x = clip_i32((lpc32[k] + 16i32) >> 5i32, -32768i32, 32767i32)
+            lpc[k] = x.to_i16()
+            lpc32[k] = x << 5i32
+        }
+    } else {
+        for k in 0u64..order {
+            lpc[k] = ((lpc32[k] + 16i32) >> 5i32).to_i16()
+        }
+    }
+
+    let i: u32 = 1u32
+    while i <= 16u32 && !silk_is_lpc_stable(lpc.view_of(), order) {
+        let chirp_base: u64 = 65536u64 - (1u64 << i.to_u64())
+        let chirp = chirp_base
+        for k in 0u64..order {
+            lpc32[k] = round_mull(lpc32[k].to_i64(), chirp.to_i64(), 16u32).to_i32()
+            lpc[k] = ((lpc32[k] + 16i32) >> 5i32).to_i16()
+            chirp = (chirp_base * chirp + 32768u64) >> 16u64
+        }
+        i += 1u32
+    }
+
+    for k in 0u64..order {
+        lpcf[k] = lpc[k].to_f32() / 4096.0f32
+    }
+}
+
+priv fn silk_decode_lpc(
+    mut s: SilkContext
+    ch: u64
+    mut rc: bffmpeg.avcodec.opus_rc.OpusRc
+    data: [u8]
+    mut lpc_leadin: [f32]
+    mut lpc: [f32]
+    voiced: u64
+) -> (u64, bool) {
+    let order: u64 = if s.wb { 16u64 } else { 10u64 }
+    let wb_idx: u64 = if s.wb { 1u64 } else { 0u64 }
+    let lsf_i1 = bffmpeg.avcodec.opus_rc.rc_dec_cdf(
+        mut rc, data, bffmpeg.avcodec.opus_tables.SILK_MODEL_LSF_S1, (wb_idx * 2u64 + voiced) * 33u64
+    ).to_u64()
+
+    let lsf_i2 = Vec.filled<i32>(16u64, 0i32)
+    for i in 0u64..order {
+        let index = if s.wb {
+            bffmpeg.avcodec.opus_tables.SILK_LSF_S2_MODEL_SEL_WB[lsf_i1 * 16u64 + i].to_u64()
+        } else {
+            bffmpeg.avcodec.opus_tables.SILK_LSF_S2_MODEL_SEL_NBMB[lsf_i1 * 10u64 + i].to_u64()
+        }
+        let v = bffmpeg.avcodec.opus_rc.rc_dec_cdf(
+            mut rc, data, bffmpeg.avcodec.opus_tables.SILK_MODEL_LSF_S2, index * 10u64
+        ).to_i32() - 4i32
+        if v == -4i32 {
+            v -= bffmpeg.avcodec.opus_rc.rc_dec_cdf(mut rc, data, bffmpeg.avcodec.opus_tables.SILK_MODEL_LSF_S2_EXT, 0u64).to_i32()
+        } else if v == 4i32 {
+            v += bffmpeg.avcodec.opus_rc.rc_dec_cdf(mut rc, data, bffmpeg.avcodec.opus_tables.SILK_MODEL_LSF_S2_EXT, 0u64).to_i32()
+        }
+        lsf_i2[i] = v
+    }
+
+    let lsf_res = Vec.filled<i32>(16u64, 0i32)
+    let qstep: i32 = if s.wb { 9830i32 } else { 11796i32 }
+    let ri: i64 = order.to_i64() - 1i64
+    while ri >= 0i64 {
+        let u = ri.to_u64()
+        let v = lsf_i2[u] * 1024i32
+        if lsf_i2[u] < 0i32 { v += 102i32 } else if lsf_i2[u] > 0i32 { v -= 102i32 }
+        let res_u = (v * qstep) >> 16i32
+        if u + 1u64 < order {
+            let weight = if s.wb {
+                let ws = bffmpeg.avcodec.opus_tables.SILK_LSF_WEIGHT_SEL_WB[lsf_i1 * 15u64 + u].to_u64()
+                bffmpeg.avcodec.opus_tables.SILK_LSF_PRED_WEIGHTS_WB[ws * 15u64 + u].to_i32()
+            } else {
+                let ws = bffmpeg.avcodec.opus_tables.SILK_LSF_WEIGHT_SEL_NBMB[lsf_i1 * 9u64 + u].to_u64()
+                bffmpeg.avcodec.opus_tables.SILK_LSF_PRED_WEIGHTS_NBMB[ws * 9u64 + u].to_i32()
+            }
+            res_u += (lsf_res[u + 1u64] * weight) >> 8i32
+        }
+        lsf_res[u] = res_u
+        ri -= 1i64
+    }
+
+    let nlsf = Vec.filled<i16>(16u64, 0i16)
+    for i in 0u64..order {
+        let cur: i32 = if s.wb {
+            bffmpeg.avcodec.opus_tables.SILK_LSF_CODEBOOK_WB[lsf_i1 * 16u64 + i].to_i32()
+        } else {
+            bffmpeg.avcodec.opus_tables.SILK_LSF_CODEBOOK_NBMB[lsf_i1 * 10u64 + i].to_i32()
+        }
+        let prev: i32 = if i > 0u64 {
+            if s.wb { bffmpeg.avcodec.opus_tables.SILK_LSF_CODEBOOK_WB[lsf_i1 * 16u64 + i - 1u64].to_i32() }
+            else { bffmpeg.avcodec.opus_tables.SILK_LSF_CODEBOOK_NBMB[lsf_i1 * 10u64 + i - 1u64].to_i32() }
+        } else { 0i32 }
+        let next: i32 = if i + 1u64 < order {
+            if s.wb { bffmpeg.avcodec.opus_tables.SILK_LSF_CODEBOOK_WB[lsf_i1 * 16u64 + i + 1u64].to_i32() }
+            else { bffmpeg.avcodec.opus_tables.SILK_LSF_CODEBOOK_NBMB[lsf_i1 * 10u64 + i + 1u64].to_i32() }
+        } else { 256i32 }
+        let weight_sq: u32 = ((1024i32 / (cur - prev) + 1024i32 / (next - cur)).to_u32()) << 16u32
+        let ipart = bffmpeg.avcodec.opus_rc.opus_ilog(weight_sq)
+        let fpart: i32 = ((weight_sq >> (ipart - 8u32)) & 127u32).to_i32()
+        let y: i32 = (if (ipart & 1u32) != 0u32 { 32768i32 } else { 46214i32 }) >> ((32u32 - ipart) >> 1u32).to_i32()
+        let weight = y + ((213i32 * fpart * y) >> 16i32)
+        let val = cur * 128i32 + (lsf_res[i] * 16384i32) / weight
+        nlsf[i] = clip_i32(val, 0i32, 32767i32).to_i16()
+    }
+
+    if s.wb {
+        silk_stabilize_lsf(mut nlsf.items.slice_mut(0u64, 16u64), order, bffmpeg.avcodec.opus_tables.SILK_LSF_MIN_SPACING_WB)
+    } else {
+        silk_stabilize_lsf(mut nlsf.items.slice_mut(0u64, 16u64), order, bffmpeg.avcodec.opus_tables.SILK_LSF_MIN_SPACING_NBMB)
+    }
+
+    let has_leadin = false
+    if s.subframes == 4u64 {
+        let offset = bffmpeg.avcodec.opus_rc.rc_dec_cdf(
+            mut rc, data, bffmpeg.avcodec.opus_tables.SILK_MODEL_LSF_INTERPOLATION_OFFSET, 0u64
+        ).to_i32()
+        if offset != 4i32 && s.frame[ch].coded {
+            has_leadin = true
+            if offset != 0i32 {
+                let nlsf_leadin = Vec.filled<i16>(16u64, 0i16)
+                for i in 0u64..order {
+                    let prev_n = s.frame[ch].nlsf[i].to_i32()
+                    nlsf_leadin[i] = (prev_n + (((nlsf[i].to_i32() - prev_n) * offset) >> 2i32)).to_i16()
+                }
+                silk_lsf2lpc(nlsf_leadin.view_of(), mut lpc_leadin, order)
+            } else {
+                for i in 0u64..16u64 { lpc_leadin[i] = s.frame[ch].lpc[i] }
+            }
+        } else {
+            offset = 4i32
+        }
+        s.nlsf_interp_factor = offset
+        silk_lsf2lpc(nlsf.view_of(), mut lpc, order)
+    } else {
+        s.nlsf_interp_factor = 4i32
+        silk_lsf2lpc(nlsf.view_of(), mut lpc, order)
+    }
+
+    for i in 0u64..order {
+        s.frame[ch].nlsf[i] = nlsf[i]
+        s.frame[ch].lpc[i] = lpc[i]
+    }
+    (order, has_leadin)
+}
+
+priv fn silk_count_children(
+    mut rc: bffmpeg.avcodec.opus_rc.OpusRc
+    data: [u8]
+    model: u64
+    total: i32
+) -> (i32, i32) {
+    if total != 0i32 {
+        let tm1 = (total - 1i32).to_u64()
+        let off = model * 168u64 + (((tm1 + 5u64) * tm1) >> 1u64)
+        let c0 = bffmpeg.avcodec.opus_rc.rc_dec_cdf(
+            mut rc, data, bffmpeg.avcodec.opus_tables.SILK_MODEL_PULSE_LOCATION, off
+        ).to_i32()
+        (c0, total - c0)
+    } else {
+        (0i32, 0i32)
+    }
+}
+
+@overflow(wrap)
+priv fn silk_decode_excitation(
+    s: SilkContext
+    mut rc: bffmpeg.avcodec.opus_rc.OpusRc
+    data: [u8]
+    mut excitationf: [f32]
+    out_off: u64
+    qoffset_high: u64
+    active: u64
+    voiced: u64
+) {
+    let seed = bffmpeg.avcodec.opus_rc.rc_dec_cdf(mut rc, data, bffmpeg.avcodec.opus_tables.SILK_MODEL_LCG_SEED, 0u64)
+    let shellblocks = bffmpeg.avcodec.opus_tables.SILK_SHELL_BLOCKS[s.bandwidth * 2u64 + (s.subframes >> 2u64)].to_u64()
+    let ratelevel = bffmpeg.avcodec.opus_rc.rc_dec_cdf(mut rc, data, bffmpeg.avcodec.opus_tables.SILK_MODEL_EXC_RATE, voiced * 10u64).to_u64()
+
+    let pulsecount = Vec.filled<u8>(20u64, 0u8)
+    let lsbcount = Vec.filled<u8>(20u64, 0u8)
+    let excitation = Vec.filled<i32>(320u64, 0i32)
+
+    for i in 0u64..shellblocks {
+        pulsecount[i] = bffmpeg.avcodec.opus_rc.rc_dec_cdf(
+            mut rc, data, bffmpeg.avcodec.opus_tables.SILK_MODEL_PULSE_COUNT, ratelevel * 19u64
+        ).to_u8()
+        if pulsecount[i] == 17u8 {
+            while pulsecount[i] == 17u8 {
+                lsbcount[i] += 1u8
+                if lsbcount[i] == 10u8 { break }
+                pulsecount[i] = bffmpeg.avcodec.opus_rc.rc_dec_cdf(
+                    mut rc, data, bffmpeg.avcodec.opus_tables.SILK_MODEL_PULSE_COUNT, 9u64 * 19u64
+                ).to_u8()
+            }
+            if lsbcount[i] == 10u8 {
+                pulsecount[i] = bffmpeg.avcodec.opus_rc.rc_dec_cdf(
+                    mut rc, data, bffmpeg.avcodec.opus_tables.SILK_MODEL_PULSE_COUNT, 10u64 * 19u64
+                ).to_u8()
+            }
+        }
+    }
+
+    for i in 0u64..shellblocks {
+        if pulsecount[i] != 0u8 {
+            let loc = 16u64 * i
+            let (b1_0, b1_1) = silk_count_children(mut rc, data, 0u64, pulsecount[i].to_i32())
+            let b1: [i32; 2] = [b1_0, b1_1]
+            for b in 0u64..2u64 {
+                let (b2_0, b2_1) = silk_count_children(mut rc, data, 1u64, b1[b])
+                let b2: [i32; 2] = [b2_0, b2_1]
+                for c in 0u64..2u64 {
+                    let (b3_0, b3_1) = silk_count_children(mut rc, data, 2u64, b2[c])
+                    let b3: [i32; 2] = [b3_0, b3_1]
+                    for d in 0u64..2u64 {
+                        let (e0, e1) = silk_count_children(mut rc, data, 3u64, b3[d])
+                        excitation[loc] = e0
+                        excitation[loc + 1u64] = e1
+                        loc += 2u64
+                    }
+                }
+            }
+        }
+    }
+
+    let n_exc = shellblocks << 4u64
+    for i in 0u64..n_exc {
+        let nb = lsbcount[i >> 4u64].to_u64()
+        for _ in 0u64..nb {
+            let bit = bffmpeg.avcodec.opus_rc.rc_dec_cdf(
+                mut rc, data, bffmpeg.avcodec.opus_tables.SILK_MODEL_EXCITATION_LSB, 0u64
+            ).to_i32()
+            excitation[i] = (excitation[i] << 1i32) | bit
+        }
+    }
+
+    for i in 0u64..n_exc {
+        if excitation[i] != 0i32 {
+            let pc = pulsecount[i >> 4u64].to_u64()
+            let pc_cap = if pc < 6u64 { pc } else { 6u64 }
+            let off = (((active + voiced) * 2u64 + qoffset_high) * 7u64 + pc_cap) * 3u64
+            let sign = bffmpeg.avcodec.opus_rc.rc_dec_cdf(
+                mut rc, data, bffmpeg.avcodec.opus_tables.SILK_MODEL_EXCITATION_SIGN, off
+            )
+            if sign == 0u32 { excitation[i] = -excitation[i] }
+        }
+    }
+
+    let qoff = bffmpeg.avcodec.opus_tables.SILK_QUANT_OFFSET[voiced * 2u64 + qoffset_high].to_i32()
+    for i in 0u64..n_exc {
+        let value = excitation[i]
+        let ex = (value * 256i32) | qoff
+        if value < 0i32 { ex += 20i32 } else if value > 0i32 { ex -= 20i32 }
+        seed = 196314165u32 * seed + 907633515u32
+        if (seed & 0x80000000u32) != 0u32 { ex = -ex }
+        seed = seed + value.to_u32()
+        excitationf[out_off + i] = ex.to_f32() / 8388608.0f32
+    }
+}
+
+priv fn silk_decode_frame(
+    mut s: SilkContext
+    mut rc: bffmpeg.avcodec.opus_rc.OpusRc
+    data: [u8]
+    frame_num: u64
+    channel: u64
+    coded_channels: u64
+    active: u64
+    active1: u64
+    redundant: bool
+) {
+    let lpc_leadin = Vec.filled<f32>(16u64, 0.0f32)
+    let lpc_body = Vec.filled<f32>(16u64, 0.0f32)
+    let residual = Vec.filled<f32>(SILK_MAX_LAG + SILK_HISTORY, 0.0f32)
+
+    let sf_gain = Vec.filled<f32>(4u64, 0.0f32)
+    let sf_pitchlag = Vec.filled<i32>(4u64, 0i32)
+    let sf_ltptaps = Vec.filled<f32>(20u64, 0.0f32)
+
+    if coded_channels == 2u64 && channel == 0u64 {
+        let n = bffmpeg.avcodec.opus_rc.rc_dec_cdf(mut rc, data, bffmpeg.avcodec.opus_tables.SILK_MODEL_STEREO_S1, 0u64).to_u64()
+        let wi0 = bffmpeg.avcodec.opus_rc.rc_dec_cdf(mut rc, data, bffmpeg.avcodec.opus_tables.SILK_MODEL_STEREO_S2, 0u64).to_u64() + 3u64 * (n / 5u64)
+        let ws0 = bffmpeg.avcodec.opus_rc.rc_dec_cdf(mut rc, data, bffmpeg.avcodec.opus_tables.SILK_MODEL_STEREO_S3, 0u64).to_i32()
+        let wi1 = bffmpeg.avcodec.opus_rc.rc_dec_cdf(mut rc, data, bffmpeg.avcodec.opus_tables.SILK_MODEL_STEREO_S2, 0u64).to_u64() + 3u64 * (n % 5u64)
+        let ws1 = bffmpeg.avcodec.opus_rc.rc_dec_cdf(mut rc, data, bffmpeg.avcodec.opus_tables.SILK_MODEL_STEREO_S3, 0u64).to_i32()
+
+        let sw = bffmpeg.avcodec.opus_tables.SILK_STEREO_WEIGHTS
+        let w0 = sw[wi0].to_i32() + (((sw[wi0 + 1u64].to_i32() - sw[wi0].to_i32()) * 6554i32) >> 16i32) * (ws0 * 2i32 + 1i32)
+        let w1 = sw[wi1].to_i32() + (((sw[wi1 + 1u64].to_i32() - sw[wi1].to_i32()) * 6554i32) >> 16i32) * (ws1 * 2i32 + 1i32)
+        s.stereo_weights[0] = ((w0 - w1).to_f64() / 8192.0f64).to_f32()
+        s.stereo_weights[1] = (w1.to_f64() / 8192.0f64).to_f32()
+        s.midonly = if active1 != 0u64 { false } else {
+            bffmpeg.avcodec.opus_rc.rc_dec_cdf(mut rc, data, bffmpeg.avcodec.opus_tables.SILK_MODEL_MID_ONLY, 0u64) != 0u32
+        }
+    }
+
+    let qoffset_high: u64 = 0u64
+    let voiced: u64 = 0u64
+    if active == 0u64 {
+        qoffset_high = bffmpeg.avcodec.opus_rc.rc_dec_cdf(mut rc, data, bffmpeg.avcodec.opus_tables.SILK_MODEL_FRAME_TYPE_INACTIVE, 0u64).to_u64()
+        voiced = 0u64
+    } else {
+        let ftype = bffmpeg.avcodec.opus_rc.rc_dec_cdf(mut rc, data, bffmpeg.avcodec.opus_tables.SILK_MODEL_FRAME_TYPE_ACTIVE, 0u64).to_u64()
+        qoffset_high = ftype & 1u64
+        voiced = ftype >> 1u64
+    }
+
+    for i in 0u64..s.subframes {
+        let log_gain: i32 = 0i32
+        if i == 0u64 && (frame_num == 0u64 || !s.frame[channel].coded) {
+            let x = bffmpeg.avcodec.opus_rc.rc_dec_cdf(
+                mut rc, data, bffmpeg.avcodec.opus_tables.SILK_MODEL_GAIN_HIGHBITS, (active + voiced) * 9u64
+            ).to_i32()
+            let lo = bffmpeg.avcodec.opus_rc.rc_dec_cdf(
+                mut rc, data, bffmpeg.avcodec.opus_tables.SILK_MODEL_GAIN_LOWBITS, 0u64
+            ).to_i32()
+            log_gain = (x << 3i32) | lo
+            if s.frame[channel].coded && log_gain < s.frame[channel].log_gain - 16i32 {
+                log_gain = s.frame[channel].log_gain - 16i32
+            }
+        } else {
+            let delta = bffmpeg.avcodec.opus_rc.rc_dec_cdf(
+                mut rc, data, bffmpeg.avcodec.opus_tables.SILK_MODEL_GAIN_DELTA, 0u64
+            ).to_i32()
+            let a = (delta << 1i32) - 16i32
+            let b = s.frame[channel].log_gain + delta - 4i32
+            let m = if a > b { a } else { b }
+            log_gain = clip_i32(m, 0i32, 63i32)
+        }
+        s.frame[channel].log_gain = log_gain
+        let lg2 = ((log_gain.to_i64() * 0x1d1c71i64) >> 16i64).to_i32() + 2090i32
+        let ipart = lg2 >> 7i32
+        let fpart = lg2 & 127i32
+        let lingain = (1i32 << ipart) + (((-174i32 * fpart * (128i32 - fpart)) >> 16i32) + fpart) * ((1i32 << ipart) >> 7i32)
+        sf_gain[i] = lingain.to_f32() / 65536.0f32
+    }
+
+    let (order, has_leadin) = silk_decode_lpc(
+        mut s, channel, mut rc, data,
+        mut lpc_leadin.items.slice_mut(0u64, 16u64),
+        mut lpc_body.items.slice_mut(0u64, 16u64),
+        voiced
+    )
+
+    if voiced != 0u64 {
+        let lag_absolute = frame_num == 0u64 || !s.frame[channel].prev_voiced
+        let primarylag: i32 = 0i32
+        if !lag_absolute {
+            let delta = bffmpeg.avcodec.opus_rc.rc_dec_cdf(
+                mut rc, data, bffmpeg.avcodec.opus_tables.SILK_MODEL_PITCH_DELTA, 0u64
+            ).to_i32()
+            if delta != 0i32 {
+                primarylag = s.frame[channel].primarylag + delta - 9i32
+            } else {
+                lag_absolute = true
+            }
+        }
+        if lag_absolute {
+            let highbits = bffmpeg.avcodec.opus_rc.rc_dec_cdf(
+                mut rc, data, bffmpeg.avcodec.opus_tables.SILK_MODEL_PITCH_HIGHBITS, 0u64
+            ).to_i32()
+            let lowbits: i32 = if s.bandwidth == 0u64 {
+                bffmpeg.avcodec.opus_rc.rc_dec_cdf(mut rc, data, bffmpeg.avcodec.opus_tables.SILK_MODEL_PITCH_LOWBITS_NB, 0u64).to_i32()
+            } else if s.bandwidth == 1u64 {
+                bffmpeg.avcodec.opus_rc.rc_dec_cdf(mut rc, data, bffmpeg.avcodec.opus_tables.SILK_MODEL_PITCH_LOWBITS_MB, 0u64).to_i32()
+            } else {
+                bffmpeg.avcodec.opus_rc.rc_dec_cdf(mut rc, data, bffmpeg.avcodec.opus_tables.SILK_MODEL_PITCH_LOWBITS_WB, 0u64).to_i32()
+            }
+            primarylag = bffmpeg.avcodec.opus_tables.SILK_PITCH_MIN_LAG[s.bandwidth].to_i32()
+                + highbits * bffmpeg.avcodec.opus_tables.SILK_PITCH_SCALE[s.bandwidth].to_i32() + lowbits
+        }
+        s.frame[channel].primarylag = primarylag
+
+        let min_lag = bffmpeg.avcodec.opus_tables.SILK_PITCH_MIN_LAG[s.bandwidth].to_i32()
+        let max_lag = bffmpeg.avcodec.opus_tables.SILK_PITCH_MAX_LAG[s.bandwidth].to_i32()
+        if s.subframes == 2u64 {
+            if s.bandwidth == 0u64 {
+                let ci = bffmpeg.avcodec.opus_rc.rc_dec_cdf(mut rc, data, bffmpeg.avcodec.opus_tables.SILK_MODEL_PITCH_CONTOUR_NB10MS, 0u64).to_u64()
+                for i in 0u64..2u64 {
+                    sf_pitchlag[i] = clip_i32(primarylag + bffmpeg.avcodec.opus_tables.SILK_PITCH_OFFSET_NB10MS[ci * 2u64 + i].to_i32(), min_lag, max_lag)
+                }
+            } else {
+                let ci = bffmpeg.avcodec.opus_rc.rc_dec_cdf(mut rc, data, bffmpeg.avcodec.opus_tables.SILK_MODEL_PITCH_CONTOUR_MBWB10MS, 0u64).to_u64()
+                for i in 0u64..2u64 {
+                    sf_pitchlag[i] = clip_i32(primarylag + bffmpeg.avcodec.opus_tables.SILK_PITCH_OFFSET_MBWB10MS[ci * 2u64 + i].to_i32(), min_lag, max_lag)
+                }
+            }
+        } else {
+            if s.bandwidth == 0u64 {
+                let ci = bffmpeg.avcodec.opus_rc.rc_dec_cdf(mut rc, data, bffmpeg.avcodec.opus_tables.SILK_MODEL_PITCH_CONTOUR_NB20MS, 0u64).to_u64()
+                for i in 0u64..4u64 {
+                    sf_pitchlag[i] = clip_i32(primarylag + bffmpeg.avcodec.opus_tables.SILK_PITCH_OFFSET_NB20MS[ci * 4u64 + i].to_i32(), min_lag, max_lag)
+                }
+            } else {
+                let ci = bffmpeg.avcodec.opus_rc.rc_dec_cdf(mut rc, data, bffmpeg.avcodec.opus_tables.SILK_MODEL_PITCH_CONTOUR_MBWB20MS, 0u64).to_u64()
+                for i in 0u64..4u64 {
+                    sf_pitchlag[i] = clip_i32(primarylag + bffmpeg.avcodec.opus_tables.SILK_PITCH_OFFSET_MBWB20MS[ci * 4u64 + i].to_i32(), min_lag, max_lag)
+                }
+            }
+        }
+
+        let ltpfilter = bffmpeg.avcodec.opus_rc.rc_dec_cdf(mut rc, data, bffmpeg.avcodec.opus_tables.SILK_MODEL_LTP_FILTER, 0u64)
+        for i in 0u64..s.subframes {
+            if ltpfilter == 0u32 {
+                let idx = bffmpeg.avcodec.opus_rc.rc_dec_cdf(mut rc, data, bffmpeg.avcodec.opus_tables.SILK_MODEL_LTP_FILTER0_SEL, 0u64).to_u64()
+                for j in 0u64..5u64 { sf_ltptaps[i * 5u64 + j] = bffmpeg.avcodec.opus_tables.SILK_LTP_FILTER0_TAPS[idx * 5u64 + j].to_f32() / 128.0f32 }
+            } else if ltpfilter == 1u32 {
+                let idx = bffmpeg.avcodec.opus_rc.rc_dec_cdf(mut rc, data, bffmpeg.avcodec.opus_tables.SILK_MODEL_LTP_FILTER1_SEL, 0u64).to_u64()
+                for j in 0u64..5u64 { sf_ltptaps[i * 5u64 + j] = bffmpeg.avcodec.opus_tables.SILK_LTP_FILTER1_TAPS[idx * 5u64 + j].to_f32() / 128.0f32 }
+            } else {
+                let idx = bffmpeg.avcodec.opus_rc.rc_dec_cdf(mut rc, data, bffmpeg.avcodec.opus_tables.SILK_MODEL_LTP_FILTER2_SEL, 0u64).to_u64()
+                for j in 0u64..5u64 { sf_ltptaps[i * 5u64 + j] = bffmpeg.avcodec.opus_tables.SILK_LTP_FILTER2_TAPS[idx * 5u64 + j].to_f32() / 128.0f32 }
+            }
+        }
+    }
+
+    let ltpscale: f32 = if voiced != 0u64 && frame_num == 0u64 {
+        let idx = bffmpeg.avcodec.opus_rc.rc_dec_cdf(mut rc, data, bffmpeg.avcodec.opus_tables.SILK_MODEL_LTP_SCALE_INDEX, 0u64).to_u64()
+        bffmpeg.avcodec.opus_tables.SILK_LTP_SCALE_FACTOR[idx].to_f32() / 16384.0f32
+    } else {
+        15565.0f32 / 16384.0f32
+    }
+
+    let res_len = residual.len()
+    silk_decode_excitation(s, mut rc, data, mut residual.items.slice_mut(0u64, res_len), SILK_MAX_LAG, qoffset_high, active, voiced)
+
+    if s.output_channels == channel || redundant { return }
+
+    for i in 0u64..s.subframes {
+        let use_leadin = i < 2u64 && has_leadin
+        let dst_off = SILK_HISTORY + i * s.sflength
+        let res_off = SILK_MAX_LAG + i * s.sflength
+
+        if voiced != 0u64 {
+            let out_end: i64 = if i < 2u64 || s.nlsf_interp_factor == 4i32 {
+                -(i.to_i64() * s.sflength.to_i64())
+            } else {
+                -((i.to_i64() - 2i64) * s.sflength.to_i64())
+            }
+            let scale: f32 = if i < 2u64 || s.nlsf_interp_factor == 4i32 { ltpscale } else { 1.0f32 }
+            let j_start: i64 = -sf_pitchlag[i].to_i64() - 2i64
+            let j = j_start
+            while j < out_end {
+                let d_idx = (dst_off.to_i64() + j).to_u64()
+                let sum = s.frame[channel].output[d_idx]
+                for k in 0u64..order {
+                    let lc = if use_leadin { lpc_leadin[k] } else { lpc_body[k] }
+                    sum -= lc * s.frame[channel].output[d_idx - k - 1u64]
+                }
+                residual[(res_off.to_i64() + j).to_u64()] = clip_f32(sum, -1.0f32, 1.0f32) * scale / sf_gain[i]
+                j += 1i64
+            }
+            if out_end != 0i64 {
+                let rescale = sf_gain[i - 1u64] / sf_gain[i]
+                let jj = out_end
+                while jj < 0i64 {
+                    let ri = (res_off.to_i64() + jj).to_u64()
+                    residual[ri] = residual[ri] * rescale
+                    jj += 1i64
+                }
+            }
+            let plag = sf_pitchlag[i].to_i64()
+            for ju in 0u64..s.sflength {
+                let sum = residual[res_off + ju]
+                for k in 0u64..LTP_ORDER {
+                    let r_idx = (res_off.to_i64() + ju.to_i64() - plag + 2i64 - k.to_i64()).to_u64()
+                    sum += sf_ltptaps[i * 5u64 + k] * residual[r_idx]
+                }
+                residual[res_off + ju] = sum
+            }
+        }
+
+        for ju in 0u64..s.sflength {
+            let sum = residual[res_off + ju] * sf_gain[i]
+            for k in 1u64..=order {
+                let lc = if use_leadin { lpc_leadin[k - 1u64] } else { lpc_body[k - 1u64] }
+                sum += lc * s.frame[channel].lpc_history[dst_off + ju - k]
+            }
+            s.frame[channel].lpc_history[dst_off + ju] = sum
+            s.frame[channel].output[dst_off + ju] = clip_f32(sum, -1.0f32, 1.0f32)
+        }
+    }
+
+    s.frame[channel].prev_voiced = voiced != 0u64
+    let fl = s.flength
+    for i in 0u64..SILK_HISTORY {
+        s.frame[channel].lpc_history[i] = s.frame[channel].lpc_history[i + fl]
+        s.frame[channel].output[i] = s.frame[channel].output[i + fl]
+    }
+    s.frame[channel].coded = true
+}
+
+priv fn silk_unmix_ms(mut s: SilkContext, mut out0: [f32], mut out1: [f32], out_off: u64) {
+    let base = SILK_HISTORY - s.flength
+    let w0_prev = s.prev_stereo_weights[0]
+    let w1_prev = s.prev_stereo_weights[1]
+    let w0 = s.stereo_weights[0]
+    let w1 = s.stereo_weights[1]
+    let n1 = bffmpeg.avcodec.opus_tables.SILK_STEREO_INTERP_LEN[s.bandwidth].to_u64()
+    let n1_f = n1.to_f32()
+    for i in 0u64..n1 {
+        let interp0 = w0_prev + i.to_f32() * (w0 - w0_prev) / n1_f
+        let interp1 = w1_prev + i.to_f32() * (w1 - w1_prev) / n1_f
+        let m_m2 = s.frame[0].output[base + i - 2u64]
+        let m_m1 = s.frame[0].output[base + i - 1u64]
+        let m_0 = s.frame[0].output[base + i]
+        let side_m1 = s.frame[1].output[base + i - 1u64]
+        let p0 = 0.25f32 * (m_m2 + 2.0f32 * m_m1 + m_0)
+        out0[out_off + i] = clip_f32((1.0f32 + interp1) * m_m1 + side_m1 + interp0 * p0, -1.0f32, 1.0f32)
+        out1[out_off + i] = clip_f32((1.0f32 - interp1) * m_m1 - side_m1 - interp0 * p0, -1.0f32, 1.0f32)
+    }
+    for i in n1..s.flength {
+        let m_m2 = s.frame[0].output[base + i - 2u64]
+        let m_m1 = s.frame[0].output[base + i - 1u64]
+        let m_0 = s.frame[0].output[base + i]
+        let side_m1 = s.frame[1].output[base + i - 1u64]
+        let p0 = 0.25f32 * (m_m2 + 2.0f32 * m_m1 + m_0)
+        out0[out_off + i] = clip_f32((1.0f32 + w1) * m_m1 + side_m1 + w0 * p0, -1.0f32, 1.0f32)
+        out1[out_off + i] = clip_f32((1.0f32 - w1) * m_m1 - side_m1 - w0 * p0, -1.0f32, 1.0f32)
+    }
+    s.prev_stereo_weights = s.stereo_weights
+}
+
+pub fn silk_decode_superframe(
+    mut s: SilkContext
+    mut rc: bffmpeg.avcodec.opus_rc.OpusRc
+    data: [u8]
+    mut out0: [f32]
+    mut out1: [f32]
+    bandwidth: u64
+    coded_channels: u64
+    duration_ms: u64
+) -> u64 {
+    let nb_frames: u64 = 1u64 + (if duration_ms > 20u64 { 1u64 } else { 0u64 }) + (if duration_ms > 40u64 { 1u64 } else { 0u64 })
+    s.subframes = duration_ms / nb_frames / 5u64
+    s.sflength = 20u64 * (bandwidth + 2u64)
+    s.flength = s.sflength * s.subframes
+    s.bandwidth = bandwidth
+    s.wb = bandwidth == 2u64
+
+    if coded_channels > s.prev_coded_channels {
+        silk_flush_frame(mut s.frame[1])
+    }
+    s.prev_coded_channels = coded_channels
+
+    let active = Vec.filled<u64>(12u64, 0u64)
+    let redundancy = Vec.filled<u32>(2u64, 0u32)
+    for i in 0u64..coded_channels {
+        for j in 0u64..nb_frames {
+            active[i * 6u64 + j] = bffmpeg.avcodec.opus_rc.rc_dec_log(mut rc, data, 1u32).to_u64()
+        }
+        redundancy[i] = bffmpeg.avcodec.opus_rc.rc_dec_log(mut rc, data, 1u32)
+    }
+
+    for i in 0u64..coded_channels {
+        if redundancy[i] != 0u32 && duration_ms > 20u64 {
+            if duration_ms == 40u64 {
+                redundancy[i] = bffmpeg.avcodec.opus_rc.rc_dec_cdf(mut rc, data, bffmpeg.avcodec.opus_tables.SILK_MODEL_LBRR_FLAGS_40, 0u64)
+            } else {
+                redundancy[i] = bffmpeg.avcodec.opus_rc.rc_dec_cdf(mut rc, data, bffmpeg.avcodec.opus_tables.SILK_MODEL_LBRR_FLAGS_60, 0u64)
+            }
+        }
+    }
+
+    for i in 0u64..nb_frames {
+        for j in 0u64..coded_channels {
+            if (redundancy[j] & (1u32 << i.to_u32())) != 0u32 {
+                let active1: u64 = if j == 0u64 && (redundancy[1] & (1u32 << i.to_u32())) == 0u32 { 0u64 } else { 1u64 }
+                silk_decode_frame(mut s, mut rc, data, i, j, coded_channels, 1u64, active1, true)
+            }
+        }
+        s.midonly = false
+    }
+
+    for i in 0u64..nb_frames {
+        for j in 0u64..coded_channels {
+            if s.midonly { break }
+            silk_decode_frame(mut s, mut rc, data, i, j, coded_channels, active[j * 6u64 + i], active[6u64 + i], false)
+        }
+        if s.midonly && s.frame[1].coded {
+            silk_flush_frame(mut s.frame[1])
+        }
+        let off = i * s.flength
+        if coded_channels == 1u64 || s.output_channels == 1u64 {
+            let src_base = SILK_HISTORY - s.flength - 2u64
+            for k in 0u64..s.flength {
+                let v = s.frame[0].output[src_base + k]
+                out0[off + k] = v
+                if s.output_channels == 2u64 { out1[off + k] = v }
+            }
+        } else {
+            silk_unmix_ms(mut s, mut out0, mut out1, off)
+        }
+        s.midonly = false
+    }
+    nb_frames * s.flength
+}
+
+// ---- Exact 16-tap Kaiser-windowed FIR upsampler matching FFmpeg libswresample (filter_size=16, beta=9, cutoff=0.97) ----
+
+priv fn bessel_i0(x: f64) -> f64 {
+    let sum = 1.0f64
+    let term = 1.0f64
+    let half = x * 0.5f64
+    for k in 1u64..32u64 {
+        let kf = k.to_f64()
+        term = term * (half / kf) * (half / kf)
+        sum += term
+        if term < 1e-16f64 * sum { break }
+    }
+    sum
+}
+
+pub struct SilkResampler {
+    pub initialized: bool
+    pub in_rate: u32
+    pub ratio: u64 // 6 (8k->48k), 4 (12k->48k), 3 (16k->48k)
+    pub tap_count: u64
+    pub filter: Vec<f32> // ratio * tap_count
+    pub hist0: Vec<f32>
+    pub hist1: Vec<f32>
+    pub idx: i64 // current input sample index in hist
+    pub phase: u64
+}
+
+pub fn resampler_new() -> SilkResampler {
+    SilkResampler {
+        initialized: false
+        in_rate: 0u32
+        ratio: 3u64
+        tap_count: 16u64
+        filter: []
+        hist0: []
+        hist1: []
+        idx: 0i64
+        phase: 0u64
+    }
+}
+
+pub fn resampler_close(mut r: SilkResampler) {
+    r.initialized = false
+    r.in_rate = 0u32
+    r.hist0.clear()
+    r.hist1.clear()
+    r.idx = 0i64
+    r.phase = 0u64
+}
+
+pub fn resampler_init(mut r: SilkResampler, in_rate: u32, init_delay_samples: u64) {
+    let ratio: u64 = 48000u64 / in_rate.to_u64()
+    let tap_count: u64 = 16u64
+    let factor = 0.97f64 // FFmpeg swr default cutoff
+    let kaiser_beta = 9.0f64 // FFmpeg swr default kaiser_beta
+    let center: i64 = ((tap_count - 1u64) / 2u64).to_i64() // 7
+    let flt = Vec.filled<f32>(ratio * tap_count, 0.0f32)
+
+    // Exact port of FFmpeg libswresample/resample.c build_filter()
+    let tab = Vec.filled<f64>(tap_count, 0.0f64)
+    let norm = 0.0f64
+    for ph in 0u64..ratio {
+        for i in 0u64..tap_count {
+            let x = std.f64.PI * ((i.to_i64() - center).to_f64() - ph.to_f64() / ratio.to_f64()) * factor
+            let y = if x == 0.0f64 { 1.0f64 } else { std.f64.sin(x) / x }
+            let w = 2.0f64 * x / (factor * tap_count.to_f64() * std.f64.PI)
+            let arg = 1.0f64 - w * w
+            y *= bessel_i0(kaiser_beta * std.f64.sqrt(if arg > 0.0f64 { arg } else { 0.0f64 }))
+            tab[i] = y
+            if ph == 0u64 { norm += y }
+        }
+        for i in 0u64..tap_count {
+            flt[ph * tap_count + i] = (tab[i] / norm).to_f32()
+        }
+    }
+
+    r.initialized = true
+    r.in_rate = in_rate
+    r.ratio = ratio
+    r.tap_count = tap_count
+    r.filter = flt
+    // Match swr initial index = -center (7 zeros before first sample) + init_delay_samples of silence
+    r.hist0 = Vec.filled<f32>(init_delay_samples, 0.0f32)
+    r.hist1 = Vec.filled<f32>(init_delay_samples, 0.0f32)
+    r.idx = -center
+    r.phase = 0u64
+}
+
+pub fn resampler_convert(
+    mut r: SilkResampler
+    in0: [f32]
+    in1: [f32]
+    in_count: u64
+    mut out0: [f32]
+    mut out1: [f32]
+    out_off: u64
+    max_out: u64
+    channels: u64
+    flush: bool
+) -> u64 {
+    for i in 0u64..in_count {
+        r.hist0.push(in0[i])
+        if channels == 2u64 { r.hist1.push(in1[i]) }
+    }
+    let avail = r.hist0.len().to_i64()
+    let tc = r.tap_count.to_i64()
+    let emitted: u64 = 0u64
+    while emitted < max_out {
+        if !flush && r.idx + tc > avail { break }
+        if flush && r.idx >= avail { break }
+        let ph_off = r.phase * r.tap_count
+        let sum0: f32 = 0.0f32
+        let sum1: f32 = 0.0f32
+        for k in 0u64..r.tap_count {
+            let si = r.idx + k.to_i64()
+            if si >= 0i64 && si < avail {
+                let c = r.filter[ph_off + k]
+                sum0 += r.hist0[si.to_u64()] * c
+                if channels == 2u64 { sum1 += r.hist1[si.to_u64()] * c }
+            }
+        }
+        out0[out_off + emitted] = sum0
+        if channels == 2u64 { out1[out_off + emitted] = sum1 }
+        emitted += 1u64
+        r.phase += 1u64
+        if r.phase >= r.ratio {
+            r.phase = 0u64
+            r.idx += 1i64
+        }
+    }
+    // Compact consumed prefix from hist when idx >= 64
+    if r.idx > 64i64 {
+        let drop = (r.idx - 16i64).to_u64()
+        if drop > 0u64 && drop <= r.hist0.len() {
+            r.hist0 = r.hist0.slice(drop, r.hist0.len())
+            if channels == 2u64 { r.hist1 = r.hist1.slice(drop, r.hist1.len()) }
+            r.idx -= drop.to_i64()
+        }
+    }
+    emitted
+}

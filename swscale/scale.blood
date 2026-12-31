@@ -796,6 +796,7 @@ pub fn scale_raw_into(
             scale_plane_dispatch(src, sy, sw, sh, mut dst[dy..(dy * 2u64)], dw, dh, algo)
             scale_plane_dispatch(src, sy * 2u64, sw, sh, mut dst[(dy * 2u64)..(dy * 3u64)], dw, dh, algo)
         }
+        _ => {}
     }
 }
 
@@ -879,6 +880,7 @@ pub fn scale_raw_into_par(
             scale_plane_dispatch_par(src, sy, sw, sh, mut dst[dy..(dy * 2u64)], dw, dh, algo)
             scale_plane_dispatch_par(src, sy * 2u64, sw, sh, mut dst[(dy * 2u64)..(dy * 3u64)], dw, dh, algo)
         }
+        _ => {}
     }
 }
 
@@ -1011,6 +1013,7 @@ pub fn scale_raw_into_planned(plan: StreamScalePlan, src: [u8], mut dst: [u8]) {
             scale_plane_with_plan(src, sy, sw, sh, mut dst[dy..(dy * 2u64)], dw, dh, plan.algo, plan.has_luma_bic, plan.luma_bic)
             scale_plane_with_plan(src, sy * 2u64, sw, sh, mut dst[(dy * 2u64)..(dy * 3u64)], dw, dh, plan.algo, plan.has_luma_bic, plan.luma_bic)
         }
+        _ => {}
     }
 }
 
@@ -1048,6 +1051,317 @@ pub fn scale_frame_with_algo(
         fmt: frame.fmt
         pts: frame.pts
         data: dst
+    }
+}
+
+priv fn sws_log2(v: i64) -> i64 {
+    if v <= 0i64 { return 0i64 }
+    let r: i64 = 0i64
+    let x = v
+    while x > 1i64 {
+        x = x >> 1i64
+        r += 1i64
+    }
+    return r
+}
+
+priv fn sws_rounded_div(a: i64, b: i64) -> i64 {
+    if a >= 0i64 { return (a + (b >> 1i64)) / b }
+    return (a - (b >> 1i64)) / b
+}
+
+priv fn sws_abs64(v: i64) -> i64 {
+    if v < 0i64 { return -v }
+    return v
+}
+
+// Pure-Blood port of FFmpeg libswscale initFilter() for SWS_BICUBIC (default auto-scaler).
+priv fn sws_init_bicubic_filter(
+    src_w: i64,
+    dst_w: i64,
+    one: i64,
+    src_pos: i64,
+    dst_pos: i64,
+    filter_align: i64,
+    bitexact: bool,
+) -> (Vec<i16>, Vec<i32>, i64) {
+    let x_inc = ((src_w << 16i64) + (dst_w >> 1i64)) / dst_w
+    let ratio = if src_w >= dst_w { sws_log2(src_w / dst_w) } else { 0i64 }
+    let shift_fone = 54i64 - (if ratio < 8i64 { ratio } else { 8i64 })
+    let fone = 1i64 << shift_fone
+
+    let filter_pos: Vec<i32> = Vec.filled(dst_w.to_u64(), 0)
+    let fsize: i64 = 1i64
+    let filt: Vec<i64> = []
+
+    if sws_abs64(x_inc - 65536i64) < 10i64 && src_pos == dst_pos {
+        fsize = 1i64
+        filt = Vec.filled(dst_w.to_u64(), fone)
+        for i in 0i64..dst_w { filter_pos[i.to_u64()] = i.to_i32() }
+    } else {
+        let sf = 4i64
+        fsize = if x_inc <= 65536i64 {
+            1i64 + sf
+        } else {
+            1i64 + (sf * src_w + dst_w - 1i64) / dst_w
+        }
+        if fsize > src_w - 2i64 { fsize = src_w - 2i64 }
+        if fsize < 1i64 { fsize = 1i64 }
+        filt = Vec.filled((dst_w * fsize).to_u64(), 0i64)
+
+        let x_dst_in_src = ((dst_pos * x_inc) >> 7i64) - ((src_pos * 65536i64) >> 7i64)
+        // B = 0, C = (int64_t)(0.6 * (1 << 24)) = 10066329
+        let c_param = 10066329i64
+        let fone_div = (1i64 << 54i64) / fone
+        for i in 0i64..dst_w {
+            let xx = (x_dst_in_src - (fsize - 2i64) * 65536i64) / 131072i64
+            filter_pos[i.to_u64()] = xx.to_i32()
+            for j in 0i64..fsize {
+                let d = sws_abs64(xx * 131072i64 - x_dst_in_src) << 13i64
+                if x_inc > 65536i64 {
+                    d = (d * dst_w) / src_w
+                }
+                let coeff = 0i64
+                if d < (1i64 << 31i64) {
+                    let dd = (d * d) >> 30i64
+                    let ddd = (dd * d) >> 30i64
+                    if d < (1i64 << 30i64) {
+                        coeff = (12i64 * (1i64 << 24i64) - 6i64 * c_param) * ddd
+                            + (-18i64 * (1i64 << 24i64) + 6i64 * c_param) * dd
+                            + (6i64 * (1i64 << 24i64)) * (1i64 << 30i64)
+                    } else {
+                        coeff = (-6i64 * c_param) * ddd
+                            + (30i64 * c_param) * dd
+                            + (-48i64 * c_param) * d
+                            + (24i64 * c_param) * (1i64 << 30i64)
+                    }
+                }
+                filt[(i * fsize + j).to_u64()] = coeff / fone_div
+                xx += 1i64
+            }
+            x_dst_in_src += 2i64 * x_inc
+        }
+    }
+
+    // Reduce filter size (cutoff = 0.002 * fone)
+    let cutoff_lim = (fone.to_f64() * 0.002f64)
+    let min_f: i64 = 0i64
+    let ii = dst_w - 1i64
+    while ii >= 0i64 {
+        let mn = fsize
+        let co: i64 = 0i64
+        let base = (ii * fsize).to_u64()
+        for _ in 0i64..fsize {
+            co += sws_abs64(filt[base])
+            if co.to_f64() > cutoff_lim { break }
+            if ii < dst_w - 1i64 && filter_pos[ii.to_u64()] >= filter_pos[(ii + 1i64).to_u64()] { break }
+            for k in 1i64..fsize {
+                filt[base + (k - 1i64).to_u64()] = filt[base + k.to_u64()]
+            }
+            filt[base + (fsize - 1i64).to_u64()] = 0i64
+            filter_pos[ii.to_u64()] = filter_pos[ii.to_u64()] + 1
+        }
+        co = 0i64
+        let jj = fsize - 1i64
+        while jj > 0i64 {
+            co += sws_abs64(filt[base + jj.to_u64()])
+            if co.to_f64() > cutoff_lim { break }
+            mn -= 1i64
+            jj -= 1i64
+        }
+        if mn > min_f { min_f = mn }
+        ii -= 1i64
+    }
+
+    let nfsize = (min_f + (filter_align - 1i64)) & (-(filter_align))
+    let f2: Vec<i64> = Vec.filled((dst_w * nfsize).to_u64(), 0i64)
+    for i in 0i64..dst_w {
+        let b1 = (i * fsize).to_u64()
+        let b2 = (i * nfsize).to_u64()
+        for j in 0i64..nfsize {
+            if j < fsize { f2[b2 + j.to_u64()] = filt[b1 + j.to_u64()] }
+            if bitexact && j >= min_f { f2[b2 + j.to_u64()] = 0i64 }
+        }
+    }
+
+    // Fix borders
+    for i in 0i64..dst_w {
+        let b2 = (i * nfsize).to_u64()
+        let fp = filter_pos[i.to_u64()].to_i64()
+        if fp < 0i64 {
+            for j in 1i64..nfsize {
+                let left = if j + fp > 0i64 { j + fp } else { 0i64 }
+                f2[b2 + left.to_u64()] += f2[b2 + j.to_u64()]
+                f2[b2 + j.to_u64()] = 0i64
+            }
+            fp = 0i64
+            filter_pos[i.to_u64()] = 0
+        }
+        if fp + nfsize > src_w {
+            let d = if nfsize - src_w < 0i64 { nfsize - src_w } else { 0i64 }
+            let sh = fp + d
+            let acc: i64 = 0i64
+            let j = nfsize - 1i64
+            while j >= 0i64 {
+                if fp + j >= src_w {
+                    acc += f2[b2 + j.to_u64()]
+                    f2[b2 + j.to_u64()] = 0i64
+                }
+                j -= 1i64
+            }
+            j = nfsize - 1i64
+            while j >= 0i64 {
+                if j < sh {
+                    f2[b2 + j.to_u64()] = 0i64
+                } else {
+                    f2[b2 + j.to_u64()] = f2[b2 + (j - sh).to_u64()]
+                }
+                j -= 1i64
+            }
+            fp -= sh
+            filter_pos[i.to_u64()] = fp.to_i32()
+            f2[b2 + (src_w - 1i64 - fp).to_u64()] += acc
+        }
+    }
+
+    // Normalize & quantize to int16
+    let out: Vec<i16> = Vec.filled((dst_w * nfsize).to_u64(), 0i16)
+    for i in 0i64..dst_w {
+        let b2 = (i * nfsize).to_u64()
+        let sum: i64 = 0i64
+        for j in 0i64..nfsize { sum += f2[b2 + j.to_u64()] }
+        sum = (sum + one / 2i64) / one
+        if sum == 0i64 { sum = 1i64 }
+        let err: i64 = 0i64
+        for j in 0i64..nfsize {
+            let v = f2[b2 + j.to_u64()] + err
+            let iv = sws_rounded_div(v, sum)
+            out[b2 + j.to_u64()] = iv.to_i16()
+            err = v - iv * sum
+        }
+    }
+    return (out, filter_pos, nfsize)
+}
+
+priv fn sws_scale_plane_8(
+    src: [u8],
+    src_off: u64,
+    sw: u64,
+    sh: u64,
+    mut dst: [u8],
+    dst_off: u64,
+    dw: u64,
+    dh: u64,
+    pos_h: i64,
+    pos_v: i64,
+) {
+    // Match aarch64 libswscale defaults (filterAlign = 4 H, 2 V, bitexact = false)
+    let (hf, hpos, hsz) = sws_init_bicubic_filter(sw.to_i64(), dw.to_i64(), 16384i64, pos_h, pos_h, 4i64, false)
+    let (vf, vpos, vsz) = sws_init_bicubic_filter(sh.to_i64(), dh.to_i64(), 4096i64, pos_v, pos_v, 2i64, false)
+    let hsz_u = hsz.to_u64()
+    let vsz_u = vsz.to_u64()
+
+    let mid: Vec<i16> = Vec.filled(sh * dw, 0i16)
+    for y in 0u64..sh {
+        let srow = src_off + y * sw
+        let mrow = y * dw
+        for x in 0u64..dw {
+            let sp = hpos[x].to_u64()
+            let base = x * hsz_u
+            let val: i32 = 0
+            for j in 0u64..hsz_u {
+                val += src[srow + sp + j].to_i32() * hf[base + j].to_i32()
+            }
+            let r = val >> 7
+            mid[mrow + x] = (if r > 32767 { 32767 } else { r }).to_i16()
+        }
+    }
+
+    for y in 0u64..dh {
+        let drow = dst_off + y * dw
+        let fp = vpos[y]
+        let first = if 1 - vsz.to_i32() > fp { 1 - vsz.to_i32() } else { fp }
+        if vsz == 1i64 {
+            let mrow = first.to_u64() * dw
+            for x in 0u64..dw {
+                let v = (mid[mrow + x].to_i32() + 64) >> 7
+                dst[drow + x] = (if v < 0 { 0 } else if v > 255 { 255 } else { v }).to_u8()
+            }
+        } else {
+            let base = y * vsz_u
+            for x in 0u64..dw {
+                let val: i32 = 64 << 12
+                for j in 0u64..vsz_u {
+                    let ry = (first + j.to_i32()).to_u64()
+                    val += mid[ry * dw + x].to_i32() * vf[base + j].to_i32()
+                }
+                let v = val >> 19
+                dst[drow + x] = (if v < 0 { 0 } else if v > 255 { 255 } else { v }).to_u8()
+            }
+        }
+    }
+}
+
+// FFmpeg libswscale-compatible SWS_BICUBIC frame scaler for mid-stream resolution changes.
+pub fn scale_frame_sws_bicubic(
+    frame: bffmpeg.avutil.frame.VideoFrame,
+    out_w: u32,
+    out_h: u32,
+) -> bffmpeg.avutil.frame.VideoFrame fails { bffmpeg.avutil.error.AvError } {
+    if frame.width == out_w && frame.height == out_h {
+        return bffmpeg.avutil.frame.VideoFrame {
+            width: out_w, height: out_h, fmt: frame.fmt, pts: frame.pts, data: frame.data.clone(),
+        }
+    }
+    let need = bffmpeg.avutil.frame.checked_video_bytes(out_w, out_h, frame.fmt)?
+    let sw = frame.width.to_u64()
+    let sh = frame.height.to_u64()
+    let dw = out_w.to_u64()
+    let dh = out_h.to_u64()
+    match frame.fmt {
+        bffmpeg.avutil.frame.PixFmt.Yuv420p => {
+            let scw = (sw + 1u64) / 2u64
+            let sch = (sh + 1u64) / 2u64
+            let dcw = (dw + 1u64) / 2u64
+            let dch = (dh + 1u64) / 2u64
+            let sy = sw * sh
+            let sc = scw * sch
+            let dy = dw * dh
+            let dc = dcw * dch
+            let dst = Vec.zeroed_u8(need)
+            sws_scale_plane_8(frame.data.view_of(), 0u64, sw, sh, mut dst.view_of_mut(), 0u64, dw, dh, 128i64, 128i64)
+            sws_scale_plane_8(frame.data.view_of(), sy, scw, sch, mut dst.view_of_mut(), dy, dcw, dch, 128i64, 128i64)
+            sws_scale_plane_8(frame.data.view_of(), sy + sc, scw, sch, mut dst.view_of_mut(), dy + dc, dcw, dch, 128i64, 128i64)
+            return bffmpeg.avutil.frame.VideoFrame { width: out_w, height: out_h, fmt: frame.fmt, pts: frame.pts, data: dst }
+        }
+        bffmpeg.avutil.frame.PixFmt.Yuv422p => {
+            let scw = (sw + 1u64) / 2u64
+            let dcw = (dw + 1u64) / 2u64
+            let sy = sw * sh
+            let sc = scw * sh
+            let dy = dw * dh
+            let dc = dcw * dh
+            let dst = Vec.zeroed_u8(need)
+            sws_scale_plane_8(frame.data.view_of(), 0u64, sw, sh, mut dst.view_of_mut(), 0u64, dw, dh, 128i64, 128i64)
+            sws_scale_plane_8(frame.data.view_of(), sy, scw, sh, mut dst.view_of_mut(), dy, dcw, dh, 128i64, 128i64)
+            sws_scale_plane_8(frame.data.view_of(), sy + sc, scw, sh, mut dst.view_of_mut(), dy + dc, dcw, dh, 128i64, 128i64)
+            return bffmpeg.avutil.frame.VideoFrame { width: out_w, height: out_h, fmt: frame.fmt, pts: frame.pts, data: dst }
+        }
+        bffmpeg.avutil.frame.PixFmt.Yuv444p => {
+            let sy = sw * sh
+            let dy = dw * dh
+            let dst = Vec.zeroed_u8(need)
+            sws_scale_plane_8(frame.data.view_of(), 0u64, sw, sh, mut dst.view_of_mut(), 0u64, dw, dh, 128i64, 128i64)
+            sws_scale_plane_8(frame.data.view_of(), sy, sw, sh, mut dst.view_of_mut(), dy, dw, dh, 128i64, 128i64)
+            sws_scale_plane_8(frame.data.view_of(), sy * 2u64, sw, sh, mut dst.view_of_mut(), dy * 2u64, dw, dh, 128i64, 128i64)
+            return bffmpeg.avutil.frame.VideoFrame { width: out_w, height: out_h, fmt: frame.fmt, pts: frame.pts, data: dst }
+        }
+        bffmpeg.avutil.frame.PixFmt.Gray8 => {
+            let dst = Vec.zeroed_u8(need)
+            sws_scale_plane_8(frame.data.view_of(), 0u64, sw, sh, mut dst.view_of_mut(), 0u64, dw, dh, 128i64, 128i64)
+            return bffmpeg.avutil.frame.VideoFrame { width: out_w, height: out_h, fmt: frame.fmt, pts: frame.pts, data: dst }
+        }
+        _ => scale_frame(frame, out_w, out_h)?
     }
 }
 
@@ -1133,6 +1447,9 @@ priv fn to_rgb24(frame: bffmpeg.avutil.frame.VideoFrame) -> Vec<u8> {
                 out.push(clamp_u8((c - 100i64 * uu - 208i64 * vv + 128i64) >> 8i64))
                 out.push(clamp_u8((c + 516i64 * uu + 128i64) >> 8i64))
             }
+        }
+        _ => {
+            for _ in 0u64..(n * 3u64) { out.push(0u8) }
         }
     }
     out
@@ -1316,6 +1633,7 @@ pub fn convert_pix_fmt(
                 }
             }
         }
+        _ => fail bffmpeg.avutil.error.AvError.Unsupported { msg: "pixel format conversion unsupported for target format" }
     }
 
     bffmpeg.avutil.frame.VideoFrame {

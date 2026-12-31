@@ -1,0 +1,1189 @@
+namespace bffmpeg.avcodec.aac_ps
+
+// Pure-Blood MPEG-4 Parametric Stereo (PS) Decoder (ISO/IEC 14496-3).
+// Exact port of FFmpeg n6.1.1 aacps_common.c, aacps.c, aacpsdsp_template.c, and aacps_tablegen.h.
+
+priv const PS_MAX_NUM_ENV: u64 = 5u64
+priv const PS_MAX_NR_IIDICC: u64 = 34u64
+priv const PS_MAX_NR_IPDOPD: u64 = 17u64
+priv const PS_MAX_SSB: u64 = 91u64
+priv const PS_MAX_AP_BANDS: u64 = 50u64
+priv const PS_QMF_TIME_SLOTS: u64 = 32u64
+priv const PS_MAX_DELAY: u64 = 14u64
+priv const PS_AP_LINKS: u64 = 3u64
+priv const PS_MAX_AP_DELAY: u64 = 5u64
+
+priv const NUM_ENV_TAB: [i32; 8] = [0i32, 1i32, 2i32, 4i32, 1i32, 2i32, 3i32, 4i32]
+priv const NR_IIDICC_PAR_TAB: [i32; 6] = [10i32, 20i32, 34i32, 10i32, 20i32, 34i32]
+priv const NR_IPDOPD_PAR_TAB: [i32; 6] = [5i32, 11i32, 17i32, 5i32, 11i32, 17i32]
+
+// huff_iid_df1=0, dt1=1, df0=2, dt0=3, icc_df=4, icc_dt=5, ipd_df=6, ipd_dt=7, opd_df=8, opd_dt=9
+priv const HUFF_IID_MAP: [u64; 4] = [2u64, 0u64, 3u64, 1u64]
+
+priv const G1_Q2: [f32; 7] = [
+    0.0f32, 0.01899487526049f32, 0.0f32, -0.07293139167538f32,
+    0.0f32, 0.30596630545168f32, 0.5f32
+]
+
+priv const G0_Q8: [f32; 7] = [
+    0.00746082949812f32, 0.02270420949825f32, 0.04546865930473f32, 0.07266113929591f32,
+    0.09885108575264f32, 0.11793710567217f32, 0.125f32
+]
+priv const G0_Q12: [f32; 7] = [
+    0.04081179924692f32, 0.03812810994926f32, 0.05144908135699f32, 0.06399831151592f32,
+    0.07428313801106f32, 0.08100347892914f32, 0.08333333333333f32
+]
+priv const G1_Q8: [f32; 7] = [
+    0.01565675600122f32, 0.03752716391991f32, 0.05417891378782f32, 0.08417044116767f32,
+    0.10307344158036f32, 0.12222452249753f32, 0.125f32
+]
+priv const G2_Q4: [f32; 7] = [
+    -0.05908211155639f32, -0.04871498374946f32, 0.0f32, 0.07778723915851f32,
+    0.16486303567403f32, 0.23279856662996f32, 0.25f32
+]
+
+priv const NR_PAR_BANDS: [u64; 2] = [20u64, 34u64]
+priv const NR_IPDOPD_BANDS: [u64; 2] = [11u64, 17u64]
+priv const NR_BANDS: [u64; 2] = [71u64, 91u64]
+priv const DECAY_CUTOFF: [i32; 2] = [10i32, 32i32]
+priv const NR_ALLPASS_BANDS: [u64; 2] = [30u64, 50u64]
+priv const SHORT_DELAY_BAND: [u64; 2] = [42u64, 62u64]
+
+pub struct PsTrie {
+    left: Vec<i32>
+    right: Vec<i32>
+}
+
+priv fn build_trie_u32(codes: [u32], bits: [u8]) -> PsTrie {
+    let left: Vec<i32> = [0i32]
+    let right: Vec<i32> = [0i32]
+    for i in 0u64..codes.len() {
+        let bl = bits[i].to_u32()
+        if bl == 0u32 { continue }
+        let code = codes[i]
+        let node: u64 = 0u64
+        let b: i32 = bl.to_i32() - 1i32
+        while b >= 0i32 {
+            let bit = (code >> b.to_u32()) & 1u32
+            if b == 0i32 {
+                if bit == 0u32 { left[node] = -(i.to_i32() + 1i32) }
+                else { right[node] = -(i.to_i32() + 1i32) }
+            } else {
+                let next = if bit == 0u32 { left[node] } else { right[node] }
+                if next <= 0i32 {
+                    let nn = left.len().to_i32()
+                    left.push(0i32)
+                    right.push(0i32)
+                    if bit == 0u32 { left[node] = nn } else { right[node] = nn }
+                    node = nn.to_u64()
+                } else {
+                    node = next.to_u64()
+                }
+            }
+            b -= 1i32
+        }
+    }
+    PsTrie { left, right }
+}
+
+priv fn trie_dec(t: PsTrie, mut br: bffmpeg.avcodec.audio_dsp.BitReaderMsb, data: [u8]) -> i32 {
+    let node: i32 = 0i32
+    for _ in 0u64..24u64 {
+        let bit = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32)
+        let next = if bit == 0u32 { t.left[node.to_u64()] } else { t.right[node.to_u64()] }
+        if next < 0i32 { return -(next + 1i32) }
+        if next == 0i32 { return 0i32 }
+        node = next
+    }
+    0i32
+}
+
+pub struct PsTables {
+    tries: Vec<PsTrie>
+    pd_re_smooth: Vec<f32> // 512
+    pd_im_smooth: Vec<f32> // 512
+    ha: Vec<f32>           // 46 * 8 * 4
+    hb: Vec<f32>           // 46 * 8 * 4
+    f20_0_8: Vec<f32>      // 8 * 8 * 2
+    f34_0_12: Vec<f32>     // 12 * 8 * 2
+    f34_1_8: Vec<f32>      // 8 * 8 * 2
+    f34_2_4: Vec<f32>      // 4 * 8 * 2
+    q_fract: Vec<f32>      // 2 * 50 * 3 * 2
+    phi_fract: Vec<f32>    // 2 * 50 * 2
+}
+
+priv fn make_filters_from_proto(proto: [f32], bands: u64) -> Vec<f32> {
+    let out = Vec.filled<f32>(bands * 8u64 * 2u64, 0.0f32)
+    for q in 0u64..bands {
+        for n in 0u64..7u64 {
+            let theta = 2.0f64 * std.f64.PI * (q.to_f64() + 0.5f64) * (n.to_i64() - 6i64).to_f64() / bands.to_f64()
+            let idx = (q * 8u64 + n) * 2u64
+            out[idx] = (proto[n].to_f64() * std.f64.cos(theta)).to_f32()
+            out[idx + 1u64] = (proto[n].to_f64() * (-std.f64.sin(theta))).to_f32()
+        }
+    }
+    out
+}
+
+pub fn make_ps_tables() -> PsTables {
+    let tries: Vec<PsTrie> = [
+        build_trie_u32(bffmpeg.avcodec.aac_sbr_tables.PS_HUFF_IID_DF1_CODES, bffmpeg.avcodec.aac_sbr_tables.PS_HUFF_IID_DF1_BITS)
+        build_trie_u32(bffmpeg.avcodec.aac_sbr_tables.PS_HUFF_IID_DT1_CODES, bffmpeg.avcodec.aac_sbr_tables.PS_HUFF_IID_DT1_BITS)
+        build_trie_u32(bffmpeg.avcodec.aac_sbr_tables.PS_HUFF_IID_DF0_CODES, bffmpeg.avcodec.aac_sbr_tables.PS_HUFF_IID_DF0_BITS)
+        build_trie_u32(bffmpeg.avcodec.aac_sbr_tables.PS_HUFF_IID_DT0_CODES, bffmpeg.avcodec.aac_sbr_tables.PS_HUFF_IID_DT0_BITS)
+        build_trie_u32(bffmpeg.avcodec.aac_sbr_tables.PS_HUFF_ICC_DF_CODES, bffmpeg.avcodec.aac_sbr_tables.PS_HUFF_ICC_DF_BITS)
+        build_trie_u32(bffmpeg.avcodec.aac_sbr_tables.PS_HUFF_ICC_DT_CODES, bffmpeg.avcodec.aac_sbr_tables.PS_HUFF_ICC_DT_BITS)
+        build_trie_u32(bffmpeg.avcodec.aac_sbr_tables.PS_HUFF_IPD_DF_CODES, bffmpeg.avcodec.aac_sbr_tables.PS_HUFF_IPD_DF_BITS)
+        build_trie_u32(bffmpeg.avcodec.aac_sbr_tables.PS_HUFF_IPD_DT_CODES, bffmpeg.avcodec.aac_sbr_tables.PS_HUFF_IPD_DT_BITS)
+        build_trie_u32(bffmpeg.avcodec.aac_sbr_tables.PS_HUFF_OPD_DF_CODES, bffmpeg.avcodec.aac_sbr_tables.PS_HUFF_OPD_DF_BITS)
+        build_trie_u32(bffmpeg.avcodec.aac_sbr_tables.PS_HUFF_OPD_DT_CODES, bffmpeg.avcodec.aac_sbr_tables.PS_HUFF_OPD_DT_BITS)
+    ]
+
+    let sqrt1_2 = 0.70710678118654752440f32
+    let sqrt2 = 1.41421356237309504880f32
+    let ipd_sin: [f32; 8] = [0.0f32, sqrt1_2, 1.0f32, sqrt1_2, 0.0f32, -sqrt1_2, -1.0f32, -sqrt1_2]
+    let ipd_cos: [f32; 8] = [1.0f32, sqrt1_2, 0.0f32, -sqrt1_2, -1.0f32, -sqrt1_2, 0.0f32, sqrt1_2]
+
+    let pd_re = Vec.filled<f32>(512u64, 0.0f32)
+    let pd_im = Vec.filled<f32>(512u64, 0.0f32)
+    for pd0 in 0u64..8u64 {
+        for pd1 in 0u64..8u64 {
+            for pd2 in 0u64..8u64 {
+                let re_s = 0.25f32 * ipd_cos[pd0] + 0.5f32 * ipd_cos[pd1] + ipd_cos[pd2]
+                let im_s = 0.25f32 * ipd_sin[pd0] + 0.5f32 * ipd_sin[pd1] + ipd_sin[pd2]
+                let mag = (1.0f64 / std.f64.hypot(im_s.to_f64(), re_s.to_f64())).to_f32()
+                let idx = pd0 * 64u64 + pd1 * 8u64 + pd2
+                pd_re[idx] = re_s * mag
+                pd_im[idx] = im_s * mag
+            }
+        }
+    }
+
+    let iid_dq: [f32; 46] = [
+        0.05623413251903f32, 0.12589254117942f32, 0.19952623149689f32, 0.31622776601684f32,
+        0.44668359215096f32, 0.63095734448019f32, 0.79432823472428f32, 1.0f32,
+        1.25892541179417f32, 1.58489319246111f32, 2.23872113856834f32, 3.16227766016838f32,
+        5.01187233627272f32, 7.94328234724282f32, 17.7827941003892f32,
+        0.00316227766017f32, 0.00562341325190f32, 0.01f32, 0.01778279410039f32,
+        0.03162277660168f32, 0.05623413251903f32, 0.07943282347243f32, 0.11220184543020f32,
+        0.15848931924611f32, 0.22387211385683f32, 0.31622776601684f32, 0.39810717055350f32,
+        0.50118723362727f32, 0.63095734448019f32, 0.79432823472428f32, 1.0f32,
+        1.25892541179417f32, 1.58489319246111f32, 1.99526231496888f32, 2.51188643150958f32,
+        3.16227766016838f32, 4.46683592150963f32, 6.30957344480193f32, 8.91250938133745f32,
+        12.5892541179417f32, 17.7827941003892f32, 31.6227766016838f32, 56.2341325190349f32,
+        100.0f32, 177.827941003892f32, 316.227766016837f32,
+    ]
+    let icc_invq: [f32; 8] = [1.0f32, 0.937f32, 0.84118f32, 0.60092f32, 0.36764f32, 0.0f32, -0.589f32, -1.0f32]
+    let acos_icc: [f32; 8] = [0.0f32, 0.35685527f32, 0.57133466f32, 0.92614472f32, 1.1943263f32, std.f32.HALF_PI, 2.2006171f32, std.f32.PI]
+
+    let ha = Vec.filled<f32>(46u64 * 8u64 * 4u64, 0.0f32)
+    let hb = Vec.filled<f32>(46u64 * 8u64 * 4u64, 0.0f32)
+    for iid in 0u64..46u64 {
+        let c = iid_dq[iid]
+        let c1 = sqrt2 / std.f32.sqrt(1.0f32 + c * c)
+        let c2 = c * c1
+        for icc in 0u64..8u64 {
+            let off = (iid * 8u64 + icc) * 4u64
+            let alpha = 0.5f32 * acos_icc[icc]
+            let beta = alpha * (c1 - c2) * sqrt1_2
+            ha[off] = c2 * std.f32.cos(beta + alpha)
+            ha[off + 1u64] = c1 * std.f32.cos(beta - alpha)
+            ha[off + 2u64] = c2 * std.f32.sin(beta + alpha)
+            ha[off + 3u64] = c1 * std.f32.sin(beta - alpha)
+
+            let rho = if icc_invq[icc] > 0.05f32 { icc_invq[icc] } else { 0.05f32 }
+            let al = 0.5f32 * std.f32.atan2(2.0f32 * c * rho, c * c - 1.0f32)
+            let mu = c + 1.0f32 / c
+            mu = std.f32.sqrt(1.0f32 + (4.0f32 * rho * rho - 4.0f32) / (mu * mu))
+            let ga = std.f32.atan(std.f32.sqrt((1.0f32 - mu) / (1.0f32 + mu)))
+            if al < 0.0f32 { al += std.f32.HALF_PI }
+            let ac = std.f32.cos(al)
+            let as_ = std.f32.sin(al)
+            let gc = std.f32.cos(ga)
+            let gs = std.f32.sin(ga)
+            hb[off] = sqrt2 * ac * gc
+            hb[off + 1u64] = sqrt2 * as_ * gc
+            hb[off + 2u64] = -sqrt2 * as_ * gs
+            hb[off + 3u64] = sqrt2 * ac * gs
+        }
+    }
+
+    let f_center_20: [i8; 10] = [-3i8, -1i8, 1i8, 3i8, 5i8, 7i8, 10i8, 14i8, 18i8, 22i8]
+    let f_center_34: [i8; 32] = [
+        2i8, 6i8, 10i8, 14i8, 18i8, 22i8, 26i8, 30i8,
+        34i8, -10i8, -6i8, -2i8, 51i8, 57i8, 15i8, 21i8,
+        27i8, 33i8, 39i8, 45i8, 54i8, 66i8, 78i8, 42i8,
+        102i8, 66i8, 78i8, 90i8, 102i8, 114i8, 126i8, 90i8,
+    ]
+    let frac_links: [f64; 3] = [0.43f64, 0.75f64, 0.347f64]
+    let frac_gain = 0.39f64
+    let q_fract = Vec.filled<f32>(2u64 * 50u64 * 3u64 * 2u64, 0.0f32)
+    let phi_fract = Vec.filled<f32>(2u64 * 50u64 * 2u64, 0.0f32)
+
+    for k in 0u64..30u64 {
+        let fc = if k < 10u64 { f_center_20[k].to_f64() * 0.125f64 } else { k.to_f64() - 6.5f64 }
+        for m in 0u64..3u64 {
+            let th = -std.f64.PI * frac_links[m] * fc
+            let idx = (k * 3u64 + m) * 2u64
+            q_fract[idx] = std.f64.cos(th).to_f32()
+            q_fract[idx + 1u64] = std.f64.sin(th).to_f32()
+        }
+        let th = -std.f64.PI * frac_gain * fc
+        phi_fract[k * 2u64] = std.f64.cos(th).to_f32()
+        phi_fract[k * 2u64 + 1u64] = std.f64.sin(th).to_f32()
+    }
+    for k in 0u64..50u64 {
+        let fc = if k < 32u64 { f_center_34[k].to_f64() / 24.0f64 } else { k.to_f64() - 26.5f64 }
+        for m in 0u64..3u64 {
+            let th = -std.f64.PI * frac_links[m] * fc
+            let idx = (50u64 * 3u64 + k * 3u64 + m) * 2u64
+            q_fract[idx] = std.f64.cos(th).to_f32()
+            q_fract[idx + 1u64] = std.f64.sin(th).to_f32()
+        }
+        let th = -std.f64.PI * frac_gain * fc
+        phi_fract[(50u64 + k) * 2u64] = std.f64.cos(th).to_f32()
+        phi_fract[(50u64 + k) * 2u64 + 1u64] = std.f64.sin(th).to_f32()
+    }
+
+    PsTables {
+        tries
+        pd_re_smooth: pd_re
+        pd_im_smooth: pd_im
+        ha
+        hb
+        f20_0_8: make_filters_from_proto(G0_Q8, 8u64)
+        f34_0_12: make_filters_from_proto(G0_Q12, 12u64)
+        f34_1_8: make_filters_from_proto(G1_Q8, 8u64)
+        f34_2_4: make_filters_from_proto(G2_Q4, 4u64)
+        q_fract
+        phi_fract
+    }
+}
+
+pub struct PsState {
+    pub start: bool
+    enable_iid: bool
+    iid_quant: i32
+    nr_iid_par: i32
+    nr_ipdopd_par: i32
+    enable_icc: bool
+    icc_mode: i32
+    nr_icc_par: i32
+    enable_ext: bool
+    frame_class: i32
+    num_env_old: i32
+    num_env: i32
+    enable_ipdopd: bool
+    border_position: [i32; 6]
+    iid_par: Vec<i8>   // 5 * 34
+    icc_par: Vec<i8>   // 5 * 34
+    ipd_par: Vec<i8>   // 5 * 34
+    opd_par: Vec<i8>   // 5 * 34
+    is34bands: bool
+    is34bands_old: bool
+    in_buf: Vec<f32>   // 5 * 44 * 2
+    delay: Vec<f32>    // 91 * 46 * 2
+    ap_delay: Vec<f32> // 50 * 3 * 37 * 2
+    peak_decay_nrg: [f32; 34]
+    power_smooth: [f32; 34]
+    peak_decay_diff_smooth: [f32; 34]
+    h11: Vec<f32>      // 2 * 6 * 34
+    h12: Vec<f32>      // 2 * 6 * 34
+    h21: Vec<f32>      // 2 * 6 * 34
+    h22: Vec<f32>      // 2 * 6 * 34
+    lbuf: Vec<f32>     // 91 * 32 * 2
+    rbuf: Vec<f32>     // 91 * 32 * 2
+    opd_hist: [i8; 34]
+    ipd_hist: [i8; 34]
+}
+
+pub fn new_ps_state() -> PsState {
+    PsState {
+        start: false
+        enable_iid: false
+        iid_quant: 0i32
+        nr_iid_par: 0i32
+        nr_ipdopd_par: 0i32
+        enable_icc: false
+        icc_mode: 0i32
+        nr_icc_par: 0i32
+        enable_ext: false
+        frame_class: 0i32
+        num_env_old: 0i32
+        num_env: 0i32
+        enable_ipdopd: false
+        border_position: [0i32; 6]
+        iid_par: Vec.filled<i8>(PS_MAX_NUM_ENV * PS_MAX_NR_IIDICC, 0i8)
+        icc_par: Vec.filled<i8>(PS_MAX_NUM_ENV * PS_MAX_NR_IIDICC, 0i8)
+        ipd_par: Vec.filled<i8>(PS_MAX_NUM_ENV * PS_MAX_NR_IIDICC, 0i8)
+        opd_par: Vec.filled<i8>(PS_MAX_NUM_ENV * PS_MAX_NR_IIDICC, 0i8)
+        is34bands: false
+        is34bands_old: false
+        in_buf: Vec.filled<f32>(5u64 * 44u64 * 2u64, 0.0f32)
+        delay: Vec.filled<f32>(PS_MAX_SSB * (PS_QMF_TIME_SLOTS + PS_MAX_DELAY) * 2u64, 0.0f32)
+        ap_delay: Vec.filled<f32>(PS_MAX_AP_BANDS * PS_AP_LINKS * (PS_QMF_TIME_SLOTS + PS_MAX_AP_DELAY) * 2u64, 0.0f32)
+        peak_decay_nrg: [0.0f32; 34]
+        power_smooth: [0.0f32; 34]
+        peak_decay_diff_smooth: [0.0f32; 34]
+        h11: Vec.filled<f32>(2u64 * 6u64 * 34u64, 0.0f32)
+        h12: Vec.filled<f32>(2u64 * 6u64 * 34u64, 0.0f32)
+        h21: Vec.filled<f32>(2u64 * 6u64 * 34u64, 0.0f32)
+        h22: Vec.filled<f32>(2u64 * 6u64 * 34u64, 0.0f32)
+        lbuf: Vec.filled<f32>(91u64 * 32u64 * 2u64, 0.0f32)
+        rbuf: Vec.filled<f32>(91u64 * 32u64 * 2u64, 0.0f32)
+        opd_hist: [0i8; 34]
+        ipd_hist: [0i8; 34]
+    }
+}
+
+priv fn read_par(
+    tab: PsTables
+    mut br: bffmpeg.avcodec.audio_dsp.BitReaderMsb
+    data: [u8]
+    mut par: [i8]
+    num: i32
+    num_env_old: i32
+    table_idx: u64
+    offset: i32
+    mask: i32
+    e: i32
+    dt: bool
+    kind: u32 // 0=iid, 1=icc, 2=ipdopd
+    iid_quant: i32
+) -> i32 {
+    if dt {
+        let ep = if e > 0i32 { e - 1i32 } else { num_env_old - 1i32 }
+        if ep < 0i32 { ep = 0i32 }
+        for b in 0i32..num {
+            let v = par[ep.to_u64() * 34u64 + b.to_u64()].to_i32() + trie_dec(tab.tries[table_idx], mut br, data) - offset
+            if mask != 0i32 { v = v & mask }
+            if kind == 0u32 {
+                let lim = 7i32 + 8i32 * iid_quant
+                if v < -lim || v > lim { return -1i32 }
+            } else if kind == 1u32 {
+                if v < 0i32 || v > 7i32 { return -1i32 }
+            }
+            par[e.to_u64() * 34u64 + b.to_u64()] = v.to_i8()
+        }
+    } else {
+        let v: i32 = 0i32
+        for b in 0i32..num {
+            v += trie_dec(tab.tries[table_idx], mut br, data) - offset
+            if mask != 0i32 { v = v & mask }
+            if kind == 0u32 {
+                let lim = 7i32 + 8i32 * iid_quant
+                if v < -lim || v > lim { return -1i32 }
+            } else if kind == 1u32 {
+                if v < 0i32 || v > 7i32 { return -1i32 }
+            }
+            par[e.to_u64() * 34u64 + b.to_u64()] = v.to_i8()
+        }
+    }
+    0i32
+}
+
+priv fn ps_read_extension_data(tab: PsTables, mut br: bffmpeg.avcodec.audio_dsp.BitReaderMsb, data: [u8], mut ps: PsState, ps_ext_id: u32) -> i64 {
+    let start = br.pos_bits
+    if ps_ext_id != 0u32 { return 0i64 }
+    ps.enable_ipdopd = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32
+    if ps.enable_ipdopd {
+        for e in 0i32..ps.num_env {
+            let dt = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32
+            let _ = read_par(tab, mut br, data, mut ps.ipd_par.items.slice_mut(0u64, 170u64), ps.nr_ipdopd_par, ps.num_env_old, if dt { 7u64 } else { 6u64 }, 0i32, 7i32, e, dt, 2u32, 0i32)
+            let dt2 = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32
+            let _ = read_par(tab, mut br, data, mut ps.opd_par.items.slice_mut(0u64, 170u64), ps.nr_ipdopd_par, ps.num_env_old, if dt2 { 9u64 } else { 8u64 }, 0i32, 7i32, e, dt2, 2u32, 0i32)
+        }
+    }
+    bffmpeg.avcodec.audio_dsp.br_msb_skip(mut br, 1u64) // reserved_ps
+    (br.pos_bits - start).to_i64()
+}
+
+priv fn ps_err_reset(mut ps: PsState, mut br_host: bffmpeg.avcodec.audio_dsp.BitReaderMsb, bits_left: i64) -> i64 {
+    ps.start = false
+    if bits_left > 0i64 { bffmpeg.avcodec.audio_dsp.br_msb_skip(mut br_host, bits_left.to_u64()) }
+    for i in 0u64..170u64 {
+        ps.iid_par[i] = 0i8
+        ps.icc_par[i] = 0i8
+        ps.ipd_par[i] = 0i8
+        ps.opd_par[i] = 0i8
+    }
+    bits_left
+}
+
+pub fn ps_read_data(tab: PsTables, mut br_host: bffmpeg.avcodec.audio_dsp.BitReaderMsb, data: [u8], mut ps: PsState, bits_left: i64) -> i64 {
+    let start_pos = br_host.pos_bits
+    let br = bffmpeg.avcodec.audio_dsp.BitReaderMsb { pos_bits: br_host.pos_bits, total_bits: br_host.total_bits }
+
+    let header = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32
+    if header {
+        ps.enable_iid = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32
+        if ps.enable_iid {
+            let iid_mode = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 3u32)
+            if iid_mode > 5u32 { return ps_err_reset(mut ps, mut br_host, bits_left) }
+            ps.nr_iid_par = NR_IIDICC_PAR_TAB[iid_mode.to_u64()]
+            ps.iid_quant = if iid_mode > 2u32 { 1i32 } else { 0i32 }
+            ps.nr_ipdopd_par = NR_IPDOPD_PAR_TAB[iid_mode.to_u64()]
+        }
+        ps.enable_icc = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32
+        if ps.enable_icc {
+            ps.icc_mode = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 3u32).to_i32()
+            if ps.icc_mode > 5i32 { return ps_err_reset(mut ps, mut br_host, bits_left) }
+            ps.nr_icc_par = NR_IIDICC_PAR_TAB[ps.icc_mode.to_u64()]
+        }
+        ps.enable_ext = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32
+    }
+
+    ps.frame_class = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32).to_i32()
+    ps.num_env_old = ps.num_env
+    let env_idx = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 2u32).to_u64()
+    ps.num_env = NUM_ENV_TAB[ps.frame_class.to_u64() * 4u64 + env_idx]
+
+    ps.border_position[0] = -1i32
+    if ps.frame_class != 0i32 {
+        for e in 1i32..=ps.num_env {
+            ps.border_position[e.to_u64()] = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 5u32).to_i32()
+            if ps.border_position[e.to_u64()] < ps.border_position[(e - 1i32).to_u64()] {
+                return ps_err_reset(mut ps, mut br_host, bits_left)
+            }
+        }
+    } else {
+        let log2_n: i32 = if ps.num_env >= 4i32 { 2i32 } else if ps.num_env >= 2i32 { 1i32 } else { 0i32 }
+        for e in 1i32..=ps.num_env {
+            ps.border_position[e.to_u64()] = ((e * 32i32) >> log2_n) - 1i32
+        }
+    }
+
+    if ps.enable_iid {
+        for e in 0i32..ps.num_env {
+            let dt = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32
+            let tidx = HUFF_IID_MAP[(if dt { 2i32 } else { 0i32 } + ps.iid_quant).to_u64()]
+            let off = bffmpeg.avcodec.aac_sbr_tables.PS_HUFF_OFFSET[tidx]
+            if read_par(tab, mut br, data, mut ps.iid_par.items.slice_mut(0u64, 170u64), ps.nr_iid_par, ps.num_env_old, tidx, off, 0i32, e, dt, 0u32, ps.iid_quant) < 0i32 {
+                return ps_err_reset(mut ps, mut br_host, bits_left)
+            }
+        }
+    } else {
+        for i in 0u64..170u64 { ps.iid_par[i] = 0i8 }
+    }
+
+    if ps.enable_icc {
+        for e in 0i32..ps.num_env {
+            let dt = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32
+            let tidx: u64 = if dt { 5u64 } else { 4u64 }
+            let off = bffmpeg.avcodec.aac_sbr_tables.PS_HUFF_OFFSET[tidx]
+            if read_par(tab, mut br, data, mut ps.icc_par.items.slice_mut(0u64, 170u64), ps.nr_icc_par, ps.num_env_old, tidx, off, 0i32, e, dt, 1u32, 0i32) < 0i32 {
+                return ps_err_reset(mut ps, mut br_host, bits_left)
+            }
+        }
+    } else {
+        for i in 0u64..170u64 { ps.icc_par[i] = 0i8 }
+    }
+
+    if ps.enable_ext {
+        let cnt = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 4u32).to_i64()
+        if cnt == 15i64 { cnt += bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 8u32).to_i64() }
+        cnt = cnt * 8i64
+        while cnt > 7i64 {
+            let ext_id = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 2u32)
+            cnt -= 2i64 + ps_read_extension_data(tab, mut br, data, mut ps, ext_id)
+        }
+        if cnt < 0i64 { return ps_err_reset(mut ps, mut br_host, bits_left) }
+        if cnt > 0i64 { bffmpeg.avcodec.audio_dsp.br_msb_skip(mut br, cnt.to_u64()) }
+    }
+
+    if ps.num_env == 0i32 || ps.border_position[ps.num_env.to_u64()] < 31i32 {
+        let src = if ps.num_env > 0i32 { ps.num_env - 1i32 } else { ps.num_env_old - 1i32 }
+        if src >= 0i32 && src != ps.num_env {
+            let d = ps.num_env.to_u64() * 34u64
+            let s = src.to_u64() * 34u64
+            for b in 0u64..34u64 {
+                if ps.enable_iid { ps.iid_par[d + b] = ps.iid_par[s + b] }
+                if ps.enable_icc { ps.icc_par[d + b] = ps.icc_par[s + b] }
+                if ps.enable_ipdopd {
+                    ps.ipd_par[d + b] = ps.ipd_par[s + b]
+                    ps.opd_par[d + b] = ps.opd_par[s + b]
+                }
+            }
+        }
+        if ps.enable_iid {
+            let lim = 7i32 + 8i32 * ps.iid_quant
+            for b in 0i32..ps.nr_iid_par {
+                let v = ps.iid_par[ps.num_env.to_u64() * 34u64 + b.to_u64()].to_i32()
+                if v < -lim || v > lim { return ps_err_reset(mut ps, mut br_host, bits_left) }
+            }
+        }
+        if ps.enable_icc {
+            for b in 0i32..ps.nr_iid_par {
+                let v = ps.icc_par[ps.num_env.to_u64() * 34u64 + b.to_u64()].to_i32()
+                if v < 0i32 || v > 7i32 { return ps_err_reset(mut ps, mut br_host, bits_left) }
+            }
+        }
+        ps.num_env += 1i32
+        ps.border_position[ps.num_env.to_u64()] = 31i32
+    }
+
+    ps.is34bands_old = ps.is34bands
+    if ps.enable_iid || ps.enable_icc {
+        ps.is34bands = (ps.enable_iid && ps.nr_iid_par == 34i32) || (ps.enable_icc && ps.nr_icc_par == 34i32)
+    }
+
+    if !ps.enable_ipdopd {
+        for i in 0u64..170u64 {
+            ps.ipd_par[i] = 0i8
+            ps.opd_par[i] = 0i8
+        }
+    }
+
+    if header { ps.start = true }
+
+    let consumed = (br.pos_bits - start_pos).to_i64()
+    if consumed <= bits_left {
+        bffmpeg.avcodec.audio_dsp.br_msb_skip(mut br_host, consumed.to_u64())
+        return consumed
+    }
+    ps_err_reset(mut ps, mut br_host, bits_left)
+}
+
+// ---- PS DSP & Synthesis ----
+
+priv fn ps_hybrid_analysis_one(
+    mut out: [f32]
+    out_off: u64
+    inp: [f32]
+    in_off: u64
+    filter: [f32]
+    stride: u64
+    n: u64
+) {
+    let inre0 = [0.0f32; 6]
+    let inre1 = [0.0f32; 6]
+    let inim0 = [0.0f32; 6]
+    let inim1 = [0.0f32; 6]
+    for j in 0u64..6u64 {
+        let a_re = inp[in_off + j * 2u64]
+        let a_im = inp[in_off + j * 2u64 + 1u64]
+        let b_re = inp[in_off + (12u64 - j) * 2u64]
+        let b_im = inp[in_off + (12u64 - j) * 2u64 + 1u64]
+        inre0[j] = a_re + b_re
+        inre1[j] = a_im - b_im
+        inim0[j] = a_im + b_im
+        inim1[j] = a_re - b_re
+    }
+    let c6_re = inp[in_off + 12u64]
+    let c6_im = inp[in_off + 13u64]
+    for i in 0u64..n {
+        let fbase = i * 16u64
+        let sre = filter[fbase + 12u64] * c6_re
+        let sim = filter[fbase + 12u64] * c6_im
+        for j in 0u64..6u64 {
+            let fr = filter[fbase + j * 2u64]
+            let fi = filter[fbase + j * 2u64 + 1u64]
+            sre += fr * inre0[j] - fi * inre1[j]
+            sim += fr * inim0[j] + fi * inim1[j]
+        }
+        let o = out_off + i * stride * 2u64
+        out[o] = sre
+        out[o + 1u64] = sim
+    }
+}
+
+priv fn hybrid2_re(inp: [f32], in_off: u64, mut out: [f32], out_band: u64, len: u64, reverse: bool) {
+    let b_rev: u64 = if reverse { out_band + 1u64 } else { out_band }
+    let b_nrev: u64 = if reverse { out_band } else { out_band + 1u64 }
+    for i in 0u64..len {
+        let base = in_off + i * 2u64
+        let re_in = G1_Q2[6] * inp[base + 12u64]
+        let im_in = G1_Q2[6] * inp[base + 13u64]
+        let re_op = 0.0f32
+        let im_op = 0.0f32
+        let j: u64 = 0u64
+        while j < 6u64 {
+            let fj = G1_Q2[j + 1u64]
+            re_op += fj * (inp[base + (j + 1u64) * 2u64] + inp[base + (11u64 - j) * 2u64])
+            im_op += fj * (inp[base + (j + 1u64) * 2u64 + 1u64] + inp[base + (11u64 - j) * 2u64 + 1u64])
+            j += 2u64
+        }
+        let o0 = (b_rev * 32u64 + i) * 2u64
+        let o1 = (b_nrev * 32u64 + i) * 2u64
+        out[o0] = re_in + re_op
+        out[o0 + 1u64] = im_in + im_op
+        out[o1] = re_in - re_op
+        out[o1 + 1u64] = im_in - im_op
+    }
+}
+
+priv fn hybrid6_cx(inp: [f32], in_off: u64, mut out: [f32], filter: [f32], len: u64) {
+    let tmp = [0.0f32; 16]
+    for i in 0u64..len {
+        ps_hybrid_analysis_one(mut tmp, 0u64, inp, in_off + i * 2u64, filter, 1u64, 8u64)
+        let o0 = (0u64 * 32u64 + i) * 2u64
+        let o1 = (1u64 * 32u64 + i) * 2u64
+        let o2 = (2u64 * 32u64 + i) * 2u64
+        let o3 = (3u64 * 32u64 + i) * 2u64
+        let o4 = (4u64 * 32u64 + i) * 2u64
+        let o5 = (5u64 * 32u64 + i) * 2u64
+        out[o0] = tmp[12]; out[o0 + 1u64] = tmp[13]
+        out[o1] = tmp[14]; out[o1 + 1u64] = tmp[15]
+        out[o2] = tmp[0];  out[o2 + 1u64] = tmp[1]
+        out[o3] = tmp[2];  out[o3 + 1u64] = tmp[3]
+        out[o4] = tmp[4] + tmp[10]; out[o4 + 1u64] = tmp[5] + tmp[11]
+        out[o5] = tmp[6] + tmp[8];  out[o5 + 1u64] = tmp[7] + tmp[9]
+    }
+}
+
+priv fn hybrid_analysis(tab: PsTables, mut ps: PsState, l_qmf: [f32], is34: bool) {
+    for i in 0u64..5u64 {
+        for j in 0u64..38u64 {
+            let dst = (i * 44u64 + j + 6u64) * 2u64
+            ps.in_buf[dst] = l_qmf[j * 64u64 + i]
+            ps.in_buf[dst + 1u64] = l_qmf[38u64 * 64u64 + j * 64u64 + i]
+        }
+    }
+    if is34 {
+        for i in 0u64..32u64 {
+            ps_hybrid_analysis_one(mut ps.lbuf.items.slice_mut(0u64, 91u64 * 64u64), i * 2u64, ps.in_buf.view_of(), (0u64 * 44u64 + i) * 2u64, tab.f34_0_12.view_of(), 32u64, 12u64)
+            ps_hybrid_analysis_one(mut ps.lbuf.items.slice_mut(0u64, 91u64 * 64u64), (12u64 * 32u64 + i) * 2u64, ps.in_buf.view_of(), (1u64 * 44u64 + i) * 2u64, tab.f34_1_8.view_of(), 32u64, 8u64)
+            ps_hybrid_analysis_one(mut ps.lbuf.items.slice_mut(0u64, 91u64 * 64u64), (20u64 * 32u64 + i) * 2u64, ps.in_buf.view_of(), (2u64 * 44u64 + i) * 2u64, tab.f34_2_4.view_of(), 32u64, 4u64)
+            ps_hybrid_analysis_one(mut ps.lbuf.items.slice_mut(0u64, 91u64 * 64u64), (24u64 * 32u64 + i) * 2u64, ps.in_buf.view_of(), (3u64 * 44u64 + i) * 2u64, tab.f34_2_4.view_of(), 32u64, 4u64)
+            ps_hybrid_analysis_one(mut ps.lbuf.items.slice_mut(0u64, 91u64 * 64u64), (28u64 * 32u64 + i) * 2u64, ps.in_buf.view_of(), (4u64 * 44u64 + i) * 2u64, tab.f34_2_4.view_of(), 32u64, 4u64)
+        }
+        for k in 5u64..64u64 {
+            for j in 0u64..32u64 {
+                let dst = ((27u64 + k) * 32u64 + j) * 2u64
+                ps.lbuf[dst] = l_qmf[j * 64u64 + k]
+                ps.lbuf[dst + 1u64] = l_qmf[38u64 * 64u64 + j * 64u64 + k]
+            }
+        }
+    } else {
+        hybrid6_cx(ps.in_buf.view_of(), 0u64, mut ps.lbuf.items.slice_mut(0u64, 91u64 * 64u64), tab.f20_0_8.view_of(), 32u64)
+        hybrid2_re(ps.in_buf.view_of(), 44u64 * 2u64, mut ps.lbuf.items.slice_mut(0u64, 91u64 * 64u64), 6u64, 32u64, true)
+        hybrid2_re(ps.in_buf.view_of(), 2u64 * 44u64 * 2u64, mut ps.lbuf.items.slice_mut(0u64, 91u64 * 64u64), 8u64, 32u64, false)
+        for k in 3u64..64u64 {
+            for j in 0u64..32u64 {
+                let dst = ((7u64 + k) * 32u64 + j) * 2u64
+                ps.lbuf[dst] = l_qmf[j * 64u64 + k]
+                ps.lbuf[dst + 1u64] = l_qmf[38u64 * 64u64 + j * 64u64 + k]
+            }
+        }
+    }
+    for i in 0u64..5u64 {
+        let base = i * 44u64 * 2u64
+        for j in 0u64..12u64 {
+            ps.in_buf[base + j] = ps.in_buf[base + 64u64 + j]
+        }
+    }
+}
+
+priv fn hybrid_synthesis(mut out: [f32], inp: [f32], is34: bool) {
+    if is34 {
+        for n in 0u64..32u64 {
+            for c in 0u64..5u64 {
+                out[n * 64u64 + c] = 0.0f32
+                out[38u64 * 64u64 + n * 64u64 + c] = 0.0f32
+            }
+            for i in 0u64..12u64 {
+                let o = (i * 32u64 + n) * 2u64
+                out[n * 64u64] += inp[o]
+                out[38u64 * 64u64 + n * 64u64] += inp[o + 1u64]
+            }
+            for i in 0u64..8u64 {
+                let o = ((12u64 + i) * 32u64 + n) * 2u64
+                out[n * 64u64 + 1u64] += inp[o]
+                out[38u64 * 64u64 + n * 64u64 + 1u64] += inp[o + 1u64]
+            }
+            for i in 0u64..4u64 {
+                let o2 = ((20u64 + i) * 32u64 + n) * 2u64
+                let o3 = ((24u64 + i) * 32u64 + n) * 2u64
+                let o4 = ((28u64 + i) * 32u64 + n) * 2u64
+                out[n * 64u64 + 2u64] += inp[o2]
+                out[38u64 * 64u64 + n * 64u64 + 2u64] += inp[o2 + 1u64]
+                out[n * 64u64 + 3u64] += inp[o3]
+                out[38u64 * 64u64 + n * 64u64 + 3u64] += inp[o3 + 1u64]
+                out[n * 64u64 + 4u64] += inp[o4]
+                out[38u64 * 64u64 + n * 64u64 + 4u64] += inp[o4 + 1u64]
+            }
+        }
+        for k in 5u64..64u64 {
+            for n in 0u64..32u64 {
+                let o = ((27u64 + k) * 32u64 + n) * 2u64
+                out[n * 64u64 + k] = inp[o]
+                out[38u64 * 64u64 + n * 64u64 + k] = inp[o + 1u64]
+            }
+        }
+    } else {
+        for n in 0u64..32u64 {
+            let re0 = 0.0f32
+            let im0 = 0.0f32
+            for i in 0u64..6u64 {
+                let o = (i * 32u64 + n) * 2u64
+                re0 += inp[o]
+                im0 += inp[o + 1u64]
+            }
+            out[n * 64u64] = re0
+            out[38u64 * 64u64 + n * 64u64] = im0
+            let o6 = (6u64 * 32u64 + n) * 2u64
+            let o7 = (7u64 * 32u64 + n) * 2u64
+            out[n * 64u64 + 1u64] = inp[o6] + inp[o7]
+            out[38u64 * 64u64 + n * 64u64 + 1u64] = inp[o6 + 1u64] + inp[o7 + 1u64]
+            let o8 = (8u64 * 32u64 + n) * 2u64
+            let o9 = (9u64 * 32u64 + n) * 2u64
+            out[n * 64u64 + 2u64] = inp[o8] + inp[o9]
+            out[38u64 * 64u64 + n * 64u64 + 2u64] = inp[o8 + 1u64] + inp[o9 + 1u64]
+        }
+        for k in 3u64..64u64 {
+            for n in 0u64..32u64 {
+                let o = ((7u64 + k) * 32u64 + n) * 2u64
+                out[n * 64u64 + k] = inp[o]
+                out[38u64 * 64u64 + n * 64u64 + k] = inp[o + 1u64]
+            }
+        }
+    }
+}
+
+priv fn decorrelation(tab: PsTables, mut ps: PsState, is34: bool) {
+    let i34: u64 = if is34 { 1u64 } else { 0u64 }
+    let power = Vec.filled<f32>(34u64 * 32u64, 0.0f32)
+    let trans_gain = Vec.filled<f32>(34u64 * 32u64, 0.0f32)
+
+    if is34 != ps.is34bands_old {
+        for i in 0u64..34u64 {
+            ps.peak_decay_nrg[i] = 0.0f32
+            ps.power_smooth[i] = 0.0f32
+            ps.peak_decay_diff_smooth[i] = 0.0f32
+        }
+        for i in 0u64..ps.delay.len() { ps.delay[i] = 0.0f32 }
+        for i in 0u64..ps.ap_delay.len() { ps.ap_delay[i] = 0.0f32 }
+    }
+
+    let nb = NR_BANDS[i34]
+    for k in 0u64..nb {
+        let b = if is34 { bffmpeg.avcodec.aac_sbr_tables.PS_K_TO_I_34[k].to_u64() } else { bffmpeg.avcodec.aac_sbr_tables.PS_K_TO_I_20[k].to_u64() }
+        for n in 0u64..32u64 {
+            let so = (k * 32u64 + n) * 2u64
+            let re = ps.lbuf[so]
+            let im = ps.lbuf[so + 1u64]
+            power[b * 32u64 + n] += re * re + im * im
+        }
+    }
+
+    let peak_decay_factor = 0.76592833836465f32
+    let npb = NR_PAR_BANDS[i34]
+    for i in 0u64..npb {
+        for n in 0u64..32u64 {
+            let p = power[i * 32u64 + n]
+            let dp = peak_decay_factor * ps.peak_decay_nrg[i]
+            let pk = if dp > p { dp } else { p }
+            ps.peak_decay_nrg[i] = pk
+            ps.power_smooth[i] += 0.25f32 * (p - ps.power_smooth[i])
+            ps.peak_decay_diff_smooth[i] += 0.25f32 * (pk - p - ps.peak_decay_diff_smooth[i])
+            let denom = 1.5f32 * ps.peak_decay_diff_smooth[i]
+            trans_gain[i * 32u64 + n] = if denom > ps.power_smooth[i] { ps.power_smooth[i] / denom } else { 1.0f32 }
+        }
+    }
+
+    let a_ap: [f32; 3] = [0.65143905753106f32, 0.56471812200776f32, 0.48954165955695f32]
+    let n_ap = NR_ALLPASS_BANDS[i34]
+    let d_cut = DECAY_CUTOFF[i34]
+    for k in 0u64..n_ap {
+        let b = if is34 { bffmpeg.avcodec.aac_sbr_tables.PS_K_TO_I_34[k].to_u64() } else { bffmpeg.avcodec.aac_sbr_tables.PS_K_TO_I_20[k].to_u64() }
+        let gds = 1.0f32 - 0.05f32 * (k.to_i32() - d_cut).to_f32()
+        if gds < 0.0f32 { gds = 0.0f32 }
+        if gds > 1.0f32 { gds = 1.0f32 }
+
+        let dbase = k * 46u64 * 2u64
+        for j in 0u64..28u64 { ps.delay[dbase + j] = ps.delay[dbase + 64u64 + j] }
+        let sbase = k * 32u64 * 2u64
+        for j in 0u64..64u64 { ps.delay[dbase + 28u64 + j] = ps.lbuf[sbase + j] }
+
+        for m in 0u64..3u64 {
+            let abase = (k * 3u64 + m) * 37u64 * 2u64
+            for j in 0u64..10u64 { ps.ap_delay[abase + j] = ps.ap_delay[abase + 64u64 + j] }
+        }
+
+        let ag0 = a_ap[0] * gds
+        let ag1 = a_ap[1] * gds
+        let ag2 = a_ap[2] * gds
+        let ag: [f32; 3] = [ag0, ag1, ag2]
+        let p_off = (i34 * 50u64 + k) * 2u64
+        let pf0 = tab.phi_fract[p_off]
+        let pf1 = tab.phi_fract[p_off + 1u64]
+        let q_base = (i34 * 50u64 * 3u64 + k * 3u64) * 2u64
+
+        for n in 0u64..32u64 {
+            let del_o = dbase + (12u64 + n) * 2u64
+            let d0 = ps.delay[del_o]
+            let d1 = ps.delay[del_o + 1u64]
+            let in_re = d0 * pf0 - d1 * pf1
+            let in_im = d0 * pf1 + d1 * pf0
+            for m in 0u64..3u64 {
+                let a_re = ag[m] * in_re
+                let a_im = ag[m] * in_im
+                let abase = (k * 3u64 + m) * 37u64 * 2u64
+                let ld_o = abase + (n + 2u64 - m) * 2u64
+                let ld_re = ps.ap_delay[ld_o]
+                let ld_im = ps.ap_delay[ld_o + 1u64]
+                let qf_re = tab.q_fract[q_base + m * 2u64]
+                let qf_im = tab.q_fract[q_base + m * 2u64 + 1u64]
+                let apd_re = in_re
+                let apd_im = in_im
+                in_re = (ld_re * qf_re - ld_im * qf_im) - a_re
+                in_im = (ld_re * qf_im + ld_im * qf_re) - a_im
+                let dst_o = abase + (n + 5u64) * 2u64
+                ps.ap_delay[dst_o] = apd_re + ag[m] * in_re
+                ps.ap_delay[dst_o + 1u64] = apd_im + ag[m] * in_im
+            }
+            let tg = trans_gain[b * 32u64 + n]
+            let oo = (k * 32u64 + n) * 2u64
+            ps.rbuf[oo] = tg * in_re
+            ps.rbuf[oo + 1u64] = tg * in_im
+        }
+    }
+
+    let sdb = SHORT_DELAY_BAND[i34]
+    for k in n_ap..sdb {
+        let b = if is34 { bffmpeg.avcodec.aac_sbr_tables.PS_K_TO_I_34[k].to_u64() } else { bffmpeg.avcodec.aac_sbr_tables.PS_K_TO_I_20[k].to_u64() }
+        let dbase = k * 46u64 * 2u64
+        for j in 0u64..28u64 { ps.delay[dbase + j] = ps.delay[dbase + 64u64 + j] }
+        let sbase = k * 32u64 * 2u64
+        for j in 0u64..64u64 { ps.delay[dbase + 28u64 + j] = ps.lbuf[sbase + j] }
+        for n in 0u64..32u64 {
+            let tg = trans_gain[b * 32u64 + n]
+            let oo = (k * 32u64 + n) * 2u64
+            ps.rbuf[oo] = ps.delay[dbase + n * 2u64] * tg
+            ps.rbuf[oo + 1u64] = ps.delay[dbase + n * 2u64 + 1u64] * tg
+        }
+    }
+    for k in sdb..nb {
+        let b = if is34 { bffmpeg.avcodec.aac_sbr_tables.PS_K_TO_I_34[k].to_u64() } else { bffmpeg.avcodec.aac_sbr_tables.PS_K_TO_I_20[k].to_u64() }
+        let dbase = k * 46u64 * 2u64
+        for j in 0u64..28u64 { ps.delay[dbase + j] = ps.delay[dbase + 64u64 + j] }
+        let sbase = k * 32u64 * 2u64
+        for j in 0u64..64u64 { ps.delay[dbase + 28u64 + j] = ps.lbuf[sbase + j] }
+        for n in 0u64..32u64 {
+            let tg = trans_gain[b * 32u64 + n]
+            let oo = (k * 32u64 + n) * 2u64
+            let so = dbase + (13u64 + n) * 2u64
+            ps.rbuf[oo] = ps.delay[so] * tg
+            ps.rbuf[oo + 1u64] = ps.delay[so + 1u64] * tg
+        }
+    }
+}
+
+priv fn map_idx_10_to_20(mut dst: [i8], doff: u64, src: [i8], soff: u64, full: bool) {
+    let b: i32 = if full { 9i32 } else { dst[doff + 10u64] = 0i8; 4i32 }
+    while b >= 0i32 {
+        let v = src[soff + b.to_u64()]
+        dst[doff + (2i32 * b).to_u64()] = v
+        dst[doff + (2i32 * b + 1i32).to_u64()] = v
+        b -= 1i32
+    }
+}
+
+priv fn map_idx_34_to_20(mut dst: [i8], doff: u64, src: [i8], soff: u64, full: bool) {
+    dst[doff + 0u64] = ((2i32 * src[soff + 0u64].to_i32() + src[soff + 1u64].to_i32()) / 3i32).to_i8()
+    dst[doff + 1u64] = ((src[soff + 1u64].to_i32() + 2i32 * src[soff + 2u64].to_i32()) / 3i32).to_i8()
+    dst[doff + 2u64] = ((2i32 * src[soff + 3u64].to_i32() + src[soff + 4u64].to_i32()) / 3i32).to_i8()
+    dst[doff + 3u64] = ((src[soff + 4u64].to_i32() + 2i32 * src[soff + 5u64].to_i32()) / 3i32).to_i8()
+    dst[doff + 4u64] = ((src[soff + 6u64].to_i32() + src[soff + 7u64].to_i32()) / 2i32).to_i8()
+    dst[doff + 5u64] = ((src[soff + 8u64].to_i32() + src[soff + 9u64].to_i32()) / 2i32).to_i8()
+    dst[doff + 6u64] = src[soff + 10u64]
+    dst[doff + 7u64] = src[soff + 11u64]
+    dst[doff + 8u64] = ((src[soff + 12u64].to_i32() + src[soff + 13u64].to_i32()) / 2i32).to_i8()
+    dst[doff + 9u64] = ((src[soff + 14u64].to_i32() + src[soff + 15u64].to_i32()) / 2i32).to_i8()
+    dst[doff + 10u64] = src[soff + 16u64]
+    if full {
+        dst[doff + 11u64] = src[soff + 17u64]
+        dst[doff + 12u64] = src[soff + 18u64]
+        dst[doff + 13u64] = src[soff + 19u64]
+        dst[doff + 14u64] = ((src[soff + 20u64].to_i32() + src[soff + 21u64].to_i32()) / 2i32).to_i8()
+        dst[doff + 15u64] = ((src[soff + 22u64].to_i32() + src[soff + 23u64].to_i32()) / 2i32).to_i8()
+        dst[doff + 16u64] = ((src[soff + 24u64].to_i32() + src[soff + 25u64].to_i32()) / 2i32).to_i8()
+        dst[doff + 17u64] = ((src[soff + 26u64].to_i32() + src[soff + 27u64].to_i32()) / 2i32).to_i8()
+        dst[doff + 18u64] = ((src[soff + 28u64].to_i32() + src[soff + 29u64].to_i32() + src[soff + 30u64].to_i32() + src[soff + 31u64].to_i32()) / 4i32).to_i8()
+        dst[doff + 19u64] = ((src[soff + 32u64].to_i32() + src[soff + 33u64].to_i32()) / 2i32).to_i8()
+    }
+}
+
+priv fn map_idx_10_to_34(mut dst: [i8], doff: u64, src: [i8], soff: u64, full: bool) {
+    if full {
+        for k in 28u64..34u64 { dst[doff + k] = src[soff + 9u64] }
+        for k in 24u64..28u64 { dst[doff + k] = src[soff + 8u64] }
+        for k in 20u64..24u64 { dst[doff + k] = src[soff + 7u64] }
+        dst[doff + 19u64] = src[soff + 6u64]; dst[doff + 18u64] = src[soff + 6u64]
+        dst[doff + 17u64] = src[soff + 5u64]; dst[doff + 16u64] = src[soff + 5u64]
+    } else {
+        dst[doff + 16u64] = 0i8
+    }
+    for k in 12u64..16u64 { dst[doff + k] = src[soff + 4u64] }
+    dst[doff + 11u64] = src[soff + 3u64]; dst[doff + 10u64] = src[soff + 3u64]
+    for k in 6u64..10u64 { dst[doff + k] = src[soff + 2u64] }
+    for k in 3u64..6u64 { dst[doff + k] = src[soff + 1u64] }
+    for k in 0u64..3u64 { dst[doff + k] = src[soff + 0u64] }
+}
+
+priv fn map_idx_20_to_34(mut dst: [i8], doff: u64, src: [i8], soff: u64, full: bool) {
+    if full {
+        dst[doff + 33u64] = src[soff + 19u64]; dst[doff + 32u64] = src[soff + 19u64]
+        for k in 28u64..32u64 { dst[doff + k] = src[soff + 18u64] }
+        dst[doff + 27u64] = src[soff + 17u64]; dst[doff + 26u64] = src[soff + 17u64]
+        dst[doff + 25u64] = src[soff + 16u64]; dst[doff + 24u64] = src[soff + 16u64]
+        dst[doff + 23u64] = src[soff + 15u64]; dst[doff + 22u64] = src[soff + 15u64]
+        dst[doff + 21u64] = src[soff + 14u64]; dst[doff + 20u64] = src[soff + 14u64]
+        dst[doff + 19u64] = src[soff + 13u64]
+        dst[doff + 18u64] = src[soff + 12u64]
+        dst[doff + 17u64] = src[soff + 11u64]
+    }
+    dst[doff + 16u64] = src[soff + 10u64]
+    dst[doff + 15u64] = src[soff + 9u64]; dst[doff + 14u64] = src[soff + 9u64]
+    dst[doff + 13u64] = src[soff + 8u64]; dst[doff + 12u64] = src[soff + 8u64]
+    dst[doff + 11u64] = src[soff + 7u64]
+    dst[doff + 10u64] = src[soff + 6u64]
+    dst[doff + 9u64] = src[soff + 5u64]; dst[doff + 8u64] = src[soff + 5u64]
+    dst[doff + 7u64] = src[soff + 4u64]; dst[doff + 6u64] = src[soff + 4u64]
+    dst[doff + 5u64] = src[soff + 3u64]
+    dst[doff + 4u64] = ((src[soff + 2u64].to_i32() + src[soff + 3u64].to_i32()) / 2i32).to_i8()
+    dst[doff + 3u64] = src[soff + 2u64]
+    dst[doff + 2u64] = src[soff + 1u64]
+    dst[doff + 1u64] = ((src[soff + 0u64].to_i32() + src[soff + 1u64].to_i32()) / 2i32).to_i8()
+    dst[doff + 0u64] = src[soff + 0u64]
+}
+
+priv fn map_val_34_to_20(mut par: [f32], off: u64) {
+    par[off + 0u64] = (2.0f32 * par[off + 0u64] + par[off + 1u64]) * 0.33333333f32
+    par[off + 1u64] = (par[off + 1u64] + 2.0f32 * par[off + 2u64]) * 0.33333333f32
+    par[off + 2u64] = (2.0f32 * par[off + 3u64] + par[off + 4u64]) * 0.33333333f32
+    par[off + 3u64] = (par[off + 4u64] + 2.0f32 * par[off + 5u64]) * 0.33333333f32
+    par[off + 4u64] = (par[off + 6u64] + par[off + 7u64]) * 0.5f32
+    par[off + 5u64] = (par[off + 8u64] + par[off + 9u64]) * 0.5f32
+    par[off + 6u64] = par[off + 10u64]
+    par[off + 7u64] = par[off + 11u64]
+    par[off + 8u64] = (par[off + 12u64] + par[off + 13u64]) * 0.5f32
+    par[off + 9u64] = (par[off + 14u64] + par[off + 15u64]) * 0.5f32
+    par[off + 10u64] = par[off + 16u64]
+    par[off + 11u64] = par[off + 17u64]
+    par[off + 12u64] = par[off + 18u64]
+    par[off + 13u64] = par[off + 19u64]
+    par[off + 14u64] = (par[off + 20u64] + par[off + 21u64]) * 0.5f32
+    par[off + 15u64] = (par[off + 22u64] + par[off + 23u64]) * 0.5f32
+    par[off + 16u64] = (par[off + 24u64] + par[off + 25u64]) * 0.5f32
+    par[off + 17u64] = (par[off + 26u64] + par[off + 27u64]) * 0.5f32
+    par[off + 18u64] = (par[off + 28u64] + par[off + 29u64] + par[off + 30u64] + par[off + 31u64]) * 0.25f32
+    par[off + 19u64] = (par[off + 32u64] + par[off + 33u64]) * 0.5f32
+}
+
+priv fn map_val_20_to_34(mut par: [f32], off: u64) {
+    par[off + 33u64] = par[off + 19u64]; par[off + 32u64] = par[off + 19u64]
+    par[off + 31u64] = par[off + 18u64]; par[off + 30u64] = par[off + 18u64]; par[off + 29u64] = par[off + 18u64]; par[off + 28u64] = par[off + 18u64]
+    par[off + 27u64] = par[off + 17u64]; par[off + 26u64] = par[off + 17u64]
+    par[off + 25u64] = par[off + 16u64]; par[off + 24u64] = par[off + 16u64]
+    par[off + 23u64] = par[off + 15u64]; par[off + 22u64] = par[off + 15u64]
+    par[off + 21u64] = par[off + 14u64]; par[off + 20u64] = par[off + 14u64]
+    par[off + 19u64] = par[off + 13u64]; par[off + 18u64] = par[off + 12u64]; par[off + 17u64] = par[off + 11u64]; par[off + 16u64] = par[off + 10u64]
+    par[off + 15u64] = par[off + 9u64]; par[off + 14u64] = par[off + 9u64]
+    par[off + 13u64] = par[off + 8u64]; par[off + 12u64] = par[off + 8u64]
+    par[off + 11u64] = par[off + 7u64]; par[off + 10u64] = par[off + 6u64]
+    par[off + 9u64] = par[off + 5u64]; par[off + 8u64] = par[off + 5u64]
+    par[off + 7u64] = par[off + 4u64]; par[off + 6u64] = par[off + 4u64]
+    par[off + 5u64] = par[off + 3u64]
+    par[off + 4u64] = (par[off + 2u64] + par[off + 3u64]) * 0.5f32
+    par[off + 3u64] = par[off + 2u64]
+    par[off + 2u64] = par[off + 1u64]
+    par[off + 1u64] = (par[off + 0u64] + par[off + 1u64]) * 0.5f32
+}
+
+priv fn remap_par(src: [i8], num_par: i32, num_env: i32, is34: bool, full: bool) -> Vec<i8> {
+    let dst = Vec.filled<i8>(170u64, 0i8)
+    for e in 0u64..num_env.to_u64() {
+        let off = e * 34u64
+        if is34 {
+            if num_par == 20i32 || num_par == 11i32 {
+                map_idx_20_to_34(mut dst.items.slice_mut(0u64, 170u64), off, src, off, full)
+            } else if num_par == 10i32 || num_par == 5i32 {
+                map_idx_10_to_34(mut dst.items.slice_mut(0u64, 170u64), off, src, off, full)
+            } else {
+                for b in 0u64..34u64 { dst[off + b] = src[off + b] }
+            }
+        } else {
+            if num_par == 34i32 || num_par == 17i32 {
+                map_idx_34_to_20(mut dst.items.slice_mut(0u64, 170u64), off, src, off, full)
+            } else if num_par == 10i32 || num_par == 5i32 {
+                map_idx_10_to_20(mut dst.items.slice_mut(0u64, 170u64), off, src, off, full)
+            } else {
+                for b in 0u64..34u64 { dst[off + b] = src[off + b] }
+            }
+        }
+    }
+    dst
+}
+
+priv fn stereo_processing(tab: PsTables, mut ps: PsState, is34: bool) {
+    let i34: u64 = if is34 { 1u64 } else { 0u64 }
+    let use_ha = ps.icc_mode < 3i32
+
+    if ps.num_env_old > 0i32 {
+        let src_e = ps.num_env_old.to_u64() * 34u64
+        for p in 0u64..2u64 {
+            let pbase = p * 6u64 * 34u64
+            for b in 0u64..34u64 {
+                ps.h11[pbase + b] = ps.h11[pbase + src_e + b]
+                ps.h12[pbase + b] = ps.h12[pbase + src_e + b]
+                ps.h21[pbase + b] = ps.h21[pbase + src_e + b]
+                ps.h22[pbase + b] = ps.h22[pbase + src_e + b]
+            }
+        }
+    }
+
+    let iid_m = remap_par(ps.iid_par.view_of(), ps.nr_iid_par, ps.num_env, is34, true)
+    let icc_m = remap_par(ps.icc_par.view_of(), ps.nr_icc_par, ps.num_env, is34, true)
+    let ipd_m = if ps.enable_ipdopd { remap_par(ps.ipd_par.view_of(), ps.nr_ipdopd_par, ps.num_env, is34, false) } else { Vec.filled<i8>(170u64, 0i8) }
+    let opd_m = if ps.enable_ipdopd { remap_par(ps.opd_par.view_of(), ps.nr_ipdopd_par, ps.num_env, is34, false) } else { Vec.filled<i8>(170u64, 0i8) }
+
+    if is34 && !ps.is34bands_old {
+        for p in 0u64..2u64 {
+            let pbase = p * 6u64 * 34u64
+            map_val_20_to_34(mut ps.h11.items.slice_mut(0u64, 408u64), pbase)
+            map_val_20_to_34(mut ps.h12.items.slice_mut(0u64, 408u64), pbase)
+            map_val_20_to_34(mut ps.h21.items.slice_mut(0u64, 408u64), pbase)
+            map_val_20_to_34(mut ps.h22.items.slice_mut(0u64, 408u64), pbase)
+        }
+        for i in 0u64..PS_MAX_NR_IPDOPD { ps.ipd_hist[i] = 0i8; ps.opd_hist[i] = 0i8 }
+    } else if !is34 && ps.is34bands_old {
+        for p in 0u64..2u64 {
+            let pbase = p * 6u64 * 34u64
+            map_val_34_to_20(mut ps.h11.items.slice_mut(0u64, 408u64), pbase)
+            map_val_34_to_20(mut ps.h12.items.slice_mut(0u64, 408u64), pbase)
+            map_val_34_to_20(mut ps.h21.items.slice_mut(0u64, 408u64), pbase)
+            map_val_34_to_20(mut ps.h22.items.slice_mut(0u64, 408u64), pbase)
+        }
+        for i in 0u64..PS_MAX_NR_IPDOPD { ps.ipd_hist[i] = 0i8; ps.opd_hist[i] = 0i8 }
+    }
+
+    let npb = NR_PAR_BANDS[i34]
+    let nipd = NR_IPDOPD_BANDS[i34]
+    let nb = NR_BANDS[i34]
+    for e in 0u64..ps.num_env.to_u64() {
+        for b in 0u64..npb {
+            let iid_idx = (iid_m[e * 34u64 + b].to_i32() + 7i32 + 23i32 * ps.iid_quant).to_u64()
+            let icc_idx = icc_m[e * 34u64 + b].to_u64()
+            let loff = (iid_idx * 8u64 + icc_idx) * 4u64
+            let h11 = if use_ha { tab.ha[loff] } else { tab.hb[loff] }
+            let h12 = if use_ha { tab.ha[loff + 1u64] } else { tab.hb[loff + 1u64] }
+            let h21 = if use_ha { tab.ha[loff + 2u64] } else { tab.hb[loff + 2u64] }
+            let h22 = if use_ha { tab.ha[loff + 3u64] } else { tab.hb[loff + 3u64] }
+
+            if ps.enable_ipdopd && b < nipd {
+                let opd_idx = (ps.opd_hist[b].to_i32() * 8i32 + opd_m[e * 34u64 + b].to_i32()).to_u64()
+                let ipd_idx = (ps.ipd_hist[b].to_i32() * 8i32 + ipd_m[e * 34u64 + b].to_i32()).to_u64()
+                let opd_re = tab.pd_re_smooth[opd_idx]
+                let opd_im = tab.pd_im_smooth[opd_idx]
+                let ipd_re = tab.pd_re_smooth[ipd_idx]
+                let ipd_im = tab.pd_im_smooth[ipd_idx]
+                ps.opd_hist[b] = (opd_idx & 0x3fu64).to_i8()
+                ps.ipd_hist[b] = (ipd_idx & 0x3fu64).to_i8()
+
+                let ipd_adj_re = opd_re * ipd_re + opd_im * ipd_im
+                let ipd_adj_im = opd_im * ipd_re - opd_re * ipd_im
+                let h11i = h11 * opd_im
+                h11 = h11 * opd_re
+                let h12i = h12 * ipd_adj_im
+                h12 = h12 * ipd_adj_re
+                let h21i = h21 * opd_im
+                h21 = h21 * opd_re
+                let h22i = h22 * ipd_adj_im
+                h22 = h22 * ipd_adj_re
+                let im_off = 6u64 * 34u64 + (e + 1u64) * 34u64 + b
+                ps.h11[im_off] = h11i
+                ps.h12[im_off] = h12i
+                ps.h21[im_off] = h21i
+                ps.h22[im_off] = h22i
+            }
+            let re_off = (e + 1u64) * 34u64 + b
+            ps.h11[re_off] = h11
+            ps.h12[re_off] = h12
+            ps.h21[re_off] = h21
+            ps.h22[re_off] = h22
+        }
+
+        let start = ps.border_position[e]
+        let stop = ps.border_position[e + 1u64]
+        let len = stop - start
+        if len <= 0i32 { continue }
+        let width = 1.0f32 / len.to_f32()
+        for k in 0u64..nb {
+            let b = if is34 { bffmpeg.avcodec.aac_sbr_tables.PS_K_TO_I_34[k].to_u64() } else { bffmpeg.avcodec.aac_sbr_tables.PS_K_TO_I_20[k].to_u64() }
+            let cur_o = e * 34u64 + b
+            let nxt_o = (e + 1u64) * 34u64 + b
+            let h00 = ps.h11[cur_o]
+            let h01 = ps.h12[cur_o]
+            let h02 = ps.h21[cur_o]
+            let h03 = ps.h22[cur_o]
+            let hs00 = (ps.h11[nxt_o] - h00) * width
+            let hs01 = (ps.h12[nxt_o] - h01) * width
+            let hs02 = (ps.h21[nxt_o] - h02) * width
+            let hs03 = (ps.h22[nxt_o] - h03) * width
+
+            if ps.enable_ipdopd {
+                let neg = (is34 && k >= 9u64 && k <= 13u64) || (!is34 && k <= 1u64)
+                let sgn = if neg { -1.0f32 } else { 1.0f32 }
+                let io_c = 6u64 * 34u64 + cur_o
+                let io_n = 6u64 * 34u64 + nxt_o
+                let h10 = sgn * ps.h11[io_c]
+                let h11 = sgn * ps.h12[io_c]
+                let h12 = sgn * ps.h21[io_c]
+                let h13 = sgn * ps.h22[io_c]
+                let hs10 = (ps.h11[io_n] - h10) * width
+                let hs11 = (ps.h12[io_n] - h11) * width
+                let hs12 = (ps.h21[io_n] - h12) * width
+                let hs13 = (ps.h22[io_n] - h13) * width
+                for n in 0i32..len {
+                    let oo = (k * 32u64 + (start + 1i32 + n).to_u64()) * 2u64
+                    let l_re = ps.lbuf[oo]; let l_im = ps.lbuf[oo + 1u64]
+                    let r_re = ps.rbuf[oo]; let r_im = ps.rbuf[oo + 1u64]
+                    h00 += hs00; h01 += hs01; h02 += hs02; h03 += hs03
+                    h10 += hs10; h11 += hs11; h12 += hs12; h13 += hs13
+                    ps.lbuf[oo]        = h00 * l_re + h02 * r_re - h10 * l_im - h12 * r_im
+                    ps.lbuf[oo + 1u64] = h00 * l_im + h02 * r_im + h10 * l_re + h12 * r_re
+                    ps.rbuf[oo]        = h01 * l_re + h03 * r_re - h11 * l_im - h13 * r_im
+                    ps.rbuf[oo + 1u64] = h01 * l_im + h03 * r_im + h11 * l_re + h13 * r_re
+                }
+            } else {
+                for n in 0i32..len {
+                    let oo = (k * 32u64 + (start + 1i32 + n).to_u64()) * 2u64
+                    let l_re = ps.lbuf[oo]; let l_im = ps.lbuf[oo + 1u64]
+                    let r_re = ps.rbuf[oo]; let r_im = ps.rbuf[oo + 1u64]
+                    h00 += hs00; h01 += hs01; h02 += hs02; h03 += hs03
+                    ps.lbuf[oo]        = h00 * l_re + h02 * r_re
+                    ps.lbuf[oo + 1u64] = h00 * l_im + h02 * r_im
+                    ps.rbuf[oo]        = h01 * l_re + h03 * r_re
+                    ps.rbuf[oo + 1u64] = h01 * l_im + h03 * r_im
+                }
+            }
+        }
+    }
+}
+
+pub fn ps_apply(tab: PsTables, mut ps: PsState, mut l_qmf: [f32], mut r_qmf: [f32], top_in: i32) {
+    let is34 = ps.is34bands
+    let i34: u64 = if is34 { 1u64 } else { 0u64 }
+    let nb = NR_BANDS[i34]
+    let top = (top_in.to_i64() + nb.to_i64() - 64i64)
+    let top_u: u64 = if top < 0i64 { 0u64 } else if top.to_u64() > nb { nb } else { top.to_u64() }
+
+    for k in top_u..nb {
+        let base = k * 46u64 * 2u64
+        for j in 0u64..92u64 { ps.delay[base + j] = 0.0f32 }
+    }
+    let nap = NR_ALLPASS_BANDS[i34]
+    if top_u < nap {
+        for k in top_u..nap {
+            let base = k * 3u64 * 37u64 * 2u64
+            for j in 0u64..(3u64 * 37u64 * 2u64) { ps.ap_delay[base + j] = 0.0f32 }
+        }
+    }
+
+    hybrid_analysis(tab, mut ps, l_qmf, is34)
+    decorrelation(tab, mut ps, is34)
+    stereo_processing(tab, mut ps, is34)
+    hybrid_synthesis(mut l_qmf, ps.lbuf.view_of(), is34)
+    hybrid_synthesis(mut r_qmf, ps.rbuf.view_of(), is34)
+}

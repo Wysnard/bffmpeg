@@ -352,6 +352,7 @@ pub fn hflip_raw_inplace(mut data: [u8], width: u32, height: u32, fmt: bffmpeg.a
             flip_plane_h_inplace(mut data, w * h, w, h, 1u64)
             flip_plane_h_inplace(mut data, w * h * 2u64, w, h, 1u64)
         }
+        _ => {}
     }
 }
 
@@ -451,6 +452,7 @@ priv fn apply_hflip(move frame: bffmpeg.avutil.frame.VideoFrame) -> bffmpeg.avut
             flip_plane_h_inplace(mut data.view_of_mut(), w * h, w, h, 1u64)
             flip_plane_h_inplace(mut data.view_of_mut(), w * h * 2u64, w, h, 1u64)
         }
+        _ => {}
     }
     bffmpeg.avutil.frame.VideoFrame { width: frame.width, height: frame.height, fmt: frame.fmt, pts: frame.pts, data }
 }
@@ -481,6 +483,9 @@ priv fn apply_vflip(frame: bffmpeg.avutil.frame.VideoFrame) -> bffmpeg.avutil.fr
             flip_plane_v(src, 0u64, w, h, 1u64, mut dst)
             flip_plane_v(src, w * h, w, h, 1u64, mut dst)
             flip_plane_v(src, w * h * 2u64, w, h, 1u64, mut dst)
+        }
+        _ => {
+            for b in src { dst.push(b) }
         }
     }
     bffmpeg.avutil.frame.VideoFrame { width: frame.width, height: frame.height, fmt: frame.fmt, pts: frame.pts, data: dst }
@@ -560,6 +565,7 @@ priv fn apply_crop(
             crop_plane(src, sw * sh, sw, ux, uy, cw, ch, 1u64, mut dst)
             crop_plane(src, sw * sh * 2u64, sw, ux, uy, cw, ch, 1u64, mut dst)
         }
+        _ => fail bffmpeg.avutil.error.AvError.Unsupported { msg: "crop unsupported for this pixel format" }
     }
     bffmpeg.avutil.frame.VideoFrame { width: cw_u32, height: ch_u32, fmt: frame.fmt, pts: frame.pts, data: dst }
 }

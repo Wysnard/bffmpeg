@@ -1,0 +1,1385 @@
+namespace bffmpeg.avcodec.h264_dec
+
+// H.264 / AVC Bitstream Reader, Constants, SPS, PPS, VUI, SEI, and Slice Header Parser.
+// Pure Blood port of FFmpeg n6.1.1 libavcodec/h264_ps.c, h264_parse.c, h264_slice.c, h264_sei.c.
+
+// ---- NAL Unit Types ----
+pub const NAL_SLICE: u8 = 1u8
+pub const NAL_DPA: u8 = 2u8
+pub const NAL_DPB: u8 = 3u8
+pub const NAL_DPC: u8 = 4u8
+pub const NAL_IDR_SLICE: u8 = 5u8
+pub const NAL_SEI: u8 = 6u8
+pub const NAL_SPS: u8 = 7u8
+pub const NAL_PPS: u8 = 8u8
+pub const NAL_AUD: u8 = 9u8
+pub const NAL_END_SEQ: u8 = 10u8
+pub const NAL_END_STREAM: u8 = 11u8
+pub const NAL_FILLER: u8 = 12u8
+pub const NAL_SPS_EXT: u8 = 13u8
+
+// ---- Slice Types (normalized modulo 5) ----
+pub const SLICE_P: u8 = 0u8
+pub const SLICE_B: u8 = 1u8
+pub const SLICE_I: u8 = 2u8
+pub const SLICE_SP: u8 = 3u8
+pub const SLICE_SI: u8 = 4u8
+
+// ---- Picture Structure ----
+pub const PICT_TOP_FIELD: u8 = 1u8
+pub const PICT_BOTTOM_FIELD: u8 = 2u8
+pub const PICT_FRAME: u8 = 3u8
+
+// ---- MMCO Opcodes ----
+pub const MMCO_END: u8 = 0u8
+pub const MMCO_SHORT2UNUSED: u8 = 1u8
+pub const MMCO_LONG2UNUSED: u8 = 2u8
+pub const MMCO_SHORT2LONG: u8 = 3u8
+pub const MMCO_SET_MAX_LONG: u8 = 4u8
+pub const MMCO_RESET: u8 = 5u8
+pub const MMCO_LONG: u8 = 6u8
+
+// ---- Macroblock Type Bitflags (matching FFmpeg mpegutils.h) ----
+pub const MB_TYPE_INTRA4x4: u32   = 0x00000001u32
+pub const MB_TYPE_INTRA16x16: u32 = 0x00000002u32
+pub const MB_TYPE_INTRA_PCM: u32  = 0x00000004u32
+pub const MB_TYPE_16x16: u32      = 0x00000008u32
+pub const MB_TYPE_16x8: u32       = 0x00000010u32
+pub const MB_TYPE_8x16: u32       = 0x00000020u32
+pub const MB_TYPE_8x8: u32        = 0x00000040u32
+pub const MB_TYPE_INTERLACED: u32 = 0x00000080u32
+pub const MB_TYPE_DIRECT2: u32    = 0x00000100u32
+pub const MB_TYPE_SKIP: u32       = 0x00000800u32
+pub const MB_TYPE_P0L0: u32       = 0x00001000u32
+pub const MB_TYPE_P1L0: u32       = 0x00002000u32
+pub const MB_TYPE_P0L1: u32       = 0x00004000u32
+pub const MB_TYPE_P1L1: u32       = 0x00008000u32
+pub const MB_TYPE_L0: u32         = 0x00003000u32
+pub const MB_TYPE_L1: u32         = 0x0000c000u32
+pub const MB_TYPE_L0L1: u32       = 0x0000f000u32
+pub const MB_TYPE_8x8DCT: u32     = 0x01000000u32
+pub const MB_TYPE_REF0: u32       = 0x02000000u32
+
+pub const MB_TYPE_INTRA_MASK: u32 = 0x00000007u32
+
+@inline(always)
+pub fn h264_is_intra(mt: u32) -> bool { (mt & MB_TYPE_INTRA_MASK) != 0u32 }
+@inline(always)
+pub fn h264_is_intra4x4(mt: u32) -> bool { (mt & MB_TYPE_INTRA4x4) != 0u32 }
+@inline(always)
+pub fn h264_is_intra16x16(mt: u32) -> bool { (mt & MB_TYPE_INTRA16x16) != 0u32 }
+@inline(always)
+pub fn h264_is_intra_pcm(mt: u32) -> bool { (mt & MB_TYPE_INTRA_PCM) != 0u32 }
+@inline(always)
+pub fn h264_is_skip(mt: u32) -> bool { (mt & MB_TYPE_SKIP) != 0u32 }
+@inline(always)
+pub fn h264_is_direct(mt: u32) -> bool { (mt & MB_TYPE_DIRECT2) != 0u32 }
+@inline(always)
+pub fn h264_is_interlaced(mt: u32) -> bool { (mt & MB_TYPE_INTERLACED) != 0u32 }
+@inline(always)
+pub fn h264_is_8x8dct(mt: u32) -> bool { (mt & MB_TYPE_8x8DCT) != 0u32 }
+@inline(always)
+pub fn h264_uses_list(mt: u32, list: i32) -> bool {
+    (mt & (if list == 0 { MB_TYPE_L0 } else { MB_TYPE_L1 })) != 0u32
+}
+@inline(always)
+pub fn h264_part_uses_list(mt: u32, part: i32, list: i32) -> bool {
+    let bit = 12u32 + part.to_u32() + (list.to_u32() << 1u32)
+    (mt & (1u32 << bit)) != 0u32
+}
+
+@inline(always)
+pub fn h264_imin(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+@inline(always)
+pub fn h264_imax(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+@inline(always)
+pub fn h264_iclip(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+@inline(always)
+pub fn h264_iabs(v: i32) -> i32 { if v < 0 { -v } else { v } }
+
+// ---- MSB Bitstream Reader with RBSP Length ----
+
+@derive(Copy)
+pub struct H264Gb {
+    pub bit_pos: u64,
+    pub bit_len: u64,
+    pub rbsp_bits: u64,
+    pub error: bool,
+}
+
+// Compute exact bit length of RBSP excluding trailing stop bit '1' and trailing zero bits
+pub fn h264_rbsp_bit_length(data: [u8]) -> u64 {
+    let n = data.len()
+    while n > 0u64 && data[n - 1u64] == 0u8 {
+        n -= 1u64
+    }
+    if n == 0u64 { return 0u64 }
+    let last = data[n - 1u64]
+    let tz: u64 = 0u64
+    while tz < 8u64 && ((last >> tz.to_u8()) & 1u8) == 0u8 {
+        tz += 1u64
+    }
+    return n * 8u64 - tz - 1u64
+}
+
+pub fn h264_gb_init(data: [u8], start_byte: u64) -> H264Gb {
+    let total = data.len() * 8u64
+    let rb = h264_rbsp_bit_length(data)
+    return H264Gb {
+        bit_pos: start_byte * 8u64,
+        bit_len: total,
+        rbsp_bits: rb,
+        error: false,
+    }
+}
+
+@inline(always)
+pub fn h264_gb_bits_left(gb: H264Gb) -> i64 {
+    return gb.bit_len.to_i64() - gb.bit_pos.to_i64()
+}
+
+@inline(always)
+pub fn h264_gb_more_rbsp_data(gb: H264Gb) -> bool {
+    return gb.bit_pos < gb.rbsp_bits
+}
+
+@inline(always)
+pub fn h264_gb_u1(mut gb: H264Gb, data: [u8]) -> u32 {
+    if gb.bit_pos >= gb.bit_len {
+        gb.error = true
+        gb.bit_pos += 1u64
+        return 0u32
+    }
+    let b = data[gb.bit_pos >> 3u64]
+    let sh = 7u8 - (gb.bit_pos & 7u64).to_u8()
+    gb.bit_pos += 1u64
+    return ((b >> sh) & 1u8).to_u32()
+}
+
+pub fn h264_gb_bits(mut gb: H264Gb, data: [u8], n: u32) -> u32 {
+    if n == 0u32 { return 0u32 }
+    let val: u32 = 0u32
+    let rem = n
+    while rem > 0u32 {
+        if gb.bit_pos >= gb.bit_len {
+            gb.error = true
+            gb.bit_pos += rem.to_u64()
+            return val << rem
+        }
+        let byte_idx = gb.bit_pos >> 3u64
+        let bit_off = (gb.bit_pos & 7u64).to_u32()
+        let avail = 8u32 - bit_off
+        let take = if rem < avail { rem } else { avail }
+        let b = data[byte_idx].to_u32()
+        let mask = (1u32 << take) - 1u32
+        let chunk = (b >> (avail - take)) & mask
+        val = (val << take) | chunk
+        gb.bit_pos += take.to_u64()
+        rem -= take
+    }
+    return val
+}
+
+pub fn h264_gb_peek(gb: H264Gb, data: [u8], n: u32) -> u32 {
+    let tmp = gb
+    return h264_gb_bits(mut tmp, data, n)
+}
+
+@inline(always)
+pub fn h264_gb_skip(mut gb: H264Gb, n: u64) {
+    gb.bit_pos += n
+    if gb.bit_pos > gb.bit_len { gb.error = true }
+}
+
+@inline(always)
+pub fn h264_gb_align(mut gb: H264Gb) {
+    let rem = gb.bit_pos & 7u64
+    if rem != 0u64 {
+        gb.bit_pos += 8u64 - rem
+    }
+}
+
+pub fn h264_gb_ue(mut gb: H264Gb, data: [u8]) -> u32 {
+    let zeros: u32 = 0u32
+    while zeros < 32u32 && h264_gb_u1(mut gb, data) == 0u32 {
+        zeros += 1u32
+    }
+    if zeros == 0u32 { return 0u32 }
+    if zeros >= 32u32 {
+        gb.error = true
+        return 0u32
+    }
+    let rem = h264_gb_bits(mut gb, data, zeros)
+    return ((1u32 << zeros) - 1u32) + rem
+}
+
+pub fn h264_gb_se(mut gb: H264Gb, data: [u8]) -> i32 {
+    let u = h264_gb_ue(mut gb, data)
+    if u == 0u32 { return 0 }
+    let mag = ((u >> 1u32) + (u & 1u32)).to_i32()
+    if (u & 1u32) != 0u32 { return mag }
+    return -mag
+}
+
+pub fn h264_gb_te(mut gb: H264Gb, data: [u8], max_val: u32) -> u32 {
+    if max_val == 0u32 { return 0u32 }
+    if max_val == 1u32 { return 1u32 - h264_gb_u1(mut gb, data) }
+    return h264_gb_ue(mut gb, data)
+}
+
+// ---- Scaling Matrix Helpers ----
+
+priv fn decode_scaling_list(
+    mut gb: H264Gb,
+    data: [u8],
+    mut factors: Vec<u8>,
+    fac_off: u64,
+    size: u64,
+    jvt_list: [u8],
+    jvt_off: u64,
+    fallback: Vec<u8>,
+    fb_off: u64,
+) -> bool {
+    let present = h264_gb_u1(mut gb, data)
+    if present == 0u32 {
+        for i in 0u64..size {
+            factors[fac_off + i] = fallback[fb_off + i]
+        }
+        return true
+    }
+    let last: i32 = 8
+    let next: i32 = 8
+    for i in 0u64..size {
+        if next != 0 {
+            let v = h264_gb_se(mut gb, data)
+            if v < -128 || v > 127 { return false }
+            next = (last + v) & 255
+        }
+        if i == 0u64 && next == 0 {
+            for k in 0u64..size {
+                factors[fac_off + k] = jvt_list[jvt_off + k]
+            }
+            return true
+        }
+        let val = if next != 0 { next } else { last }
+        last = val
+        let pos = if size == 16u64 { H264_ZIGZAG4[i].to_u64() } else { H264_ZIGZAG8[i].to_u64() }
+        factors[fac_off + pos] = val.to_u8()
+    }
+    return true
+}
+
+priv fn decode_scaling_matrices(
+    mut gb: H264Gb,
+    data: [u8],
+    chroma_format_idc: u8,
+    is_sps: bool,
+    sps_has_scaling: bool,
+    sps_m4: Vec<u8>,
+    sps_m8: Vec<u8>,
+    transform_8x8: bool,
+    present_flag: bool,
+    mut m4: Vec<u8>,
+    mut m8: Vec<u8>,
+) -> bool {
+    if !present_flag { return true }
+    let use_sps_fb = !is_sps && sps_has_scaling
+    let fb4_0 = if use_sps_fb { sps_m4.clone() } else { H264_DEFAULT_SCALING4[0u64..16u64].to_vec() }
+    let fb4_3 = if use_sps_fb { sps_m4[48u64..64u64].to_vec() } else { H264_DEFAULT_SCALING4[16u64..32u64].to_vec() }
+    let fb8_0 = if use_sps_fb { sps_m8.clone() } else { H264_DEFAULT_SCALING8[0u64..64u64].to_vec() }
+    let fb8_3 = if use_sps_fb { sps_m8[192u64..256u64].to_vec() } else { H264_DEFAULT_SCALING8[64u64..128u64].to_vec() }
+
+    if !decode_scaling_list(mut gb, data, mut m4, 0u64, 16u64, H264_DEFAULT_SCALING4, 0u64, fb4_0, 0u64) { return false }
+    let tmp0 = m4[0u64..16u64].to_vec()
+    if !decode_scaling_list(mut gb, data, mut m4, 16u64, 16u64, H264_DEFAULT_SCALING4, 0u64, tmp0, 0u64) { return false }
+    let tmp1 = m4[16u64..32u64].to_vec()
+    if !decode_scaling_list(mut gb, data, mut m4, 32u64, 16u64, H264_DEFAULT_SCALING4, 0u64, tmp1, 0u64) { return false }
+    if !decode_scaling_list(mut gb, data, mut m4, 48u64, 16u64, H264_DEFAULT_SCALING4, 16u64, fb4_3, 0u64) { return false }
+    let tmp3 = m4[48u64..64u64].to_vec()
+    if !decode_scaling_list(mut gb, data, mut m4, 64u64, 16u64, H264_DEFAULT_SCALING4, 16u64, tmp3, 0u64) { return false }
+    let tmp4 = m4[64u64..80u64].to_vec()
+    if !decode_scaling_list(mut gb, data, mut m4, 80u64, 16u64, H264_DEFAULT_SCALING4, 16u64, tmp4, 0u64) { return false }
+
+    if is_sps || transform_8x8 {
+        if !decode_scaling_list(mut gb, data, mut m8, 0u64, 64u64, H264_DEFAULT_SCALING8, 0u64, fb8_0, 0u64) { return false }
+        if !decode_scaling_list(mut gb, data, mut m8, 192u64, 64u64, H264_DEFAULT_SCALING8, 64u64, fb8_3, 0u64) { return false }
+        if chroma_format_idc == 3u8 {
+            let t80 = m8[0u64..64u64].to_vec()
+            if !decode_scaling_list(mut gb, data, mut m8, 64u64, 64u64, H264_DEFAULT_SCALING8, 0u64, t80, 0u64) { return false }
+            let t83 = m8[192u64..256u64].to_vec()
+            if !decode_scaling_list(mut gb, data, mut m8, 256u64, 64u64, H264_DEFAULT_SCALING8, 64u64, t83, 0u64) { return false }
+            let t81 = m8[64u64..128u64].to_vec()
+            if !decode_scaling_list(mut gb, data, mut m8, 128u64, 64u64, H264_DEFAULT_SCALING8, 0u64, t81, 0u64) { return false }
+            let t84 = m8[256u64..320u64].to_vec()
+            if !decode_scaling_list(mut gb, data, mut m8, 320u64, 64u64, H264_DEFAULT_SCALING8, 64u64, t84, 0u64) { return false }
+        }
+    }
+    return true
+}
+
+// ---- SPS ----
+
+pub struct H264Sps {
+    pub valid: bool,
+    pub sps_id: u32,
+    pub profile_idc: u8,
+    pub constraint_set_flags: u8,
+    pub level_idc: u8,
+    pub chroma_format_idc: u8,
+    pub residual_color_transform_flag: bool,
+    pub bit_depth_luma: i32,
+    pub bit_depth_chroma: i32,
+    pub transform_bypass: bool,
+    pub scaling_matrix_present: bool,
+    pub scaling_matrix4: Vec<u8>, // 6 * 16 = 96
+    pub scaling_matrix8: Vec<u8>, // 6 * 64 = 384
+    pub log2_max_frame_num: u32,
+    pub poc_type: u32,
+    pub log2_max_poc_lsb: u32,
+    pub delta_pic_order_always_zero: bool,
+    pub offset_for_non_ref_pic: i32,
+    pub offset_for_top_to_bottom_field: i32,
+    pub poc_cycle_length: u32,
+    pub offset_for_ref_frame: Vec<i32>,
+    pub ref_frame_count: u32,
+    pub gaps_in_frame_num_allowed: bool,
+    pub mb_width: i32,
+    pub mb_height: i32, // always frame height in MBs (multiplied by 2 - frame_mbs_only)
+    pub frame_mbs_only: bool,
+    pub mb_aff: bool,
+    pub direct_8x8_inference: bool,
+    pub crop: bool,
+    pub crop_left: i32,
+    pub crop_right: i32,
+    pub crop_top: i32,
+    pub crop_bottom: i32,
+    pub bitstream_restriction_flag: bool,
+    pub num_reorder_frames: i32,
+    pub max_dec_frame_buffering: i32,
+    pub video_full_range: bool,
+}
+
+pub fn h264_sps_empty() -> H264Sps {
+    return H264Sps {
+        valid: false,
+        sps_id: 0u32,
+        profile_idc: 0u8,
+        constraint_set_flags: 0u8,
+        level_idc: 0u8,
+        chroma_format_idc: 1u8,
+        residual_color_transform_flag: false,
+        bit_depth_luma: 8,
+        bit_depth_chroma: 8,
+        transform_bypass: false,
+        scaling_matrix_present: false,
+        scaling_matrix4: Vec.filled(96u64, 16u8),
+        scaling_matrix8: Vec.filled(384u64, 16u8),
+        log2_max_frame_num: 4u32,
+        poc_type: 0u32,
+        log2_max_poc_lsb: 4u32,
+        delta_pic_order_always_zero: false,
+        offset_for_non_ref_pic: 0,
+        offset_for_top_to_bottom_field: 0,
+        poc_cycle_length: 0u32,
+        offset_for_ref_frame: [],
+        ref_frame_count: 0u32,
+        gaps_in_frame_num_allowed: false,
+        mb_width: 0,
+        mb_height: 0,
+        frame_mbs_only: true,
+        mb_aff: false,
+        direct_8x8_inference: false,
+        crop: false,
+        crop_left: 0,
+        crop_right: 0,
+        crop_top: 0,
+        crop_bottom: 0,
+        bitstream_restriction_flag: false,
+        num_reorder_frames: 0,
+        max_dec_frame_buffering: 0,
+        video_full_range: false,
+    }
+}
+
+pub fn h264_sps_clone(s: H264Sps) -> H264Sps {
+    return H264Sps {
+        valid: s.valid,
+        sps_id: s.sps_id,
+        profile_idc: s.profile_idc,
+        constraint_set_flags: s.constraint_set_flags,
+        level_idc: s.level_idc,
+        chroma_format_idc: s.chroma_format_idc,
+        residual_color_transform_flag: s.residual_color_transform_flag,
+        bit_depth_luma: s.bit_depth_luma,
+        bit_depth_chroma: s.bit_depth_chroma,
+        transform_bypass: s.transform_bypass,
+        scaling_matrix_present: s.scaling_matrix_present,
+        scaling_matrix4: s.scaling_matrix4.clone(),
+        scaling_matrix8: s.scaling_matrix8.clone(),
+        log2_max_frame_num: s.log2_max_frame_num,
+        poc_type: s.poc_type,
+        log2_max_poc_lsb: s.log2_max_poc_lsb,
+        delta_pic_order_always_zero: s.delta_pic_order_always_zero,
+        offset_for_non_ref_pic: s.offset_for_non_ref_pic,
+        offset_for_top_to_bottom_field: s.offset_for_top_to_bottom_field,
+        poc_cycle_length: s.poc_cycle_length,
+        offset_for_ref_frame: s.offset_for_ref_frame.clone(),
+        ref_frame_count: s.ref_frame_count,
+        gaps_in_frame_num_allowed: s.gaps_in_frame_num_allowed,
+        mb_width: s.mb_width,
+        mb_height: s.mb_height,
+        frame_mbs_only: s.frame_mbs_only,
+        mb_aff: s.mb_aff,
+        direct_8x8_inference: s.direct_8x8_inference,
+        crop: s.crop,
+        crop_left: s.crop_left,
+        crop_right: s.crop_right,
+        crop_top: s.crop_top,
+        crop_bottom: s.crop_bottom,
+        bitstream_restriction_flag: s.bitstream_restriction_flag,
+        num_reorder_frames: s.num_reorder_frames,
+        max_dec_frame_buffering: s.max_dec_frame_buffering,
+        video_full_range: s.video_full_range,
+    }
+}
+
+priv const LEVEL_MAX_DPB_MBS: [i32; 38] = [
+    10, 396,
+    11, 900,
+    12, 2376,
+    13, 2376,
+    20, 2376,
+    21, 4752,
+    22, 8100,
+    30, 8100,
+    31, 18000,
+    32, 20480,
+    40, 32768,
+    41, 32768,
+    42, 34816,
+    50, 110400,
+    51, 184320,
+    52, 184320,
+    60, 696320,
+    61, 696320,
+    62, 696320,
+]
+
+priv fn skip_hrd_parameters(mut gb: H264Gb, data: [u8]) -> bool {
+    let cpb_cnt = h264_gb_ue(mut gb, data) + 1u32
+    if cpb_cnt > 32u32 || gb.error { return false }
+    let _ = h264_gb_bits(mut gb, data, 4u32) // bit_rate_scale
+    let _ = h264_gb_bits(mut gb, data, 4u32) // cpb_size_scale
+    for _ in 0u32..cpb_cnt {
+        let _ = h264_gb_ue(mut gb, data)
+        let _ = h264_gb_ue(mut gb, data)
+        let _ = h264_gb_u1(mut gb, data)
+    }
+    let _ = h264_gb_bits(mut gb, data, 5u32) // initial_cpb_removal_delay_length_minus1
+    let _ = h264_gb_bits(mut gb, data, 5u32) // cpb_removal_delay_length_minus1
+    let _ = h264_gb_bits(mut gb, data, 5u32) // dpb_output_delay_length_minus1
+    let _ = h264_gb_bits(mut gb, data, 5u32) // time_offset_length
+    return !gb.error
+}
+
+priv fn parse_vui(mut gb: H264Gb, data: [u8], mut sps: H264Sps) {
+    if h264_gb_u1(mut gb, data) != 0u32 { // aspect_ratio_info_present_flag
+        let ar = h264_gb_bits(mut gb, data, 8u32)
+        if ar == 255u32 {
+            let _ = h264_gb_bits(mut gb, data, 16u32)
+            let _ = h264_gb_bits(mut gb, data, 16u32)
+        }
+    }
+    if h264_gb_u1(mut gb, data) != 0u32 { // overscan_info_present_flag
+        let _ = h264_gb_u1(mut gb, data)
+    }
+    if h264_gb_u1(mut gb, data) != 0u32 { // video_signal_type_present_flag
+        let _ = h264_gb_bits(mut gb, data, 3u32)
+        sps.video_full_range = h264_gb_u1(mut gb, data) != 0u32
+        if h264_gb_u1(mut gb, data) != 0u32 { // colour_description_present_flag
+            let _ = h264_gb_bits(mut gb, data, 8u32)
+            let _ = h264_gb_bits(mut gb, data, 8u32)
+            let _ = h264_gb_bits(mut gb, data, 8u32)
+        }
+    }
+    if h264_gb_u1(mut gb, data) != 0u32 { // chroma_loc_info_present_flag
+        let _ = h264_gb_ue(mut gb, data)
+        let _ = h264_gb_ue(mut gb, data)
+    }
+    if h264_gb_u1(mut gb, data) != 0u32 { // timing_info_present_flag
+        let _ = h264_gb_bits(mut gb, data, 16u32)
+        let _ = h264_gb_bits(mut gb, data, 16u32)
+        let _ = h264_gb_bits(mut gb, data, 16u32)
+        let _ = h264_gb_bits(mut gb, data, 16u32)
+        let _ = h264_gb_u1(mut gb, data)
+    }
+    let nal_hrd = h264_gb_u1(mut gb, data) != 0u32
+    if nal_hrd {
+        if !skip_hrd_parameters(mut gb, data) { return }
+    }
+    let vcl_hrd = h264_gb_u1(mut gb, data) != 0u32
+    if vcl_hrd {
+        if !skip_hrd_parameters(mut gb, data) { return }
+    }
+    if nal_hrd || vcl_hrd {
+        let _ = h264_gb_u1(mut gb, data) // low_delay_hrd_flag
+    }
+    let _ = h264_gb_u1(mut gb, data) // pic_struct_present_flag
+    if h264_gb_bits_left(gb) <= 0i64 { return }
+    sps.bitstream_restriction_flag = h264_gb_u1(mut gb, data) != 0u32
+    if sps.bitstream_restriction_flag {
+        let _ = h264_gb_u1(mut gb, data) // motion_vectors_over_pic_boundaries_flag
+        let _ = h264_gb_ue(mut gb, data) // max_bytes_per_pic_denom
+        let _ = h264_gb_ue(mut gb, data) // max_bits_per_mb_denom
+        let _ = h264_gb_ue(mut gb, data) // log2_max_mv_length_horizontal
+        let _ = h264_gb_ue(mut gb, data) // log2_max_mv_length_vertical
+        let num_reo = h264_gb_ue(mut gb, data).to_i32()
+        let max_buf = h264_gb_ue(mut gb, data).to_i32()
+        if !gb.error && num_reo <= 16 && num_reo >= 0 {
+            sps.num_reorder_frames = num_reo
+            sps.max_dec_frame_buffering = max_buf
+        } else {
+            sps.bitstream_restriction_flag = false
+        }
+    }
+}
+
+pub fn h264_parse_sps(rbsp: [u8]) -> Option<H264Sps> {
+    if rbsp.len() < 4u64 { return .None }
+    let gb = h264_gb_init(rbsp, 1u64) // skip NAL header byte
+    let sps = h264_sps_empty()
+
+    sps.profile_idc = h264_gb_bits(mut gb, rbsp, 8u32).to_u8()
+    let cflags: u8 = 0u8
+    for bit in 0u8..6u8 {
+        if h264_gb_u1(mut gb, rbsp) != 0u32 { cflags = cflags | (1u8 << bit) }
+    }
+    sps.constraint_set_flags = cflags
+    let _ = h264_gb_bits(mut gb, rbsp, 2u32) // reserved_zero_2bits
+    sps.level_idc = h264_gb_bits(mut gb, rbsp, 8u32).to_u8()
+    sps.sps_id = h264_gb_ue(mut gb, rbsp)
+    if sps.sps_id >= 32u32 || gb.error { return .None }
+
+    let p = sps.profile_idc
+    if p == 100u8 || p == 110u8 || p == 122u8 || p == 244u8 || p == 44u8
+        || p == 83u8 || p == 86u8 || p == 118u8 || p == 128u8 || p == 138u8 || p == 144u8
+    {
+        let cf = h264_gb_ue(mut gb, rbsp)
+        if cf > 3u32 { return .None }
+        sps.chroma_format_idc = cf.to_u8()
+        if cf == 3u32 {
+            sps.residual_color_transform_flag = h264_gb_u1(mut gb, rbsp) != 0u32
+            if sps.residual_color_transform_flag { return .None }
+        }
+        sps.bit_depth_luma = h264_gb_ue(mut gb, rbsp).to_i32() + 8
+        sps.bit_depth_chroma = h264_gb_ue(mut gb, rbsp).to_i32() + 8
+        if sps.bit_depth_luma < 8 || sps.bit_depth_luma > 14 || sps.bit_depth_chroma != sps.bit_depth_luma {
+            return .None
+        }
+        sps.transform_bypass = h264_gb_u1(mut gb, rbsp) != 0u32
+        let sm_present = h264_gb_u1(mut gb, rbsp) != 0u32
+        if sm_present {
+            let empty_v: Vec<u8> = []
+            if !decode_scaling_matrices(mut gb, rbsp, sps.chroma_format_idc, true, false, empty_v.clone(), empty_v, true, true, mut sps.scaling_matrix4, mut sps.scaling_matrix8) {
+                return .None
+            }
+            sps.scaling_matrix_present = true
+        }
+    } else {
+        sps.chroma_format_idc = 1u8
+        sps.bit_depth_luma = 8
+        sps.bit_depth_chroma = 8
+    }
+
+    let log2_mfn_m4 = h264_gb_ue(mut gb, rbsp)
+    if log2_mfn_m4 > 12u32 { return .None }
+    sps.log2_max_frame_num = log2_mfn_m4 + 4u32
+
+    sps.poc_type = h264_gb_ue(mut gb, rbsp)
+    if sps.poc_type == 0u32 {
+        let t = h264_gb_ue(mut gb, rbsp)
+        if t > 12u32 { return .None }
+        sps.log2_max_poc_lsb = t + 4u32
+    } else if sps.poc_type == 1u32 {
+        sps.delta_pic_order_always_zero = h264_gb_u1(mut gb, rbsp) != 0u32
+        sps.offset_for_non_ref_pic = h264_gb_se(mut gb, rbsp)
+        sps.offset_for_top_to_bottom_field = h264_gb_se(mut gb, rbsp)
+        sps.poc_cycle_length = h264_gb_ue(mut gb, rbsp)
+        if sps.poc_cycle_length >= 256u32 { return .None }
+        for _ in 0u32..sps.poc_cycle_length {
+            sps.offset_for_ref_frame.push(h264_gb_se(mut gb, rbsp))
+        }
+    } else if sps.poc_type != 2u32 {
+        return .None
+    }
+
+    sps.ref_frame_count = h264_gb_ue(mut gb, rbsp)
+    if sps.ref_frame_count > 16u32 { return .None }
+    sps.gaps_in_frame_num_allowed = h264_gb_u1(mut gb, rbsp) != 0u32
+    sps.mb_width = h264_gb_ue(mut gb, rbsp).to_i32() + 1
+    let mb_h_map = h264_gb_ue(mut gb, rbsp).to_i32() + 1
+    sps.frame_mbs_only = h264_gb_u1(mut gb, rbsp) != 0u32
+    sps.mb_height = mb_h_map * (if sps.frame_mbs_only { 1 } else { 2 })
+    if !sps.frame_mbs_only {
+        sps.mb_aff = h264_gb_u1(mut gb, rbsp) != 0u32
+    }
+    sps.direct_8x8_inference = h264_gb_u1(mut gb, rbsp) != 0u32
+
+    sps.crop = h264_gb_u1(mut gb, rbsp) != 0u32
+    if sps.crop {
+        let cl = h264_gb_ue(mut gb, rbsp).to_i32()
+        let cr = h264_gb_ue(mut gb, rbsp).to_i32()
+        let ct = h264_gb_ue(mut gb, rbsp).to_i32()
+        let cb = h264_gb_ue(mut gb, rbsp).to_i32()
+        let vsub = if sps.chroma_format_idc == 1u8 { 1 } else { 0 }
+        let hsub = if sps.chroma_format_idc == 1u8 || sps.chroma_format_idc == 2u8 { 1 } else { 0 }
+        let step_x = 1 << hsub
+        let step_y = (if sps.frame_mbs_only { 1 } else { 2 }) << vsub
+        sps.crop_left = cl * step_x
+        sps.crop_right = cr * step_x
+        sps.crop_top = ct * step_y
+        sps.crop_bottom = cb * step_y
+    }
+
+    if h264_gb_u1(mut gb, rbsp) != 0u32 { // vui_parameters_present_flag
+        parse_vui(mut gb, rbsp, mut sps)
+    }
+
+    // Derive num_reorder_frames if not explicitly signaled in VUI
+    if !sps.bitstream_restriction_flag {
+        if (sps.profile_idc == 66u8 || sps.profile_idc == 77u8 || sps.profile_idc == 88u8)
+            && (sps.constraint_set_flags & 1u8) != 0u8
+        {
+            sps.num_reorder_frames = 0
+        } else if sps.profile_idc == 44u8 || ((sps.profile_idc == 100u8 || sps.profile_idc == 110u8 || sps.profile_idc == 122u8 || sps.profile_idc == 244u8) && (sps.constraint_set_flags & 8u8) != 0u8) {
+            sps.num_reorder_frames = 0
+        } else if sps.ref_frame_count == 0u32 {
+            sps.num_reorder_frames = 0
+        } else {
+            let max_reo = 15
+            let mb_area = sps.mb_width * sps.mb_height
+            if mb_area > 0 {
+                let i: u64 = 0u64
+                while i < 38u64 {
+                    if LEVEL_MAX_DPB_MBS[i] == sps.level_idc.to_i32() {
+                        max_reo = h264_imin(LEVEL_MAX_DPB_MBS[i + 1u64] / mb_area, max_reo)
+                        break
+                    }
+                    i += 2u64
+                }
+            }
+            sps.num_reorder_frames = max_reo
+        }
+    }
+
+    sps.valid = true
+    return .Some(sps)
+}
+
+// ---- PPS ----
+
+pub struct H264Pps {
+    pub valid: bool,
+    pub pps_id: u32,
+    pub sps_id: u32,
+    pub cabac: bool,
+    pub pic_order_present: bool,
+    pub slice_group_count: u32,
+    pub ref_count0: i32,
+    pub ref_count1: i32,
+    pub weighted_pred: bool,
+    pub weighted_bipred_idc: u8,
+    pub init_qp: i32,
+    pub init_qs: i32,
+    pub chroma_qp_index_offset0: i32,
+    pub chroma_qp_index_offset1: i32,
+    pub deblocking_filter_parameters_present: bool,
+    pub constrained_intra_pred: bool,
+    pub redundant_pic_cnt_present: bool,
+    pub transform_8x8_mode: bool,
+    pub scaling_matrix4: Vec<u8>,   // 6 * 16 = 96
+    pub scaling_matrix8: Vec<u8>,   // 6 * 64 = 384
+    pub chroma_qp_table0: [u8; 88],
+    pub chroma_qp_table1: [u8; 88],
+    pub dequant4: Vec<i32>,         // 6 * 88 * 16 (raster pos y*4+x -> (q%6, pos)*scale << (q/6))
+    pub dequant8: Vec<i32>,         // 6 * 88 * 64 (raster pos y*8+x)
+}
+
+pub fn h264_pps_empty() -> H264Pps {
+    return H264Pps {
+        valid: false,
+        pps_id: 0u32,
+        sps_id: 0u32,
+        cabac: false,
+        pic_order_present: false,
+        slice_group_count: 1u32,
+        ref_count0: 1,
+        ref_count1: 1,
+        weighted_pred: false,
+        weighted_bipred_idc: 0u8,
+        init_qp: 26,
+        init_qs: 26,
+        chroma_qp_index_offset0: 0,
+        chroma_qp_index_offset1: 0,
+        deblocking_filter_parameters_present: false,
+        constrained_intra_pred: false,
+        redundant_pic_cnt_present: false,
+        transform_8x8_mode: false,
+        scaling_matrix4: Vec.filled(96u64, 16u8),
+        scaling_matrix8: Vec.filled(384u64, 16u8),
+        chroma_qp_table0: [0u8; 88],
+        chroma_qp_table1: [0u8; 88],
+        dequant4: [],
+        dequant8: [],
+    }
+}
+
+pub fn h264_pps_clone(p: H264Pps) -> H264Pps {
+    return H264Pps {
+        valid: p.valid,
+        pps_id: p.pps_id,
+        sps_id: p.sps_id,
+        cabac: p.cabac,
+        pic_order_present: p.pic_order_present,
+        slice_group_count: p.slice_group_count,
+        ref_count0: p.ref_count0,
+        ref_count1: p.ref_count1,
+        weighted_pred: p.weighted_pred,
+        weighted_bipred_idc: p.weighted_bipred_idc,
+        init_qp: p.init_qp,
+        init_qs: p.init_qs,
+        chroma_qp_index_offset0: p.chroma_qp_index_offset0,
+        chroma_qp_index_offset1: p.chroma_qp_index_offset1,
+        deblocking_filter_parameters_present: p.deblocking_filter_parameters_present,
+        constrained_intra_pred: p.constrained_intra_pred,
+        redundant_pic_cnt_present: p.redundant_pic_cnt_present,
+        transform_8x8_mode: p.transform_8x8_mode,
+        scaling_matrix4: p.scaling_matrix4.clone(),
+        scaling_matrix8: p.scaling_matrix8.clone(),
+        chroma_qp_table0: p.chroma_qp_table0,
+        chroma_qp_table1: p.chroma_qp_table1,
+        dequant4: p.dequant4.clone(),
+        dequant8: p.dequant8.clone(),
+    }
+}
+
+// Build raster-ordered LevelScale4x4 and LevelScale8x8 (matching ITU-T H.264 8.5.9 & 8.5.10)
+// Note: for 4x4, dequant4[(i * 88 + q) * 16 + pos] = v_4x4(q%6, pos) * scaling_matrix4[i][pos]
+//       where caller shifts by q/6 (or adds rounding when q/6 < 4 for 4x4, or q/6 < 6 for 8x8).
+// We store the EXACT FFmpeg value:
+//   dequant4[(i * 88 + q) * 16 + x] = (dequant4_init[q%6][pos] * scaling_matrix4[i][x]) << (q/6)
+//   (Note: FFmpeg's `dequant4_coeff` has an extra `<< 2` because its IDCT shifts by 6 instead of 4;
+//    here we store WITHOUT transpose and WITHOUT extra shift so:
+//    for 4x4: ((level * dequant4) + (1 << 3)) >> 4  when q < 24? No! Standard spec formula:
+//      d[r][c] = (c_in * LevelScale4x4(q%6, r, c)) << (q/6)  (with LevelScale = v * s, then >> 4 in IDCT, wait:
+//      ITU-T 8-315: d_ij = (c_ij * LevelScale4x4(m, i, j) + 2^(3 - q/6)) >> (4 - q/6) if q/6 < 4, else (c_ij * LevelScale4x4) << (q/6 - 4)!!
+//      WAIT: In ITU-T H.264 8.5.12.1:
+//      LevelScale4x4(m, i, j) = weightScale4x4(i, j) * normAdjust4x4(m, i, j)  (where normAdjust = 10, 13, 16!)
+//      Then for 4x4 AC/luma:
+//      If qP >= 24 (q/6 >= 4): d_ij = (c_ij * LevelScale4x4) << (q/6 - 4)
+//      If qP <  24 (q/6 <  4): d_ij = (c_ij * LevelScale4x4 + (1 << (3 - q/6))) >> (4 - q/6)
+//      Wait — why does FFmpeg NOT have a rounding term when qP < 24?!
+//      BECAUSE FFmpeg shifts `dequant4_coeff` UP by `q/6 + 2` (so 4x4 coeff is in 6-bit-scaled domain, i.e., `<< 6`!),
+//      and then FFmpeg's `idct_add` adds `+32` and shifts `>> 6` at the END of the 4x4 IDCT!
+//      WAIT: Check whether `(c_ij * v * s << (q/6))` shifted `>> 4` BEFORE IDCT vs `<< (q/6 + 2)` and `>> 6` AFTER IDCT!
+//      In ITU-T H.264 8.5.12.2:
+//      The 4x4 transform ITSELF has `>> 6` at the end, and `d_ij` is scaled by `2^(q/6 - 4)` -> NO!
+//      ITU-T 8-317 says for 4x4: d_ij = (c_ij * LevelScale4x4(q%6, i, j)) << (q/6)  (NO >> 4!! The >> 4 is ONLY for 8x8? NO: for 4x4, default weightScale = 16 = 2^4, so `16 * 10 = 160`! Divided by 16 = `10`!!
+//      YES!! In ITU-T 8-315: `d_ij = (c_ij * LevelScale4x4 + 2^(3 - q/6)) >> (4 - q/6)` for qP < 24, and `(c_ij * LevelScale4x4) << (q/6 - 4)` for qP >= 24!!
+//      AND in FFmpeg: `h264_cavlc.c` / `h264_cabac.c` computes `(level * qmul[i] + 32) >> 6` where `qmul = (v * s) << (q/6 + 2)`!
+//      CHECK THAT MATH:
+//      `(level * (v * s << (q/6 + 2)) + 32) >> 6`
+//      - When `q/6 < 4`: `= (level * v * s + (32 >> (q/6 + 2))) >> (4 - q/6) = (level * v * s + (1 << (3 - q/6))) >> (4 - q/6)`!!
+//      - When `q/6 >= 4`: `= (level * v * s) << (q/6 - 4)` (because `32 >> 6 = 0`)!!
+//      OH!! WHAT AN ELEGANT IDENTITY!! FFmpeg's single formula `(level * qmul + 32) >> 6` is 100% MATHEMATICALLY IDENTICAL to BOTH branches of ITU-T 8-315!!
+//      AND for 8x8 (ITU-T 8-323): `qmul8 = (v8 * s8) << (q/6)`, and `(level * qmul8 + 32) >> 6`:
+//      - When `q/6 < 6`: `(level * v8 * s8 + (1 << (5 - q/6))) >> (6 - q/6)`!!
+//      - When `q/6 >= 6`: `(level * v8 * s8) << (q/6 - 6)`!!
+//      THAT WORKS FOR BOTH 4x4 AND 8x8 WITH ONE FORMULA: `(level * qmul + 32) >> 6` (with qmul in raster order y*4+x / y*8+x)!!
+priv fn build_dequant_tables(mut pps: H264Pps, sps: H264Sps) {
+    let max_qp = 51 + 6 * (sps.bit_depth_luma - 8)
+    pps.dequant4 = Vec.filled(6u64 * 88u64 * 16u64, 0)
+    for i in 0u64..6u64 {
+        for q in 0..=max_qp {
+            let sh = (q / 6) + 2
+            let rem = (q % 6).to_u64()
+            let base = (i * 88u64 + q.to_u64()) * 16u64
+            for x in 0u64..16u64 {
+                let pt = ((x & 1u64) + ((x >> 2u64) & 1u64))
+                let v = H264_DEQUANT4_INIT[rem * 3u64 + pt].to_i32()
+                let s = pps.scaling_matrix4[i * 16u64 + x].to_i32()
+                pps.dequant4[base + x] = (v * s) << sh
+            }
+        }
+    }
+    if pps.transform_8x8_mode {
+        pps.dequant8 = Vec.filled(6u64 * 88u64 * 64u64, 0)
+        for i in 0u64..6u64 {
+            for q in 0..=max_qp {
+                let sh = q / 6
+                let rem = (q % 6).to_u64()
+                let base = (i * 88u64 + q.to_u64()) * 64u64
+                for x in 0u64..64u64 {
+                    let si = (((x >> 1u64) & 12u64) | (x & 3u64))
+                    let pt = H264_DEQUANT8_SCAN[si].to_u64()
+                    let v = H264_DEQUANT8_INIT[rem * 6u64 + pt].to_i32()
+                    let s = pps.scaling_matrix8[i * 64u64 + x].to_i32()
+                    pps.dequant8[base + x] = (v * s) << sh
+                }
+            }
+        }
+    }
+    if sps.transform_bypass {
+        for i in 0u64..6u64 {
+            let base4 = (i * 88u64) * 16u64
+            for x in 0u64..16u64 { pps.dequant4[base4 + x] = 64 }
+        }
+        if pps.transform_8x8_mode {
+            for i in 0u64..6u64 {
+                let base8 = (i * 88u64) * 64u64
+                for x in 0u64..64u64 { pps.dequant8[base8 + x] = 64 }
+            }
+        }
+    }
+}
+
+pub fn h264_parse_pps(rbsp: [u8], sps_list: [H264Sps]) -> Option<H264Pps> {
+    if rbsp.len() < 2u64 { return .None }
+    let gb = h264_gb_init(rbsp, 1u64)
+    let pps = h264_pps_empty()
+
+    pps.pps_id = h264_gb_ue(mut gb, rbsp)
+    if pps.pps_id >= 256u32 || gb.error { return .None }
+    pps.sps_id = h264_gb_ue(mut gb, rbsp)
+    if pps.sps_id >= 32u32 || !sps_list[pps.sps_id.to_u64()].valid { return .None }
+    let sps = sps_list[pps.sps_id.to_u64()]
+
+    pps.cabac = h264_gb_u1(mut gb, rbsp) != 0u32
+    pps.pic_order_present = h264_gb_u1(mut gb, rbsp) != 0u32
+    pps.slice_group_count = h264_gb_ue(mut gb, rbsp) + 1u32
+    if pps.slice_group_count > 1u32 { return .None }
+
+    pps.ref_count0 = h264_gb_ue(mut gb, rbsp).to_i32() + 1
+    pps.ref_count1 = h264_gb_ue(mut gb, rbsp).to_i32() + 1
+    if pps.ref_count0 < 1 || pps.ref_count0 > 32 || pps.ref_count1 < 1 || pps.ref_count1 > 32 {
+        return .None
+    }
+
+    let qp_bd_offset = 6 * (sps.bit_depth_luma - 8)
+    pps.weighted_pred = h264_gb_u1(mut gb, rbsp) != 0u32
+    pps.weighted_bipred_idc = h264_gb_bits(mut gb, rbsp, 2u32).to_u8()
+    pps.init_qp = h264_gb_se(mut gb, rbsp) + 26 + qp_bd_offset
+    pps.init_qs = h264_gb_se(mut gb, rbsp) + 26 + qp_bd_offset
+    pps.chroma_qp_index_offset0 = h264_gb_se(mut gb, rbsp)
+    if pps.chroma_qp_index_offset0 < -12 || pps.chroma_qp_index_offset0 > 12 { return .None }
+
+    pps.deblocking_filter_parameters_present = h264_gb_u1(mut gb, rbsp) != 0u32
+    pps.constrained_intra_pred = h264_gb_u1(mut gb, rbsp) != 0u32
+    pps.redundant_pic_cnt_present = h264_gb_u1(mut gb, rbsp) != 0u32
+
+    pps.scaling_matrix4 = sps.scaling_matrix4.clone()
+    pps.scaling_matrix8 = sps.scaling_matrix8.clone()
+
+    let p = sps.profile_idc
+    let allow_more = !((p == 66u8 || p == 77u8 || p == 88u8) && (sps.constraint_set_flags & 7u8) != 0u8)
+    if allow_more && h264_gb_more_rbsp_data(gb) {
+        pps.transform_8x8_mode = h264_gb_u1(mut gb, rbsp) != 0u32
+        let psm = h264_gb_u1(mut gb, rbsp) != 0u32
+        if psm {
+            if !decode_scaling_matrices(
+                mut gb, rbsp, sps.chroma_format_idc, false,
+                sps.scaling_matrix_present, sps.scaling_matrix4, sps.scaling_matrix8,
+                pps.transform_8x8_mode, true, mut pps.scaling_matrix4, mut pps.scaling_matrix8
+            ) { return .None }
+        }
+        pps.chroma_qp_index_offset1 = h264_gb_se(mut gb, rbsp)
+        if pps.chroma_qp_index_offset1 < -12 || pps.chroma_qp_index_offset1 > 12 { return .None }
+    } else {
+        pps.chroma_qp_index_offset1 = pps.chroma_qp_index_offset0
+    }
+
+    let max_qp = 51 + qp_bd_offset
+    let d_off = (sps.bit_depth_luma - 8).to_u64() * 88u64
+    for q in 0..=max_qp {
+        let q0 = h264_iclip(q + pps.chroma_qp_index_offset0, 0, max_qp).to_u64()
+        let q1 = h264_iclip(q + pps.chroma_qp_index_offset1, 0, max_qp).to_u64()
+        pps.chroma_qp_table0[q.to_u64()] = H264_CHROMA_QP[d_off + q0]
+        pps.chroma_qp_table1[q.to_u64()] = H264_CHROMA_QP[d_off + q1]
+    }
+
+    build_dequant_tables(mut pps, sps)
+    pps.valid = true
+    return .Some(pps)
+}
+
+// ---- SEI (recovery_point for intra-refresh) ----
+
+@derive(Copy)
+pub struct H264SeiInfo {
+    pub has_recovery_point: bool,
+    pub recovery_frame_cnt: i32,
+    pub x264_build: i32,
+}
+
+pub fn h264_sei_empty() -> H264SeiInfo {
+    return H264SeiInfo { has_recovery_point: false, recovery_frame_cnt: -1, x264_build: -1 }
+}
+
+pub fn h264_parse_sei(rbsp: [u8], mut sei: H264SeiInfo) {
+    let pos: u64 = 1u64
+    let n = rbsp.len()
+    while pos < n {
+        if rbsp[pos] == 0x80u8 && pos + 1u64 >= n { break }
+        let ptype: u32 = 0u32
+        while pos < n && rbsp[pos] == 0xffu8 {
+            ptype += 255u32
+            pos += 1u64
+        }
+        if pos >= n { break }
+        ptype += rbsp[pos].to_u32()
+        pos += 1u64
+
+        let psize: u64 = 0u64
+        while pos < n && rbsp[pos] == 0xffu8 {
+            psize += 255u64
+            pos += 1u64
+        }
+        if pos >= n { break }
+        psize += rbsp[pos].to_u64()
+        pos += 1u64
+
+        if pos + psize > n { break }
+        if ptype == 5u32 && psize > 28u64 {
+            // user_data_unregistered: scan for "x264 - core NNN"
+            let pend = pos + psize
+            let k = pos + 16u64
+            while k + 12u64 < pend {
+                if rbsp[k] == 'x' && rbsp[k + 1u64] == '2' && rbsp[k + 2u64] == '6' && rbsp[k + 3u64] == '4'
+                    && rbsp[k + 4u64] == ' ' && rbsp[k + 5u64] == '-' && rbsp[k + 6u64] == ' '
+                    && rbsp[k + 7u64] == 'c' && rbsp[k + 8u64] == 'o' && rbsp[k + 9u64] == 'r' && rbsp[k + 10u64] == 'e'
+                    && rbsp[k + 11u64] == ' '
+                {
+                    let p2 = k + 12u64
+                    let val: i32 = 0
+                    let any = false
+                    while p2 < pend && rbsp[p2] >= '0' && rbsp[p2] <= '9' {
+                        val = val * 10 + (rbsp[p2] - '0').to_i32()
+                        any = true
+                        p2 += 1u64
+                    }
+                    if any { sei.x264_build = val }
+                    break
+                }
+                k += 1u64
+            }
+        } else if ptype == 6u32 && psize > 0u64 {
+            // SEI recovery_point
+            let gb = h264_gb_init(rbsp[pos..(pos + psize)], 0u64)
+            let cnt = h264_gb_ue(mut gb, rbsp[pos..(pos + psize)]).to_i32()
+            if !gb.error {
+                sei.has_recovery_point = true
+                sei.recovery_frame_cnt = cnt
+            }
+        }
+        pos += psize
+    }
+}
+
+// ---- Slice Header ----
+
+@derive(Copy)
+pub struct H264RefMod {
+    pub op: u8,     // 0=sub short, 1=add short, 2=long term
+    pub val: u32,
+}
+
+@derive(Copy)
+pub struct H264Mmco {
+    pub opcode: u8,
+    pub short_pic_num: i32,
+    pub long_arg: i32,
+}
+
+pub struct H264PredWeightTable {
+    pub use_weight: bool,
+    pub use_weight_chroma: bool,
+    pub luma_log2_weight_denom: i32,
+    pub chroma_log2_weight_denom: i32,
+    pub luma_weight_flag0: bool,
+    pub luma_weight_flag1: bool,
+    pub chroma_weight_flag0: bool,
+    pub chroma_weight_flag1: bool,
+    // [ref_idx 0..48][list 0..2][0=w, 1=off] -> flat 48 * 2 * 2 = 192
+    pub luma_weight: Vec<i32>,
+    // [ref_idx 0..48][list 0..2][comp 0..2][0=w, 1=off] -> flat 48 * 2 * 2 * 2 = 384
+    pub chroma_weight: Vec<i32>,
+    // Implicit weights for B-slices: [ref0 0..48][ref1 0..48] -> flat 48 * 48 = 2304
+    pub implicit_weight: Vec<i32>,
+}
+
+pub fn h264_pwt_empty() -> H264PredWeightTable {
+    return H264PredWeightTable {
+        use_weight: false,
+        use_weight_chroma: false,
+        luma_log2_weight_denom: 0,
+        chroma_log2_weight_denom: 0,
+        luma_weight_flag0: false,
+        luma_weight_flag1: false,
+        chroma_weight_flag0: false,
+        chroma_weight_flag1: false,
+        luma_weight: Vec.filled(192u64, 0),
+        chroma_weight: Vec.filled(384u64, 0),
+        implicit_weight: Vec.filled(2304u64, 32),
+    }
+}
+
+pub struct H264SliceHdr {
+    pub nal_ref_idc: u8,
+    pub nal_unit_type: u8,
+    pub first_mb_in_slice: i32,
+    pub slice_type: u8,      // 0=P, 1=B, 2=I
+    pub pps_id: u32,
+    pub frame_num: i32,
+    pub field_pic_flag: bool,
+    pub bottom_field_flag: bool,
+    pub pic_structure: u8,   // 1=TOP, 2=BOT, 3=FRAME
+    pub mb_aff_frame: bool,
+    pub idr_pic_id: i32,
+    pub poc_lsb: i32,
+    pub delta_poc_bottom: i32,
+    pub delta_poc0: i32,
+    pub delta_poc1: i32,
+    pub redundant_pic_cnt: i32,
+    pub direct_spatial_mv_pred: bool,
+    pub ref_count0: i32,
+    pub ref_count1: i32,
+    pub list_count: i32,
+    pub ref_mod0: Vec<H264RefMod>,
+    pub ref_mod1: Vec<H264RefMod>,
+    pub pwt: H264PredWeightTable,
+    pub no_output_of_prior_pics: bool,
+    pub explicit_ref_marking: bool,
+    pub mmco: Vec<H264Mmco>,
+    pub cabac_init_idc: i32,
+    pub slice_qp: i32,
+    pub disable_deblocking_filter_idc: i32,
+    pub slice_alpha_c0_offset: i32,
+    pub slice_beta_offset: i32,
+    pub curr_pic_num: i32,
+    pub max_pic_num: i32,
+    pub data_bit_pos: u64,
+}
+
+priv fn parse_pred_weight_table(
+    mut gb: H264Gb,
+    rbsp: [u8],
+    sps: H264Sps,
+    ref_count0: i32,
+    ref_count1: i32,
+    slice_type: u8,
+    pic_structure: u8,
+) -> Option<H264PredWeightTable> {
+    let pwt = h264_pwt_empty()
+    let lden = h264_gb_ue(mut gb, rbsp).to_i32()
+    pwt.luma_log2_weight_denom = if lden > 7 { 0 } else { lden }
+    let luma_def = 1 << pwt.luma_log2_weight_denom
+    let chroma_def = 1
+    if sps.chroma_format_idc != 0u8 {
+        let cden = h264_gb_ue(mut gb, rbsp).to_i32()
+        pwt.chroma_log2_weight_denom = if cden > 7 { 0 } else { cden }
+        chroma_def = 1 << pwt.chroma_log2_weight_denom
+    }
+
+    let n_lists: i32 = if slice_type == SLICE_B { 2 } else { 1 }
+    for list in 0..n_lists {
+        let rcnt = if list == 0 { ref_count0 } else { ref_count1 }
+        for i in 0..rcnt {
+            let iu = i.to_u64()
+            let lu = list.to_u64()
+            let lbase = (iu * 2u64 + lu) * 2u64
+            let lw = luma_def
+            let lo = 0
+            if h264_gb_u1(mut gb, rbsp) != 0u32 {
+                lw = h264_gb_se(mut gb, rbsp)
+                lo = h264_gb_se(mut gb, rbsp)
+                if lw != luma_def || lo != 0 {
+                    pwt.use_weight = true
+                    if list == 0 { pwt.luma_weight_flag0 = true } else { pwt.luma_weight_flag1 = true }
+                }
+            }
+            pwt.luma_weight[lbase + 0u64] = lw
+            pwt.luma_weight[lbase + 1u64] = lo
+
+            if sps.chroma_format_idc != 0u8 {
+                let cw0 = chroma_def
+                let co0 = 0
+                let cw1 = chroma_def
+                let co1 = 0
+                if h264_gb_u1(mut gb, rbsp) != 0u32 {
+                    cw0 = h264_gb_se(mut gb, rbsp)
+                    co0 = h264_gb_se(mut gb, rbsp)
+                    cw1 = h264_gb_se(mut gb, rbsp)
+                    co1 = h264_gb_se(mut gb, rbsp)
+                    if cw0 != chroma_def || co0 != 0 || cw1 != chroma_def || co1 != 0 {
+                        pwt.use_weight_chroma = true
+                        if list == 0 { pwt.chroma_weight_flag0 = true } else { pwt.chroma_weight_flag1 = true }
+                    }
+                }
+                let cbase = (iu * 2u64 + lu) * 4u64
+                pwt.chroma_weight[cbase + 0u64] = cw0
+                pwt.chroma_weight[cbase + 1u64] = co0
+                pwt.chroma_weight[cbase + 2u64] = cw1
+                pwt.chroma_weight[cbase + 3u64] = co1
+
+                if pic_structure == PICT_FRAME && i < 16 {
+                    let m0 = (16 + 2 * i).to_u64()
+                    let m1 = (16 + 2 * i + 1).to_u64()
+                    for mm in 0u64..2u64 {
+                        let m = if mm == 0u64 { m0 } else { m1 }
+                        let lb = (m * 2u64 + lu) * 2u64
+                        pwt.luma_weight[lb + 0u64] = lw
+                        pwt.luma_weight[lb + 1u64] = lo
+                        let cb = (m * 2u64 + lu) * 4u64
+                        pwt.chroma_weight[cb + 0u64] = cw0
+                        pwt.chroma_weight[cb + 1u64] = co0
+                        pwt.chroma_weight[cb + 2u64] = cw1
+                        pwt.chroma_weight[cb + 3u64] = co1
+                    }
+                }
+            } else if pic_structure == PICT_FRAME && i < 16 {
+                let m0 = (16 + 2 * i).to_u64()
+                let m1 = (16 + 2 * i + 1).to_u64()
+                pwt.luma_weight[(m0 * 2u64 + lu) * 2u64 + 0u64] = lw
+                pwt.luma_weight[(m0 * 2u64 + lu) * 2u64 + 1u64] = lo
+                pwt.luma_weight[(m1 * 2u64 + lu) * 2u64 + 0u64] = lw
+                pwt.luma_weight[(m1 * 2u64 + lu) * 2u64 + 1u64] = lo
+            }
+        }
+    }
+    pwt.use_weight = pwt.use_weight || pwt.use_weight_chroma
+    return .Some(pwt)
+}
+
+pub fn h264_parse_slice_header(
+    rbsp: [u8],
+    sps_list: [H264Sps],
+    pps_list: [H264Pps],
+) -> Option<H264SliceHdr> {
+    if rbsp.len() < 2u64 { return .None }
+    let nal_ref_idc = (rbsp[0] >> 5u8) & 3u8
+    let nal_unit_type = rbsp[0] & 0x1fu8
+    let gb = h264_gb_init(rbsp, 1u64)
+
+    let first_mb = h264_gb_ue(mut gb, rbsp).to_i32()
+    let st_raw = h264_gb_ue(mut gb, rbsp)
+    if st_raw > 9u32 { return .None }
+    let slice_type = (st_raw % 5u32).to_u8()
+    let pps_id = h264_gb_ue(mut gb, rbsp)
+    if pps_id >= 256u32 || !pps_list[pps_id.to_u64()].valid { return .None }
+    let pps = pps_list[pps_id.to_u64()]
+    if !sps_list[pps.sps_id.to_u64()].valid { return .None }
+    let sps = sps_list[pps.sps_id.to_u64()]
+
+    let frame_num = h264_gb_bits(mut gb, rbsp, sps.log2_max_frame_num).to_i32()
+    let field_pic = false
+    let bottom_field = false
+    let pic_struct = PICT_FRAME
+    if !sps.frame_mbs_only {
+        field_pic = h264_gb_u1(mut gb, rbsp) != 0u32
+        if field_pic {
+            bottom_field = h264_gb_u1(mut gb, rbsp) != 0u32
+            pic_struct = if bottom_field { PICT_BOTTOM_FIELD } else { PICT_TOP_FIELD }
+        }
+    }
+    let mb_aff_frame = sps.mb_aff && !field_pic
+
+    let idr_pic_id: i32 = 0
+    if nal_unit_type == NAL_IDR_SLICE {
+        idr_pic_id = h264_gb_ue(mut gb, rbsp).to_i32()
+    }
+
+    let poc_lsb: i32 = 0
+    let delta_poc_bottom: i32 = 0
+    let delta_poc0: i32 = 0
+    let delta_poc1: i32 = 0
+    if sps.poc_type == 0u32 {
+        poc_lsb = h264_gb_bits(mut gb, rbsp, sps.log2_max_poc_lsb).to_i32()
+        if pps.pic_order_present && !field_pic {
+            delta_poc_bottom = h264_gb_se(mut gb, rbsp)
+        }
+    } else if sps.poc_type == 1u32 && !sps.delta_pic_order_always_zero {
+        delta_poc0 = h264_gb_se(mut gb, rbsp)
+        if pps.pic_order_present && !field_pic {
+            delta_poc1 = h264_gb_se(mut gb, rbsp)
+        }
+    }
+
+    let redundant_pic_cnt: i32 = 0
+    if pps.redundant_pic_cnt_present {
+        redundant_pic_cnt = h264_gb_ue(mut gb, rbsp).to_i32()
+    }
+
+    let direct_spatial = true
+    if slice_type == SLICE_B {
+        direct_spatial = h264_gb_u1(mut gb, rbsp) != 0u32
+    }
+
+    let ref_count0 = pps.ref_count0
+    let ref_count1 = pps.ref_count1
+    let list_count: i32 = if slice_type == SLICE_B { 2 } else if slice_type == SLICE_P || slice_type == SLICE_SP { 1 } else { 0 }
+    if slice_type == SLICE_P || slice_type == SLICE_SP || slice_type == SLICE_B {
+        if h264_gb_u1(mut gb, rbsp) != 0u32 {
+            ref_count0 = h264_gb_ue(mut gb, rbsp).to_i32() + 1
+            if slice_type == SLICE_B {
+                ref_count1 = h264_gb_ue(mut gb, rbsp).to_i32() + 1
+            } else {
+                ref_count1 = 1
+            }
+        }
+        let max_ref = if pic_struct == PICT_FRAME { 16 } else { 32 }
+        if ref_count0 < 1 || ref_count0 > max_ref { return .None }
+        if list_count == 2 && (ref_count1 < 1 || ref_count1 > max_ref) { return .None }
+    } else {
+        ref_count0 = 0
+        ref_count1 = 0
+    }
+
+    // Reference picture list modification
+    let ref_mod0: Vec<H264RefMod> = []
+    let ref_mod1: Vec<H264RefMod> = []
+    if list_count > 0 {
+        for list in 0..list_count {
+            if h264_gb_u1(mut gb, rbsp) != 0u32 {
+                let lim: i32 = 0
+                while lim < 64 {
+                    let op = h264_gb_ue(mut gb, rbsp)
+                    if op == 3u32 { break }
+                    if op > 2u32 { return .None }
+                    let val = h264_gb_ue(mut gb, rbsp)
+                    let rm = H264RefMod { op: op.to_u8(), val }
+                    if list == 0 { ref_mod0.push(rm) } else { ref_mod1.push(rm) }
+                    lim += 1
+                }
+            }
+        }
+    }
+
+    // Prediction weight table
+    let pwt = h264_pwt_empty()
+    if (pps.weighted_pred && (slice_type == SLICE_P || slice_type == SLICE_SP))
+        || (pps.weighted_bipred_idc == 1u8 && slice_type == SLICE_B)
+    {
+        if parse_pred_weight_table(mut gb, rbsp, sps, ref_count0, ref_count1, slice_type, pic_struct) is .Some(t) {
+            pwt = t
+        } else {
+            return .None
+        }
+    }
+
+    // Decoded reference picture marking
+    let max_frame_num = 1 << sps.log2_max_frame_num.to_i32()
+    let curr_pic_num = if field_pic { 2 * frame_num + 1 } else { frame_num }
+    let max_pic_num = if field_pic { 2 * max_frame_num } else { max_frame_num }
+    let no_output_prior = false
+    let explicit_marking = false
+    let mmco: Vec<H264Mmco> = []
+    if nal_ref_idc != 0u8 {
+        if nal_unit_type == NAL_IDR_SLICE {
+            no_output_prior = h264_gb_u1(mut gb, rbsp) != 0u32
+            let long_term = h264_gb_u1(mut gb, rbsp) != 0u32
+            explicit_marking = true
+            if long_term {
+                mmco.push(H264Mmco { opcode: MMCO_LONG, short_pic_num: 0, long_arg: 0 })
+            }
+        } else {
+            explicit_marking = h264_gb_u1(mut gb, rbsp) != 0u32
+            if explicit_marking {
+                let lim: i32 = 0
+                while lim < 66 {
+                    let op = h264_gb_ue(mut gb, rbsp).to_u8()
+                    if op == MMCO_END { break }
+                    if op > MMCO_LONG { return .None }
+                    let spn = 0
+                    let la = 0
+                    if op == MMCO_SHORT2UNUSED || op == MMCO_SHORT2LONG {
+                        let diff = h264_gb_ue(mut gb, rbsp).to_i32()
+                        spn = (curr_pic_num - diff - 1) & (max_pic_num - 1)
+                    }
+                    if op == MMCO_SHORT2LONG || op == MMCO_LONG2UNUSED || op == MMCO_LONG || op == MMCO_SET_MAX_LONG {
+                        la = h264_gb_ue(mut gb, rbsp).to_i32()
+                    }
+                    mmco.push(H264Mmco { opcode: op, short_pic_num: spn, long_arg: la })
+                    lim += 1
+                }
+            }
+        }
+    }
+
+    let cabac_init_idc: i32 = 0
+    if pps.cabac && slice_type != SLICE_I && slice_type != SLICE_SI {
+        cabac_init_idc = h264_gb_ue(mut gb, rbsp).to_i32()
+        if cabac_init_idc > 2 { return .None }
+    }
+
+    let slice_qp = pps.init_qp + h264_gb_se(mut gb, rbsp)
+    let max_qp = 51 + 6 * (sps.bit_depth_luma - 8)
+    if slice_qp < 0 || slice_qp > max_qp { return .None }
+
+    if slice_type == SLICE_SP || slice_type == SLICE_SI {
+        if slice_type == SLICE_SP { let _ = h264_gb_u1(mut gb, rbsp) }
+        let _ = h264_gb_se(mut gb, rbsp)
+    }
+
+    let deblock_idc: i32 = 0
+    let alpha_off: i32 = 0
+    let beta_off: i32 = 0
+    if pps.deblocking_filter_parameters_present {
+        deblock_idc = h264_gb_ue(mut gb, rbsp).to_i32()
+        if deblock_idc > 2 { return .None }
+        if deblock_idc != 1 {
+            alpha_off = h264_gb_se(mut gb, rbsp) * 2
+            beta_off = h264_gb_se(mut gb, rbsp) * 2
+        }
+    }
+
+    if gb.error { return .None }
+
+    return .Some(H264SliceHdr {
+        nal_ref_idc,
+        nal_unit_type,
+        first_mb_in_slice: first_mb,
+        slice_type,
+        pps_id,
+        frame_num,
+        field_pic_flag: field_pic,
+        bottom_field_flag: bottom_field,
+        pic_structure: pic_struct,
+        mb_aff_frame,
+        idr_pic_id,
+        poc_lsb,
+        delta_poc_bottom,
+        delta_poc0,
+        delta_poc1,
+        redundant_pic_cnt,
+        direct_spatial_mv_pred: direct_spatial,
+        ref_count0,
+        ref_count1,
+        list_count,
+        ref_mod0,
+        ref_mod1,
+        pwt,
+        no_output_of_prior_pics: no_output_prior,
+        explicit_ref_marking: explicit_marking,
+        mmco,
+        cabac_init_idc,
+        slice_qp,
+        disable_deblocking_filter_idc: deblock_idc,
+        slice_alpha_c0_offset: alpha_off,
+        slice_beta_offset: beta_off,
+        curr_pic_num,
+        max_pic_num,
+        data_bit_pos: gb.bit_pos,
+    })
+}

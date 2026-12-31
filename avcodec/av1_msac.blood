@@ -1,0 +1,625 @@
+namespace bffmpeg.avcodec.av1_dec
+
+// AV1 MSAC entropy decoder, CDF management, intra edge tree, and palette index packing
+// Pure Blood port of VideoLAN dav1d src/msac.c, src/cdf.c, src/intra_edge.c, src/pal.c.
+
+// ---- Utility math helpers ----
+
+@inline(always)
+pub fn av1_imin(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+
+@inline(always)
+pub fn av1_imax(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+
+@inline(always)
+pub fn av1_iclip(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@inline(always)
+pub fn av1_iclip_u8(v: i32) -> i32 {
+    if v < 0 { 0 } else if v > 255 { 255 } else { v }
+}
+
+@inline(always)
+pub fn av1_iabs(v: i32) -> i32 { if v < 0 { -v } else { v } }
+
+@inline(always)
+pub fn av1_i64abs(v: i64) -> i64 { if v < 0i64 { -v } else { v } }
+
+@inline(always)
+pub fn av1_apply_sign(v: i32, s: i32) -> i32 { if s < 0 { -v } else { v } }
+
+@inline(always)
+pub fn av1_apply_sign64(v: i32, s: i64) -> i32 { if s < 0i64 { -v } else { v } }
+
+@inline(always)
+pub fn av1_apply_sign_bool(v: i32, s: i32) -> i32 { if s != 0 { -v } else { v } }
+
+pub fn av1_ulog2(v: u32) -> i32 {
+    let x = v
+    let r: i32 = 0
+    if x >= 65536u32 { x = x >> 16u32; r += 16 }
+    if x >= 256u32 { x = x >> 8u32; r += 8 }
+    if x >= 16u32 { x = x >> 4u32; r += 4 }
+    if x >= 4u32 { x = x >> 2u32; r += 2 }
+    if x >= 2u32 { r += 1 }
+    return r
+}
+
+pub fn av1_u64log2(v: u64) -> i32 {
+    let x = v
+    let r: i32 = 0
+    if x >= 4294967296u64 { x = x >> 32u64; r += 32 }
+    if x >= 65536u64 { x = x >> 16u64; r += 16 }
+    if x >= 256u64 { x = x >> 8u64; r += 8 }
+    if x >= 16u64 { x = x >> 4u64; r += 4 }
+    if x >= 4u64 { x = x >> 2u64; r += 2 }
+    if x >= 2u64 { r += 1 }
+    return r
+}
+
+@inline(always)
+pub fn av1_inv_recenter(r: u32, v: u32) -> u32 {
+    if v > (r << 1u32) {
+        return v
+    } else if (v & 1u32) == 0u32 {
+        return (v >> 1u32) + r
+    } else {
+        return r - ((v + 1u32) >> 1u32)
+    }
+}
+
+// ---- MSAC (Multi-Symbol Arithmetic Coder) ----
+
+pub struct Av1Msac {
+    pub pos: u64,
+    pub end: u64,
+    pub dif: u64,
+    pub rng: u32,
+    pub cnt: i32,
+    pub allow_update_cdf: bool,
+}
+
+priv fn msac_refill(mut s: Av1Msac, data: [u8]) {
+    let c: i32 = 40 - s.cnt
+    let dif: u64 = s.dif
+    while c >= 0 {
+        if s.pos >= s.end {
+            let mask = (0xffffffffffffff00u64 << c.to_u64()) ^ 0xffffffffffffffffu64
+            dif = dif | mask
+            break
+        }
+        let b = (data[s.pos] ^ 0xffu8).to_u64()
+        s.pos += 1u64
+        dif = dif | (b << c.to_u64())
+        c -= 8
+    }
+    s.dif = dif
+    s.cnt = 40 - c
+}
+
+@inline(always)
+priv fn msac_norm(mut s: Av1Msac, data: [u8], dif: u64, rng: u32) {
+    let d: i32 = 0
+    let r = rng
+    while r < 0x8000u32 {
+        r = r << 1u32
+        d += 1
+    }
+    let cnt = s.cnt
+    s.dif = dif << d.to_u64()
+    s.rng = r
+    s.cnt = cnt - d
+    if cnt >= 0 && cnt < d {
+        msac_refill(mut s, data)
+    }
+}
+
+pub fn av1_msac_init(data: [u8], start: u64, end: u64, disable_cdf_update: bool) -> Av1Msac {
+    let s = Av1Msac {
+        pos: start,
+        end: end,
+        dif: 0u64,
+        rng: 0x8000u32,
+        cnt: -15,
+        allow_update_cdf: !disable_cdf_update,
+    }
+    msac_refill(mut s, data)
+    return s
+}
+
+@inline(always)
+pub fn av1_msac_bool_equi(mut s: Av1Msac, data: [u8]) -> u32 {
+    let r = s.rng
+    let dif = s.dif
+    let v = ((r >> 8u32) << 7u32) + 4u32
+    let vw = v.to_u64() << 48u64
+    if dif >= vw {
+        msac_norm(mut s, data, dif - vw, r - v)
+        return 0u32
+    } else {
+        msac_norm(mut s, data, dif, v)
+        return 1u32
+    }
+}
+
+@inline(always)
+pub fn av1_msac_bool(mut s: Av1Msac, data: [u8], f: u32) -> u32 {
+    let r = s.rng
+    let dif = s.dif
+    let v = (((r >> 8u32) * (f >> 6u32)) >> 1u32) + 4u32
+    let vw = v.to_u64() << 48u64
+    if dif >= vw {
+        msac_norm(mut s, data, dif - vw, r - v)
+        return 0u32
+    } else {
+        msac_norm(mut s, data, dif, v)
+        return 1u32
+    }
+}
+
+pub fn av1_msac_bools(mut s: Av1Msac, data: [u8], n: i32) -> u32 {
+    let v: u32 = 0u32
+    let i = n
+    while i > 0 {
+        v = (v << 1u32) | av1_msac_bool_equi(mut s, data)
+        i -= 1
+    }
+    return v
+}
+
+pub fn av1_msac_uniform(mut s: Av1Msac, data: [u8], n: u32) -> i32 {
+    let l = av1_ulog2(n) + 1
+    let m = (1u32 << l.to_u32()) - n
+    let v = av1_msac_bools(mut s, data, l - 1)
+    if v < m {
+        return v.to_i32()
+    }
+    return ((v << 1u32) - m + av1_msac_bool_equi(mut s, data)).to_i32()
+}
+
+pub fn av1_msac_subexp(mut s: Av1Msac, data: [u8], ref_val: i32, n: i32, k_in: u32) -> i32 {
+    let k = k_in
+    let a: u32 = 0u32
+    if av1_msac_bool_equi(mut s, data) != 0u32 {
+        if av1_msac_bool_equi(mut s, data) != 0u32 {
+            k += av1_msac_bool_equi(mut s, data) + 1u32
+        }
+        a = 1u32 << k
+    }
+    let v = av1_msac_bools(mut s, data, k.to_i32()) + a
+    if ref_val * 2 <= n {
+        return av1_inv_recenter(ref_val.to_u32(), v).to_i32()
+    }
+    return n - 1 - av1_inv_recenter((n - 1 - ref_val).to_u32(), v).to_i32()
+}
+
+@inline(always)
+pub fn av1_msac_bool_adapt(mut s: Av1Msac, data: [u8], mut cdf: Vec<u16>, off: u64) -> u32 {
+    let c0 = cdf[off].to_u32()
+    let bit = av1_msac_bool(mut s, data, c0)
+    if s.allow_update_cdf {
+        let count = cdf[off + 1u64].to_u32()
+        let rate = 4u32 + (count >> 4u32)
+        if bit != 0u32 {
+            cdf[off] = (c0 + ((32768u32 - c0) >> rate)).to_u16()
+        } else {
+            cdf[off] = (c0 - (c0 >> rate)).to_u16()
+        }
+        cdf[off + 1u64] = (count + if count < 32u32 { 1u32 } else { 0u32 }).to_u16()
+    }
+    return bit
+}
+
+@inline(always)
+pub fn av1_msac_symbol_adapt(
+    mut s: Av1Msac,
+    data: [u8],
+    mut cdf: Vec<u16>,
+    off: u64,
+    n_symbols: u64,
+) -> u32 {
+    let c = (s.dif >> 48u64).to_u32()
+    let r = s.rng >> 8u32
+    let u: u32 = s.rng
+    let v: u32 = s.rng
+    let val: u64 = 0u64
+    loop {
+        u = v
+        let prob = cdf[off + val].to_u32()
+        v = ((r * (prob >> 6u32)) >> 1u32) + 4u32 * (n_symbols - val).to_u32()
+        if c >= v {
+            break
+        }
+        val += 1u64
+    }
+    msac_norm(mut s, data, s.dif - (v.to_u64() << 48u64), u - v)
+    if s.allow_update_cdf {
+        let count = cdf[off + n_symbols].to_u32()
+        let rate = 4u32 + (count >> 4u32) + if n_symbols > 2u64 { 1u32 } else { 0u32 }
+        let i: u64 = 0u64
+        while i < val {
+            let cur = cdf[off + i].to_u32()
+            cdf[off + i] = (cur + ((32768u32 - cur) >> rate)).to_u16()
+            i += 1u64
+        }
+        while i < n_symbols {
+            let cur = cdf[off + i].to_u32()
+            cdf[off + i] = (cur - (cur >> rate)).to_u16()
+            i += 1u64
+        }
+        cdf[off + n_symbols] = (count + if count < 32u32 { 1u32 } else { 0u32 }).to_u16()
+    }
+    return val.to_u32()
+}
+
+pub fn av1_msac_hi_tok(mut s: Av1Msac, data: [u8], mut cdf: Vec<u16>, off: u64) -> u32 {
+    let tok_br = av1_msac_symbol_adapt(mut s, data, mut cdf, off, 3u64)
+    let tok = 3u32 + tok_br
+    if tok_br == 3u32 {
+        tok_br = av1_msac_symbol_adapt(mut s, data, mut cdf, off, 3u64)
+        tok = 6u32 + tok_br
+        if tok_br == 3u32 {
+            tok_br = av1_msac_symbol_adapt(mut s, data, mut cdf, off, 3u64)
+            tok = 9u32 + tok_br
+            if tok_br == 3u32 {
+                tok = 12u32 + av1_msac_symbol_adapt(mut s, data, mut cdf, off, 3u64)
+            }
+        }
+    }
+    return tok
+}
+
+// ---- CDF Default Cache & Frame Update ----
+
+pub struct Av1CdfDefaults {
+    pub coef: Vec<u16>, // 4 * AV1_CDF_COEF_U16_LEN
+    pub rest: Vec<u16>, // AV1_CDF_REST_U16_LEN (starts at CDF_M_START)
+    pub qm_data: Vec<u8>,
+}
+
+pub fn av1_cdf_defaults_new() -> Av1CdfDefaults {
+    return Av1CdfDefaults {
+        coef: av1_b64_decode_u16_le(AV1_DEFAULT_COEF_CDF_B64),
+        rest: av1_b64_decode_u16_le(AV1_DEFAULT_REST_CDF_B64),
+        qm_data: av1_b64_decode_u8(AV1_QM_DATA_B64),
+    }
+}
+
+pub fn av1_cdf_init_static(defs: Av1CdfDefaults, qidx: i32) -> Vec<u16> {
+    let qcat: u64 = (if qidx > 20 { 1u64 } else { 0u64 })
+        + (if qidx > 60 { 1u64 } else { 0u64 })
+        + (if qidx > 120 { 1u64 } else { 0u64 })
+    let out: Vec<u16> = Vec.filled(AV1_CDF_U16_LEN, 0u16)
+    let cbase = qcat * AV1_CDF_COEF_U16_LEN
+    for i in 0..AV1_CDF_COEF_U16_LEN {
+        out[i] = defs.coef[cbase + i]
+    }
+    for i in 0..AV1_CDF_REST_U16_LEN {
+        out[CDF_M_START + i] = defs.rest[i]
+    }
+    return out
+}
+
+// Exact port of dav1d_cdf_thread_update: resets count slots to 0 in dst from src
+pub fn av1_cdf_update_for_ref(is_key_or_intra: bool, mut dst: Vec<u16>, src: Vec<u16>) {
+    // Copy [0 .. CDF_INTRABC)
+    for i in 0..CDF_INTRABC {
+        dst[i] = src[i]
+    }
+    // Reset coef counts
+    for k in 0u64..2u64 {
+        for j in 0u64..2u64 {
+            dst[CDF_EOB_BIN_16 + (k * 2u64 + j) * 8u64 + 4u64] = 0u16
+            dst[CDF_EOB_BIN_32 + (k * 2u64 + j) * 8u64 + 5u64] = 0u16
+            dst[CDF_EOB_BIN_64 + (k * 2u64 + j) * 8u64 + 6u64] = 0u16
+            dst[CDF_EOB_BIN_128 + (k * 2u64 + j) * 8u64 + 7u64] = 0u16
+            dst[CDF_EOB_BIN_256 + (k * 2u64 + j) * 16u64 + 8u64] = 0u16
+        }
+        dst[CDF_EOB_BIN_512 + k * 16u64 + 9u64] = 0u16
+        dst[CDF_EOB_BIN_1024 + k * 16u64 + 10u64] = 0u16
+    }
+    for k in 0u64..9u64 {
+        for j in 0u64..4u64 {
+            dst[CDF_EOB_BASE_TOK + (k * 4u64 + j) * 4u64 + 2u64] = 0u16
+        }
+        for j in 0u64..26u64 {
+            dst[CDF_BASE_TOK_2D + (k * 26u64 + j) * 4u64 + 3u64] = 0u16
+        }
+        for j in 0u64..9u64 {
+            dst[CDF_EOB_HI_BIT + (k * 9u64 + j) * 2u64 + 1u64] = 0u16
+        }
+    }
+    for k in 0u64..6u64 {
+        for j in 0u64..15u64 {
+            dst[CDF_BASE_TOK_1D + (k * 15u64 + j) * 4u64 + 3u64] = 0u16
+        }
+    }
+    for l in 0u64..4u64 {
+        for k in 0u64..2u64 {
+            for j in 0u64..21u64 {
+                dst[CDF_BR_TOK + ((l * 2u64 + k) * 21u64 + j) * 4u64 + 3u64] = 0u16
+            }
+        }
+    }
+    for k in 0u64..5u64 {
+        for j in 0u64..13u64 {
+            dst[CDF_COEF_SKIP + (k * 13u64 + j) * 2u64 + 1u64] = 0u16
+        }
+    }
+
+    // Mode counts (common to all frames)
+    for k in 0u64..2u64 {
+        let cnt_idx = if k == 0u64 { 12u64 } else { 13u64 }
+        for j in 0u64..13u64 {
+            dst[CDF_UV_MODE + (k * 13u64 + j) * 16u64 + cnt_idx] = 0u16
+        }
+    }
+    for j in 0u64..4u64 {
+        dst[CDF_PARTITION + j * 16u64 + 7u64] = 0u16
+        dst[CDF_PARTITION + (4u64 * 4u64 + j) * 16u64 + 3u64] = 0u16
+    }
+    for k in 1u64..4u64 {
+        for j in 0u64..4u64 {
+            dst[CDF_PARTITION + (k * 4u64 + j) * 16u64 + 9u64] = 0u16
+        }
+    }
+    for j in 0u64..6u64 {
+        dst[CDF_CFL_ALPHA + j * 16u64 + 15u64] = 0u16
+    }
+    for j in 0u64..2u64 {
+        dst[CDF_TXTP_INTER1 + j * 16u64 + 15u64] = 0u16
+    }
+    dst[CDF_TXTP_INTER2 + 11u64] = 0u16
+    for k in 0u64..2u64 {
+        for j in 0u64..13u64 {
+            dst[CDF_TXTP_INTRA1 + (k * 13u64 + j) * 8u64 + 6u64] = 0u16
+        }
+    }
+    for k in 0u64..3u64 {
+        for j in 0u64..13u64 {
+            dst[CDF_TXTP_INTRA2 + (k * 13u64 + j) * 8u64 + 4u64] = 0u16
+        }
+    }
+    dst[CDF_CFL_SIGN + 7u64] = 0u16
+    for j in 0u64..8u64 {
+        dst[CDF_ANGLE_DELTA + j * 8u64 + 6u64] = 0u16
+    }
+    dst[CDF_FILTER_INTRA + 4u64] = 0u16
+    for j in 0u64..3u64 {
+        dst[CDF_SEG_ID + j * 8u64 + 7u64] = 0u16
+    }
+    for k in 0u64..2u64 {
+        for j in 0u64..7u64 {
+            dst[CDF_PAL_SZ + (k * 7u64 + j) * 8u64 + 6u64] = 0u16
+        }
+    }
+    for l in 0u64..2u64 {
+        for k in 0u64..7u64 {
+            for j in 0u64..5u64 {
+                dst[CDF_COLOR_MAP + ((l * 7u64 + k) * 5u64 + j) * 8u64 + k + 1u64] = 0u16
+            }
+        }
+    }
+    for k in 0u64..4u64 {
+        let cnt_idx = if k + 1u64 < 2u64 { k + 1u64 } else { 2u64 }
+        for j in 0u64..3u64 {
+            dst[CDF_TXSZ + (k * 3u64 + j) * 4u64 + cnt_idx] = 0u16
+        }
+    }
+    dst[CDF_DELTA_Q + 3u64] = 0u16
+    for j in 0u64..5u64 {
+        dst[CDF_DELTA_LF + j * 4u64 + 3u64] = 0u16
+    }
+    dst[CDF_RESTORE_SWITCHABLE + 2u64] = 0u16
+    dst[CDF_RESTORE_WIENER + 1u64] = 0u16
+    dst[CDF_RESTORE_SGRPROJ + 1u64] = 0u16
+    for j in 0u64..4u64 { dst[CDF_TXTP_INTER3 + j * 2u64 + 1u64] = 0u16 }
+    for j in 0u64..15u64 { dst[CDF_USE_FILTER_INTRA + j * 2u64 + 1u64] = 0u16 }
+    for k in 0u64..7u64 {
+        for j in 0u64..3u64 { dst[CDF_TXPART + (k * 3u64 + j) * 2u64 + 1u64] = 0u16 }
+    }
+    for j in 0u64..3u64 { dst[CDF_SKIP + j * 2u64 + 1u64] = 0u16 }
+    for k in 0u64..7u64 {
+        for j in 0u64..3u64 { dst[CDF_PAL_Y + (k * 3u64 + j) * 2u64 + 1u64] = 0u16 }
+    }
+    for j in 0u64..2u64 { dst[CDF_PAL_UV + j * 2u64 + 1u64] = 0u16 }
+    for k in 0u64..2u64 {
+        for j in 0u64..3u64 { dst[CDF_DC_SIGN + (k * 3u64 + j) * 2u64 + 1u64] = 0u16 }
+    }
+
+    if is_key_or_intra {
+        return
+    }
+
+    // Copy [CDF_Y_MODE .. CDF_KFYM)
+    for i in CDF_Y_MODE..CDF_KFYM {
+        dst[i] = src[i]
+    }
+    for j in 0u64..4u64 { dst[CDF_Y_MODE + j * 16u64 + 12u64] = 0u16 }
+    for j in 0u64..9u64 { dst[CDF_WEDGE_IDX + j * 16u64 + 15u64] = 0u16 }
+    for j in 0u64..8u64 { dst[CDF_COMP_INTER_MODE + j * 8u64 + 7u64] = 0u16 }
+    for k in 0u64..2u64 {
+        for j in 0u64..8u64 { dst[CDF_FILTER + (k * 8u64 + j) * 4u64 + 2u64] = 0u16 }
+    }
+    for j in 0u64..3u64 { dst[CDF_INTERINTRA_MODE + j * 4u64 + 3u64] = 0u16 }
+    for j in 0u64..18u64 { dst[CDF_MOTION_MODE + j * 4u64 + 2u64] = 0u16 }
+    for j in 0u64..3u64 { dst[CDF_SKIP_MODE + j * 2u64 + 1u64] = 0u16 }
+    for j in 0u64..6u64 { dst[CDF_NEWMV_MODE + j * 2u64 + 1u64] = 0u16 }
+    for j in 0u64..2u64 { dst[CDF_GLOBALMV_MODE + j * 2u64 + 1u64] = 0u16 }
+    for j in 0u64..6u64 { dst[CDF_REFMV_MODE + j * 2u64 + 1u64] = 0u16 }
+    for j in 0u64..3u64 { dst[CDF_DRL_BIT + j * 2u64 + 1u64] = 0u16 }
+    for j in 0u64..4u64 { dst[CDF_INTRA + j * 2u64 + 1u64] = 0u16 }
+    for j in 0u64..5u64 { dst[CDF_COMP + j * 2u64 + 1u64] = 0u16 }
+    for j in 0u64..5u64 { dst[CDF_COMP_DIR + j * 2u64 + 1u64] = 0u16 }
+    for j in 0u64..6u64 { dst[CDF_JNT_COMP + j * 2u64 + 1u64] = 0u16 }
+    for j in 0u64..6u64 { dst[CDF_MASK_COMP + j * 2u64 + 1u64] = 0u16 }
+    for j in 0u64..9u64 { dst[CDF_WEDGE_COMP + j * 2u64 + 1u64] = 0u16 }
+    for k in 0u64..6u64 {
+        for j in 0u64..3u64 { dst[CDF_REF + (k * 3u64 + j) * 2u64 + 1u64] = 0u16 }
+    }
+    for k in 0u64..3u64 {
+        for j in 0u64..3u64 { dst[CDF_COMP_FWD_REF + (k * 3u64 + j) * 2u64 + 1u64] = 0u16 }
+    }
+    for k in 0u64..2u64 {
+        for j in 0u64..3u64 { dst[CDF_COMP_BWD_REF + (k * 3u64 + j) * 2u64 + 1u64] = 0u16 }
+    }
+    for k in 0u64..3u64 {
+        for j in 0u64..3u64 { dst[CDF_COMP_UNI_REF + (k * 3u64 + j) * 2u64 + 1u64] = 0u16 }
+    }
+    for j in 0u64..3u64 { dst[CDF_SEG_PRED + j * 2u64 + 1u64] = 0u16 }
+    for j in 0u64..3u64 { dst[CDF_INTERINTRA + j * 2u64 + 1u64] = 0u16 }
+    for j in 0u64..7u64 { dst[CDF_INTERINTRA_WEDGE + j * 2u64 + 1u64] = 0u16 }
+    for j in 0u64..18u64 { dst[CDF_OBMC + j * 2u64 + 1u64] = 0u16 }
+
+    for k in 0u64..2u64 {
+        let cb = CDF_MV_COMP0 + k * CDF_MV_COMP_STRIDE
+        dst[cb + CDF_MV_CLASSES + 10u64] = 0u16
+        dst[cb + CDF_MV_SIGN + 1u64] = 0u16
+        dst[cb + CDF_MV_CLASS0 + 1u64] = 0u16
+        dst[cb + CDF_MV_CLASS0_FP + 3u64] = 0u16
+        dst[cb + CDF_MV_CLASS0_FP + 4u64 + 3u64] = 0u16
+        dst[cb + CDF_MV_CLASS0_HP + 1u64] = 0u16
+        for j in 0u64..10u64 {
+            dst[cb + CDF_MV_CLASSN + j * 2u64 + 1u64] = 0u16
+        }
+        dst[cb + CDF_MV_CLASSN_FP + 3u64] = 0u16
+        dst[cb + CDF_MV_CLASSN_HP + 1u64] = 0u16
+    }
+    dst[CDF_MV_JOINT + 3u64] = 0u16
+}
+
+// ---- Intra Edge Availability Tree (dav1d/src/intra_edge.c) ----
+
+pub const EDGE_I444_TOP_HAS_RIGHT: u8 = 1u8
+pub const EDGE_I422_TOP_HAS_RIGHT: u8 = 2u8
+pub const EDGE_I420_TOP_HAS_RIGHT: u8 = 4u8
+pub const EDGE_I444_LEFT_HAS_BOTTOM: u8 = 8u8
+pub const EDGE_I422_LEFT_HAS_BOTTOM: u8 = 16u8
+pub const EDGE_I420_LEFT_HAS_BOTTOM: u8 = 32u8
+pub const EDGE_ALL_TOP_HAS_RIGHT: u8 = 7u8
+pub const EDGE_ALL_LEFT_HAS_BOTTOM: u8 = 56u8
+
+@derive(Copy)
+pub struct Av1EdgeNode {
+    pub o: u8,
+    pub h0: u8,
+    pub h1: u8,
+    pub v0: u8,
+    pub v1: u8,
+    pub h4: u8,
+    pub v4: u8,
+    pub split0: u8,
+    pub split1: u8,
+    pub split2: u8,
+    pub child0: u16,
+    pub child1: u16,
+    pub child2: u16,
+    pub child3: u16,
+}
+
+pub struct Av1EdgeTree {
+    pub nodes: Vec<Av1EdgeNode>,
+    pub root_sb128: u64,
+    pub root_sb64: u64,
+}
+
+priv fn make_empty_edge_node() -> Av1EdgeNode {
+    return Av1EdgeNode {
+        o: 0u8, h0: 0u8, h1: 0u8, v0: 0u8, v1: 0u8,
+        h4: 0u8, v4: 0u8, split0: 0u8, split1: 0u8, split2: 0u8,
+        child0: 0u16, child1: 0u16, child2: 0u16, child3: 0u16,
+    }
+}
+
+priv fn fill_edge_node(bl: i32, flags: u8) -> Av1EdgeNode {
+    let n = make_empty_edge_node()
+    n.o = flags
+    n.h0 = flags | EDGE_ALL_LEFT_HAS_BOTTOM
+    n.v0 = flags | EDGE_ALL_TOP_HAS_RIGHT
+    if bl == 4 { // BL_8X8
+        n.h1 = flags & (EDGE_ALL_LEFT_HAS_BOTTOM | EDGE_I420_TOP_HAS_RIGHT)
+        n.v1 = flags & (EDGE_ALL_TOP_HAS_RIGHT | EDGE_I420_LEFT_HAS_BOTTOM | EDGE_I422_LEFT_HAS_BOTTOM)
+        n.split0 = (flags & EDGE_ALL_TOP_HAS_RIGHT) | EDGE_I422_LEFT_HAS_BOTTOM
+        n.split1 = flags | EDGE_I444_TOP_HAS_RIGHT
+        n.split2 = flags & (EDGE_I420_TOP_HAS_RIGHT | EDGE_I420_LEFT_HAS_BOTTOM | EDGE_I422_LEFT_HAS_BOTTOM)
+    } else {
+        n.h1 = flags & EDGE_ALL_LEFT_HAS_BOTTOM
+        n.v1 = flags & EDGE_ALL_TOP_HAS_RIGHT
+        n.h4 = EDGE_ALL_LEFT_HAS_BOTTOM
+        n.v4 = EDGE_ALL_TOP_HAS_RIGHT
+        if bl == 3 { // BL_16X16
+            n.h4 = n.h4 | (flags & EDGE_I420_TOP_HAS_RIGHT)
+            n.v4 = n.v4 | (flags & (EDGE_I420_LEFT_HAS_BOTTOM | EDGE_I422_LEFT_HAS_BOTTOM))
+        }
+    }
+    return n
+}
+
+priv fn build_edge_subtree(mut nodes: Vec<Av1EdgeNode>, bl: i32, top_hr: bool, left_hb: bool) -> u16 {
+    let flags: u8 = (if top_hr { EDGE_ALL_TOP_HAS_RIGHT } else { 0u8 })
+        | (if left_hb { EDGE_ALL_LEFT_HAS_BOTTOM } else { 0u8 })
+    let idx = nodes.len().to_u16()
+    nodes.push(fill_edge_node(bl, flags))
+    if bl < 4 {
+        let c0 = build_edge_subtree(mut nodes, bl + 1, true, true)
+        let c1 = build_edge_subtree(mut nodes, bl + 1, top_hr, false)
+        let c2 = build_edge_subtree(mut nodes, bl + 1, true, left_hb)
+        let c3 = build_edge_subtree(mut nodes, bl + 1, false, false)
+        let nd = nodes[idx.to_u64()]
+        nd.child0 = c0
+        nd.child1 = c1
+        nd.child2 = c2
+        nd.child3 = c3
+        nodes[idx.to_u64()] = nd
+    }
+    return idx
+}
+
+pub fn av1_edge_tree_new() -> Av1EdgeTree {
+    let nodes: Vec<Av1EdgeNode> = Vec.with_capacity(430u64)
+    let r128 = build_edge_subtree(mut nodes, 0, true, false).to_u64()
+    let r64 = build_edge_subtree(mut nodes, 1, true, false).to_u64()
+    return Av1EdgeTree { nodes: nodes, root_sb128: r128, root_sb64: r64 }
+}
+
+// ---- Palette Index Finish (dav1d/src/pal.c) ----
+
+pub fn av1_pal_idx_finish(
+    mut dst: Vec<u8>,
+    dst_off: u64,
+    src: Vec<u8>,
+    bw: i32,
+    bh: i32,
+    w: i32,
+    h: i32,
+) {
+    let dst_w = (w >> 1).to_u64()
+    let dst_bw = (bw >> 1).to_u64()
+    let pad_w = dst_bw - dst_w
+    let bwu = bw.to_u64()
+    let wu = w.to_u64()
+    for y in 0..h.to_u64() {
+        let srow = y * bwu
+        let drow = dst_off + y * dst_bw
+        for x in 0..dst_w {
+            dst[drow + x] = src[srow + x * 2u64] | (src[srow + x * 2u64 + 1u64] << 4u8)
+        }
+        if pad_w > 0u64 {
+            let fill = src[srow + wu - 1u64] * 0x11u8
+            for x in dst_w..dst_bw {
+                dst[drow + x] = fill
+            }
+        }
+    }
+    if h < bh {
+        let last_row = dst_off + (h - 1).to_u64() * dst_bw
+        for y in h.to_u64()..bh.to_u64() {
+            let drow = dst_off + y * dst_bw
+            for x in 0..dst_bw {
+                dst[drow + x] = dst[last_row + x]
+            }
+        }
+    }
+}

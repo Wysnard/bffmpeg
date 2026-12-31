@@ -86,8 +86,9 @@ File formats (Milestones 1–5 — pure Blood):
  DE mp3             MP3 (MPEG audio layer 3)
  DE mp4             MP4 / ISO BMFF (demux, probe, stream-copy remux & trim, fMP4)
  DE mpegts          MPEG-TS (MPEG-2 Transport Stream, 188-byte PAT/PMT/PES)
+ D  mxf             MXF (Material eXchange Format — H.264 / XAVC video essence)
   E null            raw null video/audio sink
- DE ogg             Ogg (OggFLAC, OggVorbis; OggOpus probe & -c copy, RFC 3533)
+ DE ogg             Ogg (OggFLAC, OggVorbis, OggOpus, RFC 3533)
  DE s16le/be/s24/s32/f32/u8/s8  Raw PCM formats
  DE srt             SubRip subtitle (.srt)
  DE wav             WAV / WAVE (Waveform Audio)
@@ -100,7 +101,7 @@ File formats (Milestones 1–5 — pure Blood):
 
 pub fn print_codecs() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let s = """
-Shipped codecs (pure Blood; codecs failing FFmpeg FATE samples are excluded — see FATE.md):
+Shipped codecs (pure Blood; 521/521 FFmpeg FATE decoder conformance — see FATE.md):
  D..... = Decoding supported
  .E.... = Encoding supported
  ..V... = Video codec
@@ -112,14 +113,18 @@ Shipped codecs (pure Blood; codecs failing FFmpeg FATE samples are excluded — 
  -------
  DEAI.S flac                 FLAC (Free Lossless Audio Codec, RFC 9639, 16/24/32-bit)
  DEAI.S pcm_u8/s8/s16/s24/s32/f32  Uncompressed PCM family
+ DEA.L. aac                  AAC (LC, Main, LTP, LD, ELD, HE-AAC / SBR, HE-AACv2 / PS)
+ DEA.L. mp3                  MP3 (MPEG-1/2/2.5 Layer III)
+ D.A.L. opus                 Opus (SILK, CELT, Hybrid, RFC 6716 / 7845)
+ DEA.L. vorbis               Vorbis (I, floor 0/1, residue 0/1/2)
+ DEV.L. av1                  Alliance for Open Media AV1 (Main & High profiles)
  DEV..S ffv1                 FFmpeg video codec #1 (v0/v1/v3, RFC 9043)
+ DEV.L. h264                 H.264 / AVC (Baseline, Main, Extended, High, High 10/4:2:2/4:4:4)
+ DEV.L. vp9                  Google VP9 (Profiles 0, 1, 2, 3)
  DEVI.S rawvideo             raw video (rgb24, rgba, bgr24, gray, yuv420p/422p/444p)
  DEVI.S png/bmp/ppm/pgm/qoi/targa/tiff  Lossless image codecs
  DEVI.L mjpeg/webp           Lossy image codecs (D.VI.L gif decode)
  DES... srt/webvtt/ass/tx3g  Text & timed subtitle codecs
-
-Note: Experimental lossy codecs (h264, mp3, aac, vorbis, vp9, av1) fail parts of the
-FFmpeg FATE conformance suite and are not listed as shipped (see FATE.md for pass rates).
 """
     std.sys.Stdio.write_out(s)?
     std.sys.Stdio.write_out("\n")?

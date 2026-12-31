@@ -1,0 +1,1618 @@
+namespace bffmpeg.avcodec.av1_dec
+
+// AV1 bitstream reader, Sequence Header, Frame Header, Tile Group & OBU parser
+// Pure Blood port of VideoLAN dav1d src/getbits.c and src/obu.c, plus Annex-B & Section-5 OBU splitting.
+
+pub const OBU_SEQ_HDR: u8 = 1u8
+pub const OBU_TD: u8 = 2u8
+pub const OBU_FRAME_HDR: u8 = 3u8
+pub const OBU_TILE_GRP: u8 = 4u8
+pub const OBU_METADATA: u8 = 5u8
+pub const OBU_FRAME: u8 = 6u8
+pub const OBU_REDUNDANT_FRAME_HDR: u8 = 7u8
+pub const OBU_PADDING: u8 = 15u8
+
+pub const AV1_FRAME_KEY: u8 = 0u8
+pub const AV1_FRAME_INTER: u8 = 1u8
+pub const AV1_FRAME_INTRA: u8 = 2u8
+pub const AV1_FRAME_SWITCH: u8 = 3u8
+
+pub const AV1_LAYOUT_I400: u8 = 0u8
+pub const AV1_LAYOUT_I420: u8 = 1u8
+pub const AV1_LAYOUT_I422: u8 = 2u8
+pub const AV1_LAYOUT_I444: u8 = 3u8
+
+pub const AV1_WM_IDENTITY: u8 = 0u8
+pub const AV1_WM_TRANSLATION: u8 = 1u8
+pub const AV1_WM_ROT_ZOOM: u8 = 2u8
+pub const AV1_WM_AFFINE: u8 = 3u8
+
+pub const AV1_RESTORE_NONE: u8 = 0u8
+pub const AV1_RESTORE_SWITCHABLE: u8 = 1u8
+pub const AV1_RESTORE_WIENER: u8 = 2u8
+pub const AV1_RESTORE_SGRPROJ: u8 = 3u8
+
+pub const AV1_TX_4X4_ONLY: u8 = 0u8
+pub const AV1_TX_LARGEST: u8 = 1u8
+pub const AV1_TX_SWITCHABLE: u8 = 2u8
+
+pub const AV1_FILTER_8TAP_REGULAR: u8 = 0u8
+pub const AV1_FILTER_8TAP_SMOOTH: u8 = 1u8
+pub const AV1_FILTER_8TAP_SHARP: u8 = 2u8
+pub const AV1_FILTER_BILINEAR: u8 = 3u8
+pub const AV1_FILTER_SWITCHABLE: u8 = 4u8
+
+pub const AV1_PRIMARY_REF_NONE: u8 = 7u8
+
+// ---- Bitstream reader (dav1d/src/getbits.c) ----
+
+pub struct Av1GetBits {
+    pub ptr: u64,
+    pub ptr_start: u64,
+    pub ptr_end: u64,
+    pub state: u64,
+    pub bits_left: i32,
+    pub error: bool,
+}
+
+pub fn av1_gb_init(start: u64, end: u64) -> Av1GetBits {
+    return Av1GetBits {
+        ptr: start,
+        ptr_start: start,
+        ptr_end: end,
+        state: 0u64,
+        bits_left: 0,
+        error: false,
+    }
+}
+
+pub fn av1_gb_bit(mut c: Av1GetBits, data: [u8]) -> u32 {
+    if c.bits_left == 0 {
+        if c.ptr >= c.ptr_end {
+            c.error = true
+            return 0u32
+        }
+        let st = data[c.ptr].to_u64()
+        c.ptr += 1u64
+        c.bits_left = 7
+        c.state = st << 57u64
+        return (st >> 7u64).to_u32()
+    }
+    let st = c.state
+    c.bits_left -= 1
+    c.state = st << 1u64
+    return (st >> 63u64).to_u32()
+}
+
+priv fn gb_refill(mut c: Av1GetBits, data: [u8], n: i32) {
+    let st: u64 = 0u64
+    let cnt: i32 = 0
+    while n > c.bits_left {
+        if c.ptr >= c.ptr_end {
+            c.error = true
+            if cnt > 0 { break }
+            return
+        }
+        st = (st << 8u64) | data[c.ptr].to_u64()
+        c.ptr += 1u64
+        c.bits_left += 8
+        cnt += 1
+    }
+    c.state = c.state | (st << (64 - c.bits_left).to_u64())
+}
+
+pub fn av1_gb_bits(mut c: Av1GetBits, data: [u8], n: i32) -> u32 {
+    if n <= 0 { return 0u32 }
+    if n > c.bits_left {
+        gb_refill(mut c, data, n)
+    }
+    let st = c.state
+    c.bits_left -= n
+    if n == 64 {
+        c.state = 0u64
+    } else {
+        c.state = st << n.to_u64()
+    }
+    return (st >> (64 - n).to_u64()).to_u32()
+}
+
+pub fn av1_gb_sbits(mut c: Av1GetBits, data: [u8], n: i32) -> i32 {
+    let u = av1_gb_bits(mut c, data, n)
+    let shift = (32 - n).to_u32()
+    return ((u << shift).to_i32()) >> shift.to_i32()
+}
+
+pub fn av1_gb_bytealign(mut c: Av1GetBits) {
+    c.bits_left = 0
+    c.state = 0u64
+}
+
+pub fn av1_gb_uleb128(mut c: Av1GetBits, data: [u8]) -> u64 {
+    let val: u64 = 0u64
+    let i: u64 = 0u64
+    let more: u32 = 1u32
+    while more != 0u32 && i < 56u64 {
+        let v = av1_gb_bits(mut c, data, 8)
+        more = v & 0x80u32
+        val = val | ((v & 0x7fu32).to_u64() << i)
+        i += 7u64
+    }
+    if val > 0xffffffffu64 || more != 0u32 {
+        c.error = true
+        return 0u64
+    }
+    return val
+}
+
+pub fn av1_gb_uniform(mut c: Av1GetBits, data: [u8], max_v: u32) -> u32 {
+    let l = av1_ulog2(max_v) + 1
+    let m = (1u32 << l.to_u32()) - max_v
+    let v = av1_gb_bits(mut c, data, l - 1)
+    if v < m { return v }
+    return (v << 1u32) - m + av1_gb_bit(mut c, data)
+}
+
+pub fn av1_gb_vlc(mut c: Av1GetBits, data: [u8]) -> u32 {
+    if av1_gb_bit(mut c, data) != 0u32 { return 0u32 }
+    let n_bits: i32 = 0
+    loop {
+        n_bits += 1
+        if n_bits == 32 { return 0xffffffffu32 }
+        if av1_gb_bit(mut c, data) != 0u32 { break }
+    }
+    return ((1u32 << n_bits.to_u32()) - 1u32) + av1_gb_bits(mut c, data, n_bits)
+}
+
+priv fn gb_subexp_u(mut c: Av1GetBits, data: [u8], ref_v: u32, n: u32) -> u32 {
+    let v: u32 = 0u32
+    let i: i32 = 0
+    loop {
+        let b = if i != 0 { 3 + i - 1 } else { 3 }
+        if n < v + (3u32 << b.to_u32()) {
+            v += av1_gb_uniform(mut c, data, n - v + 1u32)
+            break
+        }
+        if av1_gb_bit(mut c, data) == 0u32 {
+            v += av1_gb_bits(mut c, data, b)
+            break
+        }
+        v += 1u32 << b.to_u32()
+        i += 1
+    }
+    if ref_v * 2u32 <= n {
+        return av1_inv_recenter(ref_v, v)
+    }
+    return n - av1_inv_recenter(n - ref_v, v)
+}
+
+pub fn av1_gb_subexp(mut c: Av1GetBits, data: [u8], ref_v: i32, n: u32) -> i32 {
+    let off = 1i32 << n.to_i32()
+    return gb_subexp_u(mut c, data, (ref_v + off).to_u32(), (2u32 << n)).to_i32() - off
+}
+
+// ---- Header structs ----
+
+@derive(Copy)
+pub struct Av1WarpedMotionParams {
+    pub wm_type: u8,
+    pub matrix: [i32; 6],
+    pub alpha: i16,
+    pub beta: i16,
+    pub gamma: i16,
+    pub delta: i16,
+}
+
+pub fn av1_default_wm_params() -> Av1WarpedMotionParams {
+    return Av1WarpedMotionParams {
+        wm_type: AV1_WM_IDENTITY,
+        matrix: [0, 0, 65536, 0, 0, 65536],
+        alpha: 0i16,
+        beta: 0i16,
+        gamma: 0i16,
+        delta: 0i16,
+    }
+}
+
+@derive(Copy)
+pub struct Av1SeqHdr {
+    pub valid: bool,
+    pub profile: u8,
+    pub max_width: i32,
+    pub max_height: i32,
+    pub layout: u8,
+    pub pri: u8,
+    pub trc: u8,
+    pub mtrx: u8,
+    pub chr: u8,
+    pub hbd: u8, // 0=8bpc, 1=10bpc, 2=12bpc
+    pub color_range: u8,
+    pub num_operating_points: u8,
+    pub op_idc: [u16; 32],
+    pub op_dec_model_present: [u8; 32],
+    pub still_picture: bool,
+    pub reduced_still_picture_header: bool,
+    pub decoder_model_info_present: bool,
+    pub equal_picture_interval: bool,
+    pub buffer_removal_delay_length: i32,
+    pub frame_presentation_delay_length: i32,
+    pub width_n_bits: i32,
+    pub height_n_bits: i32,
+    pub frame_id_numbers_present: bool,
+    pub delta_frame_id_n_bits: i32,
+    pub frame_id_n_bits: i32,
+    pub sb128: u8,
+    pub filter_intra: bool,
+    pub intra_edge_filter: bool,
+    pub inter_intra: bool,
+    pub masked_compound: bool,
+    pub warped_motion: bool,
+    pub dual_filter: bool,
+    pub order_hint: bool,
+    pub jnt_comp: bool,
+    pub ref_frame_mvs: bool,
+    pub screen_content_tools: u8, // 0=off, 1=on, 2=adaptive
+    pub force_integer_mv: u8,     // 0=off, 1=on, 2=adaptive
+    pub order_hint_n_bits: i32,
+    pub super_res: bool,
+    pub cdef: bool,
+    pub restoration: bool,
+    pub ss_hor: u8,
+    pub ss_ver: u8,
+    pub monochrome: bool,
+    pub separate_uv_delta_q: bool,
+    pub film_grain_present: bool,
+}
+
+pub fn av1_seq_hdr_empty() -> Av1SeqHdr {
+    return Av1SeqHdr {
+        valid: false,
+        profile: 0u8,
+        max_width: 0,
+        max_height: 0,
+        layout: AV1_LAYOUT_I420,
+        pri: 2u8,
+        trc: 2u8,
+        mtrx: 2u8,
+        chr: 0u8,
+        hbd: 0u8,
+        color_range: 0u8,
+        num_operating_points: 1u8,
+        op_idc: [0u16; 32],
+        op_dec_model_present: [0u8; 32],
+        still_picture: false,
+        reduced_still_picture_header: false,
+        decoder_model_info_present: false,
+        equal_picture_interval: false,
+        buffer_removal_delay_length: 0,
+        frame_presentation_delay_length: 0,
+        width_n_bits: 0,
+        height_n_bits: 0,
+        frame_id_numbers_present: false,
+        delta_frame_id_n_bits: 0,
+        frame_id_n_bits: 0,
+        sb128: 0u8,
+        filter_intra: false,
+        intra_edge_filter: false,
+        inter_intra: false,
+        masked_compound: false,
+        warped_motion: false,
+        dual_filter: false,
+        order_hint: false,
+        jnt_comp: false,
+        ref_frame_mvs: false,
+        screen_content_tools: 0u8,
+        force_integer_mv: 0u8,
+        order_hint_n_bits: 0,
+        super_res: false,
+        cdef: false,
+        restoration: false,
+        ss_hor: 1u8,
+        ss_ver: 1u8,
+        monochrome: false,
+        separate_uv_delta_q: false,
+        film_grain_present: false,
+    }
+}
+
+@derive(Copy)
+pub struct Av1SegDataEntry {
+    pub delta_q: i16,
+    pub delta_lf_y_v: i8,
+    pub delta_lf_y_h: i8,
+    pub delta_lf_u: i8,
+    pub delta_lf_v: i8,
+    pub ref_idx: i8,
+    pub skip: u8,
+    pub globalmv: u8,
+}
+
+@derive(Copy)
+pub struct Av1SegDataSet {
+    pub d: [Av1SegDataEntry; 8],
+    pub preskip: bool,
+    pub last_active_segid: i8,
+}
+
+@derive(Copy)
+pub struct Av1FilmGrainData {
+    pub seed: u32,
+    pub num_y_points: i32,
+    pub y_points_val: [u8; 14],
+    pub y_points_scale: [u8; 14],
+    pub chroma_scaling_from_luma: bool,
+    pub num_uv_points: [i32; 2],
+    pub uv_points_val: [u8; 20],   // [pl * 10 + i]
+    pub uv_points_scale: [u8; 20], // [pl * 10 + i]
+    pub scaling_shift: i32,
+    pub ar_coeff_lag: i32,
+    pub ar_coeffs_y: [i8; 24],
+    pub ar_coeffs_uv: [i8; 56], // [pl * 28 + i]
+    pub ar_coeff_shift: i32,
+    pub grain_scale_shift: i32,
+    pub uv_mult: [i32; 2],
+    pub uv_luma_mult: [i32; 2],
+    pub uv_offset: [i32; 2],
+    pub overlap_flag: bool,
+    pub clip_to_restricted_range: bool,
+}
+
+pub fn av1_fg_data_empty() -> Av1FilmGrainData {
+    return Av1FilmGrainData {
+        seed: 0u32,
+        num_y_points: 0,
+        y_points_val: [0u8; 14],
+        y_points_scale: [0u8; 14],
+        chroma_scaling_from_luma: false,
+        num_uv_points: [0; 2],
+        uv_points_val: [0u8; 20],
+        uv_points_scale: [0u8; 20],
+        scaling_shift: 8,
+        ar_coeff_lag: 0,
+        ar_coeffs_y: [0i8; 24],
+        ar_coeffs_uv: [0i8; 56],
+        ar_coeff_shift: 6,
+        grain_scale_shift: 0,
+        uv_mult: [0; 2],
+        uv_luma_mult: [0; 2],
+        uv_offset: [0; 2],
+        overlap_flag: false,
+        clip_to_restricted_range: false,
+    }
+}
+
+@derive(Copy)
+pub struct Av1FrameHdr {
+    pub valid: bool,
+    pub frame_type: u8,
+    pub width0: i32, // coded width
+    pub width1: i32, // upscaled width
+    pub height: i32,
+    pub render_width: i32,
+    pub render_height: i32,
+    pub frame_offset: u8,
+    pub temporal_id: u8,
+    pub spatial_id: u8,
+    pub show_existing_frame: bool,
+    pub existing_frame_idx: u8,
+    pub frame_id: u32,
+    pub show_frame: bool,
+    pub showable_frame: bool,
+    pub error_resilient_mode: bool,
+    pub disable_cdf_update: bool,
+    pub allow_screen_content_tools: bool,
+    pub force_integer_mv: bool,
+    pub frame_size_override: bool,
+    pub primary_ref_frame: u8,
+    pub refresh_frame_flags: u8,
+    pub super_res_enabled: bool,
+    pub super_res_denom: i32,
+    pub allow_intrabc: bool,
+    pub frame_ref_short_signaling: bool,
+    pub refidx: [i8; 7],
+    pub hp: bool,
+    pub subpel_filter_mode: u8,
+    pub switchable_motion_mode: bool,
+    pub use_ref_frame_mvs: bool,
+    pub refresh_context: bool,
+    // tiling
+    pub tile_uniform: bool,
+    pub tile_n_bytes: u8,
+    pub tile_log2_cols: i32,
+    pub tile_cols: i32,
+    pub tile_log2_rows: i32,
+    pub tile_rows: i32,
+    pub tile_col_start_sb: [u16; 65],
+    pub tile_row_start_sb: [u16; 65],
+    pub tile_update: i32,
+    // quant
+    pub q_yac: i32,
+    pub q_ydc_delta: i32,
+    pub q_udc_delta: i32,
+    pub q_uac_delta: i32,
+    pub q_vdc_delta: i32,
+    pub q_vac_delta: i32,
+    pub q_qm: bool,
+    pub q_qm_y: i32,
+    pub q_qm_u: i32,
+    pub q_qm_v: i32,
+    // segmentation
+    pub seg_enabled: bool,
+    pub seg_update_map: bool,
+    pub seg_temporal: bool,
+    pub seg_update_data: bool,
+    pub seg_data: Av1SegDataSet,
+    pub seg_lossless: [bool; 8],
+    pub seg_qidx: [i32; 8],
+    pub all_lossless: bool,
+    // delta q / lf
+    pub delta_q_present: bool,
+    pub delta_q_res_log2: i32,
+    pub delta_lf_present: bool,
+    pub delta_lf_res_log2: i32,
+    pub delta_lf_multi: bool,
+    // loopfilter
+    pub lf_level_y0: i32,
+    pub lf_level_y1: i32,
+    pub lf_level_u: i32,
+    pub lf_level_v: i32,
+    pub lf_sharpness: i32,
+    pub lf_mode_ref_delta_enabled: bool,
+    pub lf_mode_ref_delta_update: bool,
+    pub lf_ref_delta: [i8; 8],
+    pub lf_mode_delta: [i8; 2],
+    // cdef
+    pub cdef_damping: i32,
+    pub cdef_n_bits: i32,
+    pub cdef_y_strength: [u8; 8],
+    pub cdef_uv_strength: [u8; 8],
+    // restoration
+    pub lr_type: [u8; 3],
+    pub lr_unit_size: [i32; 2],
+    // misc inter
+    pub txfm_mode: u8,
+    pub switchable_comp_refs: bool,
+    pub skip_mode_allowed: bool,
+    pub skip_mode_enabled: bool,
+    pub skip_mode_refs: [i8; 2],
+    pub warp_motion: bool,
+    pub reduced_txtp_set: bool,
+    pub gmv: [Av1WarpedMotionParams; 7],
+    // film grain
+    pub fg_present: bool,
+    pub fg_update: bool,
+    pub fg_data: Av1FilmGrainData,
+}
+
+pub fn av1_frame_hdr_empty() -> Av1FrameHdr {
+    let seg_e = Av1SegDataEntry {
+        delta_q: 0i16, delta_lf_y_v: 0i8, delta_lf_y_h: 0i8,
+        delta_lf_u: 0i8, delta_lf_v: 0i8, ref_idx: -1i8, skip: 0u8, globalmv: 0u8,
+    }
+    let wm = av1_default_wm_params()
+    return Av1FrameHdr {
+        valid: false,
+        frame_type: AV1_FRAME_KEY,
+        width0: 0, width1: 0, height: 0, render_width: 0, render_height: 0,
+        frame_offset: 0u8, temporal_id: 0u8, spatial_id: 0u8,
+        show_existing_frame: false, existing_frame_idx: 0u8, frame_id: 0u32,
+        show_frame: false, showable_frame: false, error_resilient_mode: false,
+        disable_cdf_update: false, allow_screen_content_tools: false,
+        force_integer_mv: false, frame_size_override: false,
+        primary_ref_frame: AV1_PRIMARY_REF_NONE, refresh_frame_flags: 0u8,
+        super_res_enabled: false, super_res_denom: 8,
+        allow_intrabc: false, frame_ref_short_signaling: false,
+        refidx: [0i8; 7], hp: false, subpel_filter_mode: 0u8,
+        switchable_motion_mode: false, use_ref_frame_mvs: false, refresh_context: false,
+        tile_uniform: true, tile_n_bytes: 0u8, tile_log2_cols: 0, tile_cols: 1,
+        tile_log2_rows: 0, tile_rows: 1,
+        tile_col_start_sb: [0u16; 65], tile_row_start_sb: [0u16; 65], tile_update: 0,
+        q_yac: 0, q_ydc_delta: 0, q_udc_delta: 0, q_uac_delta: 0, q_vdc_delta: 0, q_vac_delta: 0,
+        q_qm: false, q_qm_y: 0, q_qm_u: 0, q_qm_v: 0,
+        seg_enabled: false, seg_update_map: false, seg_temporal: false, seg_update_data: false,
+        seg_data: Av1SegDataSet { d: [seg_e; 8], preskip: false, last_active_segid: -1i8 },
+        seg_lossless: [false; 8], seg_qidx: [0; 8], all_lossless: false,
+        delta_q_present: false, delta_q_res_log2: 0,
+        delta_lf_present: false, delta_lf_res_log2: 0, delta_lf_multi: false,
+        lf_level_y0: 0, lf_level_y1: 0, lf_level_u: 0, lf_level_v: 0, lf_sharpness: 0,
+        lf_mode_ref_delta_enabled: false, lf_mode_ref_delta_update: false,
+        lf_ref_delta: [1i8, 0i8, 0i8, 0i8, -1i8, 0i8, -1i8, -1i8],
+        lf_mode_delta: [0i8, 0i8],
+        cdef_damping: 3, cdef_n_bits: 0, cdef_y_strength: [0u8; 8], cdef_uv_strength: [0u8; 8],
+        lr_type: [0u8; 3], lr_unit_size: [8, 8],
+        txfm_mode: AV1_TX_4X4_ONLY, switchable_comp_refs: false,
+        skip_mode_allowed: false, skip_mode_enabled: false, skip_mode_refs: [0i8; 2],
+        warp_motion: false, reduced_txtp_set: false,
+        gmv: [wm; 7],
+        fg_present: false, fg_update: false, fg_data: av1_fg_data_empty(),
+    }
+}
+
+@inline(always)
+pub fn av1_is_key_or_intra(hdr: Av1FrameHdr) -> bool {
+    return hdr.frame_type == AV1_FRAME_KEY || hdr.frame_type == AV1_FRAME_INTRA
+}
+
+@inline(always)
+pub fn av1_is_inter_or_switch(hdr: Av1FrameHdr) -> bool {
+    return hdr.frame_type == AV1_FRAME_INTER || hdr.frame_type == AV1_FRAME_SWITCH
+}
+
+@inline(always)
+pub fn av1_get_poc_diff(order_hint_n_bits: i32, poc0: i32, poc1: i32) -> i32 {
+    if order_hint_n_bits == 0 { return 0 }
+    let mask = 1 << (order_hint_n_bits - 1)
+    let diff = poc0 - poc1
+    return (diff & (mask - 1)) - (diff & mask)
+}
+
+priv fn tile_log2(sz: i32, tgt: i32) -> i32 {
+    let k: i32 = 0
+    while (sz << k) < tgt { k += 1 }
+    return k
+}
+
+// ---- Parse Sequence Header (dav1d/src/obu.c:parse_seq_hdr) ----
+
+pub fn av1_parse_seq_hdr(mut gb: Av1GetBits, data: [u8]) -> Option<Av1SeqHdr> {
+    let hdr = av1_seq_hdr_empty()
+    hdr.profile = av1_gb_bits(mut gb, data, 3).to_u8()
+    if hdr.profile > 2u8 { return .None }
+    hdr.still_picture = av1_gb_bit(mut gb, data) != 0u32
+    hdr.reduced_still_picture_header = av1_gb_bit(mut gb, data) != 0u32
+    if hdr.reduced_still_picture_header && !hdr.still_picture { return .None }
+
+    if hdr.reduced_still_picture_header {
+        hdr.num_operating_points = 1u8
+        let _ = av1_gb_bits(mut gb, data, 5)
+    } else {
+        let timing_info = av1_gb_bit(mut gb, data) != 0u32
+        if timing_info {
+            let _ = av1_gb_bits(mut gb, data, 32)
+            let _ = av1_gb_bits(mut gb, data, 32)
+            hdr.equal_picture_interval = av1_gb_bit(mut gb, data) != 0u32
+            if hdr.equal_picture_interval {
+                let n = av1_gb_vlc(mut gb, data)
+                if n == 0xffffffffu32 { return .None }
+            }
+            hdr.decoder_model_info_present = av1_gb_bit(mut gb, data) != 0u32
+            if hdr.decoder_model_info_present {
+                let enc_dec_len = av1_gb_bits(mut gb, data, 5).to_i32() + 1
+                let _ = av1_gb_bits(mut gb, data, 32)
+                hdr.buffer_removal_delay_length = av1_gb_bits(mut gb, data, 5).to_i32() + 1
+                hdr.frame_presentation_delay_length = av1_gb_bits(mut gb, data, 5).to_i32() + 1
+                // stash enc_dec_len temporarily in width_n_bits
+                hdr.width_n_bits = enc_dec_len
+            }
+        }
+        let enc_dec_len = hdr.width_n_bits
+        let disp_model = av1_gb_bit(mut gb, data) != 0u32
+        hdr.num_operating_points = (av1_gb_bits(mut gb, data, 5) + 1u32).to_u8()
+        for i in 0..hdr.num_operating_points.to_u64() {
+            let idc = av1_gb_bits(mut gb, data, 12).to_u16()
+            hdr.op_idc[i] = idc
+            let major = 2u32 + av1_gb_bits(mut gb, data, 3)
+            let _minor = av1_gb_bits(mut gb, data, 2)
+            if major > 3u32 {
+                let _tier = av1_gb_bit(mut gb, data)
+            }
+            if hdr.decoder_model_info_present {
+                let pres = av1_gb_bit(mut gb, data)
+                hdr.op_dec_model_present[i] = pres.to_u8()
+                if pres != 0u32 {
+                    let _ = av1_gb_bits(mut gb, data, enc_dec_len)
+                    let _ = av1_gb_bits(mut gb, data, enc_dec_len)
+                    let _ = av1_gb_bit(mut gb, data)
+                }
+            }
+            if disp_model {
+                if av1_gb_bit(mut gb, data) != 0u32 {
+                    let _ = av1_gb_bits(mut gb, data, 4)
+                }
+            }
+        }
+    }
+
+    hdr.width_n_bits = av1_gb_bits(mut gb, data, 4).to_i32() + 1
+    hdr.height_n_bits = av1_gb_bits(mut gb, data, 4).to_i32() + 1
+    hdr.max_width = av1_gb_bits(mut gb, data, hdr.width_n_bits).to_i32() + 1
+    hdr.max_height = av1_gb_bits(mut gb, data, hdr.height_n_bits).to_i32() + 1
+
+    if !hdr.reduced_still_picture_header {
+        hdr.frame_id_numbers_present = av1_gb_bit(mut gb, data) != 0u32
+        if hdr.frame_id_numbers_present {
+            hdr.delta_frame_id_n_bits = av1_gb_bits(mut gb, data, 4).to_i32() + 2
+            hdr.frame_id_n_bits = av1_gb_bits(mut gb, data, 3).to_i32() + hdr.delta_frame_id_n_bits + 1
+        }
+    }
+
+    hdr.sb128 = av1_gb_bit(mut gb, data).to_u8()
+    hdr.filter_intra = av1_gb_bit(mut gb, data) != 0u32
+    hdr.intra_edge_filter = av1_gb_bit(mut gb, data) != 0u32
+    if hdr.reduced_still_picture_header {
+        hdr.screen_content_tools = 2u8
+        hdr.force_integer_mv = 2u8
+    } else {
+        hdr.inter_intra = av1_gb_bit(mut gb, data) != 0u32
+        hdr.masked_compound = av1_gb_bit(mut gb, data) != 0u32
+        hdr.warped_motion = av1_gb_bit(mut gb, data) != 0u32
+        hdr.dual_filter = av1_gb_bit(mut gb, data) != 0u32
+        hdr.order_hint = av1_gb_bit(mut gb, data) != 0u32
+        if hdr.order_hint {
+            hdr.jnt_comp = av1_gb_bit(mut gb, data) != 0u32
+            hdr.ref_frame_mvs = av1_gb_bit(mut gb, data) != 0u32
+        }
+        hdr.screen_content_tools = if av1_gb_bit(mut gb, data) != 0u32 {
+            2u8
+        } else {
+            av1_gb_bit(mut gb, data).to_u8()
+        }
+        hdr.force_integer_mv = if hdr.screen_content_tools != 0u8 {
+            if av1_gb_bit(mut gb, data) != 0u32 { 2u8 } else { av1_gb_bit(mut gb, data).to_u8() }
+        } else {
+            2u8
+        }
+        if hdr.order_hint {
+            hdr.order_hint_n_bits = av1_gb_bits(mut gb, data, 3).to_i32() + 1
+        }
+    }
+    hdr.super_res = av1_gb_bit(mut gb, data) != 0u32
+    hdr.cdef = av1_gb_bit(mut gb, data) != 0u32
+    hdr.restoration = av1_gb_bit(mut gb, data) != 0u32
+
+    hdr.hbd = av1_gb_bit(mut gb, data).to_u8()
+    if hdr.profile == 2u8 && hdr.hbd != 0u8 {
+        hdr.hbd += av1_gb_bit(mut gb, data).to_u8()
+    }
+    if hdr.profile != 1u8 {
+        hdr.monochrome = av1_gb_bit(mut gb, data) != 0u32
+    }
+    let color_desc = av1_gb_bit(mut gb, data) != 0u32
+    if color_desc {
+        hdr.pri = av1_gb_bits(mut gb, data, 8).to_u8()
+        hdr.trc = av1_gb_bits(mut gb, data, 8).to_u8()
+        hdr.mtrx = av1_gb_bits(mut gb, data, 8).to_u8()
+    }
+    hdr.ss_hor = 0u8
+    hdr.ss_ver = 0u8
+    if hdr.monochrome {
+        hdr.color_range = av1_gb_bit(mut gb, data).to_u8()
+        hdr.layout = AV1_LAYOUT_I400
+        hdr.ss_hor = 1u8
+        hdr.ss_ver = 1u8
+        hdr.chr = 0u8
+    } else if hdr.pri == 1u8 && hdr.trc == 13u8 && hdr.mtrx == 0u8 {
+        hdr.layout = AV1_LAYOUT_I444
+        hdr.color_range = 1u8
+    } else {
+        hdr.color_range = av1_gb_bit(mut gb, data).to_u8()
+        if hdr.profile == 0u8 {
+            hdr.layout = AV1_LAYOUT_I420
+            hdr.ss_hor = 1u8
+            hdr.ss_ver = 1u8
+        } else if hdr.profile == 1u8 {
+            hdr.layout = AV1_LAYOUT_I444
+        } else {
+            if hdr.hbd == 2u8 {
+                hdr.ss_hor = av1_gb_bit(mut gb, data).to_u8()
+                if hdr.ss_hor != 0u8 {
+                    hdr.ss_ver = av1_gb_bit(mut gb, data).to_u8()
+                }
+            } else {
+                hdr.ss_hor = 1u8
+            }
+            hdr.layout = if hdr.ss_hor != 0u8 {
+                if hdr.ss_ver != 0u8 { AV1_LAYOUT_I420 } else { AV1_LAYOUT_I422 }
+            } else {
+                AV1_LAYOUT_I444
+            }
+        }
+        hdr.chr = if (hdr.ss_hor & hdr.ss_ver) != 0u8 {
+            av1_gb_bits(mut gb, data, 2).to_u8()
+        } else {
+            0u8
+        }
+    }
+    if !hdr.monochrome {
+        hdr.separate_uv_delta_q = av1_gb_bit(mut gb, data) != 0u32
+    }
+    hdr.film_grain_present = av1_gb_bit(mut gb, data) != 0u32
+    let _trailing = av1_gb_bit(mut gb, data)
+    if gb.error { return .None }
+    hdr.valid = true
+    return .Some(hdr)
+}
+
+// ---- Parse Frame Header (dav1d/src/obu.c:parse_frame_hdr) ----
+
+priv fn read_frame_size(
+    seqhdr: Av1SeqHdr,
+    mut hdr: Av1FrameHdr,
+    ref_hdrs: [Av1FrameHdr],
+    mut gb: Av1GetBits,
+    data: [u8],
+    use_ref: bool,
+) -> bool {
+    if use_ref {
+        for i in 0u64..7u64 {
+            if av1_gb_bit(mut gb, data) != 0u32 {
+                let rslot = hdr.refidx[i].to_u64()
+                if !ref_hdrs[rslot].valid { return false }
+                hdr.width1 = ref_hdrs[rslot].width1
+                hdr.height = ref_hdrs[rslot].height
+                if hdr.width1 > seqhdr.max_width || hdr.height > seqhdr.max_height {
+                    return false
+                }
+                hdr.render_width = ref_hdrs[rslot].render_width
+                hdr.render_height = ref_hdrs[rslot].render_height
+                hdr.super_res_enabled = seqhdr.super_res && (av1_gb_bit(mut gb, data) != 0u32)
+                if hdr.super_res_enabled {
+                    let d = 9 + av1_gb_bits(mut gb, data, 3).to_i32()
+                    hdr.super_res_denom = d
+                    hdr.width0 = av1_imax((hdr.width1 * 8 + (d >> 1)) / d, av1_imin(16, hdr.width1))
+                } else {
+                    hdr.super_res_denom = 8
+                    hdr.width0 = hdr.width1
+                }
+                return true
+            }
+        }
+    }
+
+    if hdr.frame_size_override {
+        hdr.width1 = av1_gb_bits(mut gb, data, seqhdr.width_n_bits).to_i32() + 1
+        hdr.height = av1_gb_bits(mut gb, data, seqhdr.height_n_bits).to_i32() + 1
+        if hdr.width1 > seqhdr.max_width || hdr.height > seqhdr.max_height { return false }
+    } else {
+        hdr.width1 = seqhdr.max_width
+        hdr.height = seqhdr.max_height
+    }
+    hdr.super_res_enabled = seqhdr.super_res && (av1_gb_bit(mut gb, data) != 0u32)
+    if hdr.super_res_enabled {
+        let d = 9 + av1_gb_bits(mut gb, data, 3).to_i32()
+        hdr.super_res_denom = d
+        hdr.width0 = av1_imax((hdr.width1 * 8 + (d >> 1)) / d, av1_imin(16, hdr.width1))
+    } else {
+        hdr.super_res_denom = 8
+        hdr.width0 = hdr.width1
+    }
+    if av1_gb_bit(mut gb, data) != 0u32 {
+        hdr.render_width = av1_gb_bits(mut gb, data, 16).to_i32() + 1
+        hdr.render_height = av1_gb_bits(mut gb, data, 16).to_i32() + 1
+    } else {
+        hdr.render_width = hdr.width1
+        hdr.render_height = hdr.height
+    }
+    return true
+}
+
+pub fn av1_parse_frame_hdr(
+    seqhdr: Av1SeqHdr,
+    ref_hdrs: [Av1FrameHdr],
+    temporal_id: u8,
+    spatial_id: u8,
+    mut gb: Av1GetBits,
+    data: [u8],
+) -> Option<Av1FrameHdr> {
+    let hdr = av1_frame_hdr_empty()
+    hdr.temporal_id = temporal_id
+    hdr.spatial_id = spatial_id
+
+    if !seqhdr.reduced_still_picture_header {
+        hdr.show_existing_frame = av1_gb_bit(mut gb, data) != 0u32
+    }
+    if hdr.show_existing_frame {
+        hdr.existing_frame_idx = av1_gb_bits(mut gb, data, 3).to_u8()
+        if seqhdr.decoder_model_info_present && !seqhdr.equal_picture_interval {
+            let _ = av1_gb_bits(mut gb, data, seqhdr.frame_presentation_delay_length)
+        }
+        if seqhdr.frame_id_numbers_present {
+            hdr.frame_id = av1_gb_bits(mut gb, data, seqhdr.frame_id_n_bits)
+            let rh = ref_hdrs[hdr.existing_frame_idx.to_u64()]
+            if !rh.valid || rh.frame_id != hdr.frame_id { return .None }
+        }
+        if gb.error { return .None }
+        hdr.valid = true
+        return .Some(hdr)
+    }
+
+    if seqhdr.reduced_still_picture_header {
+        hdr.frame_type = AV1_FRAME_KEY
+        hdr.show_frame = true
+    } else {
+        hdr.frame_type = av1_gb_bits(mut gb, data, 2).to_u8()
+        hdr.show_frame = av1_gb_bit(mut gb, data) != 0u32
+    }
+    if hdr.show_frame {
+        if seqhdr.decoder_model_info_present && !seqhdr.equal_picture_interval {
+            let _ = av1_gb_bits(mut gb, data, seqhdr.frame_presentation_delay_length)
+        }
+        hdr.showable_frame = hdr.frame_type != AV1_FRAME_KEY
+    } else {
+        hdr.showable_frame = av1_gb_bit(mut gb, data) != 0u32
+    }
+    hdr.error_resilient_mode = (hdr.frame_type == AV1_FRAME_KEY && hdr.show_frame)
+        || hdr.frame_type == AV1_FRAME_SWITCH
+        || seqhdr.reduced_still_picture_header
+        || (av1_gb_bit(mut gb, data) != 0u32)
+
+    hdr.disable_cdf_update = av1_gb_bit(mut gb, data) != 0u32
+    hdr.allow_screen_content_tools = if seqhdr.screen_content_tools == 2u8 {
+        av1_gb_bit(mut gb, data) != 0u32
+    } else {
+        seqhdr.screen_content_tools != 0u8
+    }
+    if hdr.allow_screen_content_tools {
+        hdr.force_integer_mv = if seqhdr.force_integer_mv == 2u8 {
+            av1_gb_bit(mut gb, data) != 0u32
+        } else {
+            seqhdr.force_integer_mv != 0u8
+        }
+    }
+    if av1_is_key_or_intra(hdr) {
+        hdr.force_integer_mv = true
+    }
+    if seqhdr.frame_id_numbers_present {
+        hdr.frame_id = av1_gb_bits(mut gb, data, seqhdr.frame_id_n_bits)
+    }
+    if !seqhdr.reduced_still_picture_header {
+        hdr.frame_size_override = if hdr.frame_type == AV1_FRAME_SWITCH {
+            true
+        } else {
+            av1_gb_bit(mut gb, data) != 0u32
+        }
+    }
+    if seqhdr.order_hint {
+        hdr.frame_offset = av1_gb_bits(mut gb, data, seqhdr.order_hint_n_bits).to_u8()
+    }
+    hdr.primary_ref_frame = if !hdr.error_resilient_mode && av1_is_inter_or_switch(hdr) {
+        av1_gb_bits(mut gb, data, 3).to_u8()
+    } else {
+        AV1_PRIMARY_REF_NONE
+    }
+
+    if seqhdr.decoder_model_info_present {
+        if av1_gb_bit(mut gb, data) != 0u32 {
+            for i in 0..seqhdr.num_operating_points.to_u64() {
+                if seqhdr.op_dec_model_present[i] != 0u8 {
+                    let idc = seqhdr.op_idc[i]
+                    let in_t = ((idc >> hdr.temporal_id.to_u16()) & 1u16) != 0u16
+                    let in_s = ((idc >> (hdr.spatial_id.to_u16() + 8u16)) & 1u16) != 0u16
+                    if idc == 0u16 || (in_t && in_s) {
+                        let _ = av1_gb_bits(mut gb, data, seqhdr.buffer_removal_delay_length)
+                    }
+                }
+            }
+        }
+    }
+
+    if av1_is_key_or_intra(hdr) {
+        hdr.refresh_frame_flags = if hdr.frame_type == AV1_FRAME_KEY && hdr.show_frame {
+            0xffu8
+        } else {
+            av1_gb_bits(mut gb, data, 8).to_u8()
+        }
+        if hdr.refresh_frame_flags != 0xffu8 && hdr.error_resilient_mode && seqhdr.order_hint {
+            for _i in 0..8 {
+                let _ = av1_gb_bits(mut gb, data, seqhdr.order_hint_n_bits)
+            }
+        }
+        if !read_frame_size(seqhdr, mut hdr, ref_hdrs, mut gb, data, false) { return .None }
+        if hdr.allow_screen_content_tools && hdr.width0 == hdr.width1 {
+            hdr.allow_intrabc = av1_gb_bit(mut gb, data) != 0u32
+        }
+    } else {
+        hdr.refresh_frame_flags = if hdr.frame_type == AV1_FRAME_SWITCH {
+            0xffu8
+        } else {
+            av1_gb_bits(mut gb, data, 8).to_u8()
+        }
+        if hdr.error_resilient_mode && seqhdr.order_hint {
+            for _i in 0..8 {
+                let _ = av1_gb_bits(mut gb, data, seqhdr.order_hint_n_bits)
+            }
+        }
+        if seqhdr.order_hint {
+            hdr.frame_ref_short_signaling = av1_gb_bit(mut gb, data) != 0u32
+            if hdr.frame_ref_short_signaling {
+                hdr.refidx[0] = av1_gb_bits(mut gb, data, 3).to_i8()
+                hdr.refidx[1] = -1i8
+                hdr.refidx[2] = -1i8
+                hdr.refidx[3] = av1_gb_bits(mut gb, data, 3).to_i8()
+                let foff: [i32; 8] = [0; 8]
+                let earliest_ref: i32 = -1
+                let earliest_off: i32 = 2147483647
+                for i in 0u64..8u64 {
+                    if !ref_hdrs[i].valid { return .None }
+                    let diff = av1_get_poc_diff(
+                        seqhdr.order_hint_n_bits,
+                        ref_hdrs[i].frame_offset.to_i32(),
+                        hdr.frame_offset.to_i32(),
+                    )
+                    foff[i] = diff
+                    if diff < earliest_off {
+                        earliest_off = diff
+                        earliest_ref = i.to_i32()
+                    }
+                }
+                let used_val: i32 = -2147483647 - 1 // INT_MIN
+                foff[hdr.refidx[0].to_u64()] = used_val
+                foff[hdr.refidx[3].to_u64()] = used_val
+
+                let ridx: i32 = -1
+                let latest_off: i32 = 0
+                for i in 0u64..8u64 {
+                    if foff[i] >= latest_off {
+                        latest_off = foff[i]
+                        ridx = i.to_i32()
+                    }
+                }
+                if ridx >= 0 { foff[ridx.to_u64()] = used_val }
+                hdr.refidx[6] = ridx.to_i8()
+
+                for i in 4u64..6u64 {
+                    let e_off: u32 = 255u32
+                    let rj: i32 = -1
+                    for j in 0u64..8u64 {
+                        let h_u: u32 = foff[j].to_u32()
+                        if h_u < e_off {
+                            e_off = h_u
+                            rj = j.to_i32()
+                        }
+                    }
+                    if rj >= 0 { foff[rj.to_u64()] = used_val }
+                    hdr.refidx[i] = rj.to_i8()
+                }
+
+                for i in 1u64..7u64 {
+                    if hdr.refidx[i] < 0i8 {
+                        let l_off: u32 = 0xffffff00u32
+                        let rj: i32 = -1
+                        for j in 0u64..8u64 {
+                            let h_u: u32 = foff[j].to_u32()
+                            if h_u >= l_off {
+                                l_off = h_u
+                                rj = j.to_i32()
+                            }
+                        }
+                        if rj >= 0 {
+                            foff[rj.to_u64()] = used_val
+                            hdr.refidx[i] = rj.to_i8()
+                        } else {
+                            hdr.refidx[i] = earliest_ref.to_i8()
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0u64..7u64 {
+            if !hdr.frame_ref_short_signaling {
+                hdr.refidx[i] = av1_gb_bits(mut gb, data, 3).to_i8()
+            }
+            if seqhdr.frame_id_numbers_present {
+                let d_id = av1_gb_bits(mut gb, data, seqhdr.delta_frame_id_n_bits) + 1u32
+                let mask = (1u32 << seqhdr.frame_id_n_bits.to_u32()) - 1u32
+                let r_id = (hdr.frame_id + (1u32 << seqhdr.frame_id_n_bits.to_u32()) - d_id) & mask
+                let rh = ref_hdrs[hdr.refidx[i].to_u64()]
+                if !rh.valid || rh.frame_id != r_id { return .None }
+            }
+        }
+        let use_ref = !hdr.error_resilient_mode && hdr.frame_size_override
+        if !read_frame_size(seqhdr, mut hdr, ref_hdrs, mut gb, data, use_ref) { return .None }
+        if !hdr.force_integer_mv {
+            hdr.hp = av1_gb_bit(mut gb, data) != 0u32
+        }
+        hdr.subpel_filter_mode = if av1_gb_bit(mut gb, data) != 0u32 {
+            AV1_FILTER_SWITCHABLE
+        } else {
+            av1_gb_bits(mut gb, data, 2).to_u8()
+        }
+        hdr.switchable_motion_mode = av1_gb_bit(mut gb, data) != 0u32
+        if !hdr.error_resilient_mode && seqhdr.ref_frame_mvs && seqhdr.order_hint && av1_is_inter_or_switch(hdr) {
+            hdr.use_ref_frame_mvs = av1_gb_bit(mut gb, data) != 0u32
+        }
+    }
+
+    if !seqhdr.reduced_still_picture_header && !hdr.disable_cdf_update {
+        hdr.refresh_context = av1_gb_bit(mut gb, data) == 0u32
+    }
+
+    // Tile data
+    hdr.tile_uniform = av1_gb_bit(mut gb, data) != 0u32
+    let sbsz_log2 = 6 + seqhdr.sb128.to_i32()
+    let sbsz_min1 = (1 << sbsz_log2) - 1
+    let sbw = (hdr.width0 + sbsz_min1) >> sbsz_log2
+    let sbh = (hdr.height + sbsz_min1) >> sbsz_log2
+    let max_tile_w_sb = 4096 >> sbsz_log2
+    let max_tile_area_sb = (4096 * 2304) >> (2 * sbsz_log2)
+    let min_l2_cols = tile_log2(max_tile_w_sb, sbw)
+    let max_l2_cols = tile_log2(1, av1_imin(sbw, 64))
+    let max_l2_rows = tile_log2(1, av1_imin(sbh, 64))
+    let min_l2_tiles = av1_imax(tile_log2(max_tile_area_sb, sbw * sbh), min_l2_cols)
+
+    if hdr.tile_uniform {
+        let l2c = min_l2_cols
+        while l2c < max_l2_cols && av1_gb_bit(mut gb, data) != 0u32 { l2c += 1 }
+        hdr.tile_log2_cols = l2c
+        let tw = 1 + ((sbw - 1) >> l2c)
+        let cols: i32 = 0
+        let sbx: i32 = 0
+        while sbx < sbw {
+            hdr.tile_col_start_sb[cols.to_u64()] = sbx.to_u16()
+            sbx += tw
+            cols += 1
+        }
+        hdr.tile_cols = cols
+        let min_l2_rows = av1_imax(min_l2_tiles - l2c, 0)
+        let l2r = min_l2_rows
+        while l2r < max_l2_rows && av1_gb_bit(mut gb, data) != 0u32 { l2r += 1 }
+        hdr.tile_log2_rows = l2r
+        let th = 1 + ((sbh - 1) >> l2r)
+        let rows: i32 = 0
+        let sby: i32 = 0
+        while sby < sbh {
+            hdr.tile_row_start_sb[rows.to_u64()] = sby.to_u16()
+            sby += th
+            rows += 1
+        }
+        hdr.tile_rows = rows
+    } else {
+        let cols: i32 = 0
+        let widest: i32 = 0
+        let m_area = sbw * sbh
+        let sbx: i32 = 0
+        while sbx < sbw && cols < 64 {
+            let tw_sb = av1_imin(sbw - sbx, max_tile_w_sb)
+            let tw = if tw_sb > 1 { 1 + av1_gb_uniform(mut gb, data, tw_sb.to_u32()).to_i32() } else { 1 }
+            hdr.tile_col_start_sb[cols.to_u64()] = sbx.to_u16()
+            sbx += tw
+            widest = av1_imax(widest, tw)
+            cols += 1
+        }
+        hdr.tile_cols = cols
+        hdr.tile_log2_cols = tile_log2(1, cols)
+        if min_l2_tiles > 0 { m_area = m_area >> (min_l2_tiles + 1) }
+        let max_tile_h_sb = av1_imax(m_area / widest, 1)
+        let rows: i32 = 0
+        let sby: i32 = 0
+        while sby < sbh && rows < 64 {
+            let th_sb = av1_imin(sbh - sby, max_tile_h_sb)
+            let th = if th_sb > 1 { 1 + av1_gb_uniform(mut gb, data, th_sb.to_u32()).to_i32() } else { 1 }
+            hdr.tile_row_start_sb[rows.to_u64()] = sby.to_u16()
+            sby += th
+            rows += 1
+        }
+        hdr.tile_rows = rows
+        hdr.tile_log2_rows = tile_log2(1, rows)
+    }
+    hdr.tile_col_start_sb[hdr.tile_cols.to_u64()] = sbw.to_u16()
+    hdr.tile_row_start_sb[hdr.tile_rows.to_u64()] = sbh.to_u16()
+    if hdr.tile_log2_cols != 0 || hdr.tile_log2_rows != 0 {
+        hdr.tile_update = av1_gb_bits(mut gb, data, hdr.tile_log2_cols + hdr.tile_log2_rows).to_i32()
+        if hdr.tile_update >= hdr.tile_cols * hdr.tile_rows { return .None }
+        hdr.tile_n_bytes = (av1_gb_bits(mut gb, data, 2) + 1u32).to_u8()
+    }
+
+    // Quant data
+    hdr.q_yac = av1_gb_bits(mut gb, data, 8).to_i32()
+    if av1_gb_bit(mut gb, data) != 0u32 { hdr.q_ydc_delta = av1_gb_sbits(mut gb, data, 7) }
+    if !seqhdr.monochrome {
+        let diff_uv = if seqhdr.separate_uv_delta_q { av1_gb_bit(mut gb, data) != 0u32 } else { false }
+        if av1_gb_bit(mut gb, data) != 0u32 { hdr.q_udc_delta = av1_gb_sbits(mut gb, data, 7) }
+        if av1_gb_bit(mut gb, data) != 0u32 { hdr.q_uac_delta = av1_gb_sbits(mut gb, data, 7) }
+        if diff_uv {
+            if av1_gb_bit(mut gb, data) != 0u32 { hdr.q_vdc_delta = av1_gb_sbits(mut gb, data, 7) }
+            if av1_gb_bit(mut gb, data) != 0u32 { hdr.q_vac_delta = av1_gb_sbits(mut gb, data, 7) }
+        } else {
+            hdr.q_vdc_delta = hdr.q_udc_delta
+            hdr.q_vac_delta = hdr.q_uac_delta
+        }
+    }
+    hdr.q_qm = av1_gb_bit(mut gb, data) != 0u32
+    if hdr.q_qm {
+        hdr.q_qm_y = av1_gb_bits(mut gb, data, 4).to_i32()
+        hdr.q_qm_u = av1_gb_bits(mut gb, data, 4).to_i32()
+        hdr.q_qm_v = if seqhdr.separate_uv_delta_q {
+            av1_gb_bits(mut gb, data, 4).to_i32()
+        } else {
+            hdr.q_qm_u
+        }
+    }
+
+    // Segmentation
+    hdr.seg_enabled = av1_gb_bit(mut gb, data) != 0u32
+    if hdr.seg_enabled {
+        if hdr.primary_ref_frame == AV1_PRIMARY_REF_NONE {
+            hdr.seg_update_map = true
+            hdr.seg_update_data = true
+        } else {
+            hdr.seg_update_map = av1_gb_bit(mut gb, data) != 0u32
+            if hdr.seg_update_map {
+                hdr.seg_temporal = av1_gb_bit(mut gb, data) != 0u32
+            }
+            hdr.seg_update_data = av1_gb_bit(mut gb, data) != 0u32
+        }
+        if hdr.seg_update_data {
+            hdr.seg_data.last_active_segid = -1i8
+            hdr.seg_data.preskip = false
+            for i in 0u64..8u64 {
+                let s = hdr.seg_data.d[i]
+                if av1_gb_bit(mut gb, data) != 0u32 {
+                    s.delta_q = av1_gb_sbits(mut gb, data, 9).to_i16()
+                    hdr.seg_data.last_active_segid = i.to_i8()
+                }
+                if av1_gb_bit(mut gb, data) != 0u32 {
+                    s.delta_lf_y_v = av1_gb_sbits(mut gb, data, 7).to_i8()
+                    hdr.seg_data.last_active_segid = i.to_i8()
+                }
+                if av1_gb_bit(mut gb, data) != 0u32 {
+                    s.delta_lf_y_h = av1_gb_sbits(mut gb, data, 7).to_i8()
+                    hdr.seg_data.last_active_segid = i.to_i8()
+                }
+                if av1_gb_bit(mut gb, data) != 0u32 {
+                    s.delta_lf_u = av1_gb_sbits(mut gb, data, 7).to_i8()
+                    hdr.seg_data.last_active_segid = i.to_i8()
+                }
+                if av1_gb_bit(mut gb, data) != 0u32 {
+                    s.delta_lf_v = av1_gb_sbits(mut gb, data, 7).to_i8()
+                    hdr.seg_data.last_active_segid = i.to_i8()
+                }
+                if av1_gb_bit(mut gb, data) != 0u32 {
+                    s.ref_idx = av1_gb_bits(mut gb, data, 3).to_i8()
+                    hdr.seg_data.last_active_segid = i.to_i8()
+                    hdr.seg_data.preskip = true
+                } else {
+                    s.ref_idx = -1i8
+                }
+                s.skip = av1_gb_bit(mut gb, data).to_u8()
+                if s.skip != 0u8 {
+                    hdr.seg_data.last_active_segid = i.to_i8()
+                    hdr.seg_data.preskip = true
+                }
+                s.globalmv = av1_gb_bit(mut gb, data).to_u8()
+                if s.globalmv != 0u8 {
+                    hdr.seg_data.last_active_segid = i.to_i8()
+                    hdr.seg_data.preskip = true
+                }
+                hdr.seg_data.d[i] = s
+            }
+        } else {
+            let pri_ref = hdr.refidx[hdr.primary_ref_frame.to_u64()].to_u64()
+            if !ref_hdrs[pri_ref].valid { return .None }
+            hdr.seg_data = ref_hdrs[pri_ref].seg_data
+        }
+    }
+
+    // Delta Q / LF
+    if hdr.q_yac != 0 {
+        hdr.delta_q_present = av1_gb_bit(mut gb, data) != 0u32
+        if hdr.delta_q_present {
+            hdr.delta_q_res_log2 = av1_gb_bits(mut gb, data, 2).to_i32()
+            if !hdr.allow_intrabc {
+                hdr.delta_lf_present = av1_gb_bit(mut gb, data) != 0u32
+                if hdr.delta_lf_present {
+                    hdr.delta_lf_res_log2 = av1_gb_bits(mut gb, data, 2).to_i32()
+                    hdr.delta_lf_multi = av1_gb_bit(mut gb, data) != 0u32
+                }
+            }
+        }
+    }
+
+    // Lossless flags
+    let delta_ll = hdr.q_ydc_delta == 0 && hdr.q_udc_delta == 0 && hdr.q_uac_delta == 0
+        && hdr.q_vdc_delta == 0 && hdr.q_vac_delta == 0
+    hdr.all_lossless = true
+    for i in 0u64..8u64 {
+        let qi = if hdr.seg_enabled {
+            av1_iclip_u8(hdr.q_yac + hdr.seg_data.d[i].delta_q.to_i32())
+        } else {
+            hdr.q_yac
+        }
+        hdr.seg_qidx[i] = qi
+        hdr.seg_lossless[i] = qi == 0 && delta_ll
+        if !hdr.seg_lossless[i] { hdr.all_lossless = false }
+    }
+
+    // Loopfilter
+    if hdr.all_lossless || hdr.allow_intrabc {
+        hdr.lf_mode_ref_delta_enabled = true
+        hdr.lf_mode_ref_delta_update = true
+    } else {
+        hdr.lf_level_y0 = av1_gb_bits(mut gb, data, 6).to_i32()
+        hdr.lf_level_y1 = av1_gb_bits(mut gb, data, 6).to_i32()
+        if !seqhdr.monochrome && (hdr.lf_level_y0 != 0 || hdr.lf_level_y1 != 0) {
+            hdr.lf_level_u = av1_gb_bits(mut gb, data, 6).to_i32()
+            hdr.lf_level_v = av1_gb_bits(mut gb, data, 6).to_i32()
+        }
+        hdr.lf_sharpness = av1_gb_bits(mut gb, data, 3).to_i32()
+        if hdr.primary_ref_frame != AV1_PRIMARY_REF_NONE {
+            let rslot = hdr.refidx[hdr.primary_ref_frame.to_u64()].to_u64()
+            if !ref_hdrs[rslot].valid { return .None }
+            hdr.lf_ref_delta = ref_hdrs[rslot].lf_ref_delta
+            hdr.lf_mode_delta = ref_hdrs[rslot].lf_mode_delta
+        }
+        hdr.lf_mode_ref_delta_enabled = av1_gb_bit(mut gb, data) != 0u32
+        if hdr.lf_mode_ref_delta_enabled {
+            hdr.lf_mode_ref_delta_update = av1_gb_bit(mut gb, data) != 0u32
+            if hdr.lf_mode_ref_delta_update {
+                for i in 0u64..8u64 {
+                    if av1_gb_bit(mut gb, data) != 0u32 {
+                        hdr.lf_ref_delta[i] = av1_gb_sbits(mut gb, data, 7).to_i8()
+                    }
+                }
+                for i in 0u64..2u64 {
+                    if av1_gb_bit(mut gb, data) != 0u32 {
+                        hdr.lf_mode_delta[i] = av1_gb_sbits(mut gb, data, 7).to_i8()
+                    }
+                }
+            }
+        }
+    }
+
+    // CDEF
+    if !hdr.all_lossless && seqhdr.cdef && !hdr.allow_intrabc {
+        hdr.cdef_damping = av1_gb_bits(mut gb, data, 2).to_i32() + 3
+        hdr.cdef_n_bits = av1_gb_bits(mut gb, data, 2).to_i32()
+        let cnt = (1 << hdr.cdef_n_bits).to_u64()
+        for i in 0..cnt {
+            hdr.cdef_y_strength[i] = av1_gb_bits(mut gb, data, 6).to_u8()
+            if !seqhdr.monochrome {
+                hdr.cdef_uv_strength[i] = av1_gb_bits(mut gb, data, 6).to_u8()
+            }
+        }
+    }
+
+    // Loop restoration
+    if (!hdr.all_lossless || hdr.width0 != hdr.width1) && seqhdr.restoration && !hdr.allow_intrabc {
+        hdr.lr_type[0] = av1_gb_bits(mut gb, data, 2).to_u8()
+        if !seqhdr.monochrome {
+            hdr.lr_type[1] = av1_gb_bits(mut gb, data, 2).to_u8()
+            hdr.lr_type[2] = av1_gb_bits(mut gb, data, 2).to_u8()
+        }
+        if hdr.lr_type[0] != 0u8 || hdr.lr_type[1] != 0u8 || hdr.lr_type[2] != 0u8 {
+            hdr.lr_unit_size[0] = 6 + seqhdr.sb128.to_i32()
+            if av1_gb_bit(mut gb, data) != 0u32 {
+                hdr.lr_unit_size[0] += 1
+                if seqhdr.sb128 == 0u8 {
+                    hdr.lr_unit_size[0] += av1_gb_bit(mut gb, data).to_i32()
+                }
+            }
+            hdr.lr_unit_size[1] = hdr.lr_unit_size[0]
+            if (hdr.lr_type[1] != 0u8 || hdr.lr_type[2] != 0u8) && seqhdr.ss_hor == 1u8 && seqhdr.ss_ver == 1u8 {
+                hdr.lr_unit_size[1] -= av1_gb_bit(mut gb, data).to_i32()
+            }
+        } else {
+            hdr.lr_unit_size[0] = 8
+        }
+    }
+
+    if !hdr.all_lossless {
+        hdr.txfm_mode = if av1_gb_bit(mut gb, data) != 0u32 { AV1_TX_SWITCHABLE } else { AV1_TX_LARGEST }
+    }
+    if av1_is_inter_or_switch(hdr) {
+        hdr.switchable_comp_refs = av1_gb_bit(mut gb, data) != 0u32
+    }
+    if hdr.switchable_comp_refs && av1_is_inter_or_switch(hdr) && seqhdr.order_hint {
+        let poc = hdr.frame_offset.to_i32()
+        let off_before: i32 = -1
+        let off_after: i32 = -1
+        let off_before_idx: i32 = 0
+        let off_after_idx: i32 = 0
+        for i in 0u64..7u64 {
+            let rslot = hdr.refidx[i].to_u64()
+            if !ref_hdrs[rslot].valid { return .None }
+            let refpoc = ref_hdrs[rslot].frame_offset.to_i32()
+            let diff = av1_get_poc_diff(seqhdr.order_hint_n_bits, refpoc, poc)
+            if diff > 0 {
+                if off_after < 0 || av1_get_poc_diff(seqhdr.order_hint_n_bits, off_after, refpoc) > 0 {
+                    off_after = refpoc
+                    off_after_idx = i.to_i32()
+                }
+            } else if diff < 0 && (off_before < 0 || av1_get_poc_diff(seqhdr.order_hint_n_bits, refpoc, off_before) > 0) {
+                off_before = refpoc
+                off_before_idx = i.to_i32()
+            }
+        }
+        if off_before >= 0 && off_after >= 0 {
+            hdr.skip_mode_refs[0] = av1_imin(off_before_idx, off_after_idx).to_i8()
+            hdr.skip_mode_refs[1] = av1_imax(off_before_idx, off_after_idx).to_i8()
+            hdr.skip_mode_allowed = true
+        } else if off_before >= 0 {
+            let off_before2: i32 = -1
+            let off_before2_idx: i32 = 0
+            for i in 0u64..7u64 {
+                let rslot = hdr.refidx[i].to_u64()
+                if !ref_hdrs[rslot].valid { return .None }
+                let refpoc = ref_hdrs[rslot].frame_offset.to_i32()
+                if av1_get_poc_diff(seqhdr.order_hint_n_bits, refpoc, off_before) < 0 {
+                    if off_before2 < 0 || av1_get_poc_diff(seqhdr.order_hint_n_bits, refpoc, off_before2) > 0 {
+                        off_before2 = refpoc
+                        off_before2_idx = i.to_i32()
+                    }
+                }
+            }
+            if off_before2 >= 0 {
+                hdr.skip_mode_refs[0] = av1_imin(off_before_idx, off_before2_idx).to_i8()
+                hdr.skip_mode_refs[1] = av1_imax(off_before_idx, off_before2_idx).to_i8()
+                hdr.skip_mode_allowed = true
+            }
+        }
+    }
+    if hdr.skip_mode_allowed {
+        hdr.skip_mode_enabled = av1_gb_bit(mut gb, data) != 0u32
+    }
+    if !hdr.error_resilient_mode && av1_is_inter_or_switch(hdr) && seqhdr.warped_motion {
+        hdr.warp_motion = av1_gb_bit(mut gb, data) != 0u32
+    }
+    hdr.reduced_txtp_set = av1_gb_bit(mut gb, data) != 0u32
+
+    // Global motion
+    if av1_is_inter_or_switch(hdr) {
+        for i in 0u64..7u64 {
+            let wmt: u8 = if av1_gb_bit(mut gb, data) == 0u32 {
+                AV1_WM_IDENTITY
+            } else if av1_gb_bit(mut gb, data) != 0u32 {
+                AV1_WM_ROT_ZOOM
+            } else if av1_gb_bit(mut gb, data) != 0u32 {
+                AV1_WM_TRANSLATION
+            } else {
+                AV1_WM_AFFINE
+            }
+            let gm = av1_default_wm_params()
+            gm.wm_type = wmt
+            if wmt == AV1_WM_IDENTITY {
+                hdr.gmv[i] = gm
+                continue
+            }
+            let ref_gm = if hdr.primary_ref_frame == AV1_PRIMARY_REF_NONE {
+                av1_default_wm_params()
+            } else {
+                let pri = hdr.refidx[hdr.primary_ref_frame.to_u64()].to_u64()
+                if !ref_hdrs[pri].valid { return .None }
+                ref_hdrs[pri].gmv[i]
+            }
+            let bits: u32 = 0u32
+            let shift: i32 = 0
+            if wmt >= AV1_WM_ROT_ZOOM {
+                gm.matrix[2] = 65536 + 2 * av1_gb_subexp(mut gb, data, (ref_gm.matrix[2] - 65536) >> 1, 12u32)
+                gm.matrix[3] = 2 * av1_gb_subexp(mut gb, data, ref_gm.matrix[3] >> 1, 12u32)
+                bits = 12u32
+                shift = 10
+            } else {
+                let no_hp: i32 = if hdr.hp { 0 } else { 1 }
+                bits = (9 - no_hp).to_u32()
+                shift = 13 + no_hp
+            }
+            if wmt == AV1_WM_AFFINE {
+                gm.matrix[4] = 2 * av1_gb_subexp(mut gb, data, ref_gm.matrix[4] >> 1, 12u32)
+                gm.matrix[5] = 65536 + 2 * av1_gb_subexp(mut gb, data, (ref_gm.matrix[5] - 65536) >> 1, 12u32)
+            } else {
+                gm.matrix[4] = -gm.matrix[3]
+                gm.matrix[5] = gm.matrix[2]
+            }
+            gm.matrix[0] = av1_gb_subexp(mut gb, data, ref_gm.matrix[0] >> shift, bits) * (1 << shift)
+            gm.matrix[1] = av1_gb_subexp(mut gb, data, ref_gm.matrix[1] >> shift, bits) * (1 << shift)
+            hdr.gmv[i] = gm
+        }
+    }
+
+    // Film grain
+    if seqhdr.film_grain_present && (hdr.show_frame || hdr.showable_frame) {
+        hdr.fg_present = av1_gb_bit(mut gb, data) != 0u32
+        if hdr.fg_present {
+            let seed = av1_gb_bits(mut gb, data, 16)
+            hdr.fg_update = hdr.frame_type != AV1_FRAME_INTER || (av1_gb_bit(mut gb, data) != 0u32)
+            if !hdr.fg_update {
+                let ridx = av1_gb_bits(mut gb, data, 3).to_i8()
+                let found = false
+                for i in 0u64..7u64 {
+                    if hdr.refidx[i] == ridx { found = true; break }
+                }
+                if !found || !ref_hdrs[ridx.to_u64()].valid { return .None }
+                hdr.fg_data = ref_hdrs[ridx.to_u64()].fg_data
+                hdr.fg_data.seed = seed
+            } else {
+                let fgd = av1_fg_data_empty()
+                fgd.seed = seed
+                fgd.num_y_points = av1_gb_bits(mut gb, data, 4).to_i32()
+                if fgd.num_y_points > 14 { return .None }
+                for i in 0..fgd.num_y_points.to_u64() {
+                    fgd.y_points_val[i] = av1_gb_bits(mut gb, data, 8).to_u8()
+                    if i > 0u64 && fgd.y_points_val[i - 1u64] >= fgd.y_points_val[i] { return .None }
+                    fgd.y_points_scale[i] = av1_gb_bits(mut gb, data, 8).to_u8()
+                }
+                if !seqhdr.monochrome {
+                    fgd.chroma_scaling_from_luma = av1_gb_bit(mut gb, data) != 0u32
+                }
+                if seqhdr.monochrome || fgd.chroma_scaling_from_luma
+                    || (seqhdr.ss_ver == 1u8 && seqhdr.ss_hor == 1u8 && fgd.num_y_points == 0)
+                {
+                    fgd.num_uv_points[0] = 0
+                    fgd.num_uv_points[1] = 0
+                } else {
+                    for pl in 0u64..2u64 {
+                        fgd.num_uv_points[pl] = av1_gb_bits(mut gb, data, 4).to_i32()
+                        if fgd.num_uv_points[pl] > 10 { return .None }
+                        for i in 0..fgd.num_uv_points[pl].to_u64() {
+                            let idx = pl * 10u64 + i
+                            fgd.uv_points_val[idx] = av1_gb_bits(mut gb, data, 8).to_u8()
+                            if i > 0u64 && fgd.uv_points_val[idx - 1u64] >= fgd.uv_points_val[idx] { return .None }
+                            fgd.uv_points_scale[idx] = av1_gb_bits(mut gb, data, 8).to_u8()
+                        }
+                    }
+                }
+                fgd.scaling_shift = av1_gb_bits(mut gb, data, 2).to_i32() + 8
+                fgd.ar_coeff_lag = av1_gb_bits(mut gb, data, 2).to_i32()
+                let num_y_pos = 2 * fgd.ar_coeff_lag * (fgd.ar_coeff_lag + 1)
+                if fgd.num_y_points > 0 {
+                    for i in 0..num_y_pos.to_u64() {
+                        fgd.ar_coeffs_y[i] = (av1_gb_bits(mut gb, data, 8).to_i32() - 128).to_i8()
+                    }
+                }
+                for pl in 0u64..2u64 {
+                    if fgd.num_uv_points[pl] > 0 || fgd.chroma_scaling_from_luma {
+                        let num_uv_pos = num_y_pos + if fgd.num_y_points > 0 { 1 } else { 0 }
+                        for i in 0..num_uv_pos.to_u64() {
+                            fgd.ar_coeffs_uv[pl * 28u64 + i] = (av1_gb_bits(mut gb, data, 8).to_i32() - 128).to_i8()
+                        }
+                        if fgd.num_y_points == 0 {
+                            fgd.ar_coeffs_uv[pl * 28u64 + num_uv_pos.to_u64()] = 0i8
+                        }
+                    }
+                }
+                fgd.ar_coeff_shift = av1_gb_bits(mut gb, data, 2).to_i32() + 6
+                fgd.grain_scale_shift = av1_gb_bits(mut gb, data, 2).to_i32()
+                for pl in 0u64..2u64 {
+                    if fgd.num_uv_points[pl] > 0 {
+                        fgd.uv_mult[pl] = av1_gb_bits(mut gb, data, 8).to_i32() - 128
+                        fgd.uv_luma_mult[pl] = av1_gb_bits(mut gb, data, 8).to_i32() - 128
+                        fgd.uv_offset[pl] = av1_gb_bits(mut gb, data, 9).to_i32() - 256
+                    }
+                }
+                fgd.overlap_flag = av1_gb_bit(mut gb, data) != 0u32
+                fgd.clip_to_restricted_range = av1_gb_bit(mut gb, data) != 0u32
+                hdr.fg_data = fgd
+            }
+        }
+    }
+
+    if gb.error { return .None }
+    hdr.valid = true
+    return .Some(hdr)
+}
+
+// ---- Section-5 & Annex-B OBU Extraction ----
+
+@derive(Copy)
+pub struct Av1ObuSpan {
+    pub obu_type: u8,
+    pub has_extension: bool,
+    pub temporal_id: u8,
+    pub spatial_id: u8,
+    pub payload_start: u64,
+    pub payload_end: u64,
+}
+
+priv fn read_uleb128_at(data: [u8], pos: u64, end: u64) -> Option<(u64, u64)> {
+    let val: u64 = 0u64
+    let shift: u64 = 0u64
+    let p = pos
+    while shift < 56u64 {
+        if p >= end { return .None }
+        let b = data[p]
+        p += 1u64
+        val = val | ((b & 0x7fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 {
+            if val > 0xffffffffu64 { return .None }
+            return .Some((val, p))
+        }
+        shift += 7u64
+    }
+    return .None
+}
+
+priv fn parse_one_obu_header(data: [u8], start: u64, end: u64, expect_size: bool) -> Option<(Av1ObuSpan, u64)> {
+    if start >= end { return .None }
+    let hdr_b = data[start]
+    if (hdr_b & 0x80u8) != 0u8 { return .None }
+    let obu_type = (hdr_b >> 3u8) & 0x0fu8
+    let has_ext = (hdr_b & 0x04u8) != 0u8
+    let has_sz = (hdr_b & 0x02u8) != 0u8
+    let p = start + 1u64
+    let tid: u8 = 0u8
+    let sid: u8 = 0u8
+    if has_ext {
+        if p >= end { return .None }
+        let eb = data[p]
+        p += 1u64
+        tid = (eb >> 5u8) & 0x07u8
+        sid = (eb >> 3u8) & 0x03u8
+    }
+    let pend = end
+    if has_sz {
+        let .Some((sz, p2)) = read_uleb128_at(data, p, end) else { return .None }
+        p = p2
+        if sz > end - p { return .None }
+        pend = p + sz
+    } else if expect_size {
+        // Section-5 packet without size field consumes to end of packet
+        pend = end
+    }
+    return .Some((
+        Av1ObuSpan {
+            obu_type: obu_type,
+            has_extension: has_ext,
+            temporal_id: tid,
+            spatial_id: sid,
+            payload_start: p,
+            payload_end: pend,
+        },
+        pend,
+    ))
+}
+
+// Parse Section-5 OBU stream (e.g., IVF packet or Section-5 .obu file)
+pub fn av1_split_obus_section5(data: [u8]) -> Option<Vec<Av1ObuSpan>> {
+    let out: Vec<Av1ObuSpan> = []
+    let p: u64 = 0u64
+    let n = data.len()
+    while p < n {
+        let .Some((span, next_p)) = parse_one_obu_header(data, p, n, true) else {
+            return .None
+        }
+        out.push(span)
+        p = next_p
+    }
+    return .Some(out)
+}
+
+// Parse Annex-B OBU stream (temporal_unit_size -> frame_unit_size -> obu_length -> OBU)
+pub fn av1_split_obus_annexb(data: [u8]) -> Option<Vec<Av1ObuSpan>> {
+    let out: Vec<Av1ObuSpan> = []
+    let p: u64 = 0u64
+    let n = data.len()
+    while p < n {
+        let .Some((tu_sz, p1)) = read_uleb128_at(data, p, n) else { return .None }
+        if tu_sz == 0u64 || tu_sz > n - p1 { return .None }
+        let tu_end = p1 + tu_sz
+        let fp = p1
+        while fp < tu_end {
+            let .Some((fu_sz, fp1)) = read_uleb128_at(data, fp, tu_end) else { return .None }
+            if fu_sz == 0u64 || fu_sz > tu_end - fp1 { return .None }
+            let fu_end = fp1 + fu_sz
+            let op = fp1
+            while op < fu_end {
+                let .Some((obu_len, op1)) = read_uleb128_at(data, op, fu_end) else { return .None }
+                if obu_len == 0u64 || obu_len > fu_end - op1 { return .None }
+                let obu_end = op1 + obu_len
+                let .Some((span, _)) = parse_one_obu_header(data, op1, obu_end, false) else {
+                    return .None
+                }
+                out.push(span)
+                op = obu_end
+            }
+            fp = fu_end
+        }
+        p = tu_end
+    }
+    return .Some(out)
+}
+
+pub fn av1_split_obus_auto(data: [u8]) -> Vec<Av1ObuSpan> {
+    if data.is_empty() { return [] }
+    // Check if Section-5 parses cleanly and has a valid first OBU type (1..8 or 15)
+    if (data[0] & 0x80u8) == 0u8 && (data[0] & 0x02u8) != 0u8 {
+        let t = (data[0] >> 3u8) & 0x0fu8
+        if (t >= 1u8 && t <= 7u8) || t == 15u8 {
+            if av1_split_obus_section5(data) is .Some(v) {
+                return v
+            }
+        }
+    }
+    if av1_split_obus_annexb(data) is .Some(v) {
+        return v
+    }
+    if av1_split_obus_section5(data) is .Some(v) {
+        return v
+    }
+    return []
+}

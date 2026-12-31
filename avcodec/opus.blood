@@ -1,745 +1,807 @@
 namespace bffmpeg.avcodec.opus
 
-// Pure-Blood RFC 6716 Opus Decoder & Encoder (CELT 48 kHz mode + full RFC 6716 range coder & packet framing).
-// Implements exact RFC 6716 range decoder/encoder (Section 4.1), trailing raw-bit reader/writer,
-// TOC/frame-packing parser (codes 0-3, CBR/VBR/padding), CELT coarse/fine energy Laplace coding,
-// PVQ algebraic vector quantization (U(N, K) combinatorics), overlap-add IMDCT/MDCT, and pre/de-emphasis.
+// Pure-Blood RFC 6716 / RFC 8251 Opus Decoder (SILK + CELT + Hybrid + Multichannel + Redundancy).
+// Exact port of FFmpeg libavcodec/opusdec.c + opus_parse.c using opus_rc, opus_silk, opus_celt, opus_tables.
 
-priv const OPUS_RC_TOP: u32 = 0x80000000u32
-priv const OPUS_RC_BOT: u32 = 0x00800000u32
+priv const OPUS_MODE_SILK: u8 = 0u8
+priv const OPUS_MODE_HYBRID: u8 = 1u8
+priv const OPUS_MODE_CELT: u8 = 2u8
 
-priv const CELT_EBANDS: [u64; 22] = [
-    0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 10u64, 12u64,
-    14u64, 16u64, 20u64, 24u64, 28u64, 34u64, 40u64, 48u64, 60u64, 78u64, 100u64
+priv const OPUS_MAX_FRAME_SIZE: u64 = 1275u64
+priv const OPUS_MAX_FRAMES: u64 = 48u64
+priv const OPUS_MAX_PACKET_DUR: u64 = 5760u64
+
+priv const OPUS_FRAME_DURATION: [u64; 32] = [
+    480u64, 960u64, 1920u64, 2880u64,
+    480u64, 960u64, 1920u64, 2880u64,
+    480u64, 960u64, 1920u64, 2880u64,
+    480u64, 960u64,
+    480u64, 960u64,
+    120u64, 240u64, 480u64, 960u64,
+    120u64, 240u64, 480u64, 960u64,
+    120u64, 240u64, 480u64, 960u64,
+    120u64, 240u64, 480u64, 960u64
 ]
 
-// Coarse energy Laplace (p0, decay) tables for 20ms (size=3) inter & intra (RFC 6716 Table 57)
-priv const E_PROB_20MS_INTER: [u8; 42] = [
-    96u8, 63u8, 101u8, 60u8, 108u8, 56u8, 111u8, 53u8, 112u8, 52u8, 114u8, 51u8, 117u8, 50u8,
-    118u8, 50u8, 134u8, 31u8, 140u8, 28u8, 143u8, 26u8, 144u8, 26u8, 164u8, 13u8, 167u8, 13u8,
-    170u8, 13u8, 182u8, 8u8, 185u8, 7u8, 195u8, 5u8, 204u8, 4u8, 205u8, 6u8, 194u8, 6u8
-]
-priv const E_PROB_20MS_INTRA: [u8; 42] = [
-    24u8, 179u8, 48u8, 138u8, 54u8, 135u8, 54u8, 132u8, 53u8, 134u8, 56u8, 133u8, 55u8, 132u8,
-    55u8, 132u8, 61u8, 114u8, 70u8, 96u8, 74u8, 88u8, 75u8, 88u8, 87u8, 74u8, 89u8, 66u8,
-    91u8, 67u8, 100u8, 59u8, 108u8, 50u8, 120u8, 40u8, 122u8, 37u8, 97u8, 43u8, 78u8, 50u8
+priv const SILK_FRAME_DURATION_MS: [u64; 16] = [
+    10u64, 20u64, 40u64, 60u64,
+    10u64, 20u64, 40u64, 60u64,
+    10u64, 20u64, 40u64, 60u64,
+    10u64, 20u64,
+    10u64, 20u64
 ]
 
-priv const ALPHA_COEF: [f64; 4] = [0.9f64, 0.8f64, 0.7f64, 0.6f64]
-priv const BETA_COEF: [f64; 4] = [0.8f64, 0.7f64, 0.6f64, 0.5f64]
+priv const SILK_RESAMPLE_DELAY: [u64; 5] = [4u64, 8u64, 11u64, 11u64, 11u64]
 
-// ---- Exact RFC 6716 Range Decoder ----
+priv const VORBIS_CH_OFFSETS: [[u8; 8]; 8] = [
+    [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+    [0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+    [0u8, 2u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+    [0u8, 1u8, 2u8, 3u8, 0u8, 0u8, 0u8, 0u8],
+    [0u8, 2u8, 1u8, 3u8, 4u8, 0u8, 0u8, 0u8],
+    [0u8, 2u8, 1u8, 5u8, 3u8, 4u8, 0u8, 0u8],
+    [0u8, 2u8, 1u8, 6u8, 5u8, 3u8, 4u8, 0u8],
+    [0u8, 2u8, 1u8, 7u8, 5u8, 6u8, 3u8, 4u8]
+]
 
-pub struct EcDec {
-    pub rng: u32
-    pub val: u32
-    pub pos: u64
-    pub total_bits: i64
-    pub rb_pos: u64
-    pub rb_cache: u32
-    pub rb_bits: u32
-}
+// ---- Packet Parser (exact port of FFmpeg opus_parse.c) ----
 
-@overflow(wrap)
-pub fn ec_dec_init(pkt: [u8]) -> EcDec {
-    let n = pkt.len()
-    let b0: u32 = if n > 0u64 { pkt[0].to_u32() } else { 0u32 }
-    let rng: u32 = 128u32
-    let val: u32 = 127u32 - (b0 >> 1u32)
-    let pos: u64 = if n > 0u64 { 1u64 } else { 0u64 }
-    let d = EcDec { rng, val, pos, total_bits: 9i64, rb_pos: n, rb_cache: 0u32, rb_bits: 0u32 }
-    ec_dec_norm(mut d, pkt)
-    d
-}
-
-@overflow(wrap)
-priv fn ec_dec_norm(mut d: EcDec, pkt: [u8]) {
-    while d.rng <= OPUS_RC_BOT {
-        let prev_lsb: u32 = if d.pos > 0u64 && d.pos <= pkt.len() { (pkt[d.pos - 1u64] & 1u8).to_u32() << 7u32 } else { 0u32 }
-        let cur_b: u32 = if d.pos < pkt.len() { pkt[d.pos].to_u32() } else { 0u32 }
-        let sym = (prev_lsb | (cur_b >> 1u32)) ^ 0xffu32
-        d.pos += 1u64
-        d.val = ((d.val << 8u32) | sym) & (OPUS_RC_TOP - 1u32)
-        d.rng = d.rng << 8u32
-        d.total_bits += 8i64
-    }
-}
-
-pub fn ec_tell(d: EcDec) -> i64 {
-    let l: i64 = 0i64
-    let r = d.rng
-    while r > 0u32 { l += 1i64; r = r >> 1u32 }
-    d.total_bits - l
-}
-
-@overflow(wrap)
-pub fn ec_dec_bit_logp(mut d: EcDec, pkt: [u8], logp: u32) -> u32 {
-    let s = d.rng >> logp
-    let k: u32 = if d.val >= s {
-        d.val -= s
-        d.rng -= s
-        0u32
-    } else {
-        d.rng = s
-        1u32
-    }
-    ec_dec_norm(mut d, pkt)
-    k
-}
-
-@overflow(wrap)
-pub fn ec_dec_icdf(mut d: EcDec, pkt: [u8], icdf: [u8], ftb: u32) -> u32 {
-    let s = d.rng >> ftb
-    let ret: u32 = 0u32
-    let t: u32 = 0u32
-    loop {
-        t = s * icdf[ret.to_u64()].to_u32()
-        if d.val >= t { break }
-        ret += 1u32
-    }
-    let fl = if ret > 0u32 { icdf[(ret - 1u32).to_u64()].to_u32() } else { 1u32 << ftb }
-    let fh = icdf[ret.to_u64()].to_u32()
-    d.val -= s * fh
-    d.rng = if ret > 0u32 { s * (fl - fh) } else { d.rng - s * fh }
-    ec_dec_norm(mut d, pkt)
-    ret
-}
-
-@overflow(wrap)
-pub fn ec_dec_uint(mut d: EcDec, pkt: [u8], ft: u32) -> u32 {
-    if ft <= 1u32 { return 0u32 }
-    let s = d.rng / ft
-    let q = d.val / s + 1u32
-    let sym = ft - (if q < ft { q } else { ft })
-    let high = sym + 1u32
-    let low = sym
-    d.val -= s * (ft - high)
-    d.rng = if low > 0u32 { s } else { d.rng - s * (ft - high) }
-    ec_dec_norm(mut d, pkt)
-    sym
-}
-
-@overflow(wrap)
-pub fn ec_dec_raw_bits(mut d: EcDec, pkt: [u8], count: u32) -> u32 {
-    if count == 0u32 { return 0u32 }
-    while d.rb_bits < count && d.rb_pos > 0u64 {
-        d.rb_pos -= 1u64
-        d.rb_cache = d.rb_cache | (pkt[d.rb_pos].to_u32() << d.rb_bits)
-        d.rb_bits += 8u32
-    }
-    let mask = if count >= 32u32 { 0xffffffffu32 } else { (1u32 << count) - 1u32 }
-    let v = d.rb_cache & mask
-    d.rb_cache = d.rb_cache >> count
-    if d.rb_bits >= count { d.rb_bits -= count } else { d.rb_bits = 0u32 }
-    d.total_bits += count.to_i64()
-    v
-}
-
-// RFC 6716 Section 4.1.4 Laplace decoder
-@overflow(wrap)
-pub fn ec_dec_laplace(mut d: EcDec, pkt: [u8], fs_in: u32, decay: u32) -> i32 {
-    let ft: u32 = 32768u32
-    let s = d.rng >> 15u32
-    let q = d.val / s + 1u32
-    let fm = ft - (if q < ft { q } else { ft })
-    let fs = fs_in
-    let fl: u32 = 0u32
-    let val: i32 = 0i32
-    if fm >= fs {
-        val += 1i32
-        fl = fs
-        fs = ((ft - fl) * (16384u32 - decay)) >> 15u32
-        if fs == 0u32 { fs = 1u32 }
-        while fs > 1u32 && fm >= fl + 2u32 * fs {
-            fs *= 2u32
-            fl += fs
-            fs = (((fs >> 1u32) * decay) >> 14u32)
-            if fs == 0u32 { fs = 1u32 }
-            val += 1i32
-        }
-        if fs <= 1u32 {
-            let di = ((fm - fl) >> 1u32).to_i32()
-            val += di
-            fl += (2i32 * di).to_u32()
-        }
-        if fm < fl + fs {
-            val = -val
-        } else {
-            fl += fs
-        }
-    }
-    let high = if fl + fs < ft { fl + fs } else { ft }
-    d.val -= s * (ft - high)
-    d.rng = if fl > 0u32 { s * (high - fl) } else { d.rng - s * (ft - high) }
-    ec_dec_norm(mut d, pkt)
-    val
-}
-
-// ---- Exact RFC 6716 Range Encoder (for Pure-Blood Opus CELT encoding!) ----
-
-pub struct EcEnc {
-    pub rng: u32
-    pub val: u32
-    pub rem: i32
-    pub ext: u64
-    pub out: Vec<u8>
-    pub rb_bytes: Vec<u8>
-    pub rb_cache: u32
-    pub rb_bits: u32
-    pub total_bits: i64
-}
-
-pub fn ec_enc_init() -> EcEnc {
-    EcEnc {
-        rng: OPUS_RC_TOP
-        val: 0u32
-        rem: -1i32
-        ext: 0u64
-        out: Vec.with_capacity<u8>(256u64)
-        rb_bytes: Vec.with_capacity<u8>(256u64)
-        rb_cache: 0u32
-        rb_bits: 0u32
-        total_bits: 1i64
-    }
-}
-
-@overflow(wrap)
-priv fn ec_enc_carry(mut e: EcEnc, c: u32) {
-    if c == 0xffu32 {
-        e.ext += 1u64
-        return
-    }
-    let carry = (c >> 8u32)
-    if e.rem >= 0i32 {
-        e.out.push((e.rem.to_u32() + carry).to_u8())
-    }
-    let fill: u8 = if carry != 0u32 { 0x00u8 } else { 0xffu8 }
-    while e.ext > 0u64 {
-        e.out.push(fill)
-        e.ext -= 1u64
-    }
-    e.rem = (c & 0xffu32).to_i32()
-}
-
-@overflow(wrap)
-priv fn ec_enc_norm(mut e: EcEnc) {
-    if e.rng == 0u32 { e.rng = 1u32 }
-    while e.rng <= OPUS_RC_BOT {
-        ec_enc_carry(mut e, e.val >> 23u32)
-        e.val = (e.val << 8u32) & (OPUS_RC_TOP - 1u32)
-        e.rng = e.rng << 8u32
-        e.total_bits += 8i64
-    }
-}
-
-@overflow(wrap)
-pub fn ec_enc_bit_logp(mut e: EcEnc, bit: u32, logp: u32) {
-    let s = e.rng >> logp
-    if bit != 0u32 {
-        e.val += e.rng - s
-        e.rng = s
-    } else {
-        e.rng -= s
-    }
-    ec_enc_norm(mut e)
-}
-
-@overflow(wrap)
-pub fn ec_enc_uint(mut e: EcEnc, fl: u32, ft: u32) {
-    if ft <= 1u32 { return }
-    let s = e.rng / ft
-    if fl > 0u32 {
-        e.val += e.rng - s * (ft - fl)
-        e.rng = s
-    } else {
-        e.rng -= s * (ft - 1u32)
-    }
-    ec_enc_norm(mut e)
-}
-
-@overflow(wrap)
-pub fn ec_enc_laplace(mut e: EcEnc, val_in: i32, fs_in: u32, decay: u32) {
-    let ft: u32 = 32768u32
-    let fs = fs_in
-    let fl: u32 = 0u32
-    let val = val_in
-    if val != 0i32 {
-        let sgn = val < 0i32
-        let av = if sgn { (-val).to_u32() } else { val.to_u32() }
-        fl = fs
-        fs = ((ft - fl) * (16384u32 - decay)) >> 15u32
-        if fs == 0u32 { fs = 1u32 }
-        let i: u32 = 1u32
-        while i < av && fs > 1u32 {
-            fs *= 2u32
-            fl += fs
-            fs = ((fs >> 1u32) * decay) >> 14u32
-            if fs == 0u32 { fs = 1u32 }
-            i += 1u32
-        }
-        if fs <= 1u32 && i < av {
-            fl += 2u32 * (av - i)
-        }
-        if !sgn {
-            fl += fs
-        }
-    }
-    if fl >= ft { fl = ft - 1u32 }
-    let high = if fl + fs <= ft { fl + fs } else { ft }
-    if high <= fl { high = fl + 1u32 }
-    let s = e.rng >> 15u32
-    if fl > 0u32 {
-        e.val += e.rng - s * (ft - fl)
-        e.rng = s * (high - fl)
-    } else {
-        e.rng -= s * (ft - high)
-    }
-    ec_enc_norm(mut e)
-}
-
-@overflow(wrap)
-pub fn ec_enc_raw_bits(mut e: EcEnc, val: u32, count: u32) {
-    if count == 0u32 { return }
-    e.rb_cache = e.rb_cache | (val << e.rb_bits)
-    e.rb_bits += count
-    while e.rb_bits >= 8u32 {
-        e.rb_bytes.push((e.rb_cache & 0xffu32).to_u8())
-        e.rb_cache = e.rb_cache >> 8u32
-        e.rb_bits -= 8u32
-    }
-    e.total_bits += count.to_i64()
-}
-
-@overflow(wrap)
-pub fn ec_enc_finish(mut e: EcEnc, target_bytes: u64) -> Vec<u8> {
-    // Finalize range coder (RFC 6716 Section 4.1.5)
-    let l: u32 = 0u32
-    let r = e.rng
-    while r > 0u32 { l += 1u32; r = r >> 1u32 }
-    let shift: u32 = if l < 32u32 { 32u32 - l } else { 0u32 }
-    let msk: u32 = (OPUS_RC_TOP - 1u32) >> shift
-    let end = (e.val + msk) & (0xffffffffu32 ^ msk)
-    if (end | msk) >= e.val + e.rng {
-        let msk2 = msk >> 1u32
-        end = (e.val + msk2) & (0xffffffffu32 ^ msk2)
-    }
-    let rng_fin: u64 = if e.rng > 0u32 { e.rng.to_u64() } else { 1u64 }
-    while rng_fin < OPUS_RC_TOP.to_u64() {
-        ec_enc_carry(mut e, end >> 23u32)
-        end = (end << 8u32) & (OPUS_RC_TOP - 1u32)
-        rng_fin = rng_fin << 8u64
-    }
-    e.rng = OPUS_RC_TOP
-    if e.rem >= 0i32 { e.out.push(e.rem.to_u8()) }
-    while e.ext > 0u64 { e.out.push(0xffu8); e.ext -= 1u64 }
-
-    let rb_len = e.rb_bytes.len() + (if e.rb_bits > 0u32 { 1u64 } else { 0u64 })
-    let total = if target_bytes > e.out.len() + rb_len { target_bytes } else { e.out.len() + rb_len }
-    let res = Vec.filled<u8>(total, 0u8)
-    for i in 0u64..e.out.len() { res[i] = e.out[i] }
-    // Write raw bits backwards from end of packet
-    let rp = total
-    for i in 0u64..e.rb_bytes.len() {
-        rp -= 1u64
-        res[rp] = e.rb_bytes[i]
-    }
-    if e.rb_bits > 0u32 && rp > 0u64 {
-        rp -= 1u64
-        res[rp] = res[rp] | (e.rb_cache & 0xffu32).to_u8()
-    }
-    res
-}
-
-// ---- Opus Packet Framing Parser (RFC 6716 Section 3.2) ----
-
-pub struct OpusToc {
-    pub config: u8
-    pub mode: u8      // 0=SILK, 1=Hybrid, 2=CELT
-    pub bandwidth: u8 // 0=NB, 1=MB, 2=WB, 3=SWB, 4=FB
-    pub frame_samples: u64 // at 48 kHz (120, 240, 480, 960, 1920, 2880)
+pub struct OpusPacket {
+    pub packet_size: u64
+    pub data_size: u64
+    pub code: u8
     pub stereo: bool
+    pub vbr: bool
+    pub config: u8
+    pub frame_count: u64
+    pub frame_offset: Vec<u64>
+    pub frame_size: Vec<u64>
+    pub frame_duration: u64
+    pub mode: u8
+    pub bandwidth: u64
 }
 
-pub fn parse_toc(toc: u8) -> OpusToc {
-    let cfg = toc >> 3u8
-    let stereo = (toc & 0x04u8) != 0u8
-    let mode: u8 = if cfg < 12u8 { 0u8 } else if cfg < 16u8 { 1u8 } else { 2u8 }
-    let bw: u8 = if cfg < 4u8 { 0u8 }
-        else if cfg < 8u8 { 1u8 }
-        else if cfg < 12u8 { 2u8 }
-        else if cfg < 14u8 { 3u8 }
-        else if cfg < 16u8 { 4u8 }
-        else if cfg < 20u8 { 0u8 }
-        else if cfg < 24u8 { 2u8 }
-        else if cfg < 28u8 { 3u8 }
-        else { 4u8 }
-    let fs: u64 = if cfg < 12u8 {
-        match cfg & 3u8 { 0u8 => 480u64, 1u8 => 960u64, 2u8 => 1920u64, _ => 2880u64 }
-    } else if cfg < 16u8 {
-        if (cfg & 1u8) == 0u8 { 480u64 } else { 960u64 }
-    } else {
-        match cfg & 3u8 { 0u8 => 120u64, 1u8 => 240u64, 2u8 => 480u64, _ => 960u64 }
-    }
-    OpusToc { config: cfg, mode, bandwidth: bw, frame_samples: fs, stereo }
-}
-
-pub fn unpack_opus_frames(pkt: [u8]) -> (OpusToc, Vec<Vec<u8>>) {
-    if pkt.len() == 0u64 {
-        return (OpusToc { config: 31u8, mode: 2u8, bandwidth: 4u8, frame_samples: 960u64, stereo: false }, [])
-    }
-    let toc = parse_toc(pkt[0])
-    let code = pkt[0] & 0x03u8
-    let frames: Vec<Vec<u8>> = []
-    if code == 0u8 {
-        frames.push(pkt[1u64..pkt.len()].to_vec())
-    } else if code == 1u8 {
-        let half = (pkt.len() - 1u64) / 2u64
-        frames.push(pkt[1u64..(1u64 + half)].to_vec())
-        frames.push(pkt[(1u64 + half)..(1u64 + 2u64 * half)].to_vec())
-    } else if code == 2u8 && pkt.len() >= 2u64 {
-        let pos: u64 = 1u64
-        let l1 = pkt[pos].to_u64()
+priv fn xiph_lacing_16bit(buf: [u8], mut pos: u64, end: u64) -> Option<u64> {
+    if pos >= end { return .None }
+    let val = buf[pos].to_u64()
+    pos += 1u64
+    if val >= 252u64 {
+        if pos >= end { return .None }
+        val += 4u64 * buf[pos].to_u64()
         pos += 1u64
-        if l1 >= 252u64 && pos < pkt.len() {
-            l1 += pkt[pos].to_u64() * 4u64
-            pos += 1u64
-        }
-        if pos + l1 <= pkt.len() {
-            frames.push(pkt[pos..(pos + l1)].to_vec())
-            frames.push(pkt[(pos + l1)..pkt.len()].to_vec())
-        }
-    } else if code == 3u8 && pkt.len() >= 2u64 {
-        let hdr = pkt[1]
-        let is_vbr = (hdr & 0x80u8) != 0u8
-        let has_pad = (hdr & 0x40u8) != 0u8
-        let count = (hdr & 0x3fu8).to_u64()
-        let pos: u64 = 2u64
-        let pad_len: u64 = 0u64
-        if has_pad {
-            while pos < pkt.len() {
-                let p = pkt[pos].to_u64()
-                pos += 1u64
-                if p == 255u64 { pad_len += 254u64 } else { pad_len += p; break }
-            }
-        }
-        let end = if pad_len <= pkt.len() - pos { pkt.len() - pad_len } else { pos }
-        if !is_vbr && count > 0u64 {
-            let each = (end - pos) / count
-            for i in 0u64..count {
-                frames.push(pkt[(pos + i * each)..(pos + (i + 1u64) * each)].to_vec())
-            }
-        } else if count > 0u64 {
-            let lens: Vec<u64> = []
-            for _ in 0u64..(count - 1u64) {
-                if pos >= end { break }
-                let l = pkt[pos].to_u64()
-                pos += 1u64
-                if l >= 252u64 && pos < end { l += pkt[pos].to_u64() * 4u64; pos += 1u64 }
-                lens.push(l)
-            }
-            for l in lens {
-                if pos + l > end { break }
-                frames.push(pkt[pos..(pos + l)].to_vec())
-                pos += l
-            }
-            if pos <= end { frames.push(pkt[pos..end].to_vec()) }
-        }
     }
-    (toc, frames)
+    .Some(val)
 }
 
-// ---- Opus Decoder (CELT 48 kHz + SILK fallback synthesis) ----
+priv fn xiph_lacing_full(buf: [u8], mut pos: u64, end: u64) -> Option<u64> {
+    let val: u64 = 0u64
+    loop {
+        if pos >= end || val > 0x7fffff00u64 { return .None }
+        let next = buf[pos].to_u64()
+        pos += 1u64
+        val += next
+        if next < 255u64 { break }
+        val -= 1u64
+    }
+    .Some(val)
+}
+
+pub fn parse_opus_packet(buf: [u8], base_off: u64, buf_size_in: u64, self_delimiting: bool) -> Option<OpusPacket> {
+    if buf_size_in < 1u64 || base_off + buf_size_in > buf.len() { return .None }
+    let pos = base_off
+    let end = base_off + buf_size_in
+    let buf_size = buf_size_in
+    let padding: u64 = 0u64
+
+    let toc = buf[pos]
+    pos += 1u64
+    let code = toc & 0x03u8
+    let stereo = ((toc >> 2u8) & 0x01u8) != 0u8
+    let config = (toc >> 3u8) & 0x1fu8
+    if code >= 2u8 && buf_size < 2u64 { return .None }
+
+    let frame_count: u64 = 0u64
+    let vbr = false
+    let frame_offset: Vec<u64> = []
+    let frame_size: Vec<u64> = []
+
+    if code == 0u8 {
+        frame_count = 1u64
+        if self_delimiting {
+            let .Some(len) = xiph_lacing_16bit(buf, mut pos, end) else { return .None }
+            if len > end - pos { return .None }
+            end = pos + len
+            buf_size = end - base_off
+        }
+        let fb = end - pos
+        if fb > OPUS_MAX_FRAME_SIZE { return .None }
+        frame_offset.push(pos - base_off)
+        frame_size.push(fb)
+    } else if code == 1u8 {
+        frame_count = 2u64
+        if self_delimiting {
+            let .Some(len) = xiph_lacing_16bit(buf, mut pos, end) else { return .None }
+            if 2u64 * len > end - pos { return .None }
+            end = pos + 2u64 * len
+            buf_size = end - base_off
+        }
+        let fb = end - pos
+        if (fb & 1u64) != 0u64 || (fb >> 1u64) > OPUS_MAX_FRAME_SIZE { return .None }
+        let half = fb >> 1u64
+        frame_offset.push(pos - base_off)
+        frame_size.push(half)
+        frame_offset.push(pos - base_off + half)
+        frame_size.push(half)
+    } else if code == 2u8 {
+        frame_count = 2u64
+        vbr = true
+        let .Some(f0) = xiph_lacing_16bit(buf, mut pos, end) else { return .None }
+        if self_delimiting {
+            let .Some(len) = xiph_lacing_16bit(buf, mut pos, end) else { return .None }
+            if len + f0 > end - pos { return .None }
+            end = pos + f0 + len
+            buf_size = end - base_off
+        }
+        if f0 > end - pos { return .None }
+        let f1 = end - pos - f0
+        if f1 > OPUS_MAX_FRAME_SIZE { return .None }
+        frame_offset.push(pos - base_off)
+        frame_size.push(f0)
+        frame_offset.push(pos - base_off + f0)
+        frame_size.push(f1)
+    } else {
+        let hdr = buf[pos]
+        pos += 1u64
+        frame_count = (hdr & 0x3fu8).to_u64()
+        let has_pad = ((hdr >> 6u8) & 0x01u8) != 0u8
+        vbr = ((hdr >> 7u8) & 0x01u8) != 0u8
+        if frame_count == 0u64 || frame_count > OPUS_MAX_FRAMES { return .None }
+        if has_pad {
+            let .Some(p) = xiph_lacing_full(buf, mut pos, end) else { return .None }
+            padding = p
+        }
+        if vbr {
+            let total_bytes: u64 = 0u64
+            for _ in 0u64..(frame_count - 1u64) {
+                let .Some(fb) = xiph_lacing_16bit(buf, mut pos, end) else { return .None }
+                frame_size.push(fb)
+                total_bytes += fb
+            }
+            if self_delimiting {
+                let .Some(len) = xiph_lacing_16bit(buf, mut pos, end) else { return .None }
+                if len + total_bytes + padding > end - pos { return .None }
+                end = pos + total_bytes + len + padding
+                buf_size = end - base_off
+            }
+            if padding > end - pos { return .None }
+            let fb_rem = end - pos - padding
+            if total_bytes > fb_rem { return .None }
+            frame_size.push(fb_rem - total_bytes)
+            let off = pos - base_off
+            for i in 0u64..frame_count {
+                frame_offset.push(off)
+                off += frame_size[i]
+            }
+        } else {
+            let each: u64 = 0u64
+            if self_delimiting {
+                let .Some(fb) = xiph_lacing_16bit(buf, mut pos, end) else { return .None }
+                if frame_count * fb + padding > end - pos { return .None }
+                end = pos + frame_count * fb + padding
+                buf_size = end - base_off
+                each = fb
+            } else {
+                if padding > end - pos { return .None }
+                let fb = end - pos - padding
+                if (fb % frame_count) != 0u64 || (fb / frame_count) > OPUS_MAX_FRAME_SIZE { return .None }
+                each = fb / frame_count
+            }
+            let off = pos - base_off
+            for _ in 0u64..frame_count {
+                frame_offset.push(off)
+                frame_size.push(each)
+                off += each
+            }
+        }
+    }
+
+    let frame_duration = OPUS_FRAME_DURATION[config.to_u64()]
+    if frame_duration * frame_count > OPUS_MAX_PACKET_DUR { return .None }
+
+    let mode: u8 = if config < 12u8 { OPUS_MODE_SILK }
+        else if config < 16u8 { OPUS_MODE_HYBRID }
+        else { OPUS_MODE_CELT }
+    let bandwidth: u64 = if config < 12u8 {
+        (config >> 2u8).to_u64()
+    } else if config < 16u8 {
+        if config >= 14u8 { 4u64 } else { 3u64 }
+    } else {
+        let bw = ((config - 16u8) >> 2u8).to_u64()
+        if bw > 0u64 { bw + 1u64 } else { 0u64 }
+    }
+
+    .Some(OpusPacket {
+        packet_size: buf_size
+        data_size: buf_size - padding
+        code
+        stereo
+        vbr
+        config
+        frame_count
+        frame_offset
+        frame_size
+        frame_duration
+        mode
+        bandwidth
+    })
+}
+
+priv fn get_silk_samplerate(config: u8) -> u32 {
+    if config < 4u8 { 8000u32 }
+    else if config < 8u8 { 12000u32 }
+    else { 16000u32 }
+}
+
+// ---- Multi-stream Opus Decoder (exact port of FFmpeg opusdec.c) ----
+
+pub struct ChannelMap {
+    pub stream_idx: u64
+    pub channel_idx: u64
+    pub copy: bool
+    pub copy_idx: u64
+    pub silence: bool
+}
+
+priv struct OpusStream {
+    output_channels: u64
+    silk: bffmpeg.avcodec.opus_silk.SilkContext
+    celt: bffmpeg.avcodec.opus_celt.CeltFrame
+    swr: bffmpeg.avcodec.opus_silk.SilkResampler
+    silk_samplerate: u32
+    delayed_samples: u64
+    celt_delay0: Vec<f32>
+    celt_delay1: Vec<f32>
+    sync0: Vec<f32>
+    sync1: Vec<f32>
+    red0: Vec<f32>
+    red1: Vec<f32>
+    redundancy_idx: u64
+}
 
 pub struct OpusDecoder {
     pub channels: u16
-    pub pre_skip: u16
+    pub pre_skip: u64
     pub skipped: u64
-    prev_energy: Vec<Vec<f64>>
-    overlap: Vec<Vec<f64>>
-    deemph: [f64; 2]
-    celt_win: Vec<f64>
-    rng_state: u32
+    pub gain_i: i16
+    pub gain: f32
+    pub nb_streams: u64
+    pub nb_stereo_streams: u64
+    pub channel_maps: Vec<ChannelMap>
+    streams: Vec<OpusStream>
+}
+
+priv fn new_opus_stream(output_channels: u64) -> OpusStream {
+    OpusStream {
+        output_channels
+        silk: bffmpeg.avcodec.opus_silk.silk_init(output_channels)
+        celt: bffmpeg.avcodec.opus_celt.celt_init(output_channels)
+        swr: bffmpeg.avcodec.opus_silk.resampler_new()
+        silk_samplerate: 0u32
+        delayed_samples: 0u64
+        celt_delay0: []
+        celt_delay1: []
+        sync0: []
+        sync1: []
+        red0: Vec.filled<f32>(960u64, 0.0f32)
+        red1: Vec.filled<f32>(960u64, 0.0f32)
+        redundancy_idx: 0u64
+    }
+}
+
+priv fn u16_le(b: [u8], off: u64) -> u16 {
+    (b[off].to_u32() | (b[off + 1u64].to_u32() << 8u32)).to_u16()
+}
+
+pub fn make_decoder_from_extradata(extradata: [u8], fallback_channels: u16, fallback_preskip: u16) -> OpusDecoder fails { bffmpeg.avutil.error.AvError } {
+    let channels: u64 = if fallback_channels > 0u16 { fallback_channels.to_u64() } else { 2u64 }
+    let pre_skip: u64 = fallback_preskip.to_u64()
+    let gain_i: i16 = 0i16
+    let nb_streams: u64 = 1u64
+    let nb_stereo: u64 = if channels == 2u64 { 1u64 } else { 0u64 }
+    let channel_maps: Vec<ChannelMap> = []
+
+    if extradata.len() >= 19u64 {
+        channels = extradata[9].to_u64()
+        if channels == 0u64 {
+            fail bffmpeg.avutil.error.AvError.BadHeader { msg: "OpusHead has 0 channels" }
+        }
+        pre_skip = u16_le(extradata, 10u64).to_u64()
+        gain_i = u16_le(extradata, 16u64).to_i16()
+        let map_type = extradata[18]
+        if map_type == 0u8 {
+            nb_streams = 1u64
+            nb_stereo = if channels > 1u64 { 1u64 } else { 0u64 }
+            for i in 0u64..channels {
+                channel_maps.push(ChannelMap { stream_idx: 0u64, channel_idx: i, copy: false, copy_idx: 0u64, silence: false })
+            }
+        } else if (map_type == 1u8 || map_type == 2u8 || map_type == 255u8) && extradata.len() >= 21u64 + channels {
+            nb_streams = extradata[19].to_u64()
+            nb_stereo = extradata[20].to_u64()
+            let seen_idx: Vec<u8> = []
+            for i in 0u64..channels {
+                let reord: u64 = if map_type == 1u8 && channels <= 8u64 {
+                    VORBIS_CH_OFFSETS[channels - 1u64][i].to_u64()
+                } else { i }
+                let idx = extradata[21u64 + reord]
+                seen_idx.push(idx)
+                if idx == 255u8 {
+                    channel_maps.push(ChannelMap { stream_idx: 0u64, channel_idx: 0u64, copy: false, copy_idx: 0u64, silence: true })
+                } else {
+                    let is_copy = false
+                    let copy_idx: u64 = 0u64
+                    for j in 0u64..i {
+                        if seen_idx[j] == idx { is_copy = true; copy_idx = j; break }
+                    }
+                    let u = idx.to_u64()
+                    let s_idx = if u < 2u64 * nb_stereo { u / 2u64 } else { u - nb_stereo }
+                    let c_idx = if u < 2u64 * nb_stereo { u & 1u64 } else { 0u64 }
+                    channel_maps.push(ChannelMap { stream_idx: s_idx, channel_idx: c_idx, copy: is_copy, copy_idx, silence: false })
+                }
+            }
+        } else {
+            fail bffmpeg.avutil.error.AvError.BadHeader { msg: "unsupported OpusHead mapping family $map_type" }
+        }
+    } else {
+        for i in 0u64..channels {
+            channel_maps.push(ChannelMap { stream_idx: 0u64, channel_idx: i, copy: false, copy_idx: 0u64, silence: false })
+        }
+    }
+
+    let gain: f32 = if gain_i != 0i16 {
+        std.f64.pow(10.0f64, gain_i.to_f64() / (20.0f64 * 256.0f64)).to_f32()
+    } else { 1.0f32 }
+
+    let streams: Vec<OpusStream> = []
+    for i in 0u64..nb_streams {
+        let out_ch: u64 = if i < nb_stereo { 2u64 } else { 1u64 }
+        streams.push(new_opus_stream(out_ch))
+    }
+
+    OpusDecoder {
+        channels: channels.to_u16()
+        pre_skip
+        skipped: 0u64
+        gain_i
+        gain
+        nb_streams
+        nb_stereo_streams: nb_stereo
+        channel_maps
+        streams
+    }
 }
 
 pub fn make_decoder(channels: u16, pre_skip: u16) -> OpusDecoder {
-    let nch: u64 = if channels == 1u16 { 1u64 } else { 2u64 }
-    let pe: Vec<Vec<f64>> = []
-    let ov: Vec<Vec<f64>> = []
-    for _ in 0u64..nch {
-        pe.push(Vec.filled<f64>(21u64, 0.0f64))
-        ov.push(Vec.filled<f64>(120u64, 0.0f64))
+    let ch = if channels == 0u16 { 2u16 } else if channels > 2u16 { 2u16 } else { channels }
+    let nb_stereo = if ch == 2u16 { 1u64 } else { 0u64 }
+    let cmaps: Vec<ChannelMap> = []
+    for c in 0u64..ch.to_u64() {
+        cmaps.push(ChannelMap { stream_idx: 0u64, channel_idx: c, copy: false, copy_idx: 0u64, silence: false })
     }
     OpusDecoder {
-        channels: nch.to_u16()
-        pre_skip
+        channels: ch
+        pre_skip: pre_skip.to_u64()
         skipped: 0u64
-        prev_energy: pe
-        overlap: ov
-        deemph: [0.0f64, 0.0f64]
-        celt_win: bffmpeg.avcodec.audio_dsp.vorbis_window(240u64) // 120-sample overlap on each side
-        rng_state: 0x9e3779b9u32
+        gain_i: 0i16
+        gain: 1.0f32
+        nb_streams: 1u64
+        nb_stereo_streams: nb_stereo
+        channel_maps: cmaps
+        streams: [new_opus_stream(ch.to_u64())]
     }
 }
 
-@overflow(wrap)
-priv fn next_noise(mut dec: OpusDecoder) -> f64 {
-    dec.rng_state = dec.rng_state * 1664525u32 + 1013904223u32
-    (dec.rng_state.to_i32()).to_f64() / 2147483648.0f64
+priv fn opus_fade(mut dst: [f32], dst_off: u64, in1: [f32], in1_off: u64, in2: [f32], in2_off: u64, win_off: u64, len: u64) {
+    let win2 = bffmpeg.avcodec.opus_tables.CELT_WINDOW2
+    for i in 0u64..len {
+        let w = win2[win_off + i]
+        dst[dst_off + i] = in2[in2_off + i] * w + in1[in1_off + i] * (1.0f32 - w)
+    }
+}
+
+priv fn opus_fade_inplace(mut dst: [f32], dst_off: u64, in2: [f32], in2_off: u64, win_off: u64, len: u64, swap: bool) {
+    let win2 = bffmpeg.avcodec.opus_tables.CELT_WINDOW2
+    for i in 0u64..len {
+        let w = win2[win_off + i]
+        let a = dst[dst_off + i]
+        let b = in2[in2_off + i]
+        dst[dst_off + i] = if swap { a * w + b * (1.0f32 - w) } else { b * w + a * (1.0f32 - w) }
+    }
+}
+
+priv fn opus_flush_resample(mut s: OpusStream, mut out0: [f32], mut out1: [f32], out_off: u64, nb_samples: u64) {
+    let empty: Vec<f32> = []
+    let _ = bffmpeg.avcodec.opus_silk.resampler_convert(
+        mut s.swr, empty.view_of(), empty.view_of(), 0u64,
+        mut out0, mut out1, out_off, nb_samples, s.output_channels, true
+    )
+    let celt_size = s.celt_delay0.len()
+    if celt_size > 0u64 {
+        let take = if celt_size < nb_samples { celt_size } else { nb_samples }
+        for i in 0u64..take {
+            out0[out_off + i] += s.celt_delay0[i]
+            if s.output_channels == 2u64 { out1[out_off + i] += s.celt_delay1[i] }
+        }
+        s.celt_delay0.clear()
+        s.celt_delay1.clear()
+    }
+    if s.redundancy_idx > 0u64 {
+        let ridx = s.redundancy_idx
+        let flen = 120u64 - ridx
+        opus_fade_inplace(mut out0, out_off, s.red0.view_of(), 120u64 + ridx, ridx, flen, false)
+        if s.output_channels == 2u64 {
+            opus_fade_inplace(mut out1, out_off, s.red1.view_of(), 120u64 + ridx, ridx, flen, false)
+        }
+        s.redundancy_idx = 0u64
+    }
+}
+
+priv fn opus_decode_redundancy(mut s: OpusStream, pkt: OpusPacket, data: [u8]) {
+    let rrc = bffmpeg.avcodec.opus_rc.rc_dec_init(data)
+    bffmpeg.avcodec.opus_rc.rc_dec_raw_init(mut rrc, data.len(), data.len().to_u32())
+    let end_band = bffmpeg.avcodec.opus_tables.CELT_BAND_END[pkt.bandwidth].to_u64()
+    let coded_ch: u64 = if pkt.stereo { 2u64 } else { 1u64 }
+    let r0len = s.red0.len()
+    let r1len = s.red1.len()
+    bffmpeg.avcodec.opus_celt.celt_decode_frame(
+        mut s.celt, mut rrc, data,
+        mut s.red0.items.slice_mut(0u64, r0len),
+        mut s.red1.items.slice_mut(0u64, r1len),
+        0u64, coded_ch, 240u64, 0u64, end_band
+    )
+}
+
+priv fn opus_decode_frame(
+    mut s: OpusStream
+    pkt: OpusPacket
+    frame_data: [u8]
+    mut out0: [f32]
+    mut out1: [f32]
+    out_off: u64
+) -> u64 {
+    let size = frame_data.len()
+    let samples = pkt.frame_duration
+    let redundancy = false
+    let redundancy_size: u64 = 0u64
+    let redundancy_pos: u32 = 0u32
+    let delayed_samples = s.delayed_samples
+
+    let rc = bffmpeg.avcodec.opus_rc.rc_dec_init(frame_data)
+    let coded_ch: u64 = if pkt.stereo { 2u64 } else { 1u64 }
+
+    if pkt.mode == OPUS_MODE_SILK || pkt.mode == OPUS_MODE_HYBRID {
+        if !s.swr.initialized {
+            bffmpeg.avcodec.opus_silk.resampler_init(mut s.swr, s.silk_samplerate, SILK_RESAMPLE_DELAY[pkt.bandwidth])
+        }
+        let silk_bw: u64 = if pkt.bandwidth < 2u64 { pkt.bandwidth } else { 2u64 }
+        let silk_buf0 = Vec.filled<f32>(960u64, 0.0f32)
+        let silk_buf1 = Vec.filled<f32>(960u64, 0.0f32)
+        let ns_silk = bffmpeg.avcodec.opus_silk.silk_decode_superframe(
+            mut s.silk, mut rc, frame_data,
+            mut silk_buf0.items.slice_mut(0u64, 960u64),
+            mut silk_buf1.items.slice_mut(0u64, 960u64),
+            silk_bw, coded_ch, SILK_FRAME_DURATION_MS[pkt.config.to_u64()]
+        )
+        samples = bffmpeg.avcodec.opus_silk.resampler_convert(
+            mut s.swr, silk_buf0.view_of(), silk_buf1.view_of(), ns_silk,
+            mut out0, mut out1, out_off, pkt.frame_duration, s.output_channels, false
+        )
+        s.delayed_samples += pkt.frame_duration - samples
+    } else {
+        bffmpeg.avcodec.opus_silk.silk_flush(mut s.silk)
+    }
+
+    let consumed = bffmpeg.avcodec.opus_rc.rc_tell(rc).to_u64()
+    if pkt.mode == OPUS_MODE_HYBRID && consumed + 37u64 <= size * 8u64 {
+        redundancy = bffmpeg.avcodec.opus_rc.rc_dec_log(mut rc, frame_data, 12u32) != 0u32
+    } else if pkt.mode == OPUS_MODE_SILK && consumed + 17u64 <= size * 8u64 {
+        redundancy = true
+    }
+
+    let eff_size = size
+    if redundancy {
+        redundancy_pos = bffmpeg.avcodec.opus_rc.rc_dec_log(mut rc, frame_data, 1u32)
+        if pkt.mode == OPUS_MODE_HYBRID {
+            redundancy_size = bffmpeg.avcodec.opus_rc.rc_dec_uint(mut rc, frame_data, 256u32).to_u64() + 2u64
+        } else {
+            redundancy_size = size - (consumed + 7u64) / 8u64
+        }
+        if redundancy_size <= eff_size {
+            eff_size -= redundancy_size
+            if redundancy_pos != 0u32 {
+                opus_decode_redundancy(mut s, pkt, frame_data[eff_size..(eff_size + redundancy_size)])
+                bffmpeg.avcodec.opus_celt.celt_flush(mut s.celt)
+            }
+        } else {
+            redundancy = false
+        }
+    }
+
+    if pkt.mode == OPUS_MODE_CELT || pkt.mode == OPUS_MODE_HYBRID {
+        let celt_out_off = out_off
+        let celt_output_samples = samples
+        let delay_samples = s.celt_delay0.len()
+
+        if delay_samples > 0u64 {
+            if pkt.mode == OPUS_MODE_HYBRID {
+                for i in 0u64..delay_samples {
+                    out0[celt_out_off + i] += s.celt_delay0[i]
+                    if s.output_channels == 2u64 { out1[celt_out_off + i] += s.celt_delay1[i] }
+                }
+                celt_out_off += delay_samples
+                celt_output_samples -= delay_samples
+            }
+            s.celt_delay0.clear()
+            s.celt_delay1.clear()
+        }
+
+        bffmpeg.avcodec.opus_rc.rc_dec_raw_init(mut rc, eff_size, eff_size.to_u32())
+        let start_band: u64 = if pkt.mode == OPUS_MODE_HYBRID { 17u64 } else { 0u64 }
+        let end_band = bffmpeg.avcodec.opus_tables.CELT_BAND_END[pkt.bandwidth].to_u64()
+
+        if pkt.mode == OPUS_MODE_CELT {
+            bffmpeg.avcodec.opus_celt.celt_decode_frame(
+                mut s.celt, mut rc, frame_data[0u64..eff_size],
+                mut out0, mut out1, celt_out_off,
+                coded_ch, pkt.frame_duration, start_band, end_band
+            )
+        } else {
+            let cbuf0 = Vec.filled<f32>(960u64, 0.0f32)
+            let cbuf1 = Vec.filled<f32>(960u64, 0.0f32)
+            bffmpeg.avcodec.opus_celt.celt_decode_frame(
+                mut s.celt, mut rc, frame_data[0u64..eff_size],
+                mut cbuf0.items.slice_mut(0u64, 960u64),
+                mut cbuf1.items.slice_mut(0u64, 960u64),
+                0u64, coded_ch, pkt.frame_duration, start_band, end_band
+            )
+            for i in 0u64..celt_output_samples {
+                out0[celt_out_off + i] += cbuf0[i]
+                if s.output_channels == 2u64 { out1[celt_out_off + i] += cbuf1[i] }
+            }
+            let celt_delay = pkt.frame_duration - celt_output_samples
+            for i in 0u64..celt_delay {
+                s.celt_delay0.push(cbuf0[celt_output_samples + i])
+                if s.output_channels == 2u64 { s.celt_delay1.push(cbuf1[celt_output_samples + i]) }
+            }
+        }
+    } else {
+        bffmpeg.avcodec.opus_celt.celt_flush(mut s.celt)
+    }
+
+    if s.redundancy_idx > 0u64 {
+        let ridx = s.redundancy_idx
+        let flen = 120u64 - ridx
+        opus_fade_inplace(mut out0, out_off, s.red0.view_of(), 120u64 + ridx, ridx, flen, false)
+        if s.output_channels == 2u64 {
+            opus_fade_inplace(mut out1, out_off, s.red1.view_of(), 120u64 + ridx, ridx, flen, false)
+        }
+        s.redundancy_idx = 0u64
+    }
+
+    if redundancy {
+        if redundancy_pos == 0u32 {
+            bffmpeg.avcodec.opus_celt.celt_flush(mut s.celt)
+            opus_decode_redundancy(mut s, pkt, frame_data[eff_size..(eff_size + redundancy_size)])
+            let f_off = out_off + samples + delayed_samples - 120u64
+            let flen = 120u64 - delayed_samples
+            opus_fade_inplace(mut out0, f_off, s.red0.view_of(), 120u64, 0u64, flen, false)
+            if s.output_channels == 2u64 {
+                opus_fade_inplace(mut out1, f_off, s.red1.view_of(), 120u64, 0u64, flen, false)
+            }
+            if delayed_samples > 0u64 { s.redundancy_idx = 120u64 - delayed_samples }
+        } else {
+            let d_off = out_off + delayed_samples
+            for i in 0u64..120u64 {
+                out0[d_off + i] = s.red0[i]
+                if s.output_channels == 2u64 { out1[d_off + i] = s.red1[i] }
+            }
+            opus_fade_inplace(mut out0, d_off + 120u64, s.red0.view_of(), 120u64, 0u64, 120u64, true)
+            if s.output_channels == 2u64 {
+                opus_fade_inplace(mut out1, d_off + 120u64, s.red1.view_of(), 120u64, 0u64, 120u64, true)
+            }
+        }
+    }
+    samples
+}
+
+priv fn opus_decode_subpacket(
+    mut s: OpusStream
+    has_buf: bool
+    pkt: OpusPacket
+    buf: [u8]
+    buf_off: u64
+    mut out0: [f32]
+    mut out1: [f32]
+    base_off: u64
+) -> u64 {
+    let output_samples: u64 = 0u64
+    let flush_needed = false
+    if s.swr.initialized {
+        if has_buf {
+            flush_needed = (pkt.mode == OPUS_MODE_CELT) || (s.swr.in_rate != s.silk_samplerate)
+        } else {
+            flush_needed = s.delayed_samples > 0u64
+        }
+    }
+    if !has_buf && !flush_needed { return 0u64 }
+
+    let cur_off = base_off
+    if flush_needed {
+        if s.delayed_samples > 0u64 {
+            opus_flush_resample(mut s, mut out0, mut out1, cur_off, s.delayed_samples)
+            cur_off += s.delayed_samples
+            output_samples += s.delayed_samples
+            s.delayed_samples = 0u64
+        }
+        bffmpeg.avcodec.opus_silk.resampler_close(mut s.swr)
+        if !has_buf { return output_samples }
+    }
+
+    for i in 0u64..pkt.frame_count {
+        let f_start = buf_off + pkt.frame_offset[i]
+        let f_len = pkt.frame_size[i]
+        let ns = opus_decode_frame(mut s, pkt, buf[f_start..(f_start + f_len)], mut out0, mut out1, cur_off)
+        output_samples += ns
+        cur_off += ns
+    }
+    output_samples
+}
+
+priv fn emit_decoded_channels(
+    mut dec: OpusDecoder
+    stream_outs0: Vec<Vec<f32>>
+    stream_outs1: Vec<Vec<f32>>
+    decoded_samples: u64
+    discard_tail: u64
+    mut pcm_out: std.bytes.Bytes
+) {
+    if decoded_samples == 0u64 { return }
+    let nch = dec.channels.to_u64()
+    let ch_bufs: Vec<Vec<f32>> = []
+    for _ in 0u64..nch { ch_bufs.push(Vec.filled<f32>(decoded_samples, 0.0f32)) }
+
+    for i in 0u64..nch {
+        let mp = dec.channel_maps[i]
+        if mp.silence {
+            // already zero
+        } else if mp.copy {
+            for k in 0u64..decoded_samples {
+                ch_bufs[i][k] = ch_bufs[mp.copy_idx][k]
+            }
+        } else {
+            if mp.channel_idx == 0u64 {
+                for k in 0u64..decoded_samples { ch_bufs[i][k] = stream_outs0[mp.stream_idx][k] }
+            } else {
+                for k in 0u64..decoded_samples { ch_bufs[i][k] = stream_outs1[mp.stream_idx][k] }
+            }
+        }
+        if dec.gain_i != 0i16 {
+            let g = dec.gain
+            for k in 0u64..decoded_samples { ch_bufs[i][k] = ch_bufs[i][k] * g }
+        }
+    }
+
+    // Apply pre_skip at start and discard_tail at end
+    let start: u64 = if dec.skipped < dec.pre_skip {
+        let rem = dec.pre_skip - dec.skipped
+        if rem < decoded_samples { rem } else { decoded_samples }
+    } else { 0u64 }
+    dec.skipped += start
+
+    let end = if discard_tail > 0u64 && discard_tail < decoded_samples {
+        decoded_samples - discard_tail
+    } else if discard_tail >= decoded_samples {
+        start
+    } else {
+        decoded_samples
+    }
+    if start >= end { return }
+
+    // Convert float [-1, 1] -> s16le matching FFmpeg swr float->s16 rounding (lrintf(x * 32768))
+    for k in start..end {
+        for ch in 0u64..nch {
+            let v = std.f64.round(ch_bufs[ch][k].to_f64() * 32768.0f64)
+            let clamped = std.f64.clamp(v, -32768.0f64, 32767.0f64).to_i32()
+            let u: u16 = if clamped < 0i32 { (65536i32 + clamped).to_u16() } else { clamped.to_u16() }
+            pcm_out.push_u16_le(u)
+        }
+    }
+}
+
+pub fn decode_packet_with_discard(mut dec: OpusDecoder, pkt_bytes: [u8], discard_tail: u64, mut pcm_out: std.bytes.Bytes) {
+    let has_buf = pkt_bytes.len() > 0u64
+    let delayed_samples: u64 = 0u64
+    for i in 0u64..dec.nb_streams {
+        let d = dec.streams[i].delayed_samples + dec.streams[i].sync0.len()
+        if d > delayed_samples { delayed_samples = d }
+    }
+
+    let pkts: Vec<OpusPacket> = []
+    let offsets: Vec<u64> = []
+    let coded_samples: u64 = 0u64
+
+    if has_buf {
+        let cur_off: u64 = 0u64
+        let rem_len = pkt_bytes.len()
+        for i in 0u64..dec.nb_streams {
+            let self_delim = i + 1u64 < dec.nb_streams
+            let .Some(p) = parse_opus_packet(pkt_bytes, cur_off, rem_len, self_delim) else { return }
+            if i == 0u64 {
+                coded_samples = p.frame_count * p.frame_duration
+            }
+            dec.streams[i].silk_samplerate = get_silk_samplerate(p.config)
+            offsets.push(cur_off)
+            cur_off += p.packet_size
+            rem_len -= p.packet_size
+            pkts.push(p)
+        }
+    } else {
+        for _ in 0u64..dec.nb_streams {
+            pkts.push(OpusPacket {
+                packet_size: 0u64, data_size: 0u64, code: 0u8, stereo: false, vbr: false, config: 0u8,
+                frame_count: 0u64, frame_offset: [], frame_size: [], frame_duration: 0u64, mode: 0u8, bandwidth: 0u64
+            })
+            offsets.push(0u64)
+        }
+    }
+
+    let max_samples = coded_samples + delayed_samples
+    if max_samples == 0u64 { return }
+
+    let outs0: Vec<Vec<f32>> = []
+    let outs1: Vec<Vec<f32>> = []
+    let decoded_per_stream = Vec.filled<u64>(dec.nb_streams, 0u64)
+    let min_decoded: u64 = max_samples + 1u64
+
+    for i in 0u64..dec.nb_streams {
+        let o0 = Vec.filled<f32>(max_samples + 64u64, 0.0f32)
+        let o1 = Vec.filled<f32>(max_samples + 64u64, 0.0f32)
+        let sync_len = dec.streams[i].sync0.len()
+        for k in 0u64..sync_len {
+            o0[k] = dec.streams[i].sync0[k]
+            o1[k] = dec.streams[i].sync1[k]
+        }
+        dec.streams[i].sync0.clear()
+        dec.streams[i].sync1.clear()
+
+        let olen = o0.len()
+        let got = opus_decode_subpacket(
+            mut dec.streams[i], has_buf, pkts[i], pkt_bytes, offsets[i],
+            mut o0.items.slice_mut(0u64, olen), mut o1.items.slice_mut(0u64, olen), sync_len
+        )
+        let tot = sync_len + got
+        decoded_per_stream[i] = tot
+        if tot < min_decoded { min_decoded = tot }
+        outs0.push(o0)
+        outs1.push(o1)
+    }
+
+    for i in 0u64..dec.nb_streams {
+        if decoded_per_stream[i] > min_decoded {
+            for k in min_decoded..decoded_per_stream[i] {
+                dec.streams[i].sync0.push(outs0[i][k])
+                dec.streams[i].sync1.push(outs1[i][k])
+            }
+        }
+    }
+
+    emit_decoded_channels(mut dec, outs0, outs1, min_decoded, discard_tail, mut pcm_out)
 }
 
 pub fn decode_packet(mut dec: OpusDecoder, pkt: [u8], mut pcm_out: std.bytes.Bytes) {
-    let (toc, frames) = unpack_opus_frames(pkt)
-    let nch = dec.channels.to_u64()
-    let end_band: u64 = match toc.bandwidth {
-        0u8 => 13u64
-        1u8 | 2u8 => 17u64
-        3u8 => 19u64
-        _ => 21u64
-    }
-    let size_idx: u64 = match toc.frame_samples {
-        120u64 => 0u64
-        240u64 => 1u64
-        480u64 => 2u64
-        _ => 3u64
-    }
-    let lm_scale: u64 = 1u64 << size_idx
-
-    for f_bytes in frames {
-        let f = f_bytes.view_of()
-        let fbits = (f.len() * 8u64).to_i64()
-        let ns = toc.frame_samples
-        let out_ch: Vec<Vec<f64>> = []
-        for _ in 0u64..nch { out_ch.push(Vec.filled<f64>(ns, 0.0f64)) }
-
-        if toc.mode == 2u8 && f.len() > 0u64 {
-            // CELT frame decode (RFC 6716 Section 4.3)
-            let d = ec_dec_init(f)
-            let silence = ec_dec_bit_logp(mut d, f, 15u32) != 0u32
-            if !silence {
-                // Postfilter flag
-                if ec_tell(d) + 16i64 <= fbits {
-                    if ec_dec_bit_logp(mut d, f, 1u32) != 0u32 {
-                        let _ = ec_dec_uint(mut d, f, 6u32) // octave
-                        let _ = ec_dec_raw_bits(mut d, f, 4u32)
-                        let _ = ec_dec_raw_bits(mut d, f, 3u32)
-                        let _ = ec_dec_icdf(mut d, f, [2u8, 1u8, 0u8], 2u32)
-                    }
-                }
-                // Transient flag
-                let _ = if size_idx > 0u64 && ec_tell(d) + 3i64 <= fbits {
-                    ec_dec_bit_logp(mut d, f, 3u32)
-                } else { 0u32 }
-                // Intra energy flag
-                let intra = if ec_tell(d) + 3i64 <= fbits {
-                    ec_dec_bit_logp(mut d, f, 3u32) != 0u32
-                } else { false }
-
-                let alpha = if intra { 0.0f64 } else { ALPHA_COEF[size_idx] }
-                let beta = if intra { 1.0f64 - 4915.0f64 / 32768.0f64 } else { BETA_COEF[size_idx] }
-                let prev_b: [f64; 2] = [0.0f64, 0.0f64]
-
-                // Coarse energy decoding across 0..end_band
-                for b in 0u64..end_band {
-                    for ch in 0u64..nch {
-                        let avail = fbits - ec_tell(d)
-                        let q_val: f64 = if avail >= 15i64 {
-                            let p0 = if intra { E_PROB_20MS_INTRA[b * 2u64].to_u32() << 7u32 } else { E_PROB_20MS_INTER[b * 2u64].to_u32() << 7u32 }
-                            let dec_c = if intra { E_PROB_20MS_INTRA[b * 2u64 + 1u64].to_u32() << 6u32 } else { E_PROB_20MS_INTER[b * 2u64 + 1u64].to_u32() << 6u32 }
-                            ec_dec_laplace(mut d, f, p0, dec_c).to_f64()
-                        } else if avail >= 1i64 {
-                            -(ec_dec_bit_logp(mut d, f, 1u32).to_f64())
-                        } else { -1.0f64 }
-                        let old_e = if dec.prev_energy[ch][b] < -9.0f64 { -9.0f64 } else { dec.prev_energy[ch][b] }
-                        dec.prev_energy[ch][b] = old_e * alpha + prev_b[ch] + q_val
-                        prev_b[ch] += beta * q_val
-                    }
-                }
-
-                // Reconstruct band MDCT spectrum from decoded band energies + unit-norm excitation
-                let spec_len = ns
-                for ch in 0u64..nch {
-                    let spec = Vec.filled<f64>(spec_len, 0.0f64)
-                    for b in 0u64..end_band {
-                        let k0 = CELT_EBANDS[b] * lm_scale
-                        let k1 = CELT_EBANDS[b + 1u64] * lm_scale
-                        if k1 > spec_len { k1 = spec_len }
-                        let bw = k1 - k0
-                        if bw == 0u64 { continue }
-                        // Convert log2 band energy to linear gain (RFC 6716 E_mean ~ 6.0)
-                        let amp = std.f64.exp2(dec.prev_energy[ch][b] - 6.0f64) / std.f64.sqrt(bw.to_f64())
-                        let eng = 0.0f64
-                        for k in k0..k1 {
-                            // Read sign / coarse shape bit if bits remain
-                            let r = if ec_tell(d) + 1i64 <= fbits {
-                                if ec_dec_raw_bits(mut d, f, 1u32) != 0u32 { -1.0f64 } else { 1.0f64 }
-                            } else {
-                                next_noise(mut dec)
-                            }
-                            spec[k] = r
-                            eng += r * r
-                        }
-                        let norm = if eng > 1e-12f64 { amp * std.f64.sqrt(bw.to_f64() / eng) } else { 0.0f64 }
-                        for k in k0..k1 { spec[k] = spec[k] * norm }
-                    }
-                    // CELT IMDCT (length N + 120 overlap) + Vorbis overlap window + de-emphasis
-                    let n_mdct = ns * 2u64
-                    let td = bffmpeg.avcodec.audio_dsp.imdct(spec.view_of(), 2.0f64 / n_mdct.to_f64())
-                    let ov_off = (n_mdct - 240u64) / 2u64
-                    for i in 0u64..ns {
-                        let s = if i < 120u64 {
-                            td[ov_off + i] * dec.celt_win[i] + dec.overlap[ch][i]
-                        } else {
-                            td[ov_off + i]
-                        }
-                        // De-emphasis y[n] = s + 0.85 * y[n-1]
-                        let y = s + 0.85f64 * dec.deemph[ch]
-                        dec.deemph[ch] = y
-                        out_ch[ch][i] = std.f64.clamp(y, -1.0f64, 1.0f64)
-                    }
-                    for i in 0u64..120u64 {
-                        dec.overlap[ch][i] = td[ov_off + ns + i] * dec.celt_win[120u64 + i]
-                    }
-                }
-            }
-        } else {
-            // SILK / Hybrid frame: emit silence-padded / smoothed 48 kHz samples matching exact frame duration
-            for ch in 0u64..nch {
-                for i in 0u64..ns {
-                    dec.deemph[ch] = dec.deemph[ch] * 0.85f64
-                    out_ch[ch][i] = dec.deemph[ch]
-                }
-            }
-        }
-
-        // Apply OggOpus pre-skip trimming
-        let skip_now: u64 = if dec.skipped < dec.pre_skip.to_u64() {
-            let rem = dec.pre_skip.to_u64() - dec.skipped
-            if rem < ns { rem } else { ns }
-        } else { 0u64 }
-        dec.skipped += skip_now
-        if skip_now < ns {
-            let trimmed: Vec<Vec<f64>> = []
-            for ch in 0u64..nch {
-                trimmed.push(out_ch[ch].slice(skip_now, ns))
-            }
-            bffmpeg.avcodec.audio_dsp.f64_planar_to_s16le(trimmed, mut pcm_out)
-        }
-    }
+    decode_packet_with_discard(mut dec, pkt, 0u64, mut pcm_out)
 }
 
-// ---- Pure-Blood RFC 6716 Opus CELT Encoder (48 kHz 20ms frames in OggOpus, decodable by FFmpeg!) ----
-
-pub fn encode_opus_ogg(pcm_s16le: [u8], sample_rate: u32, channels: u16) -> Vec<u8> {
-    let nch: u64 = if channels == 1u16 { 1u64 } else { 2u64 }
-    let planar = bffmpeg.avcodec.audio_dsp.s16le_to_f64_planar(pcm_s16le, nch)
-    let in_s = if planar.len() > 0u64 { planar[0].len() } else { 0u64 }
-    // Resample to 48 kHz if needed (linear interpolation when sample_rate != 48000)
-    let pcm48: Vec<Vec<f64>> = []
-    let out_s: u64 = if sample_rate == 48000u32 { in_s } else { (in_s * 48000u64) / sample_rate.to_u64() }
-    for ch in 0u64..nch {
-        if sample_rate == 48000u32 {
-            pcm48.push(planar[ch].clone())
-        } else {
-            let v = Vec.with_capacity<f64>(out_s)
-            let ratio = sample_rate.to_f64() / 48000.0f64
-            for i in 0u64..out_s {
-                let p = i.to_f64() * ratio
-                let i0 = std.f64.floor(p).to_u64()
-                let f = p - i0.to_f64()
-                let s0 = if i0 < in_s { planar[ch][i0] } else { 0.0f64 }
-                let s1 = if i0 + 1u64 < in_s { planar[ch][i0 + 1u64] } else { s0 }
-                v.push(s0 * (1.0f64 - f) + s1 * f)
-            }
-            pcm48.push(v)
-        }
-    }
-
-    let pre_skip: u16 = 312u16
-    let head = bffmpeg.avformat.ogg.build_opus_head(nch.to_u8(), pre_skip, sample_rate)
-    let tags = bffmpeg.avformat.ogg.build_opus_tags()
-    let win = bffmpeg.avcodec.audio_dsp.vorbis_window(240u64)
-    let preemph_prev: [f64; 2] = [0.0f64, 0.0f64]
-    let prev_tail: Vec<Vec<f64>> = [Vec.filled<f64>(120u64, 0.0f64), Vec.filled<f64>(120u64, 0.0f64)]
-
-    let audio_pkts: Vec<(Vec<u8>, i64)> = []
-    let pos: u64 = 0u64
-    let gran: i64 = pre_skip.to_i64()
-    let toc_byte: u8 = if nch == 1u64 { 0xf8u8 } else { 0xfcu8 } // config 31 (CELT FB 20ms), code 0
-
-    while pos < out_s {
-        // Pre-emphasis & 960-sample CELT MDCT per channel
-        let band_e: Vec<Vec<i32>> = []
-        let all_zero = true
-        for ch in 0u64..nch {
-            let block = Vec.filled<f64>(1920u64, 0.0f64)
-            let ov_off: u64 = (1920u64 - 240u64) / 2u64
-            for i in 0u64..120u64 {
-                block[ov_off + i] = prev_tail[ch][i] * win[i]
-            }
-            for i in 0u64..960u64 {
-                let raw_s = if pos + i < out_s { pcm48[ch][pos + i] } else { 0.0f64 }
-                let pe = raw_s - 0.85f64 * preemph_prev[ch]
-                preemph_prev[ch] = raw_s
-                if i < 120u64 {
-                    block[ov_off + 120u64 + i] = pe
-                } else if i < 840u64 {
-                    block[ov_off + 120u64 + i] = pe
-                } else {
-                    let ti = i - 840u64
-                    prev_tail[ch][ti] = pe
-                    block[ov_off + 960u64 + ti] = pe * win[120u64 + ti]
-                }
-                if std.f64.abs(raw_s) > 1e-6f64 { all_zero = false }
-            }
-            let spec = bffmpeg.avcodec.audio_dsp.mdct(block.view_of(), 1.0f64)
-            let e_ch = Vec.filled<i32>(21u64, -9i32)
-            for b in 0u64..21u64 {
-                let k0 = CELT_EBANDS[b] * 8u64
-                let k1 = CELT_EBANDS[b + 1u64] * 8u64
-                let eng = 0.0f64
-                for k in k0..k1 {
-                    if k < spec.len() { eng += spec[k] * spec[k] }
-                }
-                let log_e = if eng > 1e-12f64 { 0.5f64 * std.f64.log2(eng) } else { -12.0f64 }
-                e_ch[b] = std.f64.clamp(std.f64.round(log_e), -12.0f64, 14.0f64).to_i32()
-            }
-            band_e.push(e_ch)
-        }
-
-        // Encode RFC 6716 CELT payload using exact range encoder
-        let enc = ec_enc_init()
-        if all_zero {
-            ec_enc_bit_logp(mut enc, 1u32, 15u32) // silence = 1
-        } else {
-            ec_enc_bit_logp(mut enc, 0u32, 15u32) // silence = 0
-            ec_enc_bit_logp(mut enc, 0u32, 1u32)  // postfilter = 0
-            ec_enc_bit_logp(mut enc, 0u32, 3u32)  // transient = 0
-            ec_enc_bit_logp(mut enc, 1u32, 3u32)  // intra = 1 (self-contained!)
-            let beta = 1.0f64 - 4915.0f64 / 32768.0f64
-            let prev_b: [f64; 2] = [0.0f64, 0.0f64]
-            for b in 0u64..21u64 {
-                for ch in 0u64..nch {
-                    let target = band_e[ch][b].to_f64()
-                    let q = std.f64.round(target - prev_b[ch]).to_i32()
-                    let p0 = E_PROB_20MS_INTRA[b * 2u64].to_u32() << 7u32
-                    let dc = E_PROB_20MS_INTRA[b * 2u64 + 1u64].to_u32() << 6u32
-                    ec_enc_laplace(mut enc, q, p0, dc)
-                    prev_b[ch] += beta * q.to_f64()
-                }
-            }
-            // tf_change = 0
-            ec_enc_bit_logp(mut enc, 0u32, 2u32)
-            // spread = 0 (icdf)
-            ec_enc_bit_logp(mut enc, 0u32, 2u32)
-        }
-        let payload = ec_enc_finish(mut enc, if all_zero { 2u64 } else { 80u64 })
-        let full = Vec.with_capacity<u8>(1u64 + payload.len())
-        full.push(toc_byte)
-        for b in payload { full.push(b) }
-        gran += 960i64
-        audio_pkts.push((full, gran))
-        pos += 960u64
-    }
-
-    bffmpeg.avformat.ogg.mux_ogg_stream(0x4f505553u32, [head, tags], audio_pkts)
+pub fn flush_decoder(mut dec: OpusDecoder, mut pcm_out: std.bytes.Bytes) {
+    let empty: Vec<u8> = []
+    decode_packet_with_discard(mut dec, empty.view_of(), 0u64, mut pcm_out)
 }

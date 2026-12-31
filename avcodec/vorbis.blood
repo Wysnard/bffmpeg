@@ -6,12 +6,90 @@ namespace bffmpeg.avcodec.vorbis
 // Residue types 0/1/2, polar channel coupling, and Vorbis slope-windowed IMDCT + overlap-add.
 // Encodes spec-compliant Vorbis I header triplets & audio packets cleanly decodable by FFmpeg.
 
+priv const FLOOR1_INV_DB: [f64; 256] = [
+    1.0649863e-07f64, 1.1341951e-07f64, 1.2079015e-07f64, 1.2863978e-07f64,
+    1.3699951e-07f64, 1.4590251e-07f64, 1.5538408e-07f64, 1.6548181e-07f64,
+    1.7623575e-07f64, 1.8768855e-07f64, 1.9988561e-07f64, 2.128753e-07f64,
+    2.2670913e-07f64, 2.4144197e-07f64, 2.5713223e-07f64, 2.7384213e-07f64,
+    2.9163793e-07f64, 3.1059021e-07f64, 3.3077411e-07f64, 3.5226968e-07f64,
+    3.7516214e-07f64, 3.9954229e-07f64, 4.2550680e-07f64, 4.5315863e-07f64,
+    4.8260743e-07f64, 5.1396998e-07f64, 5.4737065e-07f64, 5.8294187e-07f64,
+    6.2082472e-07f64, 6.6116941e-07f64, 7.0413592e-07f64, 7.4989464e-07f64,
+    7.9862701e-07f64, 8.5052630e-07f64, 9.0579828e-07f64, 9.6466216e-07f64,
+    1.0273513e-06f64, 1.0941144e-06f64, 1.1652161e-06f64, 1.2409384e-06f64,
+    1.3215816e-06f64, 1.4074654e-06f64, 1.4989305e-06f64, 1.5963394e-06f64,
+    1.7000785e-06f64, 1.8105592e-06f64, 1.9282195e-06f64, 2.0535261e-06f64,
+    2.1869758e-06f64, 2.3290978e-06f64, 2.4804557e-06f64, 2.6416497e-06f64,
+    2.8133190e-06f64, 2.9961443e-06f64, 3.1908506e-06f64, 3.3982101e-06f64,
+    3.6190449e-06f64, 3.8542308e-06f64, 4.1047004e-06f64, 4.3714470e-06f64,
+    4.6555282e-06f64, 4.9580707e-06f64, 5.2802740e-06f64, 5.6234160e-06f64,
+    5.9888572e-06f64, 6.3780469e-06f64, 6.7925283e-06f64, 7.2339451e-06f64,
+    7.7040476e-06f64, 8.2047000e-06f64, 8.7378876e-06f64, 9.3057248e-06f64,
+    9.9104632e-06f64, 1.0554501e-05f64, 1.1240392e-05f64, 1.1970856e-05f64,
+    1.2748789e-05f64, 1.3577278e-05f64, 1.4459606e-05f64, 1.5399272e-05f64,
+    1.6400004e-05f64, 1.7465768e-05f64, 1.8600792e-05f64, 1.9809576e-05f64,
+    2.1096914e-05f64, 2.2467911e-05f64, 2.3928002e-05f64, 2.5482978e-05f64,
+    2.7139006e-05f64, 2.8902651e-05f64, 3.0780908e-05f64, 3.2781225e-05f64,
+    3.4911534e-05f64, 3.7180282e-05f64, 3.9596466e-05f64, 4.2169667e-05f64,
+    4.4910090e-05f64, 4.7828601e-05f64, 5.0936773e-05f64, 5.4246931e-05f64,
+    5.7772202e-05f64, 6.1526565e-05f64, 6.5524908e-05f64, 6.9783085e-05f64,
+    7.4317983e-05f64, 7.9147585e-05f64, 8.4291040e-05f64, 8.9768747e-05f64,
+    9.5602426e-05f64, 0.00010181521f64, 0.00010843174f64, 0.00011547824f64,
+    0.00012298267f64, 0.00013097477f64, 0.00013948625f64, 0.00014855085f64,
+    0.00015820453f64, 0.00016848555f64, 0.00017943469f64, 0.00019109536f64,
+    0.00020351382f64, 0.00021673929f64, 0.00023082423f64, 0.00024582449f64,
+    0.00026179955f64, 0.00027881276f64, 0.00029693158f64, 0.00031622787f64,
+    0.00033677814f64, 0.00035866388f64, 0.00038197188f64, 0.00040679456f64,
+    0.00043323036f64, 0.00046138411f64, 0.00049136745f64, 0.00052329927f64,
+    0.00055730621f64, 0.00059352311f64, 0.00063209358f64, 0.00067317058f64,
+    0.00071691700f64, 0.00076350630f64, 0.00081312324f64, 0.00086596457f64,
+    0.00092223983f64, 0.00098217216f64, 0.0010459992f64,  0.0011139742f64,
+    0.0011863665f64,  0.0012634633f64,  0.0013455702f64,  0.0014330129f64,
+    0.0015261382f64,  0.0016253153f64,  0.0017309374f64,  0.0018434235f64,
+    0.0019632195f64,  0.0020908006f64,  0.0022266726f64,  0.0023713743f64,
+    0.0025254795f64,  0.0026895994f64,  0.0028643847f64,  0.0030505286f64,
+    0.0032487691f64,  0.0034598925f64,  0.0036847358f64,  0.0039241906f64,
+    0.0041792066f64,  0.0044507950f64,  0.0047400328f64,  0.0050480668f64,
+    0.0053761186f64,  0.0057254891f64,  0.0060975636f64,  0.0064938176f64,
+    0.0069158225f64,  0.0073652516f64,  0.0078438871f64,  0.0083536271f64,
+    0.0088964928f64,  0.009474637f64,   0.010090352f64,   0.010746080f64,
+    0.011444421f64,   0.012188144f64,   0.012980198f64,   0.013823725f64,
+    0.014722068f64,   0.015678791f64,   0.016697687f64,   0.017782797f64,
+    0.018938423f64,   0.020169149f64,   0.021479854f64,   0.022875735f64,
+    0.024362330f64,   0.025945531f64,   0.027631618f64,   0.029427276f64,
+    0.031339626f64,   0.033376252f64,   0.035545228f64,   0.037855157f64,
+    0.040315199f64,   0.042935108f64,   0.045725273f64,   0.048696758f64,
+    0.051861348f64,   0.055231591f64,   0.058820850f64,   0.062643361f64,
+    0.066714279f64,   0.071049749f64,   0.075666962f64,   0.080584227f64,
+    0.085821044f64,   0.091398179f64,   0.097337747f64,   0.10366330f64,
+    0.11039993f64,    0.11757434f64,    0.12521498f64,    0.13335215f64,
+    0.14201813f64,    0.15124727f64,    0.16107617f64,    0.17154380f64,
+    0.18269168f64,    0.19456402f64,    0.20720788f64,    0.22067342f64,
+    0.23501402f64,    0.25028656f64,    0.26655159f64,    0.28387361f64,
+    0.30232132f64,    0.32196786f64,    0.34289114f64,    0.36517414f64,
+    0.38890521f64,    0.41417847f64,    0.44109412f64,    0.46975890f64,
+    0.50028648f64,    0.53279791f64,    0.56742212f64,    0.60429640f64,
+    0.64356699f64,    0.68538959f64,    0.72993007f64,    0.77736504f64,
+    0.82788260f64,    0.88168307f64,    0.9389798f64,     1.0f64
+]
+
 priv fn floor1_inv_db(y: i32) -> f64 {
-    let idx = if y < 0i32 { 0i32 } else if y > 255i32 { 255i32 } else { y }
-    // Exact Vorbis I specification formula: exp((idx - 255) * 0.11512925 * 0.5)
-    // Wait: Vorbis I uses 20*log10(A) = (idx - 255) * 0.546875 -> A = exp((idx - 255) * 0.06296127...)
-    // Matching ff_vorbis_floor1_inverse_db_table[0] = 1.0649863e-07, [255] = 1.0
-    std.f64.exp((idx - 255i32).to_f64() * 0.062961364f64)
+    let idx = if y < 0i32 { 0u64 } else if y > 255i32 { 255u64 } else { y.to_u64() }
+    FLOOR1_INV_DB[idx]
+}
+
+priv fn bark(x: f64) -> f64 {
+    13.1f64 * std.f64.atan(0.00074f64 * x) + 2.24f64 * std.f64.atan(1.85e-8f64 * x * x) + 1.0e-4f64 * x
+}
+
+priv fn br_lsb_read64(mut br: bffmpeg.avcodec.audio_dsp.BitReaderLsb, data: [u8], nbits: u32) -> u64 {
+    if nbits == 0u32 { return 0u64 }
+    if nbits <= 32u32 {
+        return bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, nbits).to_u64()
+    }
+    let lo = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, 32u32).to_u64()
+    let hi = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, nbits - 32u32).to_u64()
+    lo | (hi << 32u64)
 }
 
 priv fn ilog(v: u32) -> u32 {
@@ -173,13 +251,161 @@ priv struct Mode {
     mapping: u32
 }
 
+priv struct Floor0 {
+    order: u32
+    rate: u32
+    bark_map_size: u32
+    amplitude_bits: u32
+    amplitude_offset: u32
+    book_list: Vec<u32>
+    map0: Vec<i32>
+    map1: Vec<i32>
+}
+
+priv struct Floor {
+    ftype: u16
+    f0: Floor0
+    f1: Floor1
+}
+
+priv fn empty_floor0() -> Floor0 {
+    Floor0 {
+        order: 0u32, rate: 0u32, bark_map_size: 0u32, amplitude_bits: 0u32, amplitude_offset: 0u32,
+        book_list: [], map0: [], map1: []
+    }
+}
+
+priv fn empty_floor1() -> Floor1 {
+    Floor1 {
+        partitions: 0u32, part_classes: [], class_dims: [], class_subs: [], class_masterbooks: [],
+        subclass_books: [], multiplier: 1u32, rangebits: 0u32, x_list: [], order: [], low_nb: [], high_nb: []
+    }
+}
+
+priv fn make_bark_map(n: u64, rate: u32, bark_map_size: u32) -> Vec<i32> {
+    let mp = Vec.with_capacity<i32>(n + 1u64)
+    let bms = bark_map_size.to_f64()
+    let denom = bark(rate.to_f64() * 0.5f64)
+    let scale = if denom > 0.0f64 { bms / denom } else { 0.0f64 }
+    let max_idx = (bark_map_size.to_i32()) - 1i32
+    for idx in 0u64..n {
+        let freq = (rate.to_f64() * idx.to_f64()) / (2.0f64 * n.to_f64())
+        let v = std.f64.floor(bark(freq) * scale).to_i32()
+        mp.push(if v > max_idx { max_idx } else if v < 0i32 { 0i32 } else { v })
+    }
+    mp.push(-1i32)
+    mp
+}
+
+priv fn parse_floor0(mut br: bffmpeg.avcodec.audio_dsp.BitReaderLsb, data: [u8], bs0: u64, bs1: u64) -> Floor0 {
+    let order = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, 8u32)
+    let rate = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, 16u32)
+    let bark_map_size = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, 16u32)
+    let amplitude_bits = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, 6u32)
+    let amplitude_offset = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, 8u32)
+    let num_books = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, 4u32) + 1u32
+    let book_list = Vec.with_capacity<u32>(num_books.to_u64())
+    for _ in 0u32..num_books {
+        book_list.push(bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, 8u32))
+    }
+    let map0 = make_bark_map(bs0 / 2u64, rate, bark_map_size)
+    let map1 = make_bark_map(bs1 / 2u64, rate, bark_map_size)
+    Floor0 { order, rate, bark_map_size, amplitude_bits, amplitude_offset, book_list, map0, map1 }
+}
+
+priv fn decode_floor0(
+    fl: Floor0
+    cbs: Vec<VorbisCodebook>
+    mut br: bffmpeg.avcodec.audio_dsp.BitReaderLsb
+    data: [u8]
+    blockflag: bool
+    n2: u64
+) -> (bool, Vec<f64>) {
+    let out = Vec.filled<f64>(n2, 0.0f64)
+    if fl.amplitude_bits == 0u32 || br.pos_bits >= br.total_bits {
+        return (false, out)
+    }
+    let amp = br_lsb_read64(mut br, data, fl.amplitude_bits)
+    if amp == 0u64 {
+        return (false, out)
+    }
+    let nb = fl.book_list.len().to_u32()
+    let book_idx = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, data, ilog(nb))
+    if book_idx >= nb {
+        return (false, out)
+    }
+    let cb_idx = fl.book_list[book_idx.to_u64()].to_u64()
+    if cb_idx >= cbs.len() { return (false, out) }
+    let cb = cbs[cb_idx]
+    if !cb.has_vq || cb.dim == 0u32 { return (false, out) }
+
+    let order = fl.order.to_u64()
+    let lsp = Vec.filled<f64>(order + cb.dim.to_u64(), 0.0f64)
+    let last = 0.0f64
+    let lsp_len: u64 = 0u64
+    let bdim = cb.dim.to_u64()
+    while lsp_len < order {
+        if br.pos_bits >= br.total_bits { return (false, out) }
+        let sym = cb_decode_scalar(cb, mut br, data).to_u64()
+        let base = sym * bdim
+        for d in 0u64..bdim {
+            lsp[lsp_len + d] = cb.vq[base + d] + last
+        }
+        last = lsp[lsp_len + bdim - 1u64]
+        lsp_len += bdim
+    }
+
+    let lsp_f32 = Vec.filled<f32>(order, 0.0f32)
+    for i in 0u64..order {
+        lsp_f32[i] = (2.0f64 * std.f64.cos(lsp[i])).to_f32()
+    }
+    let wstep: f32 = (std.f64.PI / fl.bark_map_size.to_f64()).to_f32()
+    let amp_max = ((1u64 << fl.amplitude_bits.to_u64()) - 1u64).to_f64()
+    let amp_off = fl.amplitude_offset.to_f64()
+    let amp_num = (amp * fl.amplitude_offset.to_u64()).to_f64()
+    let mp = if blockflag { fl.map1.view_of() } else { fl.map0.view_of() }
+
+    let i: u64 = 0u64
+    while i < n2 {
+        let iter_cond = mp[i]
+        let p: f32 = 0.5f32
+        let q: f32 = 0.5f32
+        let two_cos_w: f32 = (2.0f64 * std.f64.cos((wstep * iter_cond.to_f32()).to_f64())).to_f32()
+        let j: u64 = 0u64
+        while j + 1u64 < order {
+            q = q * (lsp_f32[j] - two_cos_w)
+            p = p * (lsp_f32[j + 1u64] - two_cos_w)
+            j += 2u64
+        }
+        if j == order {
+            p = p * p * (2.0f32 - two_cos_w)
+            q = q * q * (2.0f32 + two_cos_w)
+        } else {
+            q = q * (two_cos_w - lsp_f32[j])
+            p = p * p * (4.0f32 - two_cos_w * two_cos_w)
+            q = q * q
+        }
+        let pq = (p + q).to_f64()
+        let lin = if pq > 0.0f64 {
+            std.f64.exp(((amp_num / (amp_max * std.f64.sqrt(pq))) - amp_off) * (0.11512925f32).to_f64())
+        } else {
+            0.0f64
+        }
+        while i < n2 && mp[i] == iter_cond {
+            out[i] = lin
+            i += 1u64
+        }
+    }
+    (true, out)
+}
+
 pub struct VorbisDecoder {
     pub channels: u16
     pub sample_rate: u32
     pub bs0: u64
     pub bs1: u64
     codebooks: Vec<VorbisCodebook>
-    floors: Vec<Floor1>
+    floors: Vec<Floor>
     residues: Vec<Residue>
     mappings: Vec<Mapping>
     modes: Vec<Mode>
@@ -400,13 +626,18 @@ pub fn make_decoder(id_pkt: [u8], setup_pkt: [u8]) -> VorbisDecoder fails { bffm
     }
     // Floors
     let n_fl = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, setup_pkt, 6u32) + 1u32
-    let floors: Vec<Floor1> = []
+    let floors: Vec<Floor> = []
     for _ in 0u32..n_fl {
         let ftype = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, setup_pkt, 16u32)
-        if ftype != 1u32 {
-            fail bffmpeg.avutil.error.AvError.Unsupported { msg: "Vorbis floor type $ftype not supported (floor1 only)" }
+        if ftype == 0u32 {
+            let f0 = parse_floor0(mut br, setup_pkt, bs0, bs1)
+            floors.push(Floor { ftype: 0u16, f0, f1: empty_floor1() })
+        } else if ftype == 1u32 {
+            let f1 = parse_floor1(mut br, setup_pkt)
+            floors.push(Floor { ftype: 1u16, f0: empty_floor0(), f1 })
+        } else {
+            fail bffmpeg.avutil.error.AvError.Unsupported { msg: "Vorbis floor type $ftype not supported" }
         }
-        floors.push(parse_floor1(mut br, setup_pkt))
     }
     // Residues
     let n_res = bffmpeg.avcodec.audio_dsp.br_lsb_read(mut br, setup_pkt, 6u32) + 1u32
@@ -623,14 +854,23 @@ priv fn decode_residue(
     if cword == 0u64 { return }
 
     let eff_ch: u64 = if res.rtype == 2u16 { 1u64 } else { ch_count }
+    if res.rtype == 2u16 {
+        let any_active = false
+        for j in 0u64..ch_count {
+            if !do_not_decode[ch_indices[j]] { any_active = true }
+        }
+        if !any_active { return }
+    }
     let classes = Vec.filled<u32>(eff_ch * nparts, 0u32)
 
     for pass in 0u64..8u64 {
         let p_idx: u64 = 0u64
         while p_idx < nparts {
+            if br.pos_bits >= br.total_bits { return }
             if pass == 0u64 {
                 for j in 0u64..eff_ch {
                     if res.rtype != 2u16 && do_not_decode[ch_indices[j]] { continue }
+                    if br.pos_bits >= br.total_bits { return }
                     let temp = cb_decode_scalar(cb_cls, mut br, data)
                     let k: i64 = cword.to_i64() - 1i64
                     while k >= 0i64 {
@@ -657,6 +897,7 @@ priv fn decode_residue(
                     if res.rtype == 0u16 {
                         let step = psize / bdim
                         for i in 0u64..step {
+                            if br.pos_bits >= br.total_bits { return }
                             let sym = cb_decode_scalar(book, mut br, data).to_u64()
                             for d in 0u64..bdim {
                                 let pos = offset + i + d * step
@@ -668,6 +909,7 @@ priv fn decode_residue(
                     } else if res.rtype == 1u16 {
                         let i: u64 = 0u64
                         while i < psize {
+                            if br.pos_bits >= br.total_bits { return }
                             let sym = cb_decode_scalar(book, mut br, data).to_u64()
                             for d in 0u64..bdim {
                                 if offset + i < n2 {
@@ -680,6 +922,7 @@ priv fn decode_residue(
                         // Residue type 2: interleaved across all channels
                         let i: u64 = 0u64
                         while i < psize {
+                            if br.pos_bits >= br.total_bits { return }
                             let sym = cb_decode_scalar(book, mut br, data).to_u64()
                             for d in 0u64..bdim {
                                 let flat = offset + i
@@ -722,7 +965,12 @@ pub fn decode_packet(mut dec: VorbisDecoder, pkt: [u8], mut pcm_out: std.bytes.B
     let no_res = Vec.filled<bool>(nch, false)
     for c in 0u64..nch {
         let fl_idx = mp.submap_floor[mp.mux[c].to_u64()].to_u64()
-        let (nonzero, fl_curve) = decode_floor1(dec.floors[fl_idx], dec.codebooks, mut br, pkt, n2)
+        let fl = dec.floors[fl_idx]
+        let (nonzero, fl_curve) = if fl.ftype == 0u16 {
+            decode_floor0(fl.f0, dec.codebooks, mut br, pkt, mode.blockflag, n2)
+        } else {
+            decode_floor1(fl.f1, dec.codebooks, mut br, pkt, n2)
+        }
         floors_out.push(fl_curve)
         no_res[c] = !nonzero
     }
@@ -798,18 +1046,82 @@ pub fn decode_packet(mut dec: VorbisDecoder, pkt: [u8], mut pcm_out: std.bytes.B
 
     if dec.has_prev {
         let out_n = (dec.prev_n + n) / 4u64
-        let out_ch: Vec<Vec<f64>> = []
+        let out_ch_raw: Vec<Vec<f64>> = []
         let prev_center = dec.prev_n / 2u64
-        let cur_start = if n > dec.prev_n { (n - dec.prev_n) / 4u64 } else { 0u64 }
-        let prev_start = if dec.prev_n > n { prev_center + (dec.prev_n - n) / 4u64 } else { prev_center }
-        for c in 0u64..nch {
-            let ch_s = Vec.with_capacity<f64>(out_n)
-            for i in 0u64..out_n {
-                let pv = if prev_start + i < dec.prev_n { dec.prev_pcm[c][prev_start + i] } else { 0.0f64 }
-                let cv = if cur_start + i < n { cur_td[c][cur_start + i] } else { 0.0f64 }
-                ch_s.push(pv + cv)
+        if dec.prev_n == n {
+            for c in 0u64..nch {
+                let ch_s = Vec.with_capacity<f64>(out_n)
+                for i in 0u64..out_n {
+                    ch_s.push(dec.prev_pcm[c][prev_center + i] + cur_td[c][i])
+                }
+                out_ch_raw.push(ch_s)
             }
-            out_ch.push(ch_s)
+        } else if n > dec.prev_n {
+            // Short -> Long: overlap first prev_n/2 samples, then flat cur_td
+            let cur_start = (n - dec.prev_n) / 4u64
+            let ov_len = dec.prev_n / 2u64
+            for c in 0u64..nch {
+                let ch_s = Vec.with_capacity<f64>(out_n)
+                for i in 0u64..ov_len {
+                    ch_s.push(dec.prev_pcm[c][prev_center + i] + cur_td[c][cur_start + i])
+                }
+                for i in ov_len..out_n {
+                    ch_s.push(cur_td[c][cur_start + i])
+                }
+                out_ch_raw.push(ch_s)
+            }
+        } else {
+            // Long -> Short: flat prev_pcm first, then overlap last n/2 samples with cur_td[0..n/2]
+            let flat_len = (dec.prev_n - n) / 4u64
+            for c in 0u64..nch {
+                let ch_s = Vec.with_capacity<f64>(out_n)
+                for i in 0u64..flat_len {
+                    ch_s.push(dec.prev_pcm[c][prev_center + i])
+                }
+                for i in flat_len..out_n {
+                    ch_s.push(dec.prev_pcm[c][prev_center + i] + cur_td[c][i - flat_len])
+                }
+                out_ch_raw.push(ch_s)
+            }
+        }
+        // Reorder Vorbis channel order -> FFmpeg/WAV native channel order (ff_vorbis_channel_layout_offsets)
+        let out_ch: Vec<Vec<f64>> = []
+        if nch == 3u64 {
+            out_ch.push(out_ch_raw[0].clone())
+            out_ch.push(out_ch_raw[2].clone())
+            out_ch.push(out_ch_raw[1].clone())
+        } else if nch == 5u64 {
+            out_ch.push(out_ch_raw[0].clone())
+            out_ch.push(out_ch_raw[2].clone())
+            out_ch.push(out_ch_raw[1].clone())
+            out_ch.push(out_ch_raw[3].clone())
+            out_ch.push(out_ch_raw[4].clone())
+        } else if nch == 6u64 {
+            out_ch.push(out_ch_raw[0].clone())
+            out_ch.push(out_ch_raw[2].clone())
+            out_ch.push(out_ch_raw[1].clone())
+            out_ch.push(out_ch_raw[5].clone())
+            out_ch.push(out_ch_raw[3].clone())
+            out_ch.push(out_ch_raw[4].clone())
+        } else if nch == 7u64 {
+            out_ch.push(out_ch_raw[0].clone())
+            out_ch.push(out_ch_raw[2].clone())
+            out_ch.push(out_ch_raw[1].clone())
+            out_ch.push(out_ch_raw[6].clone())
+            out_ch.push(out_ch_raw[5].clone())
+            out_ch.push(out_ch_raw[3].clone())
+            out_ch.push(out_ch_raw[4].clone())
+        } else if nch == 8u64 {
+            out_ch.push(out_ch_raw[0].clone())
+            out_ch.push(out_ch_raw[2].clone())
+            out_ch.push(out_ch_raw[1].clone())
+            out_ch.push(out_ch_raw[7].clone())
+            out_ch.push(out_ch_raw[5].clone())
+            out_ch.push(out_ch_raw[6].clone())
+            out_ch.push(out_ch_raw[3].clone())
+            out_ch.push(out_ch_raw[4].clone())
+        } else {
+            out_ch = out_ch_raw
         }
         bffmpeg.avcodec.audio_dsp.f64_planar_to_s16le(out_ch, mut pcm_out)
     }

@@ -42,6 +42,7 @@ pub struct MkvFile {
     pub duration_ticks: f64
     pub tracks: Vec<MkvTrack>
     pub packets: Vec<MkvPacket>
+    pub discard_padding_ns: Vec<i64>
 }
 
 pub fn default_track(track_number: u64, track_type: u8, codec_id: str) -> MkvTrack {
@@ -203,6 +204,16 @@ priv fn read_uint_be(data: [u8], start: u64, end: u64) -> u64 {
     while i < end {
         v = (v << 8u64) | data[i].to_u64()
         i += 1u64
+    }
+    v
+}
+
+priv fn read_int_be(data: [u8], start: u64, end: u64) -> i64 {
+    if start >= end { return 0i64 }
+    let len = end - start
+    let v: i64 = if (data[start] & 0x80u8) != 0u8 { -1i64 } else { 0i64 }
+    for i in 0u64..len {
+        v = (v << 8i64) | data[start + i].to_i64()
     }
     v
 }
@@ -376,7 +387,9 @@ priv fn parse_block_payload(
     is_simple: bool
     block_dur_ticks: u64
     has_ref_block: bool
+    discard_ns: i64
     mut packets: Vec<MkvPacket>
+    mut discards: Vec<i64>
 ) {
     if start + 4u64 > end { return }
     let .Some((track_num, _, p1)) = read_vint_size(data, start, end) else { return }
@@ -397,6 +410,7 @@ priv fn parse_block_payload(
             is_keyframe: is_key
             data: copy_slice(data, body_pos, end)
         })
+        discards.push(discard_ns)
         return
     }
 
@@ -458,6 +472,7 @@ priv fn parse_block_payload(
             is_keyframe: is_key && idx == 0u64
             data: copy_slice(data, frame_off, frame_off + fsz)
         })
+        discards.push(if idx + 1u64 == sizes.len() { discard_ns } else { 0i64 })
         frame_off += fsz
     }
 }
@@ -468,6 +483,7 @@ priv fn parse_cluster(
     end: u64
     ts_scale: u64
     mut packets: Vec<MkvPacket>
+    mut discards: Vec<i64>
 ) {
     let cluster_ts: u64 = 0u64
     let pos = start
@@ -478,13 +494,14 @@ priv fn parse_cluster(
         if id == 0xe7u32 {
             cluster_ts = read_uint_be(data, p2, elem_end)
         } else if id == 0xa3u32 {
-            parse_block_payload(data, p2, elem_end, cluster_ts, ts_scale, true, 0u64, false, mut packets)
+            parse_block_payload(data, p2, elem_end, cluster_ts, ts_scale, true, 0u64, false, 0i64, mut packets, mut discards)
         } else if id == 0xa0u32 {
-            // BlockGroup: find Block (0xA1), BlockDuration (0x9B), ReferenceBlock (0xFB)
+            // BlockGroup: find Block (0xA1), BlockDuration (0x9B), ReferenceBlock (0xFB), DiscardPadding (0x75A2)
             let b_start: u64 = 0u64
             let b_end: u64 = 0u64
             let b_dur: u64 = 0u64
             let has_ref = false
+            let discard_ns: i64 = 0i64
             let bp = p2
             while bp < elem_end {
                 let .Some((bid, bp1)) = read_elem_id(data, bp, elem_end) else { break }
@@ -497,11 +514,13 @@ priv fn parse_cluster(
                     b_dur = read_uint_be(data, bp2, be)
                 } else if bid == 0xfbu32 {
                     has_ref = true
+                } else if bid == 0x75a2u32 {
+                    discard_ns = read_int_be(data, bp2, be)
                 }
                 bp = be
             }
             if b_end > b_start {
-                parse_block_payload(data, b_start, b_end, cluster_ts, ts_scale, false, b_dur, has_ref, mut packets)
+                parse_block_payload(data, b_start, b_end, cluster_ts, ts_scale, false, b_dur, has_ref, discard_ns, mut packets, mut discards)
             }
         }
         pos = elem_end
@@ -518,6 +537,7 @@ pub fn parse_mkv(data: [u8], parse_packets: bool) -> MkvFile fails { bffmpeg.avu
     let duration_ticks: f64 = 0.0f64
     let tracks: Vec<MkvTrack> = []
     let packets: Vec<MkvPacket> = []
+    let discards: Vec<i64> = []
 
     let pos: u64 = 0u64
     while pos < n {
@@ -561,7 +581,7 @@ pub fn parse_mkv(data: [u8], parse_packets: bool) -> MkvFile fails { bffmpeg.avu
                                 scan += 1u64
                             }
                         }
-                        parse_cluster(data, sp2, ce, ts_scale, mut packets)
+                        parse_cluster(data, sp2, ce, ts_scale, mut packets, mut discards)
                         sp = ce
                         continue
                     }
@@ -578,6 +598,7 @@ pub fn parse_mkv(data: [u8], parse_packets: bool) -> MkvFile fails { bffmpeg.avu
         duration_ticks
         tracks
         packets
+        discard_padding_ns: discards
     }
 }
 

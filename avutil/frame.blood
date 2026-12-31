@@ -128,6 +128,20 @@ pub enum PixFmt {
     Yuv420p
     Yuv422p
     Yuv444p
+    Yuv440p
+    Yuv420p10le
+    Yuv422p10le
+    Yuv440p10le
+    Yuv444p10le
+    Yuv420p12le
+    Yuv422p12le
+    Yuv440p12le
+    Yuv444p12le
+    Gbrp
+    Gbrp10le
+    Gbrp12le
+    Gray10le
+    Gray12le
 }
 
 pub fn pix_fmt_name(fmt: PixFmt) -> str {
@@ -139,6 +153,20 @@ pub fn pix_fmt_name(fmt: PixFmt) -> str {
         PixFmt.Yuv420p => "yuv420p"
         PixFmt.Yuv422p => "yuv422p"
         PixFmt.Yuv444p => "yuv444p"
+        PixFmt.Yuv440p => "yuv440p"
+        PixFmt.Yuv420p10le => "yuv420p10le"
+        PixFmt.Yuv422p10le => "yuv422p10le"
+        PixFmt.Yuv440p10le => "yuv440p10le"
+        PixFmt.Yuv444p10le => "yuv444p10le"
+        PixFmt.Yuv420p12le => "yuv420p12le"
+        PixFmt.Yuv422p12le => "yuv422p12le"
+        PixFmt.Yuv440p12le => "yuv440p12le"
+        PixFmt.Yuv444p12le => "yuv444p12le"
+        PixFmt.Gbrp => "gbrp"
+        PixFmt.Gbrp10le => "gbrp10le"
+        PixFmt.Gbrp12le => "gbrp12le"
+        PixFmt.Gray10le => "gray10le"
+        PixFmt.Gray12le => "gray12le"
     }
 }
 
@@ -151,6 +179,20 @@ pub fn parse_pix_fmt(name: str) -> Option<PixFmt> {
         "yuv420p" => .Some(PixFmt.Yuv420p)
         "yuv422p" => .Some(PixFmt.Yuv422p)
         "yuv444p" => .Some(PixFmt.Yuv444p)
+        "yuv440p" => .Some(PixFmt.Yuv440p)
+        "yuv420p10le" | "yuv420p10" => .Some(PixFmt.Yuv420p10le)
+        "yuv422p10le" | "yuv422p10" => .Some(PixFmt.Yuv422p10le)
+        "yuv440p10le" | "yuv440p10" => .Some(PixFmt.Yuv440p10le)
+        "yuv444p10le" | "yuv444p10" => .Some(PixFmt.Yuv444p10le)
+        "yuv420p12le" | "yuv420p12" => .Some(PixFmt.Yuv420p12le)
+        "yuv422p12le" | "yuv422p12" => .Some(PixFmt.Yuv422p12le)
+        "yuv440p12le" | "yuv440p12" => .Some(PixFmt.Yuv440p12le)
+        "yuv444p12le" | "yuv444p12" => .Some(PixFmt.Yuv444p12le)
+        "gbrp" => .Some(PixFmt.Gbrp)
+        "gbrp10le" | "gbrp10" => .Some(PixFmt.Gbrp10le)
+        "gbrp12le" | "gbrp12" => .Some(PixFmt.Gbrp12le)
+        "gray10le" | "gray10" => .Some(PixFmt.Gray10le)
+        "gray12le" | "gray12" => .Some(PixFmt.Gray12le)
         _ => .None
     }
 }
@@ -168,6 +210,7 @@ pub fn checked_video_bytes(width: u32, height: u32, fmt: PixFmt) -> u64 fails { 
     let pixels = w * h
     match fmt {
         PixFmt.Gray8 => pixels
+        PixFmt.Gray10le | PixFmt.Gray12le => pixels * 2u64
         PixFmt.Rgb24 => pixels * 3u64
         PixFmt.Bgr24 => pixels * 3u64
         PixFmt.Rgba => pixels * 4u64
@@ -180,7 +223,25 @@ pub fn checked_video_bytes(width: u32, height: u32, fmt: PixFmt) -> u64 fails { 
             let cw = (w + 1u64) / 2u64
             pixels + 2u64 * cw * h
         }
-        PixFmt.Yuv444p => pixels * 3u64
+        PixFmt.Yuv440p => {
+            let ch = (h + 1u64) / 2u64
+            pixels + 2u64 * w * ch
+        }
+        PixFmt.Yuv444p | PixFmt.Gbrp => pixels * 3u64
+        PixFmt.Yuv420p10le | PixFmt.Yuv420p12le => {
+            let cw = (w + 1u64) / 2u64
+            let ch = (h + 1u64) / 2u64
+            (pixels + 2u64 * cw * ch) * 2u64
+        }
+        PixFmt.Yuv422p10le | PixFmt.Yuv422p12le => {
+            let cw = (w + 1u64) / 2u64
+            (pixels + 2u64 * cw * h) * 2u64
+        }
+        PixFmt.Yuv440p10le | PixFmt.Yuv440p12le => {
+            let ch = (h + 1u64) / 2u64
+            (pixels + 2u64 * w * ch) * 2u64
+        }
+        PixFmt.Yuv444p10le | PixFmt.Yuv444p12le | PixFmt.Gbrp10le | PixFmt.Gbrp12le => pixels * 6u64
     }
 }
 

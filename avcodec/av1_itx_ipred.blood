@@ -1,0 +1,2693 @@
+namespace bffmpeg.avcodec.av1_dec
+
+// AV1 Inverse Transforms (ITX), Intra Prediction (IPRED + CfL + Palette), and Motion Compensation (MC + Warp + Resize)
+// Pure Blood port of VideoLAN dav1d src/itx_1d.c, itx_tmpl.c, ipred_prepare_tmpl.c, ipred_tmpl.c, mc_tmpl.c.
+
+// ============================================================
+// 1. Inverse Transforms (dav1d/src/itx_1d.c & itx_tmpl.c)
+// ============================================================
+
+const TX1D_DCT: u8 = 0u8
+const TX1D_ADST: u8 = 1u8
+const TX1D_FLIPADST: u8 = 2u8
+const TX1D_ID: u8 = 3u8
+
+// Maps enum TxfmType (0..15) -> (row_1d, col_1d)
+// Matches dav1d_itx_dsp_init (where ADST_DCT = ADST vertical/col, DCT horizontal/row)
+const TXTP_ROW_1D: [u8; 16] = [
+    0u8, 0u8, 1u8, 1u8, 0u8, 2u8, 2u8, 2u8, 1u8, 3u8, 3u8, 0u8, 3u8, 1u8, 3u8, 2u8,
+]
+const TXTP_COL_1D: [u8; 16] = [
+    0u8, 1u8, 0u8, 1u8, 2u8, 0u8, 2u8, 1u8, 2u8, 3u8, 0u8, 3u8, 1u8, 3u8, 2u8, 3u8,
+]
+
+// Shift by RectTxfmSize (0..18) from dav1d/src/itx_tmpl.c
+// Order: 4x4, 8x8, 16x16, 32x32, 64x64, 4x8, 8x4, 8x16, 16x8, 16x32, 32x16, 32x64, 64x32, 4x16, 16x4, 8x32, 32x8, 16x64, 64x16
+const ITX_SHIFT: [i32; 19] = [
+    0, 1, 2, 2, 2,
+    0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2,
+]
+
+priv fn inv_dct4_1d(mut c: Vec<i32>, off: u64, stride: u64, lo: i32, hi: i32, tx64: bool) {
+    let in0 = c[off]
+    let in1 = c[off + stride]
+    let t0: i32 = 0
+    let t1: i32 = 0
+    let t2: i32 = 0
+    let t3: i32 = 0
+    if tx64 {
+        t0 = (in0 * 181 + 128) >> 8
+        t1 = t0
+        t2 = (in1 * 1567 + 2048) >> 12
+        t3 = (in1 * 3784 + 2048) >> 12
+    } else {
+        let in2 = c[off + 2u64 * stride]
+        let in3 = c[off + 3u64 * stride]
+        t0 = ((in0 + in2) * 181 + 128) >> 8
+        t1 = ((in0 - in2) * 181 + 128) >> 8
+        t2 = ((in1 * 1567 - in3 * (3784 - 4096) + 2048) >> 12) - in3
+        t3 = ((in1 * (3784 - 4096) + in3 * 1567 + 2048) >> 12) + in1
+    }
+    c[off] = av1_iclip(t0 + t3, lo, hi)
+    c[off + stride] = av1_iclip(t1 + t2, lo, hi)
+    c[off + 2u64 * stride] = av1_iclip(t1 - t2, lo, hi)
+    c[off + 3u64 * stride] = av1_iclip(t0 - t3, lo, hi)
+}
+
+priv fn inv_dct8_1d(mut c: Vec<i32>, off: u64, stride: u64, lo: i32, hi: i32, tx64: bool) {
+    inv_dct4_1d(mut c, off, stride << 1u64, lo, hi, tx64)
+    let in1 = c[off + stride]
+    let in3 = c[off + 3u64 * stride]
+    let t4a: i32 = 0
+    let t5a: i32 = 0
+    let t6a: i32 = 0
+    let t7a: i32 = 0
+    if tx64 {
+        t4a = (in1 * 799 + 2048) >> 12
+        t5a = (in3 * -2276 + 2048) >> 12
+        t6a = (in3 * 3406 + 2048) >> 12
+        t7a = (in1 * 4017 + 2048) >> 12
+    } else {
+        let in5 = c[off + 5u64 * stride]
+        let in7 = c[off + 7u64 * stride]
+        t4a = ((in1 * 799 - in7 * (4017 - 4096) + 2048) >> 12) - in7
+        t5a = (in5 * 1703 - in3 * 1138 + 1024) >> 11
+        t6a = (in5 * 1138 + in3 * 1703 + 1024) >> 11
+        t7a = ((in1 * (4017 - 4096) + in7 * 799 + 2048) >> 12) + in1
+    }
+    let t4 = av1_iclip(t4a + t5a, lo, hi)
+    let t5b = av1_iclip(t4a - t5a, lo, hi)
+    let t7 = av1_iclip(t7a + t6a, lo, hi)
+    let t6b = av1_iclip(t7a - t6a, lo, hi)
+    let t5 = ((t6b - t5b) * 181 + 128) >> 8
+    let t6 = ((t6b + t5b) * 181 + 128) >> 8
+    let t0 = c[off]
+    let t1 = c[off + 2u64 * stride]
+    let t2 = c[off + 4u64 * stride]
+    let t3 = c[off + 6u64 * stride]
+    c[off] = av1_iclip(t0 + t7, lo, hi)
+    c[off + stride] = av1_iclip(t1 + t6, lo, hi)
+    c[off + 2u64 * stride] = av1_iclip(t2 + t5, lo, hi)
+    c[off + 3u64 * stride] = av1_iclip(t3 + t4, lo, hi)
+    c[off + 4u64 * stride] = av1_iclip(t3 - t4, lo, hi)
+    c[off + 5u64 * stride] = av1_iclip(t2 - t5, lo, hi)
+    c[off + 6u64 * stride] = av1_iclip(t1 - t6, lo, hi)
+    c[off + 7u64 * stride] = av1_iclip(t0 - t7, lo, hi)
+}
+
+priv fn inv_dct16_1d(mut c: Vec<i32>, off: u64, stride: u64, lo: i32, hi: i32, tx64: bool) {
+    inv_dct8_1d(mut c, off, stride << 1u64, lo, hi, tx64)
+    let in1 = c[off + stride]
+    let in3 = c[off + 3u64 * stride]
+    let in5 = c[off + 5u64 * stride]
+    let in7 = c[off + 7u64 * stride]
+    let t8a: i32 = 0
+    let t9a: i32 = 0
+    let t10a: i32 = 0
+    let t11a: i32 = 0
+    let t12a: i32 = 0
+    let t13a: i32 = 0
+    let t14a: i32 = 0
+    let t15a: i32 = 0
+    if tx64 {
+        t8a = (in1 * 401 + 2048) >> 12
+        t9a = (in7 * -2598 + 2048) >> 12
+        t10a = (in5 * 1931 + 2048) >> 12
+        t11a = (in3 * -1189 + 2048) >> 12
+        t12a = (in3 * 3920 + 2048) >> 12
+        t13a = (in5 * 3612 + 2048) >> 12
+        t14a = (in7 * 3166 + 2048) >> 12
+        t15a = (in1 * 4076 + 2048) >> 12
+    } else {
+        let in9 = c[off + 9u64 * stride]
+        let in11 = c[off + 11u64 * stride]
+        let in13 = c[off + 13u64 * stride]
+        let in15 = c[off + 15u64 * stride]
+        t8a = ((in1 * 401 - in15 * (4076 - 4096) + 2048) >> 12) - in15
+        t9a = (in9 * 1583 - in7 * 1299 + 1024) >> 11
+        t10a = ((in5 * 1931 - in11 * (3612 - 4096) + 2048) >> 12) - in11
+        t11a = ((in13 * (3920 - 4096) - in3 * 1189 + 2048) >> 12) + in13
+        t12a = ((in13 * 1189 + in3 * (3920 - 4096) + 2048) >> 12) + in3
+        t13a = ((in5 * (3612 - 4096) + in11 * 1931 + 2048) >> 12) + in5
+        t14a = (in9 * 1299 + in7 * 1583 + 1024) >> 11
+        t15a = ((in1 * (4076 - 4096) + in15 * 401 + 2048) >> 12) + in1
+    }
+    let t8 = av1_iclip(t8a + t9a, lo, hi)
+    let t9 = av1_iclip(t8a - t9a, lo, hi)
+    let t10 = av1_iclip(t11a - t10a, lo, hi)
+    let t11 = av1_iclip(t11a + t10a, lo, hi)
+    let t12 = av1_iclip(t12a + t13a, lo, hi)
+    let t13 = av1_iclip(t12a - t13a, lo, hi)
+    let t14 = av1_iclip(t15a - t14a, lo, hi)
+    let t15 = av1_iclip(t15a + t14a, lo, hi)
+
+    t9a = ((t14 * 1567 - t9 * (3784 - 4096) + 2048) >> 12) - t9
+    t14a = ((t14 * (3784 - 4096) + t9 * 1567 + 2048) >> 12) + t14
+    t10a = ((-(t13 * (3784 - 4096) + t10 * 1567) + 2048) >> 12) - t13
+    t13a = ((t13 * 1567 - t10 * (3784 - 4096) + 2048) >> 12) - t10
+
+    t8a = av1_iclip(t8 + t11, lo, hi)
+    t9 = av1_iclip(t9a + t10a, lo, hi)
+    t10 = av1_iclip(t9a - t10a, lo, hi)
+    t11a = av1_iclip(t8 - t11, lo, hi)
+    t12a = av1_iclip(t15 - t12, lo, hi)
+    t13 = av1_iclip(t14a - t13a, lo, hi)
+    t14 = av1_iclip(t14a + t13a, lo, hi)
+    t15a = av1_iclip(t15 + t12, lo, hi)
+
+    t10a = ((t13 - t10) * 181 + 128) >> 8
+    t13a = ((t13 + t10) * 181 + 128) >> 8
+    t11 = ((t12a - t11a) * 181 + 128) >> 8
+    t12 = ((t12a + t11a) * 181 + 128) >> 8
+
+    let t0 = c[off]
+    let t1 = c[off + 2u64 * stride]
+    let t2 = c[off + 4u64 * stride]
+    let t3 = c[off + 6u64 * stride]
+    let t4 = c[off + 8u64 * stride]
+    let t5 = c[off + 10u64 * stride]
+    let t6 = c[off + 12u64 * stride]
+    let t7 = c[off + 14u64 * stride]
+
+    c[off] = av1_iclip(t0 + t15a, lo, hi)
+    c[off + stride] = av1_iclip(t1 + t14, lo, hi)
+    c[off + 2u64 * stride] = av1_iclip(t2 + t13a, lo, hi)
+    c[off + 3u64 * stride] = av1_iclip(t3 + t12, lo, hi)
+    c[off + 4u64 * stride] = av1_iclip(t4 + t11, lo, hi)
+    c[off + 5u64 * stride] = av1_iclip(t5 + t10a, lo, hi)
+    c[off + 6u64 * stride] = av1_iclip(t6 + t9, lo, hi)
+    c[off + 7u64 * stride] = av1_iclip(t7 + t8a, lo, hi)
+    c[off + 8u64 * stride] = av1_iclip(t7 - t8a, lo, hi)
+    c[off + 9u64 * stride] = av1_iclip(t6 - t9, lo, hi)
+    c[off + 10u64 * stride] = av1_iclip(t5 - t10a, lo, hi)
+    c[off + 11u64 * stride] = av1_iclip(t4 - t11, lo, hi)
+    c[off + 12u64 * stride] = av1_iclip(t3 - t12, lo, hi)
+    c[off + 13u64 * stride] = av1_iclip(t2 - t13a, lo, hi)
+    c[off + 14u64 * stride] = av1_iclip(t1 - t14, lo, hi)
+    c[off + 15u64 * stride] = av1_iclip(t0 - t15a, lo, hi)
+}
+
+priv fn inv_dct32_1d(mut c: Vec<i32>, off: u64, stride: u64, lo: i32, hi: i32, tx64: bool) {
+    inv_dct16_1d(mut c, off, stride << 1u64, lo, hi, tx64)
+    let in1 = c[off + stride]
+    let in3 = c[off + 3u64 * stride]
+    let in5 = c[off + 5u64 * stride]
+    let in7 = c[off + 7u64 * stride]
+    let in9 = c[off + 9u64 * stride]
+    let in11 = c[off + 11u64 * stride]
+    let in13 = c[off + 13u64 * stride]
+    let in15 = c[off + 15u64 * stride]
+
+    let t16a: i32 = 0
+    let t17a: i32 = 0
+    let t18a: i32 = 0
+    let t19a: i32 = 0
+    let t20a: i32 = 0
+    let t21a: i32 = 0
+    let t22a: i32 = 0
+    let t23a: i32 = 0
+    let t24a: i32 = 0
+    let t25a: i32 = 0
+    let t26a: i32 = 0
+    let t27a: i32 = 0
+    let t28a: i32 = 0
+    let t29a: i32 = 0
+    let t30a: i32 = 0
+    let t31a: i32 = 0
+    if tx64 {
+        t16a = (in1 * 201 + 2048) >> 12
+        t17a = (in15 * -2751 + 2048) >> 12
+        t18a = (in9 * 1751 + 2048) >> 12
+        t19a = (in7 * -1380 + 2048) >> 12
+        t20a = (in5 * 995 + 2048) >> 12
+        t21a = (in11 * -2106 + 2048) >> 12
+        t22a = (in13 * 2440 + 2048) >> 12
+        t23a = (in3 * -601 + 2048) >> 12
+        t24a = (in3 * 4052 + 2048) >> 12
+        t25a = (in13 * 3290 + 2048) >> 12
+        t26a = (in11 * 3513 + 2048) >> 12
+        t27a = (in5 * 3973 + 2048) >> 12
+        t28a = (in7 * 3857 + 2048) >> 12
+        t29a = (in9 * 3703 + 2048) >> 12
+        t30a = (in15 * 3035 + 2048) >> 12
+        t31a = (in1 * 4091 + 2048) >> 12
+    } else {
+        let in17 = c[off + 17u64 * stride]
+        let in19 = c[off + 19u64 * stride]
+        let in21 = c[off + 21u64 * stride]
+        let in23 = c[off + 23u64 * stride]
+        let in25 = c[off + 25u64 * stride]
+        let in27 = c[off + 27u64 * stride]
+        let in29 = c[off + 29u64 * stride]
+        let in31 = c[off + 31u64 * stride]
+        t16a = ((in1 * 201 - in31 * (4091 - 4096) + 2048) >> 12) - in31
+        t17a = ((in17 * (3035 - 4096) - in15 * 2751 + 2048) >> 12) + in17
+        t18a = ((in9 * 1751 - in23 * (3703 - 4096) + 2048) >> 12) - in23
+        t19a = ((in25 * (3857 - 4096) - in7 * 1380 + 2048) >> 12) + in25
+        t20a = ((in5 * 995 - in27 * (3973 - 4096) + 2048) >> 12) - in27
+        t21a = ((in21 * (3513 - 4096) - in11 * 2106 + 2048) >> 12) + in21
+        t22a = (in13 * 1220 - in19 * 1645 + 1024) >> 11
+        t23a = ((in29 * (4052 - 4096) - in3 * 601 + 2048) >> 12) + in29
+        t24a = ((in29 * 601 + in3 * (4052 - 4096) + 2048) >> 12) + in3
+        t25a = (in13 * 1645 + in19 * 1220 + 1024) >> 11
+        t26a = ((in21 * 2106 + in11 * (3513 - 4096) + 2048) >> 12) + in11
+        t27a = ((in5 * (3973 - 4096) + in27 * 995 + 2048) >> 12) + in5
+        t28a = ((in25 * 1380 + in7 * (3857 - 4096) + 2048) >> 12) + in7
+        t29a = ((in9 * (3703 - 4096) + in23 * 1751 + 2048) >> 12) + in9
+        t30a = ((in17 * 2751 + in15 * (3035 - 4096) + 2048) >> 12) + in15
+        t31a = ((in1 * (4091 - 4096) + in31 * 201 + 2048) >> 12) + in1
+    }
+
+    let t16 = av1_iclip(t16a + t17a, lo, hi)
+    let t17 = av1_iclip(t16a - t17a, lo, hi)
+    let t18 = av1_iclip(t19a - t18a, lo, hi)
+    let t19 = av1_iclip(t19a + t18a, lo, hi)
+    let t20 = av1_iclip(t20a + t21a, lo, hi)
+    let t21 = av1_iclip(t20a - t21a, lo, hi)
+    let t22 = av1_iclip(t23a - t22a, lo, hi)
+    let t23 = av1_iclip(t23a + t22a, lo, hi)
+    let t24 = av1_iclip(t24a + t25a, lo, hi)
+    let t25 = av1_iclip(t24a - t25a, lo, hi)
+    let t26 = av1_iclip(t27a - t26a, lo, hi)
+    let t27 = av1_iclip(t27a + t26a, lo, hi)
+    let t28 = av1_iclip(t28a + t29a, lo, hi)
+    let t29 = av1_iclip(t28a - t29a, lo, hi)
+    let t30 = av1_iclip(t31a - t30a, lo, hi)
+    let t31 = av1_iclip(t31a + t30a, lo, hi)
+
+    t17a = ((t30 * 799 - t17 * (4017 - 4096) + 2048) >> 12) - t17
+    t30a = ((t30 * (4017 - 4096) + t17 * 799 + 2048) >> 12) + t30
+    t18a = ((-(t29 * (4017 - 4096) + t18 * 799) + 2048) >> 12) - t29
+    t29a = ((t29 * 799 - t18 * (4017 - 4096) + 2048) >> 12) - t18
+    t21a = (t26 * 1703 - t21 * 1138 + 1024) >> 11
+    t26a = (t26 * 1138 + t21 * 1703 + 1024) >> 11
+    t22a = (-(t25 * 1138 + t22 * 1703) + 1024) >> 11
+    t25a = (t25 * 1703 - t22 * 1138 + 1024) >> 11
+
+    t16a = av1_iclip(t16 + t19, lo, hi)
+    t17 = av1_iclip(t17a + t18a, lo, hi)
+    t18 = av1_iclip(t17a - t18a, lo, hi)
+    t19a = av1_iclip(t16 - t19, lo, hi)
+    t20a = av1_iclip(t23 - t20, lo, hi)
+    t21 = av1_iclip(t22a - t21a, lo, hi)
+    t22 = av1_iclip(t22a + t21a, lo, hi)
+    t23a = av1_iclip(t23 + t20, lo, hi)
+    t24a = av1_iclip(t24 + t27, lo, hi)
+    t25 = av1_iclip(t25a + t26a, lo, hi)
+    t26 = av1_iclip(t25a - t26a, lo, hi)
+    t27a = av1_iclip(t24 - t27, lo, hi)
+    t28a = av1_iclip(t31 - t28, lo, hi)
+    t29 = av1_iclip(t30a - t29a, lo, hi)
+    t30 = av1_iclip(t30a + t29a, lo, hi)
+    t31a = av1_iclip(t31 + t28, lo, hi)
+
+    t18a = ((t29 * 1567 - t18 * (3784 - 4096) + 2048) >> 12) - t18
+    t29a = ((t29 * (3784 - 4096) + t18 * 1567 + 2048) >> 12) + t29
+    t19 = ((t28a * 1567 - t19a * (3784 - 4096) + 2048) >> 12) - t19a
+    t28 = ((t28a * (3784 - 4096) + t19a * 1567 + 2048) >> 12) + t28a
+    t20 = ((-(t27a * (3784 - 4096) + t20a * 1567) + 2048) >> 12) - t27a
+    t27 = ((t27a * 1567 - t20a * (3784 - 4096) + 2048) >> 12) - t20a
+    t21a = ((-(t26 * (3784 - 4096) + t21 * 1567) + 2048) >> 12) - t26
+    t26a = ((t26 * 1567 - t21 * (3784 - 4096) + 2048) >> 12) - t21
+
+    t16 = av1_iclip(t16a + t23a, lo, hi)
+    t17a = av1_iclip(t17 + t22, lo, hi)
+    t18 = av1_iclip(t18a + t21a, lo, hi)
+    t19a = av1_iclip(t19 + t20, lo, hi)
+    t20a = av1_iclip(t19 - t20, lo, hi)
+    t21 = av1_iclip(t18a - t21a, lo, hi)
+    t22a = av1_iclip(t17 - t22, lo, hi)
+    t23 = av1_iclip(t16a - t23a, lo, hi)
+    t24 = av1_iclip(t31a - t24a, lo, hi)
+    t25a = av1_iclip(t30 - t25, lo, hi)
+    t26 = av1_iclip(t29a - t26a, lo, hi)
+    t27a = av1_iclip(t28 - t27, lo, hi)
+    t28a = av1_iclip(t28 + t27, lo, hi)
+    t29 = av1_iclip(t29a + t26a, lo, hi)
+    t30a = av1_iclip(t30 + t25, lo, hi)
+    t31 = av1_iclip(t31a + t24a, lo, hi)
+
+    t20 = ((t27a - t20a) * 181 + 128) >> 8
+    t27 = ((t27a + t20a) * 181 + 128) >> 8
+    t21a = ((t26 - t21) * 181 + 128) >> 8
+    t26a = ((t26 + t21) * 181 + 128) >> 8
+    t22 = ((t25a - t22a) * 181 + 128) >> 8
+    t25 = ((t25a + t22a) * 181 + 128) >> 8
+    t23a = ((t24 - t23) * 181 + 128) >> 8
+    t24a = ((t24 + t23) * 181 + 128) >> 8
+
+    let ev: [i32; 16] = [0; 16]
+    for i in 0u64..16u64 { ev[i] = c[off + (i * 2u64) * stride] }
+
+    c[off + 0u64 * stride] = av1_iclip(ev[0] + t31, lo, hi)
+    c[off + 1u64 * stride] = av1_iclip(ev[1] + t30a, lo, hi)
+    c[off + 2u64 * stride] = av1_iclip(ev[2] + t29, lo, hi)
+    c[off + 3u64 * stride] = av1_iclip(ev[3] + t28a, lo, hi)
+    c[off + 4u64 * stride] = av1_iclip(ev[4] + t27, lo, hi)
+    c[off + 5u64 * stride] = av1_iclip(ev[5] + t26a, lo, hi)
+    c[off + 6u64 * stride] = av1_iclip(ev[6] + t25, lo, hi)
+    c[off + 7u64 * stride] = av1_iclip(ev[7] + t24a, lo, hi)
+    c[off + 8u64 * stride] = av1_iclip(ev[8] + t23a, lo, hi)
+    c[off + 9u64 * stride] = av1_iclip(ev[9] + t22, lo, hi)
+    c[off + 10u64 * stride] = av1_iclip(ev[10] + t21a, lo, hi)
+    c[off + 11u64 * stride] = av1_iclip(ev[11] + t20, lo, hi)
+    c[off + 12u64 * stride] = av1_iclip(ev[12] + t19a, lo, hi)
+    c[off + 13u64 * stride] = av1_iclip(ev[13] + t18, lo, hi)
+    c[off + 14u64 * stride] = av1_iclip(ev[14] + t17a, lo, hi)
+    c[off + 15u64 * stride] = av1_iclip(ev[15] + t16, lo, hi)
+    c[off + 16u64 * stride] = av1_iclip(ev[15] - t16, lo, hi)
+    c[off + 17u64 * stride] = av1_iclip(ev[14] - t17a, lo, hi)
+    c[off + 18u64 * stride] = av1_iclip(ev[13] - t18, lo, hi)
+    c[off + 19u64 * stride] = av1_iclip(ev[12] - t19a, lo, hi)
+    c[off + 20u64 * stride] = av1_iclip(ev[11] - t20, lo, hi)
+    c[off + 21u64 * stride] = av1_iclip(ev[10] - t21a, lo, hi)
+    c[off + 22u64 * stride] = av1_iclip(ev[9] - t22, lo, hi)
+    c[off + 23u64 * stride] = av1_iclip(ev[8] - t23a, lo, hi)
+    c[off + 24u64 * stride] = av1_iclip(ev[7] - t24a, lo, hi)
+    c[off + 25u64 * stride] = av1_iclip(ev[6] - t25, lo, hi)
+    c[off + 26u64 * stride] = av1_iclip(ev[5] - t26a, lo, hi)
+    c[off + 27u64 * stride] = av1_iclip(ev[4] - t27, lo, hi)
+    c[off + 28u64 * stride] = av1_iclip(ev[3] - t28a, lo, hi)
+    c[off + 29u64 * stride] = av1_iclip(ev[2] - t29, lo, hi)
+    c[off + 30u64 * stride] = av1_iclip(ev[1] - t30a, lo, hi)
+    c[off + 31u64 * stride] = av1_iclip(ev[0] - t31, lo, hi)
+}
+
+priv fn inv_dct64_1d(mut c: Vec<i32>, off: u64, stride: u64, lo: i32, hi: i32) {
+    inv_dct32_1d(mut c, off, stride << 1u64, lo, hi, true)
+    let in1 = c[off + 1u64 * stride]
+    let in3 = c[off + 3u64 * stride]
+    let in5 = c[off + 5u64 * stride]
+    let in7 = c[off + 7u64 * stride]
+    let in9 = c[off + 9u64 * stride]
+    let in11 = c[off + 11u64 * stride]
+    let in13 = c[off + 13u64 * stride]
+    let in15 = c[off + 15u64 * stride]
+    let in17 = c[off + 17u64 * stride]
+    let in19 = c[off + 19u64 * stride]
+    let in21 = c[off + 21u64 * stride]
+    let in23 = c[off + 23u64 * stride]
+    let in25 = c[off + 25u64 * stride]
+    let in27 = c[off + 27u64 * stride]
+    let in29 = c[off + 29u64 * stride]
+    let in31 = c[off + 31u64 * stride]
+
+    let t32a = (in1 * 101 + 2048) >> 12
+    let t33a = (in31 * -2824 + 2048) >> 12
+    let t34a = (in17 * 1660 + 2048) >> 12
+    let t35a = (in15 * -1474 + 2048) >> 12
+    let t36a = (in9 * 897 + 2048) >> 12
+    let t37a = (in23 * -2191 + 2048) >> 12
+    let t38a = (in25 * 2359 + 2048) >> 12
+    let t39a = (in7 * -700 + 2048) >> 12
+    let t40a = (in5 * 501 + 2048) >> 12
+    let t41a = (in27 * -2520 + 2048) >> 12
+    let t42a = (in21 * 2019 + 2048) >> 12
+    let t43a = (in11 * -1092 + 2048) >> 12
+    let t44a = (in13 * 1285 + 2048) >> 12
+    let t45a = (in19 * -1842 + 2048) >> 12
+    let t46a = (in29 * 2675 + 2048) >> 12
+    let t47a = (in3 * -301 + 2048) >> 12
+    let t48a = (in3 * 4085 + 2048) >> 12
+    let t49a = (in29 * 3102 + 2048) >> 12
+    let t50a = (in19 * 3659 + 2048) >> 12
+    let t51a = (in13 * 3889 + 2048) >> 12
+    let t52a = (in11 * 3948 + 2048) >> 12
+    let t53a = (in21 * 3564 + 2048) >> 12
+    let t54a = (in27 * 3229 + 2048) >> 12
+    let t55a = (in5 * 4065 + 2048) >> 12
+    let t56a = (in7 * 4036 + 2048) >> 12
+    let t57a = (in25 * 3349 + 2048) >> 12
+    let t58a = (in23 * 3461 + 2048) >> 12
+    let t59a = (in9 * 3996 + 2048) >> 12
+    let t60a = (in15 * 3822 + 2048) >> 12
+    let t61a = (in17 * 3745 + 2048) >> 12
+    let t62a = (in31 * 2967 + 2048) >> 12
+    let t63a = (in1 * 4095 + 2048) >> 12
+
+    let t32 = av1_iclip(t32a + t33a, lo, hi)
+    let t33 = av1_iclip(t32a - t33a, lo, hi)
+    let t34 = av1_iclip(t35a - t34a, lo, hi)
+    let t35 = av1_iclip(t35a + t34a, lo, hi)
+    let t36 = av1_iclip(t36a + t37a, lo, hi)
+    let t37 = av1_iclip(t36a - t37a, lo, hi)
+    let t38 = av1_iclip(t39a - t38a, lo, hi)
+    let t39 = av1_iclip(t39a + t38a, lo, hi)
+    let t40 = av1_iclip(t40a + t41a, lo, hi)
+    let t41 = av1_iclip(t40a - t41a, lo, hi)
+    let t42 = av1_iclip(t43a - t42a, lo, hi)
+    let t43 = av1_iclip(t43a + t42a, lo, hi)
+    let t44 = av1_iclip(t44a + t45a, lo, hi)
+    let t45 = av1_iclip(t44a - t45a, lo, hi)
+    let t46 = av1_iclip(t47a - t46a, lo, hi)
+    let t47 = av1_iclip(t47a + t46a, lo, hi)
+    let t48 = av1_iclip(t48a + t49a, lo, hi)
+    let t49 = av1_iclip(t48a - t49a, lo, hi)
+    let t50 = av1_iclip(t51a - t50a, lo, hi)
+    let t51 = av1_iclip(t51a + t50a, lo, hi)
+    let t52 = av1_iclip(t52a + t53a, lo, hi)
+    let t53 = av1_iclip(t52a - t53a, lo, hi)
+    let t54 = av1_iclip(t55a - t54a, lo, hi)
+    let t55 = av1_iclip(t55a + t54a, lo, hi)
+    let t56 = av1_iclip(t56a + t57a, lo, hi)
+    let t57 = av1_iclip(t56a - t57a, lo, hi)
+    let t58 = av1_iclip(t59a - t58a, lo, hi)
+    let t59 = av1_iclip(t59a + t58a, lo, hi)
+    let t60 = av1_iclip(t60a + t61a, lo, hi)
+    let t61 = av1_iclip(t60a - t61a, lo, hi)
+    let t62 = av1_iclip(t63a - t62a, lo, hi)
+    let t63 = av1_iclip(t63a + t62a, lo, hi)
+
+    t33a = ((t33 * 20 + t62 * 401 + 2048) >> 12) - t33
+    t34a = ((t34 * -401 + t61 * 20 + 2048) >> 12) - t61
+    t37a = (t37 * -1299 + t58 * 1583 + 1024) >> 11
+    t38a = (t38 * -1583 + t57 * -1299 + 1024) >> 11
+    t41a = ((t41 * 484 + t54 * 1931 + 2048) >> 12) - t41
+    t42a = ((t42 * -1931 + t53 * 484 + 2048) >> 12) - t53
+    t45a = ((t45 * -1189 + t50 * -176 + 2048) >> 12) + t50
+    t46a = ((t46 * 176 + t49 * -1189 + 2048) >> 12) - t46
+    t49a = ((t46 * -1189 + t49 * -176 + 2048) >> 12) + t49
+    t50a = ((t45 * -176 + t50 * 1189 + 2048) >> 12) + t45
+    t53a = ((t42 * 484 + t53 * 1931 + 2048) >> 12) - t42
+    t54a = ((t41 * 1931 + t54 * -484 + 2048) >> 12) + t54
+    t57a = (t38 * -1299 + t57 * 1583 + 1024) >> 11
+    t58a = (t37 * 1583 + t58 * 1299 + 1024) >> 11
+    t61a = ((t34 * 20 + t61 * 401 + 2048) >> 12) - t34
+    t62a = ((t33 * 401 + t62 * -20 + 2048) >> 12) + t62
+
+    t32a = av1_iclip(t32 + t35, lo, hi)
+    t33 = av1_iclip(t33a + t34a, lo, hi)
+    t34 = av1_iclip(t33a - t34a, lo, hi)
+    t35a = av1_iclip(t32 - t35, lo, hi)
+    t36a = av1_iclip(t39 - t36, lo, hi)
+    t37 = av1_iclip(t38a - t37a, lo, hi)
+    t38 = av1_iclip(t38a + t37a, lo, hi)
+    t39a = av1_iclip(t39 + t36, lo, hi)
+    t40a = av1_iclip(t40 + t43, lo, hi)
+    t41 = av1_iclip(t41a + t42a, lo, hi)
+    t42 = av1_iclip(t41a - t42a, lo, hi)
+    t43a = av1_iclip(t40 - t43, lo, hi)
+    t44a = av1_iclip(t47 - t44, lo, hi)
+    t45 = av1_iclip(t46a - t45a, lo, hi)
+    t46 = av1_iclip(t46a + t45a, lo, hi)
+    t47a = av1_iclip(t47 + t44, lo, hi)
+    t48a = av1_iclip(t48 + t51, lo, hi)
+    t49 = av1_iclip(t49a + t50a, lo, hi)
+    t50 = av1_iclip(t49a - t50a, lo, hi)
+    t51a = av1_iclip(t48 - t51, lo, hi)
+    t52a = av1_iclip(t55 - t52, lo, hi)
+    t53 = av1_iclip(t54a - t53a, lo, hi)
+    t54 = av1_iclip(t54a + t53a, lo, hi)
+    t55a = av1_iclip(t55 + t52, lo, hi)
+    t56a = av1_iclip(t56 + t59, lo, hi)
+    t57 = av1_iclip(t57a + t58a, lo, hi)
+    t58 = av1_iclip(t57a - t58a, lo, hi)
+    t59a = av1_iclip(t56 - t59, lo, hi)
+    t60a = av1_iclip(t63 - t60, lo, hi)
+    t61 = av1_iclip(t62a - t61a, lo, hi)
+    t62 = av1_iclip(t62a + t61a, lo, hi)
+    t63a = av1_iclip(t63 + t60, lo, hi)
+
+    t34a = ((t34 * 79 + t61 * 799 + 2048) >> 12) - t34
+    t35 = ((t35a * 79 + t60a * 799 + 2048) >> 12) - t35a
+    t36 = ((t36a * -799 + t59a * 79 + 2048) >> 12) - t59a
+    t37a = ((t37 * -799 + t58 * 79 + 2048) >> 12) - t58
+    t42a = (t42 * -1138 + t53 * 1703 + 1024) >> 11
+    t43 = (t43a * -1138 + t52a * 1703 + 1024) >> 11
+    t44 = (t44a * -1703 + t51a * -1138 + 1024) >> 11
+    t45a = (t45 * -1703 + t50 * -1138 + 1024) >> 11
+    t50a = (t45 * -1138 + t50 * 1703 + 1024) >> 11
+    t51 = (t44a * -1138 + t51a * 1703 + 1024) >> 11
+    t52 = (t43a * 1703 + t52a * 1138 + 1024) >> 11
+    t53a = (t42 * 1703 + t53 * 1138 + 1024) >> 11
+    t58a = ((t37 * 79 + t58 * 799 + 2048) >> 12) - t37
+    t59 = ((t36a * 79 + t59a * 799 + 2048) >> 12) - t36a
+    t60 = ((t35a * 799 + t60a * -79 + 2048) >> 12) + t60a
+    t61a = ((t34 * 799 + t61 * -79 + 2048) >> 12) + t61
+
+    t32 = av1_iclip(t32a + t39a, lo, hi)
+    t33a = av1_iclip(t33 + t38, lo, hi)
+    t34 = av1_iclip(t34a + t37a, lo, hi)
+    t35a = av1_iclip(t35 + t36, lo, hi)
+    t36a = av1_iclip(t35 - t36, lo, hi)
+    t37 = av1_iclip(t34a - t37a, lo, hi)
+    t38a = av1_iclip(t33 - t38, lo, hi)
+    t39 = av1_iclip(t32a - t39a, lo, hi)
+    t40 = av1_iclip(t47a - t40a, lo, hi)
+    t41a = av1_iclip(t46 - t41, lo, hi)
+    t42 = av1_iclip(t45a - t42a, lo, hi)
+    t43a = av1_iclip(t44 - t43, lo, hi)
+    t44a = av1_iclip(t44 + t43, lo, hi)
+    t45 = av1_iclip(t45a + t42a, lo, hi)
+    t46a = av1_iclip(t46 + t41, lo, hi)
+    t47 = av1_iclip(t47a + t40a, lo, hi)
+    t48 = av1_iclip(t48a + t55a, lo, hi)
+    t49a = av1_iclip(t49 + t54, lo, hi)
+    t50 = av1_iclip(t50a + t53a, lo, hi)
+    t51a = av1_iclip(t51 + t52, lo, hi)
+    t52a = av1_iclip(t51 - t52, lo, hi)
+    t53 = av1_iclip(t50a - t53a, lo, hi)
+    t54a = av1_iclip(t49 - t54, lo, hi)
+    t55 = av1_iclip(t48a - t55a, lo, hi)
+    t56 = av1_iclip(t63a - t56a, lo, hi)
+    t57a = av1_iclip(t62 - t57, lo, hi)
+    t58 = av1_iclip(t61a - t58a, lo, hi)
+    t59a = av1_iclip(t60 - t59, lo, hi)
+    t60a = av1_iclip(t60 + t59, lo, hi)
+    t61 = av1_iclip(t61a + t58a, lo, hi)
+    t62a = av1_iclip(t62 + t57, lo, hi)
+    t63 = av1_iclip(t63a + t56a, lo, hi)
+
+    t36 = ((t36a * 312 + t59a * 1567 + 2048) >> 12) - t36a
+    t37a = ((t37 * 312 + t58 * 1567 + 2048) >> 12) - t37
+    t38 = ((t38a * 312 + t57a * 1567 + 2048) >> 12) - t38a
+    t39a = ((t39 * 312 + t56 * 1567 + 2048) >> 12) - t39
+    t40a = ((t40 * -1567 + t55 * 312 + 2048) >> 12) - t55
+    t41 = ((t41a * -1567 + t54a * 312 + 2048) >> 12) - t54a
+    t42a = ((t42 * -1567 + t53 * 312 + 2048) >> 12) - t53
+    t43 = ((t43a * -1567 + t52a * 312 + 2048) >> 12) - t52a
+    t52 = ((t43a * 312 + t52a * 1567 + 2048) >> 12) - t43a
+    t53a = ((t42 * 312 + t53 * 1567 + 2048) >> 12) - t42
+    t54 = ((t41a * 312 + t54a * 1567 + 2048) >> 12) - t41a
+    t55a = ((t40 * 312 + t55 * 1567 + 2048) >> 12) - t40
+    t56a = ((t39 * 1567 + t56 * -312 + 2048) >> 12) + t56
+    t57 = ((t38a * 1567 + t57a * -312 + 2048) >> 12) + t57a
+    t58a = ((t37 * 1567 + t58 * -312 + 2048) >> 12) + t58
+    t59 = ((t36a * 1567 + t59a * -312 + 2048) >> 12) + t59a
+
+    t32a = av1_iclip(t32 + t47, lo, hi)
+    t33 = av1_iclip(t33a + t46a, lo, hi)
+    t34a = av1_iclip(t34 + t45, lo, hi)
+    t35 = av1_iclip(t35a + t44a, lo, hi)
+    t36a = av1_iclip(t36 + t43, lo, hi)
+    t37 = av1_iclip(t37a + t42a, lo, hi)
+    t38a = av1_iclip(t38 + t41, lo, hi)
+    t39 = av1_iclip(t39a + t40a, lo, hi)
+    t40 = av1_iclip(t39a - t40a, lo, hi)
+    t41a = av1_iclip(t38 - t41, lo, hi)
+    t42 = av1_iclip(t37a - t42a, lo, hi)
+    t43a = av1_iclip(t36 - t43, lo, hi)
+    t44 = av1_iclip(t35a - t44a, lo, hi)
+    t45a = av1_iclip(t34 - t45, lo, hi)
+    t46 = av1_iclip(t33a - t46a, lo, hi)
+    t47a = av1_iclip(t32 - t47, lo, hi)
+    t48a = av1_iclip(t63 - t48, lo, hi)
+    t49 = av1_iclip(t62a - t49a, lo, hi)
+    t50a = av1_iclip(t61 - t50, lo, hi)
+    t51 = av1_iclip(t60a - t51a, lo, hi)
+    t52a = av1_iclip(t59 - t52, lo, hi)
+    t53 = av1_iclip(t58a - t53a, lo, hi)
+    t54a = av1_iclip(t57 - t54, lo, hi)
+    t55 = av1_iclip(t56a - t55a, lo, hi)
+    t56 = av1_iclip(t56a + t55a, lo, hi)
+    t57a = av1_iclip(t57 + t54, lo, hi)
+    t58 = av1_iclip(t58a + t53a, lo, hi)
+    t59a = av1_iclip(t59 + t52, lo, hi)
+    t60 = av1_iclip(t60a + t51a, lo, hi)
+    t61a = av1_iclip(t61 + t50, lo, hi)
+    t62 = av1_iclip(t62a + t49a, lo, hi)
+    t63a = av1_iclip(t63 + t48, lo, hi)
+
+    t40a = ((t55 - t40) * 181 + 128) >> 8
+    t41 = ((t54a - t41a) * 181 + 128) >> 8
+    t42a = ((t53 - t42) * 181 + 128) >> 8
+    t43 = ((t52a - t43a) * 181 + 128) >> 8
+    t44a = ((t51 - t44) * 181 + 128) >> 8
+    t45 = ((t50a - t45a) * 181 + 128) >> 8
+    t46a = ((t49 - t46) * 181 + 128) >> 8
+    t47 = ((t48a - t47a) * 181 + 128) >> 8
+    t48 = ((t47a + t48a) * 181 + 128) >> 8
+    t49a = ((t46 + t49) * 181 + 128) >> 8
+    t50 = ((t45a + t50a) * 181 + 128) >> 8
+    t51a = ((t44 + t51) * 181 + 128) >> 8
+    t52 = ((t43a + t52a) * 181 + 128) >> 8
+    t53a = ((t42 + t53) * 181 + 128) >> 8
+    t54 = ((t41a + t54a) * 181 + 128) >> 8
+    t55a = ((t40 + t55) * 181 + 128) >> 8
+
+    let ev: [i32; 32] = [0; 32]
+    for i in 0u64..32u64 { ev[i] = c[off + (i * 2u64) * stride] }
+    let od: [i32; 32] = [
+        t63a, t62, t61a, t60, t59a, t58, t57a, t56,
+        t55a, t54, t53a, t52, t51a, t50, t49a, t48,
+        t47, t46a, t45, t44a, t43, t42a, t41, t40a,
+        t39, t38a, t37, t36a, t35, t34a, t33, t32a,
+    ]
+    for i in 0u64..32u64 {
+        c[off + i * stride] = av1_iclip(ev[i] + od[i], lo, hi)
+        c[off + (63u64 - i) * stride] = av1_iclip(ev[i] - od[i], lo, hi)
+    }
+}
+
+priv fn inv_adst4_1d(mut c: Vec<i32>, off: u64, stride: u64, flip: bool) {
+    let in0 = c[off]
+    let in1 = c[off + stride]
+    let in2 = c[off + 2u64 * stride]
+    let in3 = c[off + 3u64 * stride]
+    let o0 = ((1321 * in0 + -293 * in2 + -1614 * in3 + -752 * in1 + 2048) >> 12) + in2 + in3 + in1
+    let o1 = ((-1614 * in0 - 1321 * in2 - -293 * in3 + -752 * in1 + 2048) >> 12) + in0 - in3 + in1
+    let o2 = (209 * (in0 - in2 + in3) + 128) >> 8
+    let o3 = ((-293 * in0 + -1614 * in2 - 1321 * in3 - -752 * in1 + 2048) >> 12) + in0 + in2 - in1
+    if flip {
+        c[off + 3u64 * stride] = o0
+        c[off + 2u64 * stride] = o1
+        c[off + 1u64 * stride] = o2
+        c[off + 0u64 * stride] = o3
+    } else {
+        c[off + 0u64 * stride] = o0
+        c[off + 1u64 * stride] = o1
+        c[off + 2u64 * stride] = o2
+        c[off + 3u64 * stride] = o3
+    }
+}
+
+priv fn inv_adst8_1d(mut c: Vec<i32>, off: u64, stride: u64, lo: i32, hi: i32, flip: bool) {
+    let in0 = c[off]
+    let in1 = c[off + 1u64 * stride]
+    let in2 = c[off + 2u64 * stride]
+    let in3 = c[off + 3u64 * stride]
+    let in4 = c[off + 4u64 * stride]
+    let in5 = c[off + 5u64 * stride]
+    let in6 = c[off + 6u64 * stride]
+    let in7 = c[off + 7u64 * stride]
+
+    let t0a = ((-20 * in7 + 401 * in0 + 2048) >> 12) + in7
+    let t1a = ((401 * in7 - -20 * in0 + 2048) >> 12) - in0
+    let t2a = ((-484 * in5 + 1931 * in2 + 2048) >> 12) + in5
+    let t3a = ((1931 * in5 - -484 * in2 + 2048) >> 12) - in2
+    let t4a = (1299 * in3 + 1583 * in4 + 1024) >> 11
+    let t5a = (1583 * in3 - 1299 * in4 + 1024) >> 11
+    let t6a = ((1189 * in1 + -176 * in6 + 2048) >> 12) + in6
+    let t7a = ((-176 * in1 - 1189 * in6 + 2048) >> 12) + in1
+
+    let t0 = av1_iclip(t0a + t4a, lo, hi)
+    let t1 = av1_iclip(t1a + t5a, lo, hi)
+    let t2 = av1_iclip(t2a + t6a, lo, hi)
+    let t3 = av1_iclip(t3a + t7a, lo, hi)
+    let t4 = av1_iclip(t0a - t4a, lo, hi)
+    let t5 = av1_iclip(t1a - t5a, lo, hi)
+    let t6 = av1_iclip(t2a - t6a, lo, hi)
+    let t7 = av1_iclip(t3a - t7a, lo, hi)
+
+    t4a = ((-312 * t4 + 1567 * t5 + 2048) >> 12) + t4
+    t5a = ((1567 * t4 - -312 * t5 + 2048) >> 12) - t5
+    t6a = ((-312 * t7 - 1567 * t6 + 2048) >> 12) + t7
+    t7a = ((1567 * t7 + -312 * t6 + 2048) >> 12) + t6
+
+    let out: [i32; 8] = [0; 8]
+    out[0] = av1_iclip(t0 + t2, lo, hi)
+    out[7] = -av1_iclip(t1 + t3, lo, hi)
+    let t2b = av1_iclip(t0 - t2, lo, hi)
+    let t3b = av1_iclip(t1 - t3, lo, hi)
+    out[1] = -av1_iclip(t4a + t6a, lo, hi)
+    out[6] = av1_iclip(t5a + t7a, lo, hi)
+    let t6b = av1_iclip(t4a - t6a, lo, hi)
+    let t7b = av1_iclip(t5a - t7a, lo, hi)
+    out[3] = -(((t2b + t3b) * 181 + 128) >> 8)
+    out[4] = ((t2b - t3b) * 181 + 128) >> 8
+    out[2] = ((t6b + t7b) * 181 + 128) >> 8
+    out[5] = -(((t6b - t7b) * 181 + 128) >> 8)
+
+    for i in 0u64..8u64 {
+        let di = if flip { 7u64 - i } else { i }
+        c[off + di * stride] = out[i]
+    }
+}
+
+priv fn inv_adst16_1d(mut c: Vec<i32>, off: u64, stride: u64, lo: i32, hi: i32, flip: bool) {
+    let in0 = c[off]
+    let in1 = c[off + 1u64 * stride]
+    let in2 = c[off + 2u64 * stride]
+    let in3 = c[off + 3u64 * stride]
+    let in4 = c[off + 4u64 * stride]
+    let in5 = c[off + 5u64 * stride]
+    let in6 = c[off + 6u64 * stride]
+    let in7 = c[off + 7u64 * stride]
+    let in8 = c[off + 8u64 * stride]
+    let in9 = c[off + 9u64 * stride]
+    let in10 = c[off + 10u64 * stride]
+    let in11 = c[off + 11u64 * stride]
+    let in12 = c[off + 12u64 * stride]
+    let in13 = c[off + 13u64 * stride]
+    let in14 = c[off + 14u64 * stride]
+    let in15 = c[off + 15u64 * stride]
+
+    let t0 = ((in15 * -5 + in0 * 201 + 2048) >> 12) + in15
+    let t1 = ((in15 * 201 - in0 * -5 + 2048) >> 12) - in0
+    let t2 = ((in13 * -123 + in2 * 995 + 2048) >> 12) + in13
+    let t3 = ((in13 * 995 - in2 * -123 + 2048) >> 12) - in2
+    let t4 = ((in11 * -393 + in4 * 1751 + 2048) >> 12) + in11
+    let t5 = ((in11 * 1751 - in4 * -393 + 2048) >> 12) - in4
+    let t6 = (in9 * 1645 + in6 * 1220 + 1024) >> 11
+    let t7 = (in9 * 1220 - in6 * 1645 + 1024) >> 11
+    let t8 = ((in7 * 2751 + in8 * -1061 + 2048) >> 12) + in8
+    let t9 = ((in7 * -1061 - in8 * 2751 + 2048) >> 12) + in7
+    let t10 = ((in5 * 2106 + in10 * -583 + 2048) >> 12) + in10
+    let t11 = ((in5 * -583 - in10 * 2106 + 2048) >> 12) + in5
+    let t12 = ((in3 * 1380 + in12 * -239 + 2048) >> 12) + in12
+    let t13 = ((in3 * -239 - in12 * 1380 + 2048) >> 12) + in3
+    let t14 = ((in1 * 601 + in14 * -44 + 2048) >> 12) + in14
+    let t15 = ((in1 * -44 - in14 * 601 + 2048) >> 12) + in1
+
+    let t0a = av1_iclip(t0 + t8, lo, hi)
+    let t1a = av1_iclip(t1 + t9, lo, hi)
+    let t2a = av1_iclip(t2 + t10, lo, hi)
+    let t3a = av1_iclip(t3 + t11, lo, hi)
+    let t4a = av1_iclip(t4 + t12, lo, hi)
+    let t5a = av1_iclip(t5 + t13, lo, hi)
+    let t6a = av1_iclip(t6 + t14, lo, hi)
+    let t7a = av1_iclip(t7 + t15, lo, hi)
+    let t8a = av1_iclip(t0 - t8, lo, hi)
+    let t9a = av1_iclip(t1 - t9, lo, hi)
+    let t10a = av1_iclip(t2 - t10, lo, hi)
+    let t11a = av1_iclip(t3 - t11, lo, hi)
+    let t12a = av1_iclip(t4 - t12, lo, hi)
+    let t13a = av1_iclip(t5 - t13, lo, hi)
+    let t14a = av1_iclip(t6 - t14, lo, hi)
+    let t15a = av1_iclip(t7 - t15, lo, hi)
+
+    t8 = ((t8a * -79 + t9a * 799 + 2048) >> 12) + t8a
+    t9 = ((t8a * 799 - t9a * -79 + 2048) >> 12) - t9a
+    t10 = ((t10a * 2276 + t11a * -690 + 2048) >> 12) + t11a
+    t11 = ((t10a * -690 - t11a * 2276 + 2048) >> 12) + t10a
+    t12 = ((t13a * -79 - t12a * 799 + 2048) >> 12) + t13a
+    t13 = ((t13a * 799 + t12a * -79 + 2048) >> 12) + t12a
+    t14 = ((t15a * 2276 - t14a * -690 + 2048) >> 12) - t14a
+    t15 = ((t15a * -690 + t14a * 2276 + 2048) >> 12) + t15a
+
+    t0 = av1_iclip(t0a + t4a, lo, hi)
+    t1 = av1_iclip(t1a + t5a, lo, hi)
+    t2 = av1_iclip(t2a + t6a, lo, hi)
+    t3 = av1_iclip(t3a + t7a, lo, hi)
+    t4 = av1_iclip(t0a - t4a, lo, hi)
+    t5 = av1_iclip(t1a - t5a, lo, hi)
+    t6 = av1_iclip(t2a - t6a, lo, hi)
+    t7 = av1_iclip(t3a - t7a, lo, hi)
+    t8a = av1_iclip(t8 + t12, lo, hi)
+    t9a = av1_iclip(t9 + t13, lo, hi)
+    t10a = av1_iclip(t10 + t14, lo, hi)
+    t11a = av1_iclip(t11 + t15, lo, hi)
+    t12a = av1_iclip(t8 - t12, lo, hi)
+    t13a = av1_iclip(t9 - t13, lo, hi)
+    t14a = av1_iclip(t10 - t14, lo, hi)
+    t15a = av1_iclip(t11 - t15, lo, hi)
+
+    t4a = ((t4 * -312 + t5 * 1567 + 2048) >> 12) + t4
+    t5a = ((t4 * 1567 - t5 * -312 + 2048) >> 12) - t5
+    t6a = ((t7 * -312 - t6 * 1567 + 2048) >> 12) + t7
+    t7a = ((t7 * 1567 + t6 * -312 + 2048) >> 12) + t6
+    t12 = ((t12a * -312 + t13a * 1567 + 2048) >> 12) + t12a
+    t13 = ((t12a * 1567 - t13a * -312 + 2048) >> 12) - t13a
+    t14 = ((t15a * -312 - t14a * 1567 + 2048) >> 12) + t15a
+    t15 = ((t15a * 1567 + t14a * -312 + 2048) >> 12) + t14a
+
+    let out: [i32; 16] = [0; 16]
+    out[0] = av1_iclip(t0 + t2, lo, hi)
+    out[15] = -av1_iclip(t1 + t3, lo, hi)
+    t2a = av1_iclip(t0 - t2, lo, hi)
+    t3a = av1_iclip(t1 - t3, lo, hi)
+    out[3] = -av1_iclip(t4a + t6a, lo, hi)
+    out[12] = av1_iclip(t5a + t7a, lo, hi)
+    t6 = av1_iclip(t4a - t6a, lo, hi)
+    t7 = av1_iclip(t5a - t7a, lo, hi)
+    out[1] = -av1_iclip(t8a + t10a, lo, hi)
+    out[14] = av1_iclip(t9a + t11a, lo, hi)
+    t10 = av1_iclip(t8a - t10a, lo, hi)
+    t11 = av1_iclip(t9a - t11a, lo, hi)
+    out[2] = av1_iclip(t12 + t14, lo, hi)
+    out[13] = -av1_iclip(t13 + t15, lo, hi)
+    t14a = av1_iclip(t12 - t14, lo, hi)
+    t15a = av1_iclip(t13 - t15, lo, hi)
+
+    out[7] = -(((t2a + t3a) * 181 + 128) >> 8)
+    out[8] = ((t2a - t3a) * 181 + 128) >> 8
+    out[4] = ((t6 + t7) * 181 + 128) >> 8
+    out[11] = -(((t6 - t7) * 181 + 128) >> 8)
+    out[6] = ((t10 + t11) * 181 + 128) >> 8
+    out[9] = -(((t10 - t11) * 181 + 128) >> 8)
+    out[5] = -(((t14a + t15a) * 181 + 128) >> 8)
+    out[10] = ((t14a - t15a) * 181 + 128) >> 8
+
+    for i in 0u64..16u64 {
+        let di = if flip { 15u64 - i } else { i }
+        c[off + di * stride] = out[i]
+    }
+}
+
+priv fn inv_id_1d(mut c: Vec<i32>, off: u64, stride: u64, sz_idx: u8) {
+    if sz_idx == 0u8 {
+        for i in 0u64..4u64 {
+            let v = c[off + i * stride]
+            c[off + i * stride] = v + ((v * 1697 + 2048) >> 12)
+        }
+    } else if sz_idx == 1u8 {
+        for i in 0u64..8u64 {
+            c[off + i * stride] = c[off + i * stride] * 2
+        }
+    } else if sz_idx == 2u8 {
+        for i in 0u64..16u64 {
+            let v = c[off + i * stride]
+            c[off + i * stride] = 2 * v + ((v * 1697 + 1024) >> 11)
+        }
+    } else {
+        for i in 0u64..32u64 {
+            c[off + i * stride] = c[off + i * stride] * 4
+        }
+    }
+}
+
+priv fn inv_tx1d(mut c: Vec<i32>, off: u64, stride: u64, sz_idx: u8, t1d: u8, lo: i32, hi: i32) {
+    if t1d == TX1D_DCT {
+        if sz_idx == 0u8 { inv_dct4_1d(mut c, off, stride, lo, hi, false) }
+        else if sz_idx == 1u8 { inv_dct8_1d(mut c, off, stride, lo, hi, false) }
+        else if sz_idx == 2u8 { inv_dct16_1d(mut c, off, stride, lo, hi, false) }
+        else if sz_idx == 3u8 { inv_dct32_1d(mut c, off, stride, lo, hi, false) }
+        else { inv_dct64_1d(mut c, off, stride, lo, hi) }
+    } else if t1d == TX1D_ADST {
+        if sz_idx == 0u8 { inv_adst4_1d(mut c, off, stride, false) }
+        else if sz_idx == 1u8 { inv_adst8_1d(mut c, off, stride, lo, hi, false) }
+        else { inv_adst16_1d(mut c, off, stride, lo, hi, false) }
+    } else if t1d == TX1D_FLIPADST {
+        if sz_idx == 0u8 { inv_adst4_1d(mut c, off, stride, true) }
+        else if sz_idx == 1u8 { inv_adst8_1d(mut c, off, stride, lo, hi, true) }
+        else { inv_adst16_1d(mut c, off, stride, lo, hi, true) }
+    } else {
+        inv_id_1d(mut c, off, stride, sz_idx)
+    }
+}
+
+priv fn inv_wht4_1d(mut c: Vec<i32>, off: u64, stride: u64) {
+    let in0 = c[off]
+    let in1 = c[off + stride]
+    let in2 = c[off + 2u64 * stride]
+    let in3 = c[off + 3u64 * stride]
+    let t0 = in0 + in1
+    let t2 = in2 - in3
+    let t4 = (t0 - t2) >> 1
+    let t3 = t4 - in3
+    let t1 = t4 - in1
+    c[off] = t0 - t3
+    c[off + stride] = t3
+    c[off + 2u64 * stride] = t1
+    c[off + 3u64 * stride] = t2 + t1
+}
+
+// Unified 8/10/12-bit inverse transform add (clears coeff[0..sw*sh])
+pub fn av1_inv_txfm_add(
+    mut dst: Vec<u16>,
+    dst_off: u64,
+    stride: u64,
+    mut coeff: Vec<i32>,
+    eob: i32,
+    tx: u64,
+    txtp: u64,
+    bd_max: i32,
+) {
+    if txtp == 16u64 {
+        // WHT_WHT 4x4
+        let tmp: Vec<i32> = Vec.filled(16u64, 0)
+        for y in 0u64..4u64 {
+            for x in 0u64..4u64 {
+                tmp[y * 4u64 + x] = coeff[y + x * 4u64] >> 2
+            }
+            inv_wht4_1d(mut tmp, y * 4u64, 1u64)
+        }
+        for i in 0u64..16u64 { coeff[i] = 0 }
+        for x in 0u64..4u64 {
+            inv_wht4_1d(mut tmp, x, 4u64)
+        }
+        for y in 0u64..4u64 {
+            for x in 0u64..4u64 {
+                let p = dst[dst_off + y * stride + x].to_i32() + tmp[y * 4u64 + x]
+                dst[dst_off + y * stride + x] = av1_iclip(p, 0, bd_max).to_u16()
+            }
+        }
+        return
+    }
+
+    let td = tx * 8u64
+    let w = AV1_TXFM_DIMS[td + 0u64].to_i32() * 4
+    let h = AV1_TXFM_DIMS[td + 1u64].to_i32() * 4
+    let lw = AV1_TXFM_DIMS[td + 2u64]
+    let lh = AV1_TXFM_DIMS[td + 3u64]
+    let shift = ITX_SHIFT[tx]
+    let is_rect2 = (w * 2 == h) || (h * 2 == w)
+    let rnd = (1 << shift) >> 1
+
+    if eob == 0 && txtp == 0u64 {
+        let dc = coeff[0]
+        coeff[0] = 0
+        if is_rect2 { dc = (dc * 181 + 128) >> 8 }
+        dc = (dc * 181 + 128) >> 8
+        dc = (dc + rnd) >> shift
+        dc = (dc * 181 + 128 + 2048) >> 12
+        for y in 0..h.to_u64() {
+            let row = dst_off + y * stride
+            for x in 0..w.to_u64() {
+                dst[row + x] = av1_iclip(dst[row + x].to_i32() + dc, 0, bd_max).to_u16()
+            }
+        }
+        return
+    }
+
+    let row_1d = TXTP_ROW_1D[txtp]
+    let col_1d = TXTP_COL_1D[txtp]
+    let sh = av1_imin(h, 32)
+    let sw = av1_imin(w, 32)
+    let row_lo = if bd_max == 255 { -32768 } else { -(bd_max + 1) * 128 }
+    let col_lo = if bd_max == 255 { -32768 } else { -(bd_max + 1) * 32 }
+    let row_hi = -row_lo - 1
+    let col_hi = -col_lo - 1
+
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let shu = sh.to_u64()
+    let swu = sw.to_u64()
+    let tmp: Vec<i32> = Vec.filled(wu * hu, 0)
+
+    let last_col = if col_1d == TX1D_ID && row_1d != TX1D_ID {
+        av1_imin(sh - 1, eob)
+    } else if row_1d == TX1D_ID && col_1d != TX1D_ID {
+        eob >> (lw.to_i32() + 2)
+    } else {
+        AV1_LN_COL[(AV1_LN_COL_OFF[tx] + eob).to_u64()].to_i32()
+    }
+
+    for y in 0..=(last_col.to_u64()) {
+        let row_off = y * wu
+        if is_rect2 {
+            for x in 0..swu {
+                tmp[row_off + x] = (coeff[y + x * shu] * 181 + 128) >> 8
+            }
+        } else {
+            for x in 0..swu {
+                tmp[row_off + x] = coeff[y + x * shu]
+            }
+        }
+        inv_tx1d(mut tmp, row_off, 1u64, lw, row_1d, row_lo, row_hi)
+    }
+    for i in 0..(swu * shu) { coeff[i] = 0 }
+
+    for i in 0..(wu * shu) {
+        tmp[i] = av1_iclip((tmp[i] + rnd) >> shift, col_lo, col_hi)
+    }
+    for x in 0..wu {
+        inv_tx1d(mut tmp, x, wu, lh, col_1d, col_lo, col_hi)
+    }
+    for y in 0..hu {
+        let drow = dst_off + y * stride
+        let trow = y * wu
+        for x in 0..wu {
+            let v = dst[drow + x].to_i32() + ((tmp[trow + x] + 8) >> 4)
+            dst[drow + x] = av1_iclip(v, 0, bd_max).to_u16()
+        }
+    }
+}
+
+// ============================================================
+// 2. Intra Prediction (dav1d/src/ipred_prepare_tmpl.c & ipred_tmpl.c)
+// ============================================================
+
+pub const IPRED_DC: u8 = 0u8
+pub const IPRED_VERT: u8 = 1u8
+pub const IPRED_HOR: u8 = 2u8
+pub const IPRED_LEFT_DC: u8 = 3u8
+pub const IPRED_TOP_DC: u8 = 4u8
+pub const IPRED_DC_128: u8 = 5u8
+pub const IPRED_Z1: u8 = 6u8
+pub const IPRED_Z2: u8 = 7u8
+pub const IPRED_Z3: u8 = 8u8
+pub const IPRED_SMOOTH: u8 = 9u8
+pub const IPRED_SMOOTH_V: u8 = 10u8
+pub const IPRED_SMOOTH_H: u8 = 11u8
+pub const IPRED_PAETH: u8 = 12u8
+pub const IPRED_FILTER: u8 = 13u8
+
+const MODE_TO_ANGLE: [i32; 8] = [90, 180, 45, 135, 113, 157, 203, 67]
+
+// Edge need bits: 1=left, 2=top, 4=topleft, 8=topright, 16=bottomleft
+const IPRED_EDGE_NEEDS: [u8; 14] = [
+    3u8,  // DC
+    2u8,  // VERT
+    1u8,  // HOR
+    1u8,  // LEFT_DC
+    2u8,  // TOP_DC
+    0u8,  // DC_128
+    14u8, // Z1 (top|tr|tl)
+    7u8,  // Z2 (left|top|tl)
+    21u8, // Z3 (left|bl|tl)
+    3u8,  // SMOOTH
+    3u8,  // SMOOTH_V
+    3u8,  // SMOOTH_H
+    7u8,  // PAETH
+    7u8,  // FILTER
+]
+
+// edge_buf has 257 elements; topleft is at index 128!
+// Returns (resolved_mode, resolved_angle)
+pub fn av1_prepare_intra_edges(
+    x: i32,
+    have_left: bool,
+    y: i32,
+    have_top: bool,
+    w: i32,
+    h: i32,
+    edge_flags: u8,
+    plane: Vec<u16>,
+    dst_off: u64,
+    stride: u64,
+    has_prefilter: bool,
+    prefilter_top: [u16],
+    prefilter_off: u64,
+    mode_in: u8,
+    angle_in: i32,
+    tw: i32,
+    th: i32,
+    filter_edge: bool,
+    bitdepth: i32,
+    mut edge_buf: Vec<u16>,
+) -> (u8, i32) {
+    let mode = mode_in
+    let angle = angle_in
+    if mode >= 1u8 && mode <= 8u8 {
+        angle = MODE_TO_ANGLE[(mode - 1u8).to_u64()] + 3 * angle
+        if angle <= 90 {
+            mode = if angle < 90 && have_top { IPRED_Z1 } else { IPRED_VERT }
+        } else if angle < 180 {
+            mode = IPRED_Z2
+        } else {
+            mode = if angle > 180 && have_left { IPRED_Z3 } else { IPRED_HOR }
+        }
+    } else if mode == IPRED_DC {
+        if have_left && have_top { mode = IPRED_DC }
+        else if have_left { mode = IPRED_LEFT_DC }
+        else if have_top { mode = IPRED_TOP_DC }
+        else { mode = IPRED_DC_128 }
+    } else if mode == IPRED_PAETH {
+        if have_left && have_top { mode = IPRED_PAETH }
+        else if have_left { mode = IPRED_HOR }
+        else if have_top { mode = IPRED_VERT }
+        else { mode = IPRED_DC_128 }
+    }
+
+    let needs = IPRED_EDGE_NEEDS[mode.to_u64()]
+    let mid_val = ((1 << bitdepth) >> 1).to_u16()
+    let tl_idx: u64 = 128u64
+
+    // Helper to fetch top row pixel at offset k (k can be -1 for top-left)
+    // If has_prefilter: prefilter_top[prefilter_off + x*4 + k]
+    // Else: plane[dst_off - stride + k]
+    let top_src_0: u16 = if have_top {
+        if has_prefilter { prefilter_top[prefilter_off + (x * 4).to_u64()] }
+        else { plane[dst_off - stride] }
+    } else {
+        0u16
+    }
+
+    if (needs & 1u8) != 0u8 {
+        let sz = th << 2
+        let left_base = tl_idx - sz.to_u64()
+        if have_left {
+            let px_have = av1_imin(sz, (h - y) << 2)
+            for i in 0..px_have {
+                edge_buf[left_base + (sz - 1 - i).to_u64()] = plane[dst_off + i.to_u64() * stride - 1u64]
+            }
+            if px_have < sz {
+                let fill = edge_buf[left_base + (sz - px_have).to_u64()]
+                for i in 0..(sz - px_have).to_u64() { edge_buf[left_base + i] = fill }
+            }
+        } else {
+            let fill = if have_top { top_src_0 } else { mid_val + 1u16 }
+            for i in 0..sz.to_u64() { edge_buf[left_base + i] = fill }
+        }
+        if (needs & 16u8) != 0u8 {
+            let have_bl = have_left && (y + th < h) && ((edge_flags & EDGE_I444_LEFT_HAS_BOTTOM) != 0u8)
+            let bl_base = left_base - sz.to_u64()
+            if have_bl {
+                let px_have = av1_imin(sz, (h - y - th) << 2)
+                for i in 0..px_have {
+                    edge_buf[left_base - (i + 1).to_u64()] = plane[dst_off + (sz + i).to_u64() * stride - 1u64]
+                }
+                if px_have < sz {
+                    let fill = edge_buf[left_base - px_have.to_u64()]
+                    for i in 0..(sz - px_have).to_u64() { edge_buf[bl_base + i] = fill }
+                }
+            } else {
+                let fill = edge_buf[left_base]
+                for i in 0..sz.to_u64() { edge_buf[bl_base + i] = fill }
+            }
+        }
+    }
+
+    if (needs & 2u8) != 0u8 {
+        let sz = tw << 2
+        let top_base = tl_idx + 1u64
+        if have_top {
+            let px_have = av1_imin(sz, (w - x) << 2)
+            for i in 0..px_have.to_u64() {
+                edge_buf[top_base + i] = if has_prefilter {
+                    prefilter_top[prefilter_off + (x * 4).to_u64() + i]
+                } else {
+                    plane[dst_off - stride + i]
+                }
+            }
+            if px_have < sz {
+                let fill = edge_buf[top_base + (px_have - 1).to_u64()]
+                for i in px_have.to_u64()..sz.to_u64() { edge_buf[top_base + i] = fill }
+            }
+        } else {
+            let fill = if have_left { plane[dst_off - 1u64] } else { mid_val - 1u16 }
+            for i in 0..sz.to_u64() { edge_buf[top_base + i] = fill }
+        }
+        if (needs & 8u8) != 0u8 {
+            let have_tr = have_top && (x + tw < w) && ((edge_flags & EDGE_I444_TOP_HAS_RIGHT) != 0u8)
+            let tr_base = top_base + sz.to_u64()
+            if have_tr {
+                let px_have = av1_imin(sz, (w - x - tw) << 2)
+                for i in 0..px_have.to_u64() {
+                    edge_buf[tr_base + i] = if has_prefilter {
+                        prefilter_top[prefilter_off + (x * 4 + sz).to_u64() + i]
+                    } else {
+                        plane[dst_off - stride + sz.to_u64() + i]
+                    }
+                }
+                if px_have < sz {
+                    let fill = edge_buf[tr_base + (px_have - 1).to_u64()]
+                    for i in px_have.to_u64()..sz.to_u64() { edge_buf[tr_base + i] = fill }
+                }
+            } else {
+                let fill = edge_buf[tr_base - 1u64]
+                for i in 0..sz.to_u64() { edge_buf[tr_base + i] = fill }
+            }
+        }
+    }
+
+    if (needs & 4u8) != 0u8 {
+        if have_left {
+            edge_buf[tl_idx] = if have_top {
+                if has_prefilter { prefilter_top[prefilter_off + (x * 4).to_u64() - 1u64] }
+                else { plane[dst_off - stride - 1u64] }
+            } else {
+                plane[dst_off - 1u64]
+            }
+        } else {
+            edge_buf[tl_idx] = if have_top { top_src_0 } else { mid_val }
+        }
+        if mode == IPRED_Z2 && tw + th >= 6 && filter_edge {
+            let v = (edge_buf[tl_idx - 1u64].to_i32() + edge_buf[tl_idx + 1u64].to_i32()) * 5
+                + edge_buf[tl_idx].to_i32() * 6 + 8
+            edge_buf[tl_idx] = (v >> 4).to_u16()
+        }
+    }
+
+    return (mode, angle)
+}
+
+priv fn get_filter_strength(wh: i32, angle: i32, is_sm: bool) -> i32 {
+    if is_sm {
+        if wh <= 8 {
+            if angle >= 64 { return 2 }
+            if angle >= 40 { return 1 }
+        } else if wh <= 16 {
+            if angle >= 48 { return 2 }
+            if angle >= 20 { return 1 }
+        } else if wh <= 24 {
+            if angle >= 4 { return 3 }
+        } else {
+            return 3
+        }
+    } else {
+        if wh <= 8 {
+            if angle >= 56 { return 1 }
+        } else if wh <= 16 {
+            if angle >= 40 { return 1 }
+        } else if wh <= 24 {
+            if angle >= 32 { return 3 }
+            if angle >= 16 { return 2 }
+            if angle >= 8 { return 1 }
+        } else if wh <= 32 {
+            if angle >= 32 { return 3 }
+            if angle >= 4 { return 2 }
+            return 1
+        } else {
+            return 3
+        }
+    }
+    return 0
+}
+
+const EDGE_FILT_KERNEL: [i32; 15] = [
+    0, 4, 8, 4, 0,
+    0, 5, 6, 5, 0,
+    2, 4, 4, 4, 2,
+]
+
+priv fn filter_edge_u16(
+    mut out: Vec<u16>,
+    out_off: u64,
+    sz: i32,
+    lim_from: i32,
+    lim_to: i32,
+    in_buf: Vec<u16>,
+    in_off: i32,
+    from: i32,
+    to: i32,
+    strength: i32,
+) {
+    let kbase = ((strength - 1) * 5).to_u64()
+    let i: i32 = 0
+    let e1 = av1_imin(sz, lim_from)
+    while i < e1 {
+        out[out_off + i.to_u64()] = in_buf[(in_off + av1_iclip(i, from, to - 1)).to_u64()]
+        i += 1
+    }
+    let e2 = av1_imin(lim_to, sz)
+    while i < e2 {
+        let s: i32 = 0
+        for j in 0i32..5i32 {
+            s += in_buf[(in_off + av1_iclip(i - 2 + j, from, to - 1)).to_u64()].to_i32()
+                * EDGE_FILT_KERNEL[kbase + j.to_u64()]
+        }
+        out[out_off + i.to_u64()] = ((s + 8) >> 4).to_u16()
+        i += 1
+    }
+    while i < sz {
+        out[out_off + i.to_u64()] = in_buf[(in_off + av1_iclip(i, from, to - 1)).to_u64()]
+        i += 1
+    }
+}
+
+priv fn upsample_edge_u16(
+    mut out: Vec<u16>,
+    out_off: u64,
+    hsz: i32,
+    in_buf: Vec<u16>,
+    in_off: i32,
+    from: i32,
+    to: i32,
+    bd_max: i32,
+) {
+    for i in 0..(hsz - 1) {
+        out[out_off + (i * 2).to_u64()] = in_buf[(in_off + av1_iclip(i, from, to - 1)).to_u64()]
+        let p0 = in_buf[(in_off + av1_iclip(i - 1, from, to - 1)).to_u64()].to_i32()
+        let p1 = in_buf[(in_off + av1_iclip(i, from, to - 1)).to_u64()].to_i32()
+        let p2 = in_buf[(in_off + av1_iclip(i + 1, from, to - 1)).to_u64()].to_i32()
+        let p3 = in_buf[(in_off + av1_iclip(i + 2, from, to - 1)).to_u64()].to_i32()
+        let s = -p0 + 9 * p1 + 9 * p2 - p3
+        out[out_off + (i * 2 + 1).to_u64()] = av1_iclip((s + 8) >> 4, 0, bd_max).to_u16()
+    }
+    let last = hsz - 1
+    out[out_off + (last * 2).to_u64()] = in_buf[(in_off + av1_iclip(last, from, to - 1)).to_u64()]
+}
+
+priv fn get_upsample(wh: i32, angle: i32, is_sm: bool) -> bool {
+    return angle < 40 && wh <= (16 >> if is_sm { 1 } else { 0 })
+}
+
+pub fn av1_intra_pred(
+    mut dst: Vec<u16>,
+    dst_off: u64,
+    stride: u64,
+    edge_buf: Vec<u16>,
+    mode: u8,
+    width: i32,
+    height: i32,
+    angle_in: i32,
+    max_width: i32,
+    max_height: i32,
+    bd_max: i32,
+) {
+    let tl: u64 = 128u64
+    let wu = width.to_u64()
+    let hu = height.to_u64()
+
+    if mode == IPRED_DC || mode == IPRED_TOP_DC || mode == IPRED_LEFT_DC || mode == IPRED_DC_128 {
+        let dc: u16 = if mode == IPRED_DC_128 {
+            ((bd_max + 1) >> 1).to_u16()
+        } else if mode == IPRED_TOP_DC {
+            let s = width >> 1
+            for i in 0..wu { s += edge_buf[tl + 1u64 + i].to_i32() }
+            (s / width).to_u16()
+        } else if mode == IPRED_LEFT_DC {
+            let s = height >> 1
+            for i in 0..hu { s += edge_buf[tl - 1u64 - i].to_i32() }
+            (s / height).to_u16()
+        } else {
+            let s = (width + height) >> 1
+            for i in 0..wu { s += edge_buf[tl + 1u64 + i].to_i32() }
+            for i in 0..hu { s += edge_buf[tl - 1u64 - i].to_i32() }
+            (s / (width + height)).to_u16()
+        }
+        for y in 0..hu {
+            let row = dst_off + y * stride
+            for x in 0..wu { dst[row + x] = dc }
+        }
+        return
+    }
+
+    if mode == IPRED_VERT {
+        for y in 0..hu {
+            let row = dst_off + y * stride
+            for x in 0..wu { dst[row + x] = edge_buf[tl + 1u64 + x] }
+        }
+        return
+    }
+
+    if mode == IPRED_HOR {
+        for y in 0..hu {
+            let v = edge_buf[tl - 1u64 - y]
+            let row = dst_off + y * stride
+            for x in 0..wu { dst[row + x] = v }
+        }
+        return
+    }
+
+    if mode == IPRED_PAETH {
+        let topleft = edge_buf[tl].to_i32()
+        for y in 0..hu {
+            let left = edge_buf[tl - 1u64 - y].to_i32()
+            let row = dst_off + y * stride
+            for x in 0..wu {
+                let top = edge_buf[tl + 1u64 + x].to_i32()
+                let base = left + top - topleft
+                let ld = av1_iabs(left - base)
+                let td = av1_iabs(top - base)
+                let tld = av1_iabs(topleft - base)
+                let p = if ld <= td && ld <= tld { left } else if td <= tld { top } else { topleft }
+                dst[row + x] = p.to_u16()
+            }
+        }
+        return
+    }
+
+    if mode == IPRED_SMOOTH {
+        let right = edge_buf[tl + wu].to_i32()
+        let bottom = edge_buf[tl - hu].to_i32()
+        for y in 0..hu {
+            let wy = AV1_SM_WEIGHTS[hu + y].to_i32()
+            let lval = edge_buf[tl - 1u64 - y].to_i32()
+            let row = dst_off + y * stride
+            for x in 0..wu {
+                let wx = AV1_SM_WEIGHTS[wu + x].to_i32()
+                let pred = wy * edge_buf[tl + 1u64 + x].to_i32() + (256 - wy) * bottom
+                    + wx * lval + (256 - wx) * right
+                dst[row + x] = ((pred + 256) >> 9).to_u16()
+            }
+        }
+        return
+    }
+
+    if mode == IPRED_SMOOTH_V {
+        let bottom = edge_buf[tl - hu].to_i32()
+        for y in 0..hu {
+            let wy = AV1_SM_WEIGHTS[hu + y].to_i32()
+            let row = dst_off + y * stride
+            for x in 0..wu {
+                let pred = wy * edge_buf[tl + 1u64 + x].to_i32() + (256 - wy) * bottom
+                dst[row + x] = ((pred + 128) >> 8).to_u16()
+            }
+        }
+        return
+    }
+
+    if mode == IPRED_SMOOTH_H {
+        let right = edge_buf[tl + wu].to_i32()
+        for y in 0..hu {
+            let lval = edge_buf[tl - 1u64 - y].to_i32()
+            let row = dst_off + y * stride
+            for x in 0..wu {
+                let wx = AV1_SM_WEIGHTS[wu + x].to_i32()
+                let pred = wx * lval + (256 - wx) * right
+                dst[row + x] = ((pred + 128) >> 8).to_u16()
+            }
+        }
+        return
+    }
+
+    if mode == IPRED_FILTER {
+        let fidx = (angle_in & 511).to_u64() * 64u64
+        // Working top row starts at edge_buf[tl+1..tl+1+width]
+        let top_row: Vec<u16> = Vec.filled(wu, 0u16)
+        for i in 0..wu { top_row[i] = edge_buf[tl + 1u64 + i] }
+        let y: i32 = 0
+        while y < height {
+            let p0 = edge_buf[tl - y.to_u64()].to_i32()
+            let p5 = edge_buf[tl - (y + 1).to_u64()].to_i32()
+            let p6 = edge_buf[tl - (y + 2).to_u64()].to_i32()
+            let x: i32 = 0
+            while x < width {
+                let xu = x.to_u64()
+                let p1 = top_row[xu + 0u64].to_i32()
+                let p2 = top_row[xu + 1u64].to_i32()
+                let p3 = top_row[xu + 2u64].to_i32()
+                let p4 = top_row[xu + 3u64].to_i32()
+                let fi: u64 = 0u64
+                for yy in 0u64..2u64 {
+                    let row = dst_off + (y.to_u64() + yy) * stride + xu
+                    for xx in 0u64..4u64 {
+                        let acc = AV1_FILTER_INTRA_TAPS[fidx + fi + 0u64].to_i32() * p0
+                            + AV1_FILTER_INTRA_TAPS[fidx + fi + 8u64].to_i32() * p1
+                            + AV1_FILTER_INTRA_TAPS[fidx + fi + 16u64].to_i32() * p2
+                            + AV1_FILTER_INTRA_TAPS[fidx + fi + 24u64].to_i32() * p3
+                            + AV1_FILTER_INTRA_TAPS[fidx + fi + 32u64].to_i32() * p4
+                            + AV1_FILTER_INTRA_TAPS[fidx + fi + 40u64].to_i32() * p5
+                            + AV1_FILTER_INTRA_TAPS[fidx + fi + 48u64].to_i32() * p6
+                        dst[row + xx] = av1_iclip((acc + 8) >> 4, 0, bd_max).to_u16()
+                        fi += 1u64
+                    }
+                }
+                p0 = p4
+                p5 = dst[dst_off + y.to_u64() * stride + xu + 3u64].to_i32()
+                p6 = dst[dst_off + (y + 1).to_u64() * stride + xu + 3u64].to_i32()
+                x += 4
+            }
+            let bot_row = dst_off + (y + 1).to_u64() * stride
+            for i in 0..wu { top_row[i] = dst[bot_row + i] }
+            y += 2
+        }
+        return
+    }
+
+    let is_sm = ((angle_in >> 9) & 1) != 0
+    let en_ief = (angle_in >> 10) != 0
+    let angle = angle_in & 511
+
+    if mode == IPRED_Z1 {
+        let dx = AV1_DR_INTRA_DERIV[(angle >> 1).to_u64()].to_i32()
+        let top_out: Vec<u16> = Vec.filled(256u64, 0u16)
+        let use_out = false
+        let max_base_x: i32 = 0
+        let upsample = en_ief && get_upsample(width + height, 90 - angle, is_sm)
+        if upsample {
+            upsample_edge_u16(mut top_out, 0u64, width + height, edge_buf, 129, -1, width + av1_imin(width, height), bd_max)
+            use_out = true
+            max_base_x = 2 * (width + height) - 2
+            dx = dx << 1
+        } else {
+            let fs = if en_ief { get_filter_strength(width + height, 90 - angle, is_sm) } else { 0 }
+            if fs > 0 {
+                filter_edge_u16(mut top_out, 0u64, width + height, 0, width + height, edge_buf, 129, -1, width + av1_imin(width, height), fs)
+                use_out = true
+                max_base_x = width + height - 1
+            } else {
+                max_base_x = width + av1_imin(width, height) - 1
+            }
+        }
+        let base_inc = if upsample { 2 } else { 1 }
+        let xpos = dx
+        for y in 0..hu {
+            let frac = xpos & 0x3e
+            let base = xpos >> 6
+            let row = dst_off + y * stride
+            for x in 0..wu {
+                if base < max_base_x {
+                    let a = if use_out { top_out[base.to_u64()].to_i32() } else { edge_buf[129u64 + base.to_u64()].to_i32() }
+                    let b = if use_out { top_out[(base + 1).to_u64()].to_i32() } else { edge_buf[129u64 + (base + 1).to_u64()].to_i32() }
+                    dst[row + x] = ((a * (64 - frac) + b * frac + 32) >> 6).to_u16()
+                } else {
+                    let fill = if use_out { top_out[max_base_x.to_u64()] } else { edge_buf[129u64 + max_base_x.to_u64()] }
+                    for xx in x..wu { dst[row + xx] = fill }
+                    break
+                }
+                base += base_inc
+            }
+            xpos += dx
+        }
+        return
+    }
+
+    if mode == IPRED_Z2 {
+        let dy = AV1_DR_INTRA_DERIV[((angle - 90) >> 1).to_u64()].to_i32()
+        let dx = AV1_DR_INTRA_DERIV[((180 - angle) >> 1).to_u64()].to_i32()
+        let up_l = en_ief && get_upsample(width + height, 180 - angle, is_sm)
+        let up_a = en_ief && get_upsample(width + height, angle - 90, is_sm)
+        let edge: Vec<u16> = Vec.filled(257u64, 0u16)
+        let etl: i32 = 128
+        if up_a {
+            upsample_edge_u16(mut edge, 128u64, width + 1, edge_buf, 128, 0, width + 1, bd_max)
+            dx = dx << 1
+        } else {
+            let fs = if en_ief { get_filter_strength(width + height, angle - 90, is_sm) } else { 0 }
+            if fs > 0 {
+                filter_edge_u16(mut edge, 129u64, width, 0, max_width, edge_buf, 129, -1, width, fs)
+            } else {
+                for i in 0..wu { edge[129u64 + i] = edge_buf[129u64 + i] }
+            }
+        }
+        if up_l {
+            upsample_edge_u16(mut edge, (etl - height * 2).to_u64(), height + 1, edge_buf, 128 - height, 0, height + 1, bd_max)
+            dy = dy << 1
+        } else {
+            let fs = if en_ief { get_filter_strength(width + height, 180 - angle, is_sm) } else { 0 }
+            if fs > 0 {
+                filter_edge_u16(mut edge, (etl - height).to_u64(), height, height - max_height, height, edge_buf, 128 - height, 0, height + 1, fs)
+            } else {
+                for i in 0..hu { edge[(etl - height).to_u64() + i] = edge_buf[(128 - height).to_u64() + i] }
+            }
+        }
+        edge[128u64] = edge_buf[128u64]
+
+        let inc_x = if up_a { 2 } else { 1 }
+        let inc_l = if up_l { 2 } else { 1 }
+        let left_base = etl - inc_l
+        let xpos = (inc_x << 6) - dx
+        for y in 0..height {
+            let base_x = xpos >> 6
+            let frac_x = xpos & 0x3e
+            let ypos = (y << (6 + if up_l { 1 } else { 0 })) - dy
+            let row = dst_off + y.to_u64() * stride
+            for x in 0..wu {
+                let v: i32 = if base_x >= 0 {
+                    edge[(etl + base_x).to_u64()].to_i32() * (64 - frac_x)
+                        + edge[(etl + base_x + 1).to_u64()].to_i32() * frac_x
+                } else {
+                    let base_y = ypos >> 6
+                    let frac_y = ypos & 0x3e
+                    edge[(left_base - base_y).to_u64()].to_i32() * (64 - frac_y)
+                        + edge[(left_base - base_y - 1).to_u64()].to_i32() * frac_y
+                }
+                dst[row + x] = ((v + 32) >> 6).to_u16()
+                base_x += inc_x
+                ypos -= dy
+            }
+            xpos -= dx
+        }
+        return
+    }
+
+    if mode == IPRED_Z3 {
+        let dy = AV1_DR_INTRA_DERIV[((270 - angle) >> 1).to_u64()].to_i32()
+        let left_out: Vec<u16> = Vec.filled(256u64, 0u16)
+        let use_out = false
+        let left_top_idx: i32 = 127
+        let max_base_y: i32 = 0
+        let up_l = en_ief && get_upsample(width + height, angle - 180, is_sm)
+        if up_l {
+            upsample_edge_u16(mut left_out, 0u64, width + height, edge_buf, 128 - (width + height), av1_imax(width - height, 0), width + height + 1, bd_max)
+            use_out = true
+            left_top_idx = 2 * (width + height) - 2
+            max_base_y = left_top_idx
+            dy = dy << 1
+        } else {
+            let fs = if en_ief { get_filter_strength(width + height, angle - 180, is_sm) } else { 0 }
+            if fs > 0 {
+                filter_edge_u16(mut left_out, 0u64, width + height, 0, width + height, edge_buf, 128 - (width + height), av1_imax(width - height, 0), width + height + 1, fs)
+                use_out = true
+                left_top_idx = width + height - 1
+                max_base_y = left_top_idx
+            } else {
+                max_base_y = height + av1_imin(width, height) - 1
+            }
+        }
+        let base_inc = if up_l { 2 } else { 1 }
+        let ypos = dy
+        for x in 0..wu {
+            let frac = ypos & 0x3e
+            let base = ypos >> 6
+            for y in 0..hu {
+                if base < max_base_y {
+                    let a = if use_out { left_out[(left_top_idx - base).to_u64()].to_i32() } else { edge_buf[(127 - base).to_u64()].to_i32() }
+                    let b = if use_out { left_out[(left_top_idx - base - 1).to_u64()].to_i32() } else { edge_buf[(127 - base - 1).to_u64()].to_i32() }
+                    dst[dst_off + y * stride + x] = ((a * (64 - frac) + b * frac + 32) >> 6).to_u16()
+                } else {
+                    let fill = if use_out { left_out[(left_top_idx - max_base_y).to_u64()] } else { edge_buf[(127 - max_base_y).to_u64()] }
+                    for yy in y..hu { dst[dst_off + yy * stride + x] = fill }
+                    break
+                }
+                base += base_inc
+            }
+            ypos += dy
+        }
+    }
+}
+
+pub fn av1_cfl_ac(
+    mut ac: Vec<i16>,
+    ypx: Vec<u16>,
+    y_off: u64,
+    stride: u64,
+    w_pad: i32,
+    h_pad: i32,
+    width: i32,
+    height: i32,
+    ss_hor: i32,
+    ss_ver: i32,
+) {
+    let wu = width.to_u64()
+    let hu = height.to_u64()
+    let vis_h = (height - 4 * h_pad).to_u64()
+    let vis_w = (width - 4 * w_pad).to_u64()
+    let sh_mul = 1 + (if ss_ver == 0 { 1 } else { 0 }) + (if ss_hor == 0 { 1 } else { 0 })
+    let y_step = stride << ss_ver.to_u64()
+    for y in 0..vis_h {
+        let yrow = y_off + y * y_step
+        let arow = y * wu
+        for x in 0..vis_w {
+            let xs = x << ss_hor.to_u64()
+            let s = ypx[yrow + xs].to_i32()
+            if ss_hor != 0 { s += ypx[yrow + xs + 1u64].to_i32() }
+            if ss_ver != 0 {
+                s += ypx[yrow + stride + xs].to_i32()
+                if ss_hor != 0 { s += ypx[yrow + stride + xs + 1u64].to_i32() }
+            }
+            ac[arow + x] = (s << sh_mul).to_i16()
+        }
+        let last = ac[arow + vis_w - 1u64]
+        for x in vis_w..wu { ac[arow + x] = last }
+    }
+    let last_row = (vis_h - 1u64) * wu
+    for y in vis_h..hu {
+        let arow = y * wu
+        for x in 0..wu { ac[arow + x] = ac[last_row + x] }
+    }
+    let area = width * height
+    let sum = area >> 1
+    for i in 0..(wu * hu) { sum += ac[i].to_i32() }
+    let avg = sum / area
+    for i in 0..(wu * hu) { ac[i] = (ac[i].to_i32() - avg).to_i16() }
+}
+
+pub fn av1_cfl_pred(
+    mut dst: Vec<u16>,
+    dst_off: u64,
+    stride: u64,
+    edge_buf: Vec<u16>,
+    mode: u8,
+    width: i32,
+    height: i32,
+    ac: Vec<i16>,
+    alpha: i32,
+    bd_max: i32,
+) {
+    let tl: u64 = 128u64
+    let wu = width.to_u64()
+    let hu = height.to_u64()
+    let dc: i32 = if mode == IPRED_DC_128 {
+        (bd_max + 1) >> 1
+    } else if mode == IPRED_TOP_DC {
+        let s = width >> 1
+        for i in 0..wu { s += edge_buf[tl + 1u64 + i].to_i32() }
+        s / width
+    } else if mode == IPRED_LEFT_DC {
+        let s = height >> 1
+        for i in 0..hu { s += edge_buf[tl - 1u64 - i].to_i32() }
+        s / height
+    } else {
+        let s = (width + height) >> 1
+        for i in 0..wu { s += edge_buf[tl + 1u64 + i].to_i32() }
+        for i in 0..hu { s += edge_buf[tl - 1u64 - i].to_i32() }
+        s / (width + height)
+    }
+    for y in 0..hu {
+        let row = dst_off + y * stride
+        let arow = y * wu
+        for x in 0..wu {
+            let diff = alpha * ac[arow + x].to_i32()
+            let v = dc + av1_apply_sign((av1_iabs(diff) + 32) >> 6, diff)
+            dst[row + x] = av1_iclip(v, 0, bd_max).to_u16()
+        }
+    }
+}
+
+pub fn av1_pal_pred(
+    mut dst: Vec<u16>,
+    dst_off: u64,
+    stride: u64,
+    pal: [u16; 8],
+    idx: Vec<u8>,
+    idx_off: u64,
+    w: i32,
+    h: i32,
+) {
+    let p = idx_off
+    for y in 0..h.to_u64() {
+        let row = dst_off + y * stride
+        let x: u64 = 0u64
+        while x < w.to_u64() {
+            let b = idx[p]
+            p += 1u64
+            dst[row + x] = pal[(b & 7u8).to_u64()]
+            dst[row + x + 1u64] = pal[(b >> 4u8).to_u64()]
+            x += 2u64
+        }
+    }
+}
+
+// ============================================================
+// 3. Motion Compensation, Compound Blending, Warp, Superres Resize
+//    (dav1d/src/mc_tmpl.c)
+// ============================================================
+
+@inline(always)
+priv fn mc_inter_bits(bitdepth: i32) -> i32 {
+    return if bitdepth == 8 { 4 } else { 14 - bitdepth }
+}
+
+@inline(always)
+priv fn subpel_filter_off(ftype: i32, sz: i32, mxy: i32) -> u64 {
+    let fidx = if sz > 4 { ftype } else { 3 + (ftype & 1) }
+    return ((fidx * 15 + (mxy - 1)) * 8).to_u64()
+}
+
+@inline(always)
+priv fn filter8_h(src: Vec<u16>, off: u64, foff: u64) -> i32 {
+    return AV1_MC_SUBPEL_FILTERS[foff + 0u64].to_i32() * src[off - 3u64].to_i32()
+        + AV1_MC_SUBPEL_FILTERS[foff + 1u64].to_i32() * src[off - 2u64].to_i32()
+        + AV1_MC_SUBPEL_FILTERS[foff + 2u64].to_i32() * src[off - 1u64].to_i32()
+        + AV1_MC_SUBPEL_FILTERS[foff + 3u64].to_i32() * src[off + 0u64].to_i32()
+        + AV1_MC_SUBPEL_FILTERS[foff + 4u64].to_i32() * src[off + 1u64].to_i32()
+        + AV1_MC_SUBPEL_FILTERS[foff + 5u64].to_i32() * src[off + 2u64].to_i32()
+        + AV1_MC_SUBPEL_FILTERS[foff + 6u64].to_i32() * src[off + 3u64].to_i32()
+        + AV1_MC_SUBPEL_FILTERS[foff + 7u64].to_i32() * src[off + 4u64].to_i32()
+}
+
+@inline(always)
+priv fn filter8_v_u16(src: Vec<u16>, off: u64, stride: u64, foff: u64) -> i32 {
+    return AV1_MC_SUBPEL_FILTERS[foff + 0u64].to_i32() * src[off - 3u64 * stride].to_i32()
+        + AV1_MC_SUBPEL_FILTERS[foff + 1u64].to_i32() * src[off - 2u64 * stride].to_i32()
+        + AV1_MC_SUBPEL_FILTERS[foff + 2u64].to_i32() * src[off - 1u64 * stride].to_i32()
+        + AV1_MC_SUBPEL_FILTERS[foff + 3u64].to_i32() * src[off + 0u64 * stride].to_i32()
+        + AV1_MC_SUBPEL_FILTERS[foff + 4u64].to_i32() * src[off + 1u64 * stride].to_i32()
+        + AV1_MC_SUBPEL_FILTERS[foff + 5u64].to_i32() * src[off + 2u64 * stride].to_i32()
+        + AV1_MC_SUBPEL_FILTERS[foff + 6u64].to_i32() * src[off + 3u64 * stride].to_i32()
+        + AV1_MC_SUBPEL_FILTERS[foff + 7u64].to_i32() * src[off + 4u64 * stride].to_i32()
+}
+
+@inline(always)
+priv fn filter8_v_i32(mid: Vec<i32>, off: u64, stride: u64, foff: u64) -> i32 {
+    return AV1_MC_SUBPEL_FILTERS[foff + 0u64].to_i32() * mid[off - 3u64 * stride]
+        + AV1_MC_SUBPEL_FILTERS[foff + 1u64].to_i32() * mid[off - 2u64 * stride]
+        + AV1_MC_SUBPEL_FILTERS[foff + 2u64].to_i32() * mid[off - 1u64 * stride]
+        + AV1_MC_SUBPEL_FILTERS[foff + 3u64].to_i32() * mid[off + 0u64 * stride]
+        + AV1_MC_SUBPEL_FILTERS[foff + 4u64].to_i32() * mid[off + 1u64 * stride]
+        + AV1_MC_SUBPEL_FILTERS[foff + 5u64].to_i32() * mid[off + 2u64 * stride]
+        + AV1_MC_SUBPEL_FILTERS[foff + 6u64].to_i32() * mid[off + 3u64 * stride]
+        + AV1_MC_SUBPEL_FILTERS[foff + 7u64].to_i32() * mid[off + 4u64 * stride]
+}
+
+// Emulate edge into a freshly sized buffer (bw x bh, stride = bw)
+pub fn av1_mc_emu_edge(
+    bw: i32,
+    bh: i32,
+    iw: i32,
+    ih: i32,
+    x: i32,
+    y: i32,
+    ref_buf: Vec<u16>,
+    ref_off: u64,
+    ref_stride: u64,
+) -> Vec<u16> {
+    let bwu = bw.to_u64()
+    let bhu = bh.to_u64()
+    let dst: Vec<u16> = Vec.filled(bwu * bhu, 0u16)
+    let ry0 = av1_iclip(y, 0, ih - 1).to_u64()
+    let rx0 = av1_iclip(x, 0, iw - 1).to_u64()
+    let left_ext = av1_iclip(-x, 0, bw - 1).to_u64()
+    let right_ext = av1_iclip(x + bw - iw, 0, bw - 1).to_u64()
+    let top_ext = av1_iclip(-y, 0, bh - 1).to_u64()
+    let bot_ext = av1_iclip(y + bh - ih, 0, bh - 1).to_u64()
+    let cw = bwu - left_ext - right_ext
+    let ch = bhu - top_ext - bot_ext
+
+    for yy in 0..ch {
+        let drow = (top_ext + yy) * bwu
+        let srow = ref_off + (ry0 + yy) * ref_stride + rx0
+        for xx in 0..cw {
+            dst[drow + left_ext + xx] = ref_buf[srow + xx]
+        }
+        if left_ext > 0u64 {
+            let lv = dst[drow + left_ext]
+            for xx in 0..left_ext { dst[drow + xx] = lv }
+        }
+        if right_ext > 0u64 {
+            let rv = dst[drow + left_ext + cw - 1u64]
+            for xx in 0..right_ext { dst[drow + left_ext + cw + xx] = rv }
+        }
+    }
+    let first_vis = top_ext * bwu
+    for yy in 0..top_ext {
+        let drow = yy * bwu
+        for xx in 0..bwu { dst[drow + xx] = dst[first_vis + xx] }
+    }
+    let last_vis = (top_ext + ch - 1u64) * bwu
+    for yy in 0..bot_ext {
+        let drow = (top_ext + ch + yy) * bwu
+        for xx in 0..bwu { dst[drow + xx] = dst[last_vis + xx] }
+    }
+    return dst
+}
+
+// filter2d: 0..8 = 8tap (AV1_FILTER_DIR), 9 = bilinear
+pub fn av1_mc_put(
+    mut dst: Vec<u16>,
+    dst_off: u64,
+    dst_stride: u64,
+    src: Vec<u16>,
+    src_off: u64,
+    src_stride: u64,
+    w: i32,
+    h: i32,
+    mx: i32,
+    my: i32,
+    filter2d: u8,
+    bitdepth: i32,
+    bd_max: i32,
+) {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let ib = mc_inter_bits(bitdepth)
+
+    if mx == 0 && my == 0 {
+        for y in 0..hu {
+            let dr = dst_off + y * dst_stride
+            let sr = src_off + y * src_stride
+            for x in 0..wu { dst[dr + x] = src[sr + x] }
+        }
+        return
+    }
+
+    if filter2d == 9u8 {
+        // Bilinear
+        if mx != 0 {
+            if my != 0 {
+                let sh_h = 4 - ib
+                let rnd_h = (1 << sh_h) >> 1
+                let sh_v = 4 + ib
+                let rnd_v = (1 << sh_v) >> 1
+                let mid: Vec<i32> = Vec.filled(wu * (hu + 1u64), 0)
+                for y in 0..(hu + 1u64) {
+                    let sr = src_off + y * src_stride
+                    let mr = y * wu
+                    for x in 0..wu {
+                        let a = src[sr + x].to_i32()
+                        let b = src[sr + x + 1u64].to_i32()
+                        mid[mr + x] = (16 * a + mx * (b - a) + rnd_h) >> sh_h
+                    }
+                }
+                for y in 0..hu {
+                    let dr = dst_off + y * dst_stride
+                    let mr = y * wu
+                    for x in 0..wu {
+                        let a = mid[mr + x]
+                        let b = mid[mr + wu + x]
+                        dst[dr + x] = av1_iclip((16 * a + my * (b - a) + rnd_v) >> sh_v, 0, bd_max).to_u16()
+                    }
+                }
+            } else {
+                let sh_h = 4 - ib
+                let rnd_h = (1 << sh_h) >> 1
+                let rnd_ib = (1 << ib) >> 1
+                for y in 0..hu {
+                    let dr = dst_off + y * dst_stride
+                    let sr = src_off + y * src_stride
+                    for x in 0..wu {
+                        let a = src[sr + x].to_i32()
+                        let b = src[sr + x + 1u64].to_i32()
+                        let px = (16 * a + mx * (b - a) + rnd_h) >> sh_h
+                        dst[dr + x] = av1_iclip((px + rnd_ib) >> ib, 0, bd_max).to_u16()
+                    }
+                }
+            }
+        } else {
+            for y in 0..hu {
+                let dr = dst_off + y * dst_stride
+                let sr = src_off + y * src_stride
+                for x in 0..wu {
+                    let a = src[sr + x].to_i32()
+                    let b = src[sr + src_stride + x].to_i32()
+                    dst[dr + x] = av1_iclip((16 * a + my * (b - a) + 8) >> 4, 0, bd_max).to_u16()
+                }
+            }
+        }
+        return
+    }
+
+    let fv_type = AV1_FILTER_DIR[filter2d.to_u64() * 2u64].to_i32()
+    let fh_type = AV1_FILTER_DIR[filter2d.to_u64() * 2u64 + 1u64].to_i32()
+    if mx != 0 {
+        let fh_off = subpel_filter_off(fh_type, w, mx)
+        if my != 0 {
+            let fv_off = subpel_filter_off(fv_type, h, my)
+            let sh_h = 6 - ib
+            let rnd_h = (1 << sh_h) >> 1
+            let sh_v = 6 + ib
+            let rnd_v = (1 << sh_v) >> 1
+            let th = hu + 7u64
+            let mid: Vec<i32> = Vec.filled(wu * th, 0)
+            let s0 = src_off - 3u64 * src_stride
+            for y in 0..th {
+                let sr = s0 + y * src_stride
+                let mr = y * wu
+                for x in 0..wu {
+                    mid[mr + x] = (filter8_h(src, sr + x, fh_off) + rnd_h) >> sh_h
+                }
+            }
+            for y in 0..hu {
+                let dr = dst_off + y * dst_stride
+                let mr = (y + 3u64) * wu
+                for x in 0..wu {
+                    dst[dr + x] = av1_iclip((filter8_v_i32(mid, mr + x, wu, fv_off) + rnd_v) >> sh_v, 0, bd_max).to_u16()
+                }
+            }
+        } else {
+            let rnd = 32 + ((1 << (6 - ib)) >> 1)
+            for y in 0..hu {
+                let dr = dst_off + y * dst_stride
+                let sr = src_off + y * src_stride
+                for x in 0..wu {
+                    dst[dr + x] = av1_iclip((filter8_h(src, sr + x, fh_off) + rnd) >> 6, 0, bd_max).to_u16()
+                }
+            }
+        }
+    } else {
+        let fv_off = subpel_filter_off(fv_type, h, my)
+        for y in 0..hu {
+            let dr = dst_off + y * dst_stride
+            let sr = src_off + y * src_stride
+            for x in 0..wu {
+                dst[dr + x] = av1_iclip((filter8_v_u16(src, sr + x, src_stride, fv_off) + 32) >> 6, 0, bd_max).to_u16()
+            }
+        }
+    }
+}
+
+pub fn av1_mc_prep(
+    mut tmp: Vec<i32>,
+    src: Vec<u16>,
+    src_off: u64,
+    src_stride: u64,
+    w: i32,
+    h: i32,
+    mx: i32,
+    my: i32,
+    filter2d: u8,
+    bitdepth: i32,
+) {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let ib = mc_inter_bits(bitdepth)
+
+    if mx == 0 && my == 0 {
+        for y in 0..hu {
+            let tr = y * wu
+            let sr = src_off + y * src_stride
+            for x in 0..wu { tmp[tr + x] = src[sr + x].to_i32() << ib }
+        }
+        return
+    }
+
+    if filter2d == 9u8 {
+        let sh_h = 4 - ib
+        let rnd_h = (1 << sh_h) >> 1
+        if mx != 0 {
+            if my != 0 {
+                let mid: Vec<i32> = Vec.filled(wu * (hu + 1u64), 0)
+                for y in 0..(hu + 1u64) {
+                    let sr = src_off + y * src_stride
+                    let mr = y * wu
+                    for x in 0..wu {
+                        let a = src[sr + x].to_i32()
+                        let b = src[sr + x + 1u64].to_i32()
+                        mid[mr + x] = (16 * a + mx * (b - a) + rnd_h) >> sh_h
+                    }
+                }
+                for y in 0..hu {
+                    let tr = y * wu
+                    let mr = y * wu
+                    for x in 0..wu {
+                        let a = mid[mr + x]
+                        let b = mid[mr + wu + x]
+                        tmp[tr + x] = (16 * a + my * (b - a) + 8) >> 4
+                    }
+                }
+            } else {
+                for y in 0..hu {
+                    let tr = y * wu
+                    let sr = src_off + y * src_stride
+                    for x in 0..wu {
+                        let a = src[sr + x].to_i32()
+                        let b = src[sr + x + 1u64].to_i32()
+                        tmp[tr + x] = (16 * a + mx * (b - a) + rnd_h) >> sh_h
+                    }
+                }
+            }
+        } else {
+            for y in 0..hu {
+                let tr = y * wu
+                let sr = src_off + y * src_stride
+                for x in 0..wu {
+                    let a = src[sr + x].to_i32()
+                    let b = src[sr + src_stride + x].to_i32()
+                    tmp[tr + x] = (16 * a + my * (b - a) + rnd_h) >> sh_h
+                }
+            }
+        }
+        return
+    }
+
+    let fv_type = AV1_FILTER_DIR[filter2d.to_u64() * 2u64].to_i32()
+    let fh_type = AV1_FILTER_DIR[filter2d.to_u64() * 2u64 + 1u64].to_i32()
+    let sh_h = 6 - ib
+    let rnd_h = (1 << sh_h) >> 1
+    if mx != 0 {
+        let fh_off = subpel_filter_off(fh_type, w, mx)
+        if my != 0 {
+            let fv_off = subpel_filter_off(fv_type, h, my)
+            let th = hu + 7u64
+            let mid: Vec<i32> = Vec.filled(wu * th, 0)
+            let s0 = src_off - 3u64 * src_stride
+            for y in 0..th {
+                let sr = s0 + y * src_stride
+                let mr = y * wu
+                for x in 0..wu {
+                    mid[mr + x] = (filter8_h(src, sr + x, fh_off) + rnd_h) >> sh_h
+                }
+            }
+            for y in 0..hu {
+                let tr = y * wu
+                let mr = (y + 3u64) * wu
+                for x in 0..wu {
+                    tmp[tr + x] = (filter8_v_i32(mid, mr + x, wu, fv_off) + 32) >> 6
+                }
+            }
+        } else {
+            for y in 0..hu {
+                let tr = y * wu
+                let sr = src_off + y * src_stride
+                for x in 0..wu {
+                    tmp[tr + x] = (filter8_h(src, sr + x, fh_off) + rnd_h) >> sh_h
+                }
+            }
+        }
+    } else {
+        let fv_off = subpel_filter_off(fv_type, h, my)
+        for y in 0..hu {
+            let tr = y * wu
+            let sr = src_off + y * src_stride
+            for x in 0..wu {
+                tmp[tr + x] = (filter8_v_u16(src, sr + x, src_stride, fv_off) + rnd_h) >> sh_h
+            }
+        }
+    }
+}
+
+pub fn av1_mc_put_scaled(
+    mut dst: Vec<u16>,
+    dst_off: u64,
+    dst_stride: u64,
+    src: Vec<u16>,
+    src_off: u64,
+    src_stride: u64,
+    w: i32,
+    h: i32,
+    mx: i32,
+    my_in: i32,
+    dx: i32,
+    dy: i32,
+    filter2d: u8,
+    bitdepth: i32,
+    bd_max: i32,
+) {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let ib = mc_inter_bits(bitdepth)
+    let rnd_ib = (1 << ib) >> 1
+    let my = my_in
+
+    if filter2d == 9u8 {
+        let sh_h = 4 - ib
+        let rnd_h = (1 << sh_h) >> 1
+        let sh_v = 4 + ib
+        let rnd_v = (1 << sh_v) >> 1
+        let mid: Vec<i32> = Vec.filled(wu * 2u64, 0)
+        let in_y: i32 = -2
+        let sr = src_off
+        for y in 0..hu {
+            let sy = my >> 10
+            let dmy = (my & 0x3ff) >> 6
+            while in_y < sy {
+                let imx = mx
+                let ioff: i32 = 0
+                let mr = ((in_y & 1).to_u64()) * wu
+                for x in 0..wu {
+                    let fm = imx >> 6
+                    let a = src[sr + ioff.to_u64()].to_i32()
+                    let b = src[sr + ioff.to_u64() + 1u64].to_i32()
+                    mid[mr + x] = (16 * a + fm * (b - a) + rnd_h) >> sh_h
+                    imx += dx
+                    ioff += imx >> 10
+                    imx = imx & 0x3ff
+                }
+                sr += src_stride
+                in_y += 1
+            }
+            let r1 = ((sy & 1).to_u64()) * wu
+            let r2 = (((sy + 1) & 1).to_u64()) * wu
+            let dr = dst_off + y * dst_stride
+            for x in 0..wu {
+                let a = mid[r1 + x]
+                let b = mid[r2 + x]
+                dst[dr + x] = av1_iclip((16 * a + dmy * (b - a) + rnd_v) >> sh_v, 0, bd_max).to_u16()
+            }
+            my += dy
+        }
+        return
+    }
+
+    let fv_type = AV1_FILTER_DIR[filter2d.to_u64() * 2u64].to_i32()
+    let fh_type = AV1_FILTER_DIR[filter2d.to_u64() * 2u64 + 1u64].to_i32()
+    let sh_h = 6 - ib
+    let rnd_h = (1 << sh_h) >> 1
+    let sh_v = 6 + ib
+    let rnd_v = (1 << sh_v) >> 1
+    let mid: Vec<i32> = Vec.filled(wu * 8u64, 0)
+    let ring: [u64; 8] = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64]
+    let in_y: i32 = -8
+    let sr = src_off - 3u64 * src_stride
+
+    for y in 0..hu {
+        let sy = my >> 10
+        let fmy = (my & 0x3ff) >> 6
+        while in_y < sy {
+            let slot = ring[0]
+            for i in 0u64..7u64 { ring[i] = ring[i + 1u64] }
+            ring[7] = slot
+            let mr = slot * wu
+            let imx = mx
+            let ioff: i32 = 0
+            for x in 0..wu {
+                let fmx = imx >> 6
+                if fmx != 0 {
+                    let foff = subpel_filter_off(fh_type, w, fmx)
+                    mid[mr + x] = (filter8_h(src, sr + ioff.to_u64(), foff) + rnd_h) >> sh_h
+                } else {
+                    mid[mr + x] = src[sr + ioff.to_u64()].to_i32() << ib
+                }
+                imx += dx
+                ioff += imx >> 10
+                imx = imx & 0x3ff
+            }
+            sr += src_stride
+            in_y += 1
+        }
+        let dr = dst_off + y * dst_stride
+        if fmy != 0 {
+            let fv_off = subpel_filter_off(fv_type, h, fmy)
+            for x in 0..wu {
+                let s = AV1_MC_SUBPEL_FILTERS[fv_off + 0u64].to_i32() * mid[ring[0] * wu + x]
+                    + AV1_MC_SUBPEL_FILTERS[fv_off + 1u64].to_i32() * mid[ring[1] * wu + x]
+                    + AV1_MC_SUBPEL_FILTERS[fv_off + 2u64].to_i32() * mid[ring[2] * wu + x]
+                    + AV1_MC_SUBPEL_FILTERS[fv_off + 3u64].to_i32() * mid[ring[3] * wu + x]
+                    + AV1_MC_SUBPEL_FILTERS[fv_off + 4u64].to_i32() * mid[ring[4] * wu + x]
+                    + AV1_MC_SUBPEL_FILTERS[fv_off + 5u64].to_i32() * mid[ring[5] * wu + x]
+                    + AV1_MC_SUBPEL_FILTERS[fv_off + 6u64].to_i32() * mid[ring[6] * wu + x]
+                    + AV1_MC_SUBPEL_FILTERS[fv_off + 7u64].to_i32() * mid[ring[7] * wu + x]
+                dst[dr + x] = av1_iclip((s + rnd_v) >> sh_v, 0, bd_max).to_u16()
+            }
+        } else {
+            let r3 = ring[3] * wu
+            for x in 0..wu {
+                dst[dr + x] = av1_iclip((mid[r3 + x] + rnd_ib) >> ib, 0, bd_max).to_u16()
+            }
+        }
+        my += dy
+    }
+}
+
+pub fn av1_mc_prep_scaled(
+    mut tmp: Vec<i32>,
+    src: Vec<u16>,
+    src_off: u64,
+    src_stride: u64,
+    w: i32,
+    h: i32,
+    mx: i32,
+    my_in: i32,
+    dx: i32,
+    dy: i32,
+    filter2d: u8,
+    bitdepth: i32,
+) {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let ib = mc_inter_bits(bitdepth)
+    let my = my_in
+
+    if filter2d == 9u8 {
+        let sh_h = 4 - ib
+        let rnd_h = (1 << sh_h) >> 1
+        let mid: Vec<i32> = Vec.filled(wu * 2u64, 0)
+        let in_y: i32 = -2
+        let sr = src_off
+        for y in 0..hu {
+            let sy = my >> 10
+            let dmy = (my & 0x3ff) >> 6
+            while in_y < sy {
+                let imx = mx
+                let ioff: i32 = 0
+                let mr = ((in_y & 1).to_u64()) * wu
+                for x in 0..wu {
+                    let fm = imx >> 6
+                    let a = src[sr + ioff.to_u64()].to_i32()
+                    let b = src[sr + ioff.to_u64() + 1u64].to_i32()
+                    mid[mr + x] = (16 * a + fm * (b - a) + rnd_h) >> sh_h
+                    imx += dx
+                    ioff += imx >> 10
+                    imx = imx & 0x3ff
+                }
+                sr += src_stride
+                in_y += 1
+            }
+            let r1 = ((sy & 1).to_u64()) * wu
+            let r2 = (((sy + 1) & 1).to_u64()) * wu
+            let tr = y * wu
+            for x in 0..wu {
+                let a = mid[r1 + x]
+                let b = mid[r2 + x]
+                tmp[tr + x] = (16 * a + dmy * (b - a) + 8) >> 4
+            }
+            my += dy
+        }
+        return
+    }
+
+    let fv_type = AV1_FILTER_DIR[filter2d.to_u64() * 2u64].to_i32()
+    let fh_type = AV1_FILTER_DIR[filter2d.to_u64() * 2u64 + 1u64].to_i32()
+    let sh_h = 6 - ib
+    let rnd_h = (1 << sh_h) >> 1
+    let mid: Vec<i32> = Vec.filled(wu * 8u64, 0)
+    let ring: [u64; 8] = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64]
+    let in_y: i32 = -8
+    let sr = src_off - 3u64 * src_stride
+
+    for y in 0..hu {
+        let sy = my >> 10
+        let fmy = (my & 0x3ff) >> 6
+        while in_y < sy {
+            let slot = ring[0]
+            for i in 0u64..7u64 { ring[i] = ring[i + 1u64] }
+            ring[7] = slot
+            let mr = slot * wu
+            let imx = mx
+            let ioff: i32 = 0
+            for x in 0..wu {
+                let fmx = imx >> 6
+                if fmx != 0 {
+                    let foff = subpel_filter_off(fh_type, w, fmx)
+                    mid[mr + x] = (filter8_h(src, sr + ioff.to_u64(), foff) + rnd_h) >> sh_h
+                } else {
+                    mid[mr + x] = src[sr + ioff.to_u64()].to_i32() << ib
+                }
+                imx += dx
+                ioff += imx >> 10
+                imx = imx & 0x3ff
+            }
+            sr += src_stride
+            in_y += 1
+        }
+        let tr = y * wu
+        if fmy != 0 {
+            let fv_off = subpel_filter_off(fv_type, h, fmy)
+            for x in 0..wu {
+                let s = AV1_MC_SUBPEL_FILTERS[fv_off + 0u64].to_i32() * mid[ring[0] * wu + x]
+                    + AV1_MC_SUBPEL_FILTERS[fv_off + 1u64].to_i32() * mid[ring[1] * wu + x]
+                    + AV1_MC_SUBPEL_FILTERS[fv_off + 2u64].to_i32() * mid[ring[2] * wu + x]
+                    + AV1_MC_SUBPEL_FILTERS[fv_off + 3u64].to_i32() * mid[ring[3] * wu + x]
+                    + AV1_MC_SUBPEL_FILTERS[fv_off + 4u64].to_i32() * mid[ring[4] * wu + x]
+                    + AV1_MC_SUBPEL_FILTERS[fv_off + 5u64].to_i32() * mid[ring[5] * wu + x]
+                    + AV1_MC_SUBPEL_FILTERS[fv_off + 6u64].to_i32() * mid[ring[6] * wu + x]
+                    + AV1_MC_SUBPEL_FILTERS[fv_off + 7u64].to_i32() * mid[ring[7] * wu + x]
+                tmp[tr + x] = (s + 32) >> 6
+            }
+        } else {
+            let r3 = ring[3] * wu
+            for x in 0..wu { tmp[tr + x] = mid[r3 + x] }
+        }
+        my += dy
+    }
+}
+
+pub fn av1_mc_avg(
+    mut dst: Vec<u16>,
+    dst_off: u64,
+    dst_stride: u64,
+    tmp1: Vec<i32>,
+    tmp2: Vec<i32>,
+    w: i32,
+    h: i32,
+    bitdepth: i32,
+    bd_max: i32,
+) {
+    let ib = mc_inter_bits(bitdepth)
+    let sh = ib + 1
+    let rnd = 1 << ib
+    let wu = w.to_u64()
+    for y in 0..h.to_u64() {
+        let dr = dst_off + y * dst_stride
+        let tr = y * wu
+        for x in 0..wu {
+            dst[dr + x] = av1_iclip((tmp1[tr + x] + tmp2[tr + x] + rnd) >> sh, 0, bd_max).to_u16()
+        }
+    }
+}
+
+pub fn av1_mc_w_avg(
+    mut dst: Vec<u16>,
+    dst_off: u64,
+    dst_stride: u64,
+    tmp1: Vec<i32>,
+    tmp2: Vec<i32>,
+    w: i32,
+    h: i32,
+    weight: i32,
+    bitdepth: i32,
+    bd_max: i32,
+) {
+    let ib = mc_inter_bits(bitdepth)
+    let sh = ib + 4
+    let rnd = 8 << ib
+    let wu = w.to_u64()
+    for y in 0..h.to_u64() {
+        let dr = dst_off + y * dst_stride
+        let tr = y * wu
+        for x in 0..wu {
+            let v = tmp1[tr + x] * weight + tmp2[tr + x] * (16 - weight) + rnd
+            dst[dr + x] = av1_iclip(v >> sh, 0, bd_max).to_u16()
+        }
+    }
+}
+
+pub fn av1_mc_mask(
+    mut dst: Vec<u16>,
+    dst_off: u64,
+    dst_stride: u64,
+    tmp1: Vec<i32>,
+    tmp2: Vec<i32>,
+    w: i32,
+    h: i32,
+    mask: Vec<u8>,
+    mask_off: u64,
+    bitdepth: i32,
+    bd_max: i32,
+) {
+    let ib = mc_inter_bits(bitdepth)
+    let sh = ib + 6
+    let rnd = 32 << ib
+    let wu = w.to_u64()
+    for y in 0..h.to_u64() {
+        let dr = dst_off + y * dst_stride
+        let tr = y * wu
+        for x in 0..wu {
+            let m = mask[mask_off + tr + x].to_i32()
+            let v = tmp1[tr + x] * m + tmp2[tr + x] * (64 - m) + rnd
+            dst[dr + x] = av1_iclip(v >> sh, 0, bd_max).to_u16()
+        }
+    }
+}
+
+pub fn av1_mc_w_mask(
+    mut dst: Vec<u16>,
+    dst_off: u64,
+    dst_stride: u64,
+    tmp1: Vec<i32>,
+    tmp2: Vec<i32>,
+    w: i32,
+    h: i32,
+    mut mask: Vec<u8>,
+    sign: i32,
+    ss_hor: i32,
+    ss_ver: i32,
+    bitdepth: i32,
+    bd_max: i32,
+) {
+    let ib = mc_inter_bits(bitdepth)
+    let sh = ib + 6
+    let rnd = 32 << ib
+    let mask_sh = bitdepth + ib - 4
+    let mask_rnd = 1 << (mask_sh - 5)
+    let wu = w.to_u64()
+    let m_stride = (w >> ss_hor).to_u64()
+    let m_row: u64 = 0u64
+    let rem_h = h
+    let y: u64 = 0u64
+    while rem_h > 0 {
+        let dr = dst_off + y * dst_stride
+        let tr = y * wu
+        let x: u64 = 0u64
+        while x < wu {
+            let td = tmp1[tr + x] - tmp2[tr + x]
+            let m = av1_imin(38 + ((av1_iabs(td) + mask_rnd) >> mask_sh), 64)
+            dst[dr + x] = av1_iclip((td * m + tmp2[tr + x] * 64 + rnd) >> sh, 0, bd_max).to_u16()
+            if ss_hor != 0 {
+                x += 1u64
+                let td2 = tmp1[tr + x] - tmp2[tr + x]
+                let n = av1_imin(38 + ((av1_iabs(td2) + mask_rnd) >> mask_sh), 64)
+                dst[dr + x] = av1_iclip((td2 * n + tmp2[tr + x] * 64 + rnd) >> sh, 0, bd_max).to_u16()
+                let mx_idx = m_row + (x >> 1u64)
+                if (rem_h & ss_ver) != 0 {
+                    mask[mx_idx] = ((m + n + mask[mx_idx].to_i32() + 2 - sign) >> 2).to_u8()
+                } else if ss_ver != 0 {
+                    mask[mx_idx] = (m + n).to_u8()
+                } else {
+                    mask[mx_idx] = ((m + n + 1 - sign) >> 1).to_u8()
+                }
+            } else {
+                mask[m_row + x] = m.to_u8()
+            }
+            x += 1u64
+        }
+        if ss_ver == 0 || (rem_h & 1) != 0 { m_row += m_stride }
+        y += 1u64
+        rem_h -= 1
+    }
+}
+
+pub fn av1_mc_blend(
+    mut dst: Vec<u16>,
+    dst_off: u64,
+    dst_stride: u64,
+    tmp: Vec<u16>,
+    w: i32,
+    h: i32,
+    mask: Vec<u8>,
+    mask_off: u64,
+) {
+    let wu = w.to_u64()
+    for y in 0..h.to_u64() {
+        let dr = dst_off + y * dst_stride
+        let tr = y * wu
+        for x in 0..wu {
+            let a = dst[dr + x].to_i32()
+            let b = tmp[tr + x].to_i32()
+            let m = mask[mask_off + tr + x].to_i32()
+            dst[dr + x] = ((a * (64 - m) + b * m + 32) >> 6).to_u16()
+        }
+    }
+}
+
+pub fn av1_mc_blend_v(
+    mut dst: Vec<u16>,
+    dst_off: u64,
+    dst_stride: u64,
+    tmp: Vec<u16>,
+    w: i32,
+    h: i32,
+) {
+    let wu = w.to_u64()
+    let lim = ((w * 3) >> 2).to_u64()
+    for y in 0..h.to_u64() {
+        let dr = dst_off + y * dst_stride
+        let tr = y * wu
+        for x in 0..lim {
+            let m = AV1_OBMC_MASKS[wu + x].to_i32()
+            let a = dst[dr + x].to_i32()
+            let b = tmp[tr + x].to_i32()
+            dst[dr + x] = ((a * (64 - m) + b * m + 32) >> 6).to_u16()
+        }
+    }
+}
+
+pub fn av1_mc_blend_h(
+    mut dst: Vec<u16>,
+    dst_off: u64,
+    dst_stride: u64,
+    tmp: Vec<u16>,
+    w: i32,
+    h: i32,
+) {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let lim = ((h * 3) >> 2).to_u64()
+    for y in 0..lim {
+        let m = AV1_OBMC_MASKS[hu + y].to_i32()
+        let dr = dst_off + y * dst_stride
+        let tr = y * wu
+        for x in 0..wu {
+            let a = dst[dr + x].to_i32()
+            let b = tmp[tr + x].to_i32()
+            dst[dr + x] = ((a * (64 - m) + b * m + 32) >> 6).to_u16()
+        }
+    }
+}
+
+pub fn av1_mc_warp8x8(
+    mut dst: Vec<u16>,
+    dst_off: u64,
+    dst_stride: u64,
+    src: Vec<u16>,
+    src_off: u64,
+    src_stride: u64,
+    alpha: i32,
+    beta: i32,
+    gamma: i32,
+    delta: i32,
+    mx_in: i32,
+    my_in: i32,
+    bitdepth: i32,
+    bd_max: i32,
+) {
+    let ib = mc_inter_bits(bitdepth)
+    let sh_h = 7 - ib
+    let rnd_h = (1 << sh_h) >> 1
+    let sh_v = 7 + ib
+    let rnd_v = (1 << sh_v) >> 1
+    let mid: Vec<i32> = Vec.filled(15u64 * 8u64, 0)
+    let s0 = src_off - 3u64 * src_stride
+    let mx = mx_in
+    for y in 0u64..15u64 {
+        let sr = s0 + y * src_stride
+        let tmx = mx
+        for x in 0u64..8u64 {
+            let foff = ((64 + ((tmx + 512) >> 10)) * 8).to_u64()
+            let s = AV1_MC_WARP_FILTER[foff + 0u64].to_i32() * src[sr + x - 3u64].to_i32()
+                + AV1_MC_WARP_FILTER[foff + 1u64].to_i32() * src[sr + x - 2u64].to_i32()
+                + AV1_MC_WARP_FILTER[foff + 2u64].to_i32() * src[sr + x - 1u64].to_i32()
+                + AV1_MC_WARP_FILTER[foff + 3u64].to_i32() * src[sr + x + 0u64].to_i32()
+                + AV1_MC_WARP_FILTER[foff + 4u64].to_i32() * src[sr + x + 1u64].to_i32()
+                + AV1_MC_WARP_FILTER[foff + 5u64].to_i32() * src[sr + x + 2u64].to_i32()
+                + AV1_MC_WARP_FILTER[foff + 6u64].to_i32() * src[sr + x + 3u64].to_i32()
+                + AV1_MC_WARP_FILTER[foff + 7u64].to_i32() * src[sr + x + 4u64].to_i32()
+            mid[y * 8u64 + x] = (s + rnd_h) >> sh_h
+            tmx += alpha
+        }
+        mx += beta
+    }
+    let my = my_in
+    for y in 0u64..8u64 {
+        let dr = dst_off + y * dst_stride
+        let mr = (y + 3u64) * 8u64
+        let tmy = my
+        for x in 0u64..8u64 {
+            let foff = ((64 + ((tmy + 512) >> 10)) * 8).to_u64()
+            let s = AV1_MC_WARP_FILTER[foff + 0u64].to_i32() * mid[mr + x - 24u64]
+                + AV1_MC_WARP_FILTER[foff + 1u64].to_i32() * mid[mr + x - 16u64]
+                + AV1_MC_WARP_FILTER[foff + 2u64].to_i32() * mid[mr + x - 8u64]
+                + AV1_MC_WARP_FILTER[foff + 3u64].to_i32() * mid[mr + x + 0u64]
+                + AV1_MC_WARP_FILTER[foff + 4u64].to_i32() * mid[mr + x + 8u64]
+                + AV1_MC_WARP_FILTER[foff + 5u64].to_i32() * mid[mr + x + 16u64]
+                + AV1_MC_WARP_FILTER[foff + 6u64].to_i32() * mid[mr + x + 24u64]
+                + AV1_MC_WARP_FILTER[foff + 7u64].to_i32() * mid[mr + x + 32u64]
+            dst[dr + x] = av1_iclip((s + rnd_v) >> sh_v, 0, bd_max).to_u16()
+            tmy += gamma
+        }
+        my += delta
+    }
+}
+
+pub fn av1_mc_warp8x8t(
+    mut tmp: Vec<i32>,
+    tmp_off: u64,
+    tmp_stride: u64,
+    src: Vec<u16>,
+    src_off: u64,
+    src_stride: u64,
+    alpha: i32,
+    beta: i32,
+    gamma: i32,
+    delta: i32,
+    mx_in: i32,
+    my_in: i32,
+    bitdepth: i32,
+) {
+    let ib = mc_inter_bits(bitdepth)
+    let sh_h = 7 - ib
+    let rnd_h = (1 << sh_h) >> 1
+    let mid: Vec<i32> = Vec.filled(15u64 * 8u64, 0)
+    let s0 = src_off - 3u64 * src_stride
+    let mx = mx_in
+    for y in 0u64..15u64 {
+        let sr = s0 + y * src_stride
+        let tmx = mx
+        for x in 0u64..8u64 {
+            let foff = ((64 + ((tmx + 512) >> 10)) * 8).to_u64()
+            let s = AV1_MC_WARP_FILTER[foff + 0u64].to_i32() * src[sr + x - 3u64].to_i32()
+                + AV1_MC_WARP_FILTER[foff + 1u64].to_i32() * src[sr + x - 2u64].to_i32()
+                + AV1_MC_WARP_FILTER[foff + 2u64].to_i32() * src[sr + x - 1u64].to_i32()
+                + AV1_MC_WARP_FILTER[foff + 3u64].to_i32() * src[sr + x + 0u64].to_i32()
+                + AV1_MC_WARP_FILTER[foff + 4u64].to_i32() * src[sr + x + 1u64].to_i32()
+                + AV1_MC_WARP_FILTER[foff + 5u64].to_i32() * src[sr + x + 2u64].to_i32()
+                + AV1_MC_WARP_FILTER[foff + 6u64].to_i32() * src[sr + x + 3u64].to_i32()
+                + AV1_MC_WARP_FILTER[foff + 7u64].to_i32() * src[sr + x + 4u64].to_i32()
+            mid[y * 8u64 + x] = (s + rnd_h) >> sh_h
+            tmx += alpha
+        }
+        mx += beta
+    }
+    let my = my_in
+    for y in 0u64..8u64 {
+        let tr = tmp_off + y * tmp_stride
+        let mr = (y + 3u64) * 8u64
+        let tmy = my
+        for x in 0u64..8u64 {
+            let foff = ((64 + ((tmy + 512) >> 10)) * 8).to_u64()
+            let s = AV1_MC_WARP_FILTER[foff + 0u64].to_i32() * mid[mr + x - 24u64]
+                + AV1_MC_WARP_FILTER[foff + 1u64].to_i32() * mid[mr + x - 16u64]
+                + AV1_MC_WARP_FILTER[foff + 2u64].to_i32() * mid[mr + x - 8u64]
+                + AV1_MC_WARP_FILTER[foff + 3u64].to_i32() * mid[mr + x + 0u64]
+                + AV1_MC_WARP_FILTER[foff + 4u64].to_i32() * mid[mr + x + 8u64]
+                + AV1_MC_WARP_FILTER[foff + 5u64].to_i32() * mid[mr + x + 16u64]
+                + AV1_MC_WARP_FILTER[foff + 6u64].to_i32() * mid[mr + x + 24u64]
+                + AV1_MC_WARP_FILTER[foff + 7u64].to_i32() * mid[mr + x + 32u64]
+            tmp[tr + x] = (s + 64) >> 7
+            tmy += gamma
+        }
+        my += delta
+    }
+}
+
+pub fn av1_mc_resize(
+    mut dst: Vec<u16>,
+    dst_off: u64,
+    dst_stride: u64,
+    src: Vec<u16>,
+    src_off: u64,
+    src_stride: u64,
+    dst_w: i32,
+    h: i32,
+    src_w: i32,
+    dx: i32,
+    mx0: i32,
+    bd_max: i32,
+) {
+    for y in 0..h.to_u64() {
+        let dr = dst_off + y * dst_stride
+        let sr = src_off + y * src_stride
+        let mx = mx0
+        let sx: i32 = -1
+        for x in 0..dst_w.to_u64() {
+            let foff = ((mx >> 8) * 8).to_u64()
+            let s = AV1_RESIZE_FILTER[foff + 0u64].to_i32() * src[sr + av1_iclip(sx - 3, 0, src_w - 1).to_u64()].to_i32()
+                + AV1_RESIZE_FILTER[foff + 1u64].to_i32() * src[sr + av1_iclip(sx - 2, 0, src_w - 1).to_u64()].to_i32()
+                + AV1_RESIZE_FILTER[foff + 2u64].to_i32() * src[sr + av1_iclip(sx - 1, 0, src_w - 1).to_u64()].to_i32()
+                + AV1_RESIZE_FILTER[foff + 3u64].to_i32() * src[sr + av1_iclip(sx + 0, 0, src_w - 1).to_u64()].to_i32()
+                + AV1_RESIZE_FILTER[foff + 4u64].to_i32() * src[sr + av1_iclip(sx + 1, 0, src_w - 1).to_u64()].to_i32()
+                + AV1_RESIZE_FILTER[foff + 5u64].to_i32() * src[sr + av1_iclip(sx + 2, 0, src_w - 1).to_u64()].to_i32()
+                + AV1_RESIZE_FILTER[foff + 6u64].to_i32() * src[sr + av1_iclip(sx + 3, 0, src_w - 1).to_u64()].to_i32()
+                + AV1_RESIZE_FILTER[foff + 7u64].to_i32() * src[sr + av1_iclip(sx + 4, 0, src_w - 1).to_u64()].to_i32()
+            dst[dr + x] = av1_iclip((-s + 64) >> 7, 0, bd_max).to_u16()
+            mx += dx
+            sx += mx >> 14
+            mx = mx & 0x3fff
+        }
+    }
+}

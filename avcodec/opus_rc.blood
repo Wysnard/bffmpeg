@@ -1,0 +1,271 @@
+namespace bffmpeg.avcodec.opus_rc
+
+// Exact port of FFmpeg libavcodec/opus_rc.c + opus_rc.h (RFC 6716 Section 4.1 range decoder).
+
+pub const OPUS_RC_TOP: u32 = 0x80000000u32
+pub const OPUS_RC_BOT: u32 = 0x00800000u32
+
+pub struct OpusRc {
+    pub range: u32
+    pub value: u32
+    pub total_bits: u32
+    // MSB-first forward bitstream position (in bits)
+    pub gb_bitpos: u64
+    pub gb_total_bits: u64
+    // Backward raw-bits reader
+    pub rb_pos: u64
+    pub rb_bytes: u32
+    pub rb_cachelen: u32
+    pub rb_cacheval: u32
+}
+
+pub fn opus_ilog(v: u32) -> u32 {
+    let r: u32 = 0u32
+    let x = v
+    while x > 0u32 {
+        r += 1u32
+        x = x >> 1u32
+    }
+    r
+}
+
+pub fn av_log2(v: u32) -> u32 {
+    if v == 0u32 { return 0u32 }
+    opus_ilog(v) - 1u32
+}
+
+pub fn ff_sqrt(x: u32) -> u32 {
+    if x == 0u32 { return 0u32 }
+    let r = std.f64.floor(std.f64.sqrt(x.to_f64())).to_u64()
+    while (r + 1u64) * (r + 1u64) <= x.to_u64() { r += 1u64 }
+    while r * r > x.to_u64() { r -= 1u64 }
+    r.to_u32()
+}
+
+priv fn gb_read(mut rc: OpusRc, data: [u8], nbits: u32) -> u32 {
+    let val: u32 = 0u32
+    let rem = nbits
+    while rem > 0u32 {
+        if rc.gb_bitpos >= rc.gb_total_bits {
+            val = val << rem
+            rc.gb_bitpos += rem.to_u64()
+            break
+        }
+        let byte_idx = rc.gb_bitpos >> 3u64
+        let bit_off = (rc.gb_bitpos & 7u64).to_u32()
+        let avail = 8u32 - bit_off
+        let take = if rem < avail { rem } else { avail }
+        let shift = avail - take
+        let mask = (1u32 << take) - 1u32
+        let bits = (data[byte_idx].to_u32() >> shift) & mask
+        val = (val << take) | bits
+        rc.gb_bitpos += take.to_u64()
+        rem -= take
+    }
+    val
+}
+
+@overflow(wrap)
+priv fn rc_normalize(mut rc: OpusRc, data: [u8]) {
+    while rc.range <= OPUS_RC_BOT {
+        let b = gb_read(mut rc, data, 8u32)
+        rc.value = ((rc.value << 8u32) | (b ^ 0xffu32)) & (OPUS_RC_TOP - 1u32)
+        rc.range = rc.range << 8u32
+        rc.total_bits += 8u32
+    }
+}
+
+@overflow(wrap)
+priv fn rc_update(mut rc: OpusRc, data: [u8], scale: u32, low: u32, high: u32, total: u32) {
+    rc.value -= scale * (total - high)
+    rc.range = if low != 0u32 {
+        scale * (high - low)
+    } else {
+        rc.range - scale * (total - high)
+    }
+    rc_normalize(mut rc, data)
+}
+
+@overflow(wrap)
+pub fn rc_dec_init(data: [u8]) -> OpusRc {
+    let rc = OpusRc {
+        range: 128u32
+        value: 0u32
+        total_bits: 9u32
+        gb_bitpos: 0u64
+        gb_total_bits: data.len() * 8u64
+        rb_pos: data.len()
+        rb_bytes: data.len().to_u32()
+        rb_cachelen: 0u32
+        rb_cacheval: 0u32
+    }
+    let b7 = gb_read(mut rc, data, 7u32)
+    rc.value = 127u32 - b7
+    rc_normalize(mut rc, data)
+    rc
+}
+
+pub fn rc_dec_raw_init(mut rc: OpusRc, rightend: u64, bytes: u32) {
+    rc.rb_pos = rightend
+    rc.rb_bytes = bytes
+    rc.rb_cachelen = 0u32
+    rc.rb_cacheval = 0u32
+}
+
+@overflow(wrap)
+pub fn rc_tell(rc: OpusRc) -> u32 {
+    rc.total_bits - av_log2(rc.range) - 1u32
+}
+
+@overflow(wrap)
+pub fn rc_tell_frac(rc: OpusRc) -> u32 {
+    let total_bits = rc.total_bits << 3u32
+    let rcbuffer = av_log2(rc.range) + 1u32
+    let range = rc.range >> (rcbuffer - 16u32)
+    for _ in 0u32..3u32 {
+        range = (range * range) >> 15u32
+        let bit = range >> 16u32
+        rcbuffer = (rcbuffer << 1u32) | bit
+        range = range >> bit
+    }
+    total_bits - rcbuffer
+}
+
+@overflow(wrap)
+pub fn rc_dec_cdf(mut rc: OpusRc, data: [u8], cdf: [u16], off: u64) -> u32 {
+    let total = cdf[off].to_u32()
+    let scale = rc.range / total
+    let s0 = rc.value / scale + 1u32
+    let symbol = total - (if s0 < total { s0 } else { total })
+    let k: u32 = 0u32
+    while cdf[off + 1u64 + k.to_u64()].to_u32() <= symbol {
+        k += 1u32
+    }
+    let high = cdf[off + 1u64 + k.to_u64()].to_u32()
+    let low = if k > 0u32 { cdf[off + k.to_u64()].to_u32() } else { 0u32 }
+    rc_update(mut rc, data, scale, low, high, total)
+    k
+}
+
+@overflow(wrap)
+pub fn rc_dec_log(mut rc: OpusRc, data: [u8], bits: u32) -> u32 {
+    let scale = rc.range >> bits
+    let k: u32 = if rc.value >= scale {
+        rc.value -= scale
+        rc.range -= scale
+        0u32
+    } else {
+        rc.range = scale
+        1u32
+    }
+    rc_normalize(mut rc, data)
+    k
+}
+
+@overflow(wrap)
+pub fn rc_get_raw(mut rc: OpusRc, data: [u8], count: u32) -> u32 {
+    if count == 0u32 { return 0u32 }
+    while rc.rb_bytes > 0u32 && rc.rb_cachelen < count {
+        rc.rb_pos -= 1u64
+        rc.rb_cacheval = rc.rb_cacheval | (data[rc.rb_pos].to_u32() << rc.rb_cachelen)
+        rc.rb_cachelen += 8u32
+        rc.rb_bytes -= 1u32
+    }
+    let mask = if count >= 32u32 { 0xffffffffu32 } else { (1u32 << count) - 1u32 }
+    let value = rc.rb_cacheval & mask
+    rc.rb_cacheval = rc.rb_cacheval >> count
+    rc.rb_cachelen -= count
+    rc.total_bits += count
+    value
+}
+
+@overflow(wrap)
+pub fn rc_dec_uint(mut rc: OpusRc, data: [u8], size: u32) -> u32 {
+    if size <= 1u32 { return 0u32 }
+    let bits = opus_ilog(size - 1u32)
+    let total = if bits > 8u32 { ((size - 1u32) >> (bits - 8u32)) + 1u32 } else { size }
+    let scale = rc.range / total
+    let k0 = rc.value / scale + 1u32
+    let k = total - (if k0 < total { k0 } else { total })
+    rc_update(mut rc, data, scale, k, k + 1u32, total)
+    if bits > 8u32 {
+        let res = (k << (bits - 8u32)) | rc_get_raw(mut rc, data, bits - 8u32)
+        if res < size - 1u32 { res } else { size - 1u32 }
+    } else {
+        k
+    }
+}
+
+@overflow(wrap)
+pub fn rc_dec_uint_step(mut rc: OpusRc, data: [u8], k0: u32) -> u32 {
+    let total = (k0 + 1u32) * 3u32 + k0
+    let scale = rc.range / total
+    let s0 = rc.value / scale + 1u32
+    let symbol = total - (if s0 < total { s0 } else { total })
+    let k = if symbol < (k0 + 1u32) * 3u32 { symbol / 3u32 } else { symbol - (k0 + 1u32) * 2u32 }
+    let low = if k <= k0 { 3u32 * k } else { (k - 1u32 - k0) + 3u32 * (k0 + 1u32) }
+    let high = if k <= k0 { 3u32 * (k + 1u32) } else { (k - k0) + 3u32 * (k0 + 1u32) }
+    rc_update(mut rc, data, scale, low, high, total)
+    k
+}
+
+@overflow(wrap)
+pub fn rc_dec_uint_tri(mut rc: OpusRc, data: [u8], qn: u32) -> u32 {
+    let half = qn >> 1u32
+    let total = (half + 1u32) * (half + 1u32)
+    let scale = rc.range / total
+    let c0 = rc.value / scale + 1u32
+    let center = total - (if c0 < total { c0 } else { total })
+    let k: u32 = 0u32
+    let low: u32 = 0u32
+    let sym: u32 = 0u32
+    if center < (total >> 1u32) {
+        k = (ff_sqrt(8u32 * center + 1u32) - 1u32) >> 1u32
+        low = (k * (k + 1u32)) >> 1u32
+        sym = k + 1u32
+    } else {
+        k = (2u32 * (qn + 1u32) - ff_sqrt(8u32 * (total - center - 1u32) + 1u32)) >> 1u32
+        low = total - (((qn + 1u32 - k) * (qn + 2u32 - k)) >> 1u32)
+        sym = qn + 1u32 - k
+    }
+    rc_update(mut rc, data, scale, low, low + sym, total)
+    k
+}
+
+@overflow(wrap)
+pub fn rc_dec_laplace(mut rc: OpusRc, data: [u8], symbol_in: u32, decay: u32) -> i32 {
+    let value: i32 = 0i32
+    let low: u32 = 0u32
+    let symbol = symbol_in
+    let scale = rc.range >> 15u32
+    let c0 = rc.value / scale + 1u32
+    let center = 32768u32 - (if c0 < 32768u32 { c0 } else { 32768u32 })
+
+    if center >= symbol {
+        value += 1i32
+        low = symbol
+        symbol = 1u32 + (((32768u32 - 32u32 - symbol) * (16384u32 - decay)) >> 15u32)
+
+        while symbol > 1u32 && center >= low + 2u32 * symbol {
+            value += 1i32
+            symbol *= 2u32
+            low += symbol
+            symbol = (((symbol - 2u32) * decay) >> 15u32) + 1u32
+        }
+
+        if symbol <= 1u32 {
+            let dist = (center - low) >> 1u32
+            value += dist.to_i32()
+            low += 2u32 * dist
+        }
+
+        if center < low + symbol {
+            value = -value
+        } else {
+            low += symbol
+        }
+    }
+    let high = if low + symbol < 32768u32 { low + symbol } else { 32768u32 }
+    rc_update(mut rc, data, scale, low, high, 32768u32)
+    value
+}

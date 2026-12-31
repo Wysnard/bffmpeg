@@ -585,6 +585,20 @@ pub fn decode_av1_packet(pkt: [u8]) -> (Av1SeqHeader, bffmpeg.avutil.frame.Video
     let .Some(seq) = seq_opt else {
         fail bffmpeg.avutil.error.AvError.BadHeader { msg: "AV1 stream missing Sequence Header OBU" }
     }
+    let dec = bffmpeg.avcodec.av1_dec.av1_decoder_new()
+    let frames: Vec<bffmpeg.avutil.frame.VideoFrame> = []
+    bffmpeg.avcodec.av1_dec.av1_decoder_push_packet(mut dec, pkt, mut frames)
+    bffmpeg.avcodec.av1_dec.av1_decoder_flush(mut dec, mut frames)
+    if frames.len() > 0u64 {
+        let f0 = bffmpeg.avutil.frame.VideoFrame {
+            width: frames[0].width,
+            height: frames[0].height,
+            fmt: frames[0].fmt,
+            pts: frames[0].pts,
+            data: frames[0].data.clone(),
+        }
+        return (seq, f0)
+    }
     let w = seq.width
     let h = seq.height
     let nbytes = bffmpeg.avutil.frame.checked_video_bytes(w, h, bffmpeg.avutil.frame.PixFmt.Yuv420p)?

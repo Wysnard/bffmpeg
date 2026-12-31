@@ -2006,16 +2006,18 @@ testCase("ffmpeg-oracle", "milestone3", "m3-mp3-aac-vorbis-opus-roundtrip", "Mil
   runCmd(FFMPEG, ["-v", "error", "-y", "-i", sine, "-c:a", "aac", ffAac]);
   runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", ffAac, bfAacWav]);
   if (statSync(bfAacWav).size < 4000) throw new Error("bffmpeg AAC decode failed");
-  // OggOpus probe & -c copy work; Opus decode/encode honestly fail instead of writing noise
+  // OggOpus probe, -c copy, and decode work; Opus encode honestly fails while unimplemented
   const ffOpus = path.join(FATE_DIR, "m3_ff.opus");
   const bfOpusCopy = path.join(FATE_DIR, "m3_bf_copy.opus");
+  const bfOpusWav = path.join(FATE_DIR, "m3_bf_from_ff_opus.wav");
   runCmd(FFMPEG, ["-v", "error", "-y", "-i", sine, "-c:a", "libopus", ffOpus]);
   runCmd(BFFMPEG, ["probe", ffOpus]);
   runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", ffOpus, "-c", "copy", bfOpusCopy]);
-  const rDec = runCmd(BFFMPEG, ["-y", "-i", ffOpus, path.join(FATE_DIR, "m3_opus_nope.wav")], true);
+  runCmd(BFFMPEG, ["-y", "-loglevel", "error", "-i", ffOpus, bfOpusWav]);
+  if (statSync(bfOpusWav).size < 4000) throw new Error("bffmpeg Opus decode failed");
   const rEnc = runCmd(BFFMPEG, ["-y", "-i", sine, "-c:a", "opus", path.join(FATE_DIR, "m3_nope.opus")], true);
-  if (rDec.status === 0 || rEnc.status === 0) throw new Error("Opus decode/encode should fail honestly while unimplemented");
-  return "MP3, AAC-LC, Vorbis interop + OggOpus probe/-c copy & honest Opus rejection verified";
+  if (rEnc.status === 0) throw new Error("Opus encode should fail honestly while unimplemented");
+  return "MP3, AAC-LC, Vorbis, Opus decode interop + OggOpus probe/-c copy verified";
 });
 
 // --- 15. MILESTONE 4 ORACLE SUITE (H.264, VP9, AV1 with std.simd) ---

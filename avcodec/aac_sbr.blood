@@ -1,0 +1,1848 @@
+namespace bffmpeg.avcodec.aac_sbr
+
+// Pure-Blood MPEG-4 AAC Spectral Band Replication (SBR) Decoder (ISO/IEC 14496-3).
+// Exact port of FFmpeg n6.1.1 aacsbr.c, aacsbr_template.c, sbrdsp.c, and sbrdsp_template.c.
+// Supports both dual-rate (upsampling 2x) and single-rate (downsampled) HQ 64-band QMF SBR + PS.
+
+priv const SBR_SYNTHESIS_BUF_SIZE: u64 = 2304u64 // (1280 - 128) * 2
+priv const ENVELOPE_ADJUSTMENT_OFFSET: i32 = 2i32
+priv const NOISE_FLOOR_OFFSET: i32 = 6i32
+
+priv const T_HUFFMAN_ENV_1_5DB: u64 = 0u64
+priv const F_HUFFMAN_ENV_1_5DB: u64 = 1u64
+priv const T_HUFFMAN_ENV_BAL_1_5DB: u64 = 2u64
+priv const F_HUFFMAN_ENV_BAL_1_5DB: u64 = 3u64
+priv const T_HUFFMAN_ENV_3_0DB: u64 = 4u64
+priv const F_HUFFMAN_ENV_3_0DB: u64 = 5u64
+priv const T_HUFFMAN_ENV_BAL_3_0DB: u64 = 6u64
+priv const F_HUFFMAN_ENV_BAL_3_0DB: u64 = 7u64
+priv const T_HUFFMAN_NOISE_3_0DB: u64 = 8u64
+priv const T_HUFFMAN_NOISE_BAL_3_0DB: u64 = 9u64
+
+priv const VLC_SBR_LAV: [i32; 10] = [60i32, 60i32, 24i32, 24i32, 31i32, 31i32, 12i32, 12i32, 31i32, 12i32]
+priv const CEIL_LOG2: [u32; 6] = [0u32, 1u32, 2u32, 2u32, 3u32, 3u32]
+
+pub struct SbrTrie {
+    left: Vec<i32>
+    right: Vec<i32>
+}
+
+priv fn build_trie(codes: [u32], bits: [u8]) -> SbrTrie {
+    let left: Vec<i32> = [0i32]
+    let right: Vec<i32> = [0i32]
+    for i in 0u64..codes.len() {
+        let bl = bits[i].to_u32()
+        if bl == 0u32 { continue }
+        let code = codes[i]
+        let node: u64 = 0u64
+        let b: i32 = bl.to_i32() - 1i32
+        while b >= 0i32 {
+            let bit = (code >> b.to_u32()) & 1u32
+            if b == 0i32 {
+                if bit == 0u32 { left[node] = -(i.to_i32() + 1i32) }
+                else { right[node] = -(i.to_i32() + 1i32) }
+            } else {
+                let next = if bit == 0u32 { left[node] } else { right[node] }
+                if next <= 0i32 {
+                    let nn = left.len().to_i32()
+                    left.push(0i32)
+                    right.push(0i32)
+                    if bit == 0u32 { left[node] = nn } else { right[node] = nn }
+                    node = nn.to_u64()
+                } else {
+                    node = next.to_u64()
+                }
+            }
+            b -= 1i32
+        }
+    }
+    SbrTrie { left, right }
+}
+
+priv fn trie_dec(t: SbrTrie, mut br: bffmpeg.avcodec.audio_dsp.BitReaderMsb, data: [u8]) -> i32 {
+    let node: i32 = 0i32
+    for _ in 0u64..24u64 {
+        let bit = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32)
+        let next = if bit == 0u32 { t.left[node.to_u64()] } else { t.right[node.to_u64()] }
+        if next < 0i32 { return -(next + 1i32) }
+        if next == 0i32 { return 0i32 }
+        node = next
+    }
+    0i32
+}
+
+pub struct SbrTables {
+    tries: Vec<SbrTrie>
+    qmf_window_ds: Vec<f32> // 320
+    pub ps_tables: bffmpeg.avcodec.aac_ps.PsTables
+}
+
+pub fn make_sbr_tables() -> SbrTables {
+    let tries: Vec<SbrTrie> = [
+        build_trie(bffmpeg.avcodec.aac_sbr_tables.SBR_T_HUFFMAN_ENV_1_5DB_CODES, bffmpeg.avcodec.aac_sbr_tables.SBR_T_HUFFMAN_ENV_1_5DB_BITS)
+        build_trie(bffmpeg.avcodec.aac_sbr_tables.SBR_F_HUFFMAN_ENV_1_5DB_CODES, bffmpeg.avcodec.aac_sbr_tables.SBR_F_HUFFMAN_ENV_1_5DB_BITS)
+        build_trie(bffmpeg.avcodec.aac_sbr_tables.SBR_T_HUFFMAN_ENV_BAL_1_5DB_CODES, bffmpeg.avcodec.aac_sbr_tables.SBR_T_HUFFMAN_ENV_BAL_1_5DB_BITS)
+        build_trie(bffmpeg.avcodec.aac_sbr_tables.SBR_F_HUFFMAN_ENV_BAL_1_5DB_CODES, bffmpeg.avcodec.aac_sbr_tables.SBR_F_HUFFMAN_ENV_BAL_1_5DB_BITS)
+        build_trie(bffmpeg.avcodec.aac_sbr_tables.SBR_T_HUFFMAN_ENV_3_0DB_CODES, bffmpeg.avcodec.aac_sbr_tables.SBR_T_HUFFMAN_ENV_3_0DB_BITS)
+        build_trie(bffmpeg.avcodec.aac_sbr_tables.SBR_F_HUFFMAN_ENV_3_0DB_CODES, bffmpeg.avcodec.aac_sbr_tables.SBR_F_HUFFMAN_ENV_3_0DB_BITS)
+        build_trie(bffmpeg.avcodec.aac_sbr_tables.SBR_T_HUFFMAN_ENV_BAL_3_0DB_CODES, bffmpeg.avcodec.aac_sbr_tables.SBR_T_HUFFMAN_ENV_BAL_3_0DB_BITS)
+        build_trie(bffmpeg.avcodec.aac_sbr_tables.SBR_F_HUFFMAN_ENV_BAL_3_0DB_CODES, bffmpeg.avcodec.aac_sbr_tables.SBR_F_HUFFMAN_ENV_BAL_3_0DB_BITS)
+        build_trie(bffmpeg.avcodec.aac_sbr_tables.SBR_T_HUFFMAN_NOISE_3_0DB_CODES, bffmpeg.avcodec.aac_sbr_tables.SBR_T_HUFFMAN_NOISE_3_0DB_BITS)
+        build_trie(bffmpeg.avcodec.aac_sbr_tables.SBR_T_HUFFMAN_NOISE_BAL_3_0DB_CODES, bffmpeg.avcodec.aac_sbr_tables.SBR_T_HUFFMAN_NOISE_BAL_3_0DB_BITS)
+    ]
+    let ds = Vec.with_capacity<f32>(320u64)
+    for n in 0u64..320u64 {
+        ds.push(bffmpeg.avcodec.aac_sbr_tables.SBR_QMF_WINDOW_US[2u64 * n])
+    }
+    SbrTables {
+        tries
+        qmf_window_ds: ds
+        ps_tables: bffmpeg.avcodec.aac_ps.make_ps_tables()
+    }
+}
+
+@derive(Copy, Eq)
+priv struct SpectrumParams {
+    bs_start_freq: u8
+    bs_stop_freq: u8
+    bs_xover_band: u8
+    bs_freq_scale: u8
+    bs_alter_scale: u8
+    bs_noise_bands: u8
+}
+
+priv fn unset_spectrum_params() -> SpectrumParams {
+    SpectrumParams {
+        bs_start_freq: 255u8, bs_stop_freq: 255u8, bs_xover_band: 255u8,
+        bs_freq_scale: 255u8, bs_alter_scale: 255u8, bs_noise_bands: 255u8
+    }
+}
+
+priv struct SbrChannelData {
+    bs_frame_class: u32
+    bs_add_harmonic_flag: bool
+    bs_num_env: u32
+    bs_freq_res: [u8; 7]
+    bs_num_noise: u32
+    bs_df_env: [u8; 5]
+    bs_df_noise: [u8; 2]
+    bs_invf_mode: [u8; 10] // [2][5]
+    bs_add_harmonic: [u8; 48]
+    bs_amp_res: u32
+    syn_buf: Vec<f32>      // 2304
+    ana_buf: Vec<f32>      // 1312
+    syn_off: i32
+    e_a: [i32; 2]
+    bw_array: [f32; 5]
+    w: Vec<f32>            // 2 * 32 * 32 * 2
+    ypos: u64
+    y: Vec<f32>            // 2 * 38 * 64 * 2
+    g_temp: Vec<f32>       // 42 * 48
+    q_temp: Vec<f32>       // 42 * 48
+    s_indexmapped: Vec<u8> // 8 * 48
+    env_facs_q: Vec<u8>    // 6 * 48
+    env_facs: Vec<f32>     // 6 * 48
+    noise_facs_q: Vec<u8>  // 3 * 5
+    noise_facs: Vec<f32>   // 3 * 5
+    t_env: [u8; 8]
+    t_env_num_env_old: u8
+    t_q: [u8; 3]
+    f_indexnoise: u32
+    f_indexsine: u32
+}
+
+priv fn new_sbr_channel_data() -> SbrChannelData {
+    SbrChannelData {
+        bs_frame_class: 0u32
+        bs_add_harmonic_flag: false
+        bs_num_env: 0u32
+        bs_freq_res: [0u8; 7]
+        bs_num_noise: 0u32
+        bs_df_env: [0u8; 5]
+        bs_df_noise: [0u8; 2]
+        bs_invf_mode: [0u8; 10]
+        bs_add_harmonic: [0u8; 48]
+        bs_amp_res: 0u32
+        syn_buf: Vec.filled<f32>(SBR_SYNTHESIS_BUF_SIZE, 0.0f32)
+        ana_buf: Vec.filled<f32>(1312u64, 0.0f32)
+        syn_off: 1152i32 // SBR_SYNTHESIS_BUF_SIZE - (1280 - 128)
+        e_a: [0i32, -1i32]
+        bw_array: [0.0f32; 5]
+        w: Vec.filled<f32>(2u64 * 32u64 * 32u64 * 2u64, 0.0f32)
+        ypos: 0u64
+        y: Vec.filled<f32>(2u64 * 38u64 * 64u64 * 2u64, 0.0f32)
+        g_temp: Vec.filled<f32>(42u64 * 48u64, 0.0f32)
+        q_temp: Vec.filled<f32>(42u64 * 48u64, 0.0f32)
+        s_indexmapped: Vec.filled<u8>(8u64 * 48u64, 0u8)
+        env_facs_q: Vec.filled<u8>(6u64 * 48u64, 0u8)
+        env_facs: Vec.filled<f32>(6u64 * 48u64, 0.0f32)
+        noise_facs_q: Vec.filled<u8>(3u64 * 5u64, 0u8)
+        noise_facs: Vec.filled<f32>(3u64 * 5u64, 0.0f32)
+        t_env: [0u8; 8]
+        t_env_num_env_old: 0u8
+        t_q: [0u8; 3]
+        f_indexnoise: 0u32
+        f_indexsine: 0u32
+    }
+}
+
+pub struct SbrState {
+    pub sample_rate: u32
+    pub start: bool
+    ready_for_dequant: bool
+    id_aac: u8
+    reset: bool
+    spectrum_params: SpectrumParams
+    bs_amp_res_header: u32
+    bs_limiter_bands: u32
+    bs_limiter_gains: u32
+    bs_interpol_freq: u32
+    bs_smoothing_mode: u32
+    bs_coupling: bool
+    k: [u32; 5]
+    kx: [u32; 2]
+    m: [u32; 2]
+    kx_and_m_pushed: bool
+    n_master: u32
+    data0: SbrChannelData
+    data1: SbrChannelData
+    pub ps: bffmpeg.avcodec.aac_ps.PsState
+    n: [u32; 2]
+    n_q: u32
+    n_lim: u32
+    f_master: [u16; 49]
+    f_tablelow: [u16; 25]
+    f_tablehigh: [u16; 49]
+    f_tablenoise: [u16; 6]
+    f_tablelim: [u16; 30]
+    num_patches: u32
+    patch_num_subbands: [u8; 6]
+    patch_start_subband: [u8; 6]
+    x_low: Vec<f32>        // 32 * 40 * 2
+    x_high: Vec<f32>       // 64 * 40 * 2
+    x0: Vec<f32>           // 2 * 38 * 64
+    x1: Vec<f32>           // 2 * 38 * 64
+    alpha0: Vec<f32>       // 64 * 2
+    alpha1: Vec<f32>       // 64 * 2
+    e_origmapped: Vec<f32> // 7 * 48
+    q_mapped: Vec<f32>     // 7 * 48
+    s_mapped: Vec<u8>      // 7 * 48
+    e_curr: Vec<f32>       // 7 * 48
+    q_m: Vec<f32>          // 7 * 48
+    s_m: Vec<f32>          // 7 * 48
+    gain: Vec<f32>         // 7 * 48
+    qmf_scratch: Vec<f32>  // 5 * 64 = 320
+}
+
+pub fn new_sbr_state(id_aac: u8) -> SbrState {
+    SbrState {
+        sample_rate: 0u32
+        start: false
+        ready_for_dequant: false
+        id_aac
+        reset: false
+        spectrum_params: unset_spectrum_params()
+        bs_amp_res_header: 0u32
+        bs_limiter_bands: 2u32
+        bs_limiter_gains: 2u32
+        bs_interpol_freq: 1u32
+        bs_smoothing_mode: 1u32
+        bs_coupling: false
+        k: [0u32; 5]
+        kx: [32u32, 32u32]
+        m: [0u32, 0u32]
+        kx_and_m_pushed: false
+        n_master: 0u32
+        data0: new_sbr_channel_data()
+        data1: new_sbr_channel_data()
+        ps: bffmpeg.avcodec.aac_ps.new_ps_state()
+        n: [0u32; 2]
+        n_q: 0u32
+        n_lim: 0u32
+        f_master: [0u16; 49]
+        f_tablelow: [0u16; 25]
+        f_tablehigh: [0u16; 49]
+        f_tablenoise: [0u16; 6]
+        f_tablelim: [0u16; 30]
+        num_patches: 0u32
+        patch_num_subbands: [0u8; 6]
+        patch_start_subband: [0u8; 6]
+        x_low: Vec.filled<f32>(32u64 * 40u64 * 2u64, 0.0f32)
+        x_high: Vec.filled<f32>(64u64 * 40u64 * 2u64, 0.0f32)
+        x0: Vec.filled<f32>(2u64 * 38u64 * 64u64, 0.0f32)
+        x1: Vec.filled<f32>(2u64 * 38u64 * 64u64, 0.0f32)
+        alpha0: Vec.filled<f32>(64u64 * 2u64, 0.0f32)
+        alpha1: Vec.filled<f32>(64u64 * 2u64, 0.0f32)
+        e_origmapped: Vec.filled<f32>(7u64 * 48u64, 0.0f32)
+        q_mapped: Vec.filled<f32>(7u64 * 48u64, 0.0f32)
+        s_mapped: Vec.filled<u8>(7u64 * 48u64, 0u8)
+        e_curr: Vec.filled<f32>(7u64 * 48u64, 0.0f32)
+        q_m: Vec.filled<f32>(7u64 * 48u64, 0.0f32)
+        s_m: Vec.filled<f32>(7u64 * 48u64, 0.0f32)
+        gain: Vec.filled<f32>(7u64 * 48u64, 0.0f32)
+        qmf_scratch: Vec.filled<f32>(320u64, 0.0f32)
+    }
+}
+
+priv fn sbr_turnoff(mut sbr: SbrState) {
+    sbr.start = false
+    sbr.ready_for_dequant = false
+    sbr.kx[1] = 32u32
+    sbr.m[1] = 0u32
+    sbr.data0.e_a[1] = -1i32
+    sbr.data1.e_a[1] = -1i32
+    sbr.spectrum_params = unset_spectrum_params()
+}
+
+// ---- Math / Sort Helpers ----
+
+priv fn lrintf_f32(x: f32) -> i32 {
+    std.f32.round_ties_even(x).to_i32()
+}
+
+priv fn sort_i16(mut a: [i16], off: u64, len: u64) {
+    for i in 1u64..len {
+        let v = a[off + i]
+        let j = i
+        while j > 0u64 && a[off + j - 1u64] > v {
+            a[off + j] = a[off + j - 1u64]
+            j -= 1u64
+        }
+        a[off + j] = v
+    }
+}
+
+priv fn sort_u16(mut a: [u16], len: u64) {
+    for i in 1u64..len {
+        let v = a[i]
+        let j = i
+        while j > 0u64 && a[j - 1u64] > v {
+            a[j] = a[j - 1u64]
+            j -= 1u64
+        }
+        a[j] = v
+    }
+}
+
+priv fn in_table_u16(table: [u16], last_el: u64, needle: u16) -> bool {
+    for i in 0u64..=last_el {
+        if table[i] == needle { return true }
+    }
+    false
+}
+
+priv fn make_bands(mut bands: [i16], off: u64, start: i32, stop: i32, num_bands: u64) {
+    let base = std.f32.pow(stop.to_f32() / start.to_f32(), 1.0f32 / num_bands.to_f32())
+    let prod = start.to_f32()
+    let prev = start
+    for k in 0u64..(num_bands - 1u64) {
+        prod = prod * base
+        let present = lrintf_f32(prod)
+        bands[off + k] = (present - prev).to_i16()
+        prev = present
+    }
+    bands[off + num_bands - 1u64] = (stop - prev).to_i16()
+}
+
+// ---- Frequency Table Generation ----
+
+priv fn sbr_make_f_tablelim(mut sbr: SbrState) {
+    if sbr.bs_limiter_bands > 0u32 {
+        let bands_warped: [f32; 3] = [1.32715174233856803909f32, 1.18509277094158210129f32, 1.11987160404675912501f32]
+        let lim_warped = bands_warped[(sbr.bs_limiter_bands - 1u32).to_u64()]
+        let patch_borders = [0u16; 7]
+        patch_borders[0] = sbr.kx[1].to_u16()
+        for k in 1u64..=sbr.num_patches.to_u64() {
+            patch_borders[k] = patch_borders[k - 1u64] + sbr.patch_num_subbands[k - 1u64].to_u16()
+        }
+        let n0 = sbr.n[0].to_u64()
+        let np = sbr.num_patches.to_u64()
+        for k in 0u64..=n0 { sbr.f_tablelim[k] = sbr.f_tablelow[k] }
+        if np > 1u64 {
+            for k in 0u64..(np - 1u64) {
+                sbr.f_tablelim[n0 + 1u64 + k] = patch_borders[1u64 + k]
+            }
+        }
+        sort_u16(mut sbr.f_tablelim, np + n0)
+        let n_lim = n0 + np - 1u64
+        let in_i: u64 = 1u64
+        let out_i: u64 = 0u64
+        while out_i < n_lim {
+            let v_in = sbr.f_tablelim[in_i]
+            let v_out = sbr.f_tablelim[out_i]
+            if v_in.to_f32() >= v_out.to_f32() * lim_warped {
+                out_i += 1u64
+                sbr.f_tablelim[out_i] = v_in
+                in_i += 1u64
+            } else if v_in == v_out || !in_table_u16(patch_borders, np, v_in) {
+                in_i += 1u64
+                n_lim -= 1u64
+            } else if !in_table_u16(patch_borders, np, v_out) {
+                sbr.f_tablelim[out_i] = v_in
+                in_i += 1u64
+                n_lim -= 1u64
+            } else {
+                out_i += 1u64
+                sbr.f_tablelim[out_i] = v_in
+                in_i += 1u64
+            }
+        }
+        sbr.n_lim = n_lim.to_u32()
+    } else {
+        sbr.f_tablelim[0] = sbr.f_tablelow[0]
+        sbr.f_tablelim[1] = sbr.f_tablelow[sbr.n[0].to_u64()]
+        sbr.n_lim = 1u32
+    }
+}
+
+priv fn sbr_make_f_master(mut sbr: SbrState) -> i32 {
+    let sr = sbr.sample_rate
+    let row: u64 = if sr == 16000u32 { 0u64 }
+        else if sr == 22050u32 { 1u64 }
+        else if sr == 24000u32 { 2u64 }
+        else if sr == 32000u32 { 3u64 }
+        else if sr == 44100u32 || sr == 48000u32 || sr == 64000u32 { 4u64 }
+        else if sr == 88200u32 || sr == 96000u32 || sr == 128000u32 || sr == 176400u32 || sr == 192000u32 { 5u64 }
+        else { return -1i32 }
+
+    let temp: u32 = if sr < 32000u32 { 3000u32 } else if sr < 64000u32 { 4000u32 } else { 5000u32 }
+    let start_min = (((temp << 7u32) + (sr >> 1u32)) / sr).to_i32()
+    let stop_min = (((temp << 8u32) + (sr >> 1u32)) / sr).to_i32()
+
+    let k0 = start_min + bffmpeg.avcodec.aac_sbr_tables.SBR_OFFSET[row * 16u64 + sbr.spectrum_params.bs_start_freq.to_u64()].to_i32()
+    if k0 <= 0i32 { return -1i32 }
+    sbr.k[0] = k0.to_u32()
+
+    let stop_freq = sbr.spectrum_params.bs_stop_freq
+    let k2: i32 = 0i32
+    if stop_freq < 14u8 {
+        k2 = stop_min
+        let stop_dk = [0i16; 13]
+        make_bands(mut stop_dk, 0u64, stop_min, 64i32, 13u64)
+        sort_i16(mut stop_dk, 0u64, 13u64)
+        for k in 0u64..stop_freq.to_u64() { k2 += stop_dk[k].to_i32() }
+    } else if stop_freq == 14u8 {
+        k2 = 2i32 * k0
+    } else if stop_freq == 15u8 {
+        k2 = 3i32 * k0
+    } else {
+        return -1i32
+    }
+    if k2 > 64i32 { k2 = 64i32 }
+    sbr.k[2] = k2.to_u32()
+
+    let max_sub: i32 = if sr <= 32000u32 { 48i32 } else if sr == 44100u32 { 35i32 } else { 32i32 }
+    if k2 - k0 > max_sub { return -1i32 }
+
+    if sbr.spectrum_params.bs_freq_scale == 0u8 {
+        let dk = sbr.spectrum_params.bs_alter_scale.to_i32() + 1i32
+        let nm = (((k2 - k0 + (dk & 2i32)) >> dk) << 1i32)
+        if nm <= 0i32 || sbr.spectrum_params.bs_xover_band.to_i32() >= nm { return -1i32 }
+        sbr.n_master = nm.to_u32()
+        for k in 1u64..=nm.to_u64() { sbr.f_master[k] = dk.to_u16() }
+        let k2diff = k2 - k0 - nm * dk
+        if k2diff < 0i32 {
+            sbr.f_master[1] -= 1u16
+            if k2diff < -1i32 { sbr.f_master[2] -= 1u16 }
+        } else if k2diff > 0i32 {
+            sbr.f_master[nm.to_u64()] += 1u16
+        }
+        sbr.f_master[0] = k0.to_u16()
+        for k in 1u64..=nm.to_u64() { sbr.f_master[k] += sbr.f_master[k - 1u64] }
+    } else {
+        let half_bands = 7i32 - sbr.spectrum_params.bs_freq_scale.to_i32()
+        let two_regions = 49i32 * k2 > 110i32 * k0
+        let k1 = if two_regions { 2i32 * k0 } else { k2 }
+        sbr.k[1] = k1.to_u32()
+        let nb0 = lrintf_f32(half_bands.to_f32() * std.f32.log2(k1.to_f32() / k0.to_f32())) * 2i32
+        if nb0 <= 0i32 || nb0 > 48i32 { return -1i32 }
+        let vk0 = [0i16; 49]
+        make_bands(mut vk0, 1u64, k0, k1, nb0.to_u64())
+        sort_i16(mut vk0, 1u64, nb0.to_u64())
+        let vdk0_max = vk0[nb0.to_u64()]
+        vk0[0] = k0.to_i16()
+        for k in 1u64..=nb0.to_u64() {
+            if vk0[k] <= 0i16 { return -1i32 }
+            vk0[k] += vk0[k - 1u64]
+        }
+        if two_regions {
+            let invwarp = if sbr.spectrum_params.bs_alter_scale != 0u8 { 0.76923076923076923077f32 } else { 1.0f32 }
+            let nb1 = lrintf_f32(half_bands.to_f32() * invwarp * std.f32.log2(k2.to_f32() / k1.to_f32())) * 2i32
+            if nb1 <= 0i32 || nb0 + nb1 > 48i32 { return -1i32 }
+            let vk1 = [0i16; 49]
+            make_bands(mut vk1, 1u64, k1, k2, nb1.to_u64())
+            let vdk1_min = vk1[1]
+            for k in 2u64..=nb1.to_u64() { if vk1[k] < vdk1_min { vdk1_min = vk1[k] } }
+            if vdk1_min < vdk0_max {
+                sort_i16(mut vk1, 1u64, nb1.to_u64())
+                let d0 = vdk0_max - vk1[1]
+                let d1 = (vk1[nb1.to_u64()] - vk1[1]) >> 1i16
+                let chg = if d0 < d1 { d0 } else { d1 }
+                vk1[1] += chg
+                vk1[nb1.to_u64()] -= chg
+            }
+            sort_i16(mut vk1, 1u64, nb1.to_u64())
+            vk1[0] = k1.to_i16()
+            for k in 1u64..=nb1.to_u64() {
+                if vk1[k] <= 0i16 { return -1i32 }
+                vk1[k] += vk1[k - 1u64]
+            }
+            let nm = nb0 + nb1
+            if nm <= 0i32 || sbr.spectrum_params.bs_xover_band.to_i32() >= nm { return -1i32 }
+            sbr.n_master = nm.to_u32()
+            for k in 0u64..=nb0.to_u64() { sbr.f_master[k] = vk0[k].to_u16() }
+            for k in 1u64..=nb1.to_u64() { sbr.f_master[nb0.to_u64() + k] = vk1[k].to_u16() }
+        } else {
+            if nb0 <= 0i32 || sbr.spectrum_params.bs_xover_band.to_i32() >= nb0 { return -1i32 }
+            sbr.n_master = nb0.to_u32()
+            for k in 0u64..=nb0.to_u64() { sbr.f_master[k] = vk0[k].to_u16() }
+        }
+    }
+    0i32
+}
+
+priv fn sbr_hf_calc_npatches(mut sbr: SbrState) -> i32 {
+    let msb = sbr.k[0].to_i32()
+    let usb = sbr.kx[1].to_i32()
+    let goal_sb = (((1000u32 << 11u32) + (sbr.sample_rate >> 1u32)) / sbr.sample_rate).to_i32()
+    sbr.num_patches = 0u32
+    let k: i32 = 0i32
+    if goal_sb < (sbr.kx[1] + sbr.m[1]).to_i32() {
+        while k < sbr.n_master.to_i32() && sbr.f_master[k.to_u64()].to_i32() < goal_sb { k += 1i32 }
+    } else {
+        k = sbr.n_master.to_i32()
+    }
+    let last_k = -1i32
+    let last_msb = -1i32
+    let sb = 0i32
+    loop {
+        let odd = 0i32
+        if k == last_k && msb == last_msb { return -1i32 }
+        last_k = k
+        last_msb = msb
+        let i = k
+        loop {
+            sb = sbr.f_master[i.to_u64()].to_i32()
+            odd = (sb + sbr.k[0].to_i32()) & 1i32
+            if sb <= sbr.k[0].to_i32() - 1i32 + msb - odd { break }
+            i -= 1i32
+            if i < 0i32 { break }
+        }
+        if sbr.num_patches > 5u32 { return -1i32 }
+        let nsub = if sb - usb > 0i32 { sb - usb } else { 0i32 }
+        sbr.patch_num_subbands[sbr.num_patches.to_u64()] = nsub.to_u8()
+        sbr.patch_start_subband[sbr.num_patches.to_u64()] = (sbr.k[0].to_i32() - odd - nsub).to_u8()
+        if nsub > 0i32 {
+            usb = sb
+            msb = sb
+            sbr.num_patches += 1u32
+        } else {
+            msb = sbr.kx[1].to_i32()
+        }
+        if sbr.f_master[k.to_u64()].to_i32() - sb < 3i32 {
+            k = sbr.n_master.to_i32()
+        }
+        if sb == (sbr.kx[1] + sbr.m[1]).to_i32() { break }
+    }
+    if sbr.num_patches > 1u32 && sbr.patch_num_subbands[(sbr.num_patches - 1u32).to_u64()] < 3u8 {
+        sbr.num_patches -= 1u32
+    }
+    0i32
+}
+
+priv fn sbr_make_f_derived(mut sbr: SbrState) -> i32 {
+    let xover = sbr.spectrum_params.bs_xover_band.to_u32()
+    sbr.n[1] = sbr.n_master - xover
+    sbr.n[0] = (sbr.n[1] + 1u32) >> 1u32
+    for k in 0u64..=sbr.n[1].to_u64() {
+        sbr.f_tablehigh[k] = sbr.f_master[xover.to_u64() + k]
+    }
+    sbr.m[1] = (sbr.f_tablehigh[sbr.n[1].to_u64()] - sbr.f_tablehigh[0]).to_u32()
+    sbr.kx[1] = sbr.f_tablehigh[0].to_u32()
+    if sbr.kx[1] + sbr.m[1] > 64u32 || sbr.kx[1] > 32u32 { return -1i32 }
+
+    sbr.f_tablelow[0] = sbr.f_tablehigh[0]
+    let odd = (sbr.n[1] & 1u32).to_u64()
+    for k in 1u64..=sbr.n[0].to_u64() {
+        sbr.f_tablelow[k] = sbr.f_tablehigh[2u64 * k - odd]
+    }
+    let nq = lrintf_f32(sbr.spectrum_params.bs_noise_bands.to_f32() * std.f32.log2(sbr.k[2].to_f32() / sbr.kx[1].to_f32()))
+    if nq < 1i32 { nq = 1i32 }
+    if nq > 5i32 { return -1i32 }
+    sbr.n_q = nq.to_u32()
+
+    sbr.f_tablenoise[0] = sbr.f_tablelow[0]
+    let temp: u32 = 0u32
+    for k in 1u32..=sbr.n_q {
+        temp += (sbr.n[0] - temp) / (sbr.n_q + 1u32 - k)
+        sbr.f_tablenoise[k.to_u64()] = sbr.f_tablelow[temp.to_u64()]
+    }
+    if sbr_hf_calc_npatches(mut sbr) < 0i32 { return -1i32 }
+    sbr_make_f_tablelim(mut sbr)
+    sbr.data0.f_indexnoise = 0u32
+    sbr.data1.f_indexnoise = 0u32
+    0i32
+}
+
+// ---- SBR Bitstream Reading ----
+
+priv fn read_sbr_header(mut sbr: SbrState, mut br: bffmpeg.avcodec.audio_dsp.BitReaderMsb, data: [u8]) -> u64 {
+    let start_pos = br.pos_bits
+    let old_lim = sbr.bs_limiter_bands
+    let old_sp = sbr.spectrum_params
+    sbr.start = true
+    sbr.ready_for_dequant = false
+
+    sbr.bs_amp_res_header = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32)
+    sbr.spectrum_params.bs_start_freq = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 4u32).to_u8()
+    sbr.spectrum_params.bs_stop_freq = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 4u32).to_u8()
+    sbr.spectrum_params.bs_xover_band = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 3u32).to_u8()
+    bffmpeg.avcodec.audio_dsp.br_msb_skip(mut br, 2u64)
+
+    let ext1 = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32
+    let ext2 = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32
+    if ext1 {
+        sbr.spectrum_params.bs_freq_scale = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 2u32).to_u8()
+        sbr.spectrum_params.bs_alter_scale = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32).to_u8()
+        sbr.spectrum_params.bs_noise_bands = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 2u32).to_u8()
+    } else {
+        sbr.spectrum_params.bs_freq_scale = 2u8
+        sbr.spectrum_params.bs_alter_scale = 1u8
+        sbr.spectrum_params.bs_noise_bands = 2u8
+    }
+    if old_sp != sbr.spectrum_params { sbr.reset = true }
+
+    if ext2 {
+        sbr.bs_limiter_bands = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 2u32)
+        sbr.bs_limiter_gains = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 2u32)
+        sbr.bs_interpol_freq = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32)
+        sbr.bs_smoothing_mode = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32)
+    } else {
+        sbr.bs_limiter_bands = 2u32
+        sbr.bs_limiter_gains = 2u32
+        sbr.bs_interpol_freq = 1u32
+        sbr.bs_smoothing_mode = 1u32
+    }
+    if sbr.bs_limiter_bands != old_lim && !sbr.reset {
+        sbr_make_f_tablelim(mut sbr)
+    }
+    br.pos_bits - start_pos
+}
+
+priv fn read_sbr_grid(bs_amp_res_header: u32, mut ch: SbrChannelData, mut br: bffmpeg.avcodec.audio_dsp.BitReaderMsb, data: [u8]) -> i32 {
+    let bs_pointer: i32 = 0i32
+    let abs_bord_trail: i32 = 16i32
+    let old_nenv = ch.bs_num_env
+    ch.bs_freq_res[0] = ch.bs_freq_res[old_nenv.to_u64()]
+    ch.bs_amp_res = bs_amp_res_header
+    ch.t_env_num_env_old = ch.t_env[old_nenv.to_u64()]
+
+    let fclass = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 2u32)
+    if fclass == 0u32 {
+        let nenv = 1u32 << bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 2u32)
+        if nenv > 4u32 { return -1i32 }
+        ch.bs_num_env = nenv
+        if nenv == 1u32 { ch.bs_amp_res = 0u32 }
+        ch.t_env[0] = 0u8
+        ch.t_env[nenv.to_u64()] = abs_bord_trail.to_u8()
+        let step = (abs_bord_trail + (nenv >> 1u32).to_i32()) / nenv.to_i32()
+        for i in 0u64..(nenv - 1u32).to_u64() {
+            ch.t_env[i + 1u64] = (ch.t_env[i].to_i32() + step).to_u8()
+        }
+        let fr = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32).to_u8()
+        for i in 0u64..nenv.to_u64() { ch.bs_freq_res[i + 1u64] = fr }
+    } else if fclass == 1u32 {
+        abs_bord_trail += bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 2u32).to_i32()
+        let nrel = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 2u32)
+        let nenv = nrel + 1u32
+        ch.bs_num_env = nenv
+        ch.t_env[0] = 0u8
+        ch.t_env[nenv.to_u64()] = abs_bord_trail.to_u8()
+        for i in 0u64..nrel.to_u64() {
+            let v = ch.t_env[nenv.to_u64() - i].to_i32() - 2i32 * bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 2u32).to_i32() - 2i32
+            if v < 0i32 { return -1i32 }
+            ch.t_env[nenv.to_u64() - 1u64 - i] = v.to_u8()
+        }
+        bs_pointer = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, CEIL_LOG2[nenv.to_u64()]).to_i32()
+        for i in 0u64..nenv.to_u64() {
+            ch.bs_freq_res[nenv.to_u64() - i] = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32).to_u8()
+        }
+    } else if fclass == 2u32 {
+        ch.t_env[0] = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 2u32).to_u8()
+        let nrel = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 2u32)
+        let nenv = nrel + 1u32
+        ch.bs_num_env = nenv
+        ch.t_env[nenv.to_u64()] = abs_bord_trail.to_u8()
+        for i in 0u64..nrel.to_u64() {
+            ch.t_env[i + 1u64] = (ch.t_env[i].to_i32() + 2i32 * bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 2u32).to_i32() + 2i32).to_u8()
+        }
+        bs_pointer = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, CEIL_LOG2[nenv.to_u64()]).to_i32()
+        for i in 0u64..nenv.to_u64() {
+            ch.bs_freq_res[i + 1u64] = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32).to_u8()
+        }
+    } else {
+        ch.t_env[0] = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 2u32).to_u8()
+        abs_bord_trail += bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 2u32).to_i32()
+        let nlead = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 2u32)
+        let ntrail = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 2u32)
+        let nenv = nlead + ntrail + 1u32
+        if nenv > 5u32 { return -1i32 }
+        ch.bs_num_env = nenv
+        ch.t_env[nenv.to_u64()] = abs_bord_trail.to_u8()
+        for i in 0u64..nlead.to_u64() {
+            ch.t_env[i + 1u64] = (ch.t_env[i].to_i32() + 2i32 * bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 2u32).to_i32() + 2i32).to_u8()
+        }
+        for i in 0u64..ntrail.to_u64() {
+            let v = ch.t_env[nenv.to_u64() - i].to_i32() - 2i32 * bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 2u32).to_i32() - 2i32
+            if v < 0i32 { return -1i32 }
+            ch.t_env[nenv.to_u64() - 1u64 - i] = v.to_u8()
+        }
+        bs_pointer = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, CEIL_LOG2[nenv.to_u64()]).to_i32()
+        for i in 0u64..nenv.to_u64() {
+            ch.bs_freq_res[i + 1u64] = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32).to_u8()
+        }
+    }
+    ch.bs_frame_class = fclass
+    if bs_pointer > ch.bs_num_env.to_i32() + 1i32 { return -1i32 }
+    for i in 1u64..=ch.bs_num_env.to_u64() {
+        if ch.t_env[i - 1u64] >= ch.t_env[i] { return -1i32 }
+    }
+    ch.bs_num_noise = if ch.bs_num_env > 1u32 { 2u32 } else { 1u32 }
+    ch.t_q[0] = ch.t_env[0]
+    ch.t_q[ch.bs_num_noise.to_u64()] = ch.t_env[ch.bs_num_env.to_u64()]
+    if ch.bs_num_noise > 1u32 {
+        let idx: i32 = if fclass == 0u32 {
+            (ch.bs_num_env >> 1u32).to_i32()
+        } else if (fclass & 1u32) != 0u32 {
+            let p = if bs_pointer - 1i32 > 1i32 { bs_pointer - 1i32 } else { 1i32 }
+            ch.bs_num_env.to_i32() - p
+        } else {
+            if bs_pointer == 0i32 { 1i32 } else if bs_pointer == 1i32 { ch.bs_num_env.to_i32() - 1i32 } else { bs_pointer - 1i32 }
+        }
+        ch.t_q[1] = ch.t_env[idx.to_u64()]
+    }
+    ch.e_a[0] = if ch.e_a[1] != old_nenv.to_i32() { -1i32 } else { 0i32 }
+    ch.e_a[1] = -1i32
+    if (fclass & 1u32) != 0u32 && bs_pointer != 0i32 {
+        ch.e_a[1] = ch.bs_num_env.to_i32() + 1i32 - bs_pointer
+    } else if fclass == 2u32 && bs_pointer > 1i32 {
+        ch.e_a[1] = bs_pointer - 1i32
+    }
+    0i32
+}
+
+priv fn copy_sbr_grid(mut dst: SbrChannelData, src: SbrChannelData) {
+    dst.bs_freq_res[0] = dst.bs_freq_res[dst.bs_num_env.to_u64()]
+    dst.t_env_num_env_old = dst.t_env[dst.bs_num_env.to_u64()]
+    dst.e_a[0] = if dst.e_a[1] != dst.bs_num_env.to_i32() { -1i32 } else { 0i32 }
+    for i in 1u64..7u64 { dst.bs_freq_res[i] = src.bs_freq_res[i] }
+    for i in 0u64..8u64 { dst.t_env[i] = src.t_env[i] }
+    for i in 0u64..3u64 { dst.t_q[i] = src.t_q[i] }
+    dst.bs_num_env = src.bs_num_env
+    dst.bs_amp_res = src.bs_amp_res
+    dst.bs_num_noise = src.bs_num_noise
+    dst.bs_frame_class = src.bs_frame_class
+    dst.e_a[1] = src.e_a[1]
+}
+
+priv fn read_sbr_dtdf(mut ch: SbrChannelData, mut br: bffmpeg.avcodec.audio_dsp.BitReaderMsb, data: [u8]) {
+    for i in 0u64..ch.bs_num_env.to_u64() { ch.bs_df_env[i] = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32).to_u8() }
+    for i in 0u64..ch.bs_num_noise.to_u64() { ch.bs_df_noise[i] = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32).to_u8() }
+}
+
+priv fn read_sbr_invf(n_q: u32, mut ch: SbrChannelData, mut br: bffmpeg.avcodec.audio_dsp.BitReaderMsb, data: [u8]) {
+    for i in 0u64..5u64 { ch.bs_invf_mode[5u64 + i] = ch.bs_invf_mode[i] }
+    for i in 0u64..n_q.to_u64() { ch.bs_invf_mode[i] = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 2u32).to_u8() }
+}
+
+priv fn read_sbr_envelope(
+    tab: SbrTables
+    bs_coupling: bool
+    n_tab: [u32; 2]
+    mut ch: SbrChannelData
+    ch_idx: u32
+    mut br: bffmpeg.avcodec.audio_dsp.BitReaderMsb
+    data: [u8]
+) -> i32 {
+    let delta: i32 = if ch_idx == 1u32 && bs_coupling { 2i32 } else { 1i32 }
+    let odd = (n_tab[1] & 1u32).to_u64()
+    let bits: u32 = 0u32
+    let t_id: u64 = 0u64
+    let f_id: u64 = 0u64
+    if bs_coupling && ch_idx == 1u32 {
+        if ch.bs_amp_res != 0u32 {
+            bits = 5u32; t_id = T_HUFFMAN_ENV_BAL_3_0DB; f_id = F_HUFFMAN_ENV_BAL_3_0DB
+        } else {
+            bits = 6u32; t_id = T_HUFFMAN_ENV_BAL_1_5DB; f_id = F_HUFFMAN_ENV_BAL_1_5DB
+        }
+    } else {
+        if ch.bs_amp_res != 0u32 {
+            bits = 6u32; t_id = T_HUFFMAN_ENV_3_0DB; f_id = F_HUFFMAN_ENV_3_0DB
+        } else {
+            bits = 7u32; t_id = T_HUFFMAN_ENV_1_5DB; f_id = F_HUFFMAN_ENV_1_5DB
+        }
+    }
+    let t_lav = VLC_SBR_LAV[t_id]
+    let f_lav = VLC_SBR_LAV[f_id]
+
+    for i in 0u64..ch.bs_num_env.to_u64() {
+        let fr_cur = ch.bs_freq_res[i + 1u64].to_u64()
+        let fr_prev = ch.bs_freq_res[i].to_u64()
+        let n_cur = n_tab[fr_cur].to_u64()
+        let dst = (i + 1u64) * 48u64
+        let src = i * 48u64
+        if ch.bs_df_env[i] != 0u8 {
+            if fr_cur == fr_prev {
+                for j in 0u64..n_cur {
+                    let v = ch.env_facs_q[src + j].to_i32() + delta * (trie_dec(tab.tries[t_id], mut br, data) - t_lav)
+                    if v < 0i32 || v > 127i32 { return -1i32 }
+                    ch.env_facs_q[dst + j] = v.to_u8()
+                }
+            } else if fr_cur != 0u64 {
+                for j in 0u64..n_cur {
+                    let k = (j + odd) >> 1u64
+                    let v = ch.env_facs_q[src + k].to_i32() + delta * (trie_dec(tab.tries[t_id], mut br, data) - t_lav)
+                    if v < 0i32 || v > 127i32 { return -1i32 }
+                    ch.env_facs_q[dst + j] = v.to_u8()
+                }
+            } else {
+                for j in 0u64..n_cur {
+                    let k = if j > 0u64 { 2u64 * j - odd } else { 0u64 }
+                    let v = ch.env_facs_q[src + k].to_i32() + delta * (trie_dec(tab.tries[t_id], mut br, data) - t_lav)
+                    if v < 0i32 || v > 127i32 { return -1i32 }
+                    ch.env_facs_q[dst + j] = v.to_u8()
+                }
+            }
+        } else {
+            let v0 = delta * bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, bits).to_i32()
+            ch.env_facs_q[dst] = v0.to_u8()
+            for j in 1u64..n_cur {
+                let v = ch.env_facs_q[dst + j - 1u64].to_i32() + delta * (trie_dec(tab.tries[f_id], mut br, data) - f_lav)
+                if v < 0i32 || v > 127i32 { return -1i32 }
+                ch.env_facs_q[dst + j] = v.to_u8()
+            }
+        }
+    }
+    let last = ch.bs_num_env.to_u64() * 48u64
+    for j in 0u64..48u64 { ch.env_facs_q[j] = ch.env_facs_q[last + j] }
+    0i32
+}
+
+priv fn read_sbr_noise(
+    tab: SbrTables
+    bs_coupling: bool
+    n_q: u32
+    mut ch: SbrChannelData
+    ch_idx: u32
+    mut br: bffmpeg.avcodec.audio_dsp.BitReaderMsb
+    data: [u8]
+) -> i32 {
+    let delta: i32 = if ch_idx == 1u32 && bs_coupling { 2i32 } else { 1i32 }
+    let t_id: u64 = if bs_coupling && ch_idx == 1u32 { T_HUFFMAN_NOISE_BAL_3_0DB } else { T_HUFFMAN_NOISE_3_0DB }
+    let f_id: u64 = if bs_coupling && ch_idx == 1u32 { F_HUFFMAN_ENV_BAL_3_0DB } else { F_HUFFMAN_ENV_3_0DB }
+    let t_lav = VLC_SBR_LAV[t_id]
+    let f_lav = VLC_SBR_LAV[f_id]
+
+    for i in 0u64..ch.bs_num_noise.to_u64() {
+        let dst = (i + 1u64) * 5u64
+        let src = i * 5u64
+        if ch.bs_df_noise[i] != 0u8 {
+            for j in 0u64..n_q.to_u64() {
+                let v = ch.noise_facs_q[src + j].to_i32() + delta * (trie_dec(tab.tries[t_id], mut br, data) - t_lav)
+                if v < 0i32 || v > 30i32 { return -1i32 }
+                ch.noise_facs_q[dst + j] = v.to_u8()
+            }
+        } else {
+            ch.noise_facs_q[dst] = (delta * bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 5u32).to_i32()).to_u8()
+            for j in 1u64..n_q.to_u64() {
+                let v = ch.noise_facs_q[dst + j - 1u64].to_i32() + delta * (trie_dec(tab.tries[f_id], mut br, data) - f_lav)
+                if v < 0i32 || v > 30i32 { return -1i32 }
+                ch.noise_facs_q[dst + j] = v.to_u8()
+            }
+        }
+    }
+    let last = ch.bs_num_noise.to_u64() * 5u64
+    for j in 0u64..5u64 { ch.noise_facs_q[j] = ch.noise_facs_q[last + j] }
+    0i32
+}
+
+priv fn read_sbr_data(
+    tab: SbrTables
+    ps_allowed: bool
+    mut sbr: SbrState
+    mut br: bffmpeg.avcodec.audio_dsp.BitReaderMsb
+    data: [u8]
+    id_aac: u8
+) -> u64 {
+    let start_pos = br.pos_bits
+    sbr.id_aac = id_aac
+    sbr.ready_for_dequant = true
+
+    if id_aac == 0u8 || id_aac == 2u8 {
+        if bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32 {
+            bffmpeg.avcodec.audio_dsp.br_msb_skip(mut br, 4u64)
+        }
+        if read_sbr_grid(sbr.bs_amp_res_header, mut sbr.data0, mut br, data) < 0i32 {
+            sbr_turnoff(mut sbr)
+            return br.pos_bits - start_pos
+        }
+        read_sbr_dtdf(mut sbr.data0, mut br, data)
+        read_sbr_invf(sbr.n_q, mut sbr.data0, mut br, data)
+        if read_sbr_envelope(tab, sbr.bs_coupling, sbr.n, mut sbr.data0, 0u32, mut br, data) < 0i32
+            || read_sbr_noise(tab, sbr.bs_coupling, sbr.n_q, mut sbr.data0, 0u32, mut br, data) < 0i32
+        {
+            sbr_turnoff(mut sbr)
+            return br.pos_bits - start_pos
+        }
+        sbr.data0.bs_add_harmonic_flag = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32
+        if sbr.data0.bs_add_harmonic_flag {
+            for i in 0u64..sbr.n[1].to_u64() {
+                sbr.data0.bs_add_harmonic[i] = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32).to_u8()
+            }
+        }
+    } else if id_aac == 1u8 {
+        if bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32 {
+            bffmpeg.avcodec.audio_dsp.br_msb_skip(mut br, 8u64)
+        }
+        sbr.bs_coupling = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32
+        if sbr.bs_coupling {
+            if read_sbr_grid(sbr.bs_amp_res_header, mut sbr.data0, mut br, data) < 0i32 {
+                sbr_turnoff(mut sbr)
+                return br.pos_bits - start_pos
+            }
+            copy_sbr_grid(mut sbr.data1, sbr.data0)
+            read_sbr_dtdf(mut sbr.data0, mut br, data)
+            read_sbr_dtdf(mut sbr.data1, mut br, data)
+            read_sbr_invf(sbr.n_q, mut sbr.data0, mut br, data)
+            for i in 0u64..5u64 {
+                sbr.data1.bs_invf_mode[5u64 + i] = sbr.data1.bs_invf_mode[i]
+                sbr.data1.bs_invf_mode[i] = sbr.data0.bs_invf_mode[i]
+            }
+            if read_sbr_envelope(tab, sbr.bs_coupling, sbr.n, mut sbr.data0, 0u32, mut br, data) < 0i32
+                || read_sbr_noise(tab, sbr.bs_coupling, sbr.n_q, mut sbr.data0, 0u32, mut br, data) < 0i32
+                || read_sbr_envelope(tab, sbr.bs_coupling, sbr.n, mut sbr.data1, 1u32, mut br, data) < 0i32
+                || read_sbr_noise(tab, sbr.bs_coupling, sbr.n_q, mut sbr.data1, 1u32, mut br, data) < 0i32
+            {
+                sbr_turnoff(mut sbr)
+                return br.pos_bits - start_pos
+            }
+        } else {
+            if read_sbr_grid(sbr.bs_amp_res_header, mut sbr.data0, mut br, data) < 0i32
+                || read_sbr_grid(sbr.bs_amp_res_header, mut sbr.data1, mut br, data) < 0i32
+            {
+                sbr_turnoff(mut sbr)
+                return br.pos_bits - start_pos
+            }
+            read_sbr_dtdf(mut sbr.data0, mut br, data)
+            read_sbr_dtdf(mut sbr.data1, mut br, data)
+            read_sbr_invf(sbr.n_q, mut sbr.data0, mut br, data)
+            read_sbr_invf(sbr.n_q, mut sbr.data1, mut br, data)
+            if read_sbr_envelope(tab, sbr.bs_coupling, sbr.n, mut sbr.data0, 0u32, mut br, data) < 0i32
+                || read_sbr_envelope(tab, sbr.bs_coupling, sbr.n, mut sbr.data1, 1u32, mut br, data) < 0i32
+                || read_sbr_noise(tab, sbr.bs_coupling, sbr.n_q, mut sbr.data0, 0u32, mut br, data) < 0i32
+                || read_sbr_noise(tab, sbr.bs_coupling, sbr.n_q, mut sbr.data1, 1u32, mut br, data) < 0i32
+            {
+                sbr_turnoff(mut sbr)
+                return br.pos_bits - start_pos
+            }
+        }
+        sbr.data0.bs_add_harmonic_flag = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32
+        if sbr.data0.bs_add_harmonic_flag {
+            for i in 0u64..sbr.n[1].to_u64() {
+                sbr.data0.bs_add_harmonic[i] = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32).to_u8()
+            }
+        }
+        sbr.data1.bs_add_harmonic_flag = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32
+        if sbr.data1.bs_add_harmonic_flag {
+            for i in 0u64..sbr.n[1].to_u64() {
+                sbr.data1.bs_add_harmonic[i] = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32).to_u8()
+            }
+        }
+    } else {
+        sbr_turnoff(mut sbr)
+        return br.pos_bits - start_pos
+    }
+
+    if bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32 {
+        let nbits = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 4u32).to_i64()
+        if nbits == 15i64 { nbits += bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 8u32).to_i64() }
+        nbits = nbits << 3i64
+        while nbits > 7i64 {
+            nbits -= 2i64
+            let ext_id = bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 2u32)
+            if ext_id == 2u32 {
+                if !ps_allowed {
+                    if nbits > 0i64 { bffmpeg.avcodec.audio_dsp.br_msb_skip(mut br, nbits.to_u64()) }
+                    nbits = 0i64
+                } else {
+                    nbits -= bffmpeg.avcodec.aac_ps.ps_read_data(tab.ps_tables, mut br, data, mut sbr.ps, nbits)
+                }
+            } else {
+                if nbits > 0i64 { bffmpeg.avcodec.audio_dsp.br_msb_skip(mut br, nbits.to_u64()) }
+                nbits = 0i64
+            }
+        }
+        if nbits > 0i64 { bffmpeg.avcodec.audio_dsp.br_msb_skip(mut br, nbits.to_u64()) }
+    }
+    br.pos_bits - start_pos
+}
+
+pub fn decode_sbr_extension(
+    tab: SbrTables
+    core_sample_rate: u32
+    ps_allowed: bool
+    mut sbr: SbrState
+    mut br_host: bffmpeg.avcodec.audio_dsp.BitReaderMsb
+    data: [u8]
+    crc: bool
+    cnt: u64
+    id_aac: u8
+) -> u64 {
+    let br = bffmpeg.avcodec.audio_dsp.BitReaderMsb { pos_bits: br_host.pos_bits, total_bits: br_host.total_bits }
+    bffmpeg.avcodec.audio_dsp.br_msb_skip(mut br_host, cnt * 8u64 - 4u64)
+
+    sbr.reset = false
+    if sbr.sample_rate == 0u32 {
+        sbr.sample_rate = 2u32 * core_sample_rate
+    }
+    let num_sbr_bits: u64 = 0u64
+    if crc {
+        bffmpeg.avcodec.audio_dsp.br_msb_skip(mut br, 10u64)
+        num_sbr_bits += 10u64
+    }
+
+    sbr.kx[0] = sbr.kx[1]
+    sbr.m[0] = sbr.m[1]
+    sbr.kx_and_m_pushed = true
+
+    num_sbr_bits += 1u64
+    if bffmpeg.avcodec.audio_dsp.br_msb_read(mut br, data, 1u32) != 0u32 {
+        num_sbr_bits += read_sbr_header(mut sbr, mut br, data)
+    }
+    if sbr.reset {
+        let err = sbr_make_f_master(mut sbr)
+        if err >= 0i32 { err = sbr_make_f_derived(mut sbr) }
+        if err < 0i32 { sbr_turnoff(mut sbr) }
+    }
+    if sbr.start {
+        num_sbr_bits += read_sbr_data(tab, ps_allowed, mut sbr, mut br, data, id_aac)
+    }
+    let total_avail = cnt * 8u64 - 4u64
+    if num_sbr_bits > total_avail {
+        sbr_turnoff(mut sbr)
+    }
+    cnt
+}
+
+// ---- SBR Dequant, HF Gen, Adjustment & QMF Filterbanks ----
+
+priv fn exp2fi(x: i32) -> f32 {
+    std.f64.exp2(x.to_f64()).to_f32()
+}
+
+priv fn sbr_dequant(mut sbr: SbrState, id_aac: u8) {
+    let sqrt2 = 1.41421356237309504880f32
+    if id_aac == 1u8 && sbr.bs_coupling {
+        let pan_off: i32 = if sbr.data0.bs_amp_res != 0u32 { 12i32 } else { 24i32 }
+        for e in 1u64..=sbr.data0.bs_num_env.to_u64() {
+            let nk = sbr.n[sbr.data0.bs_freq_res[e].to_u64()].to_u64()
+            for k in 0u64..nk {
+                let q0 = sbr.data0.env_facs_q[e * 48u64 + k].to_i32()
+                let q1 = sbr.data1.env_facs_q[e * 48u64 + k].to_i32()
+                let t1: f32 = if sbr.data0.bs_amp_res != 0u32 {
+                    exp2fi(q0 + 7i32)
+                } else {
+                    exp2fi((q0 >> 1i32) + 7i32) * (if (q0 & 1i32) != 0i32 { sqrt2 } else { 1.0f32 })
+                }
+                let t2: f32 = if sbr.data0.bs_amp_res != 0u32 {
+                    exp2fi(pan_off - q1)
+                } else {
+                    let d = pan_off - q1
+                    exp2fi(d >> 1i32) * (if (d & 1i32) != 0i32 { sqrt2 } else { 1.0f32 })
+                }
+                if t1 > 1.0e20f32 { t1 = 1.0f32 }
+                let fac = t1 / (1.0f32 + t2)
+                sbr.data0.env_facs[e * 48u64 + k] = fac
+                sbr.data1.env_facs[e * 48u64 + k] = fac * t2
+            }
+        }
+        for e in 1u64..=sbr.data0.bs_num_noise.to_u64() {
+            for k in 0u64..sbr.n_q.to_u64() {
+                let t1 = exp2fi(NOISE_FLOOR_OFFSET - sbr.data0.noise_facs_q[e * 5u64 + k].to_i32() + 1i32)
+                let t2 = exp2fi(12i32 - sbr.data1.noise_facs_q[e * 5u64 + k].to_i32())
+                let fac = t1 / (1.0f32 + t2)
+                sbr.data0.noise_facs[e * 5u64 + k] = fac
+                sbr.data1.noise_facs[e * 5u64 + k] = fac * t2
+            }
+        }
+    } else {
+        let nch: u32 = if id_aac == 1u8 { 2u32 } else { 1u32 }
+        for c in 0u32..nch {
+            let is1 = c == 1u32
+            let nenv = if is1 { sbr.data1.bs_num_env } else { sbr.data0.bs_num_env }
+            let nnoi = if is1 { sbr.data1.bs_num_noise } else { sbr.data0.bs_num_noise }
+            let ampres = if is1 { sbr.data1.bs_amp_res } else { sbr.data0.bs_amp_res }
+            for e in 1u64..=nenv.to_u64() {
+                let fr = if is1 { sbr.data1.bs_freq_res[e] } else { sbr.data0.bs_freq_res[e] }
+                let nk = sbr.n[fr.to_u64()].to_u64()
+                for k in 0u64..nk {
+                    let q = if is1 { sbr.data1.env_facs_q[e * 48u64 + k].to_i32() } else { sbr.data0.env_facs_q[e * 48u64 + k].to_i32() }
+                    let v = if ampres != 0u32 {
+                        exp2fi(q + 6i32)
+                    } else {
+                        exp2fi((q >> 1i32) + 6i32) * (if (q & 1i32) != 0i32 { sqrt2 } else { 1.0f32 })
+                    }
+                    if v > 1.0e20f32 { v = 1.0f32 }
+                    if is1 { sbr.data1.env_facs[e * 48u64 + k] = v } else { sbr.data0.env_facs[e * 48u64 + k] = v }
+                }
+            }
+            for e in 1u64..=nnoi.to_u64() {
+                for k in 0u64..sbr.n_q.to_u64() {
+                    let q = if is1 { sbr.data1.noise_facs_q[e * 5u64 + k].to_i32() } else { sbr.data0.noise_facs_q[e * 5u64 + k].to_i32() }
+                    let v = exp2fi(NOISE_FLOOR_OFFSET - q)
+                    if is1 { sbr.data1.noise_facs[e * 5u64 + k] = v } else { sbr.data0.noise_facs[e * 5u64 + k] = v }
+                }
+            }
+        }
+    }
+}
+
+priv fn sbr_mdct_half_64(spec: [f32], src_off: u64, scale: f64, mut dst: [f32], dst_off: u64) {
+    let inp = Vec.with_capacity<f64>(64u64)
+    for i in 0u64..64u64 { inp.push(spec[src_off + i].to_f64()) }
+    // FFmpeg av_tx MDCT inverse half with scale s == audio_dsp.imdct(spec, -s)[32..96]
+    let full = bffmpeg.avcodec.audio_dsp.imdct(inp.view_of(), -scale)
+    for i in 0u64..64u64 { dst[dst_off + i] = full[32u64 + i].to_f32() }
+}
+
+priv fn sbr_qmf_analysis(qmf_win_ds: [f32], inp: [f32], mut ch: SbrChannelData, mut z: [f32]) {
+    // memmove(x, x + 1024, 288); memcpy(x + 288, in, 1024)
+    for i in 0u64..288u64 { ch.ana_buf[i] = ch.ana_buf[1024u64 + i] }
+    for i in 0u64..1024u64 { ch.ana_buf[288u64 + i] = inp[i] }
+
+    let buf_idx = ch.ypos
+    for i in 0u64..32u64 {
+        let xoff = i * 32u64
+        // vector_fmul_reverse(z, sbr_qmf_window_ds, x, 320)
+        for k in 0u64..320u64 {
+            z[k] = qmf_win_ds[k] * ch.ana_buf[xoff + 319u64 - k]
+        }
+        // sum64x5(z)
+        for k in 0u64..64u64 {
+            z[k] = z[k] + z[k + 64u64] + z[k + 128u64] + z[k + 192u64] + z[k + 256u64]
+        }
+        // qmf_pre_shuffle(z)
+        z[64] = z[0]
+        z[65] = z[1]
+        for k in 1u64..32u64 {
+            z[64u64 + 2u64 * k] = -z[64u64 - k]
+            z[64u64 + 2u64 * k + 1u64] = z[k + 1u64]
+        }
+        // mdct_ana (scale = -2.0 * 32768.0)
+        let ana_in = [0.0f32; 64]
+        for k in 0u64..64u64 { ana_in[k] = z[64u64 + k] }
+        sbr_mdct_half_64(ana_in, 0u64, -2.0f64 * 32768.0f64, mut z, 0u64)
+        // qmf_post_shuffle(W[buf_idx][i], z)
+        let wbase = (buf_idx * 32u64 * 32u64 + i * 32u64) * 2u64
+        for k in 0u64..32u64 {
+            ch.w[wbase + 2u64 * k] = -z[63u64 - k]
+            ch.w[wbase + 2u64 * k + 1u64] = z[k]
+        }
+    }
+}
+
+priv fn sbr_qmf_synthesis(
+    qmf_win_ds: [f32]
+    mut out: [f32]
+    mut x_qmf: [f32] // 2 * 38 * 64
+    mut scratch: [f32]
+    mut ch: SbrChannelData
+    downsampled: bool
+) {
+    let div: u64 = if downsampled { 1u64 } else { 0u64 }
+    let win: [f32] = if downsampled { qmf_win_ds } else { bffmpeg.avcodec.aac_sbr_tables.SBR_QMF_WINDOW_US }
+    let step: i32 = (128u64 >> div).to_i32()
+    let sub_len: u64 = 64u64 >> div
+    let syn_scale = 1.0f64 / (64.0f64 * 32768.0f64)
+
+    for i in 0u64..32u64 {
+        if ch.syn_off < step {
+            let saved = (1280u64 - 128u64) >> div
+            let dst_base = SBR_SYNTHESIS_BUF_SIZE - saved
+            for k in 0u64..saved { ch.syn_buf[dst_base + k] = ch.syn_buf[k] }
+            ch.syn_off = (SBR_SYNTHESIS_BUF_SIZE - saved).to_i32() - step
+        } else {
+            ch.syn_off -= step
+        }
+        let vo = ch.syn_off.to_u64()
+        let x0_off = i * 64u64
+        let x1_off = 38u64 * 64u64 + i * 64u64
+
+        if downsampled {
+            for n in 0u64..32u64 {
+                x_qmf[x0_off + n] = -x_qmf[x0_off + n]
+                x_qmf[x0_off + 32u64 + n] = x_qmf[x1_off + 31u64 - n]
+            }
+            sbr_mdct_half_64(x_qmf, x0_off, syn_scale, mut scratch, 0u64)
+            // qmf_deint_neg(v, mdct_buf[0])
+            for k in 0u64..32u64 {
+                ch.syn_buf[vo + k] = scratch[63u64 - 2u64 * k]
+                ch.syn_buf[vo + 63u64 - k] = -scratch[63u64 - 2u64 * k - 1u64]
+            }
+        } else {
+            // neg_odd_64(X[1][i])
+            let k: u64 = 1u64
+            while k < 64u64 {
+                x_qmf[x1_off + k] = -x_qmf[x1_off + k]
+                k += 2u64
+            }
+            sbr_mdct_half_64(x_qmf, x0_off, syn_scale, mut scratch, 0u64)
+            sbr_mdct_half_64(x_qmf, x1_off, syn_scale, mut scratch, 64u64)
+            // qmf_deint_bfly(v, mdct_buf[1], mdct_buf[0])
+            for j in 0u64..64u64 {
+                let s0 = scratch[64u64 + j]
+                let s1 = scratch[63u64 - j]
+                ch.syn_buf[vo + j] = s0 - s1
+                ch.syn_buf[vo + 127u64 - j] = s0 + s1
+            }
+        }
+
+        let o_off = i * sub_len
+        for j in 0u64..sub_len {
+            let acc = ch.syn_buf[vo + j] * win[j]
+            acc += ch.syn_buf[vo + (192u64 >> div) + j] * win[(64u64 >> div) + j]
+            acc += ch.syn_buf[vo + (256u64 >> div) + j] * win[(128u64 >> div) + j]
+            acc += ch.syn_buf[vo + (448u64 >> div) + j] * win[(192u64 >> div) + j]
+            acc += ch.syn_buf[vo + (512u64 >> div) + j] * win[(256u64 >> div) + j]
+            acc += ch.syn_buf[vo + (704u64 >> div) + j] * win[(320u64 >> div) + j]
+            acc += ch.syn_buf[vo + (768u64 >> div) + j] * win[(384u64 >> div) + j]
+            acc += ch.syn_buf[vo + (960u64 >> div) + j] * win[(448u64 >> div) + j]
+            acc += ch.syn_buf[vo + (1024u64 >> div) + j] * win[(512u64 >> div) + j]
+            acc += ch.syn_buf[vo + (1216u64 >> div) + j] * win[(576u64 >> div) + j]
+            out[o_off + j] = acc
+        }
+    }
+}
+
+priv fn sbr_lf_gen(kx0: u32, kx1: u32, mut x_low: [f32], w: [f32], buf_idx: u64) {
+    for i in 0u64..(32u64 * 40u64 * 2u64) { x_low[i] = 0.0f32 }
+    for k in 0u64..kx1.to_u64() {
+        for i in 8u64..40u64 {
+            let so = (buf_idx * 32u64 * 32u64 + (i - 8u64) * 32u64 + k) * 2u64
+            let do_ = (k * 40u64 + i) * 2u64
+            x_low[do_] = w[so]
+            x_low[do_ + 1u64] = w[so + 1u64]
+        }
+    }
+    let other = 1u64 - buf_idx
+    for k in 0u64..kx0.to_u64() {
+        for i in 0u64..8u64 {
+            let so = (other * 32u64 * 32u64 + (i + 24u64) * 32u64 + k) * 2u64
+            let do_ = (k * 40u64 + i) * 2u64
+            x_low[do_] = w[so]
+            x_low[do_ + 1u64] = w[so + 1u64]
+        }
+    }
+}
+
+priv fn sbr_hf_inverse_filter(mut alpha0: [f32], mut alpha1: [f32], x_low: [f32], k0: u32) {
+    for k in 0u64..k0.to_u64() {
+        let base = k * 40u64 * 2u64
+        let x00 = x_low[base]; let x01 = x_low[base + 1u64]
+        let x10 = x_low[base + 2u64]; let x11 = x_low[base + 3u64]
+        let x20 = x_low[base + 4u64]; let x21 = x_low[base + 5u64]
+        let real_sum2 = x00 * x20 + x01 * x21
+        let imag_sum2 = x00 * x21 - x01 * x20
+        let real_sum1 = 0.0f32
+        let imag_sum1 = 0.0f32
+        let real_sum0 = 0.0f32
+        for i in 1u64..38u64 {
+            let a0 = x_low[base + i * 2u64]; let a1 = x_low[base + i * 2u64 + 1u64]
+            let b0 = x_low[base + (i + 1u64) * 2u64]; let b1 = x_low[base + (i + 1u64) * 2u64 + 1u64]
+            let c0 = x_low[base + (i + 2u64) * 2u64]; let c1 = x_low[base + (i + 2u64) * 2u64 + 1u64]
+            real_sum0 += a0 * a0 + a1 * a1
+            real_sum1 += a0 * b0 + a1 * b1
+            imag_sum1 += a0 * b1 - a1 * b0
+            real_sum2 += a0 * c0 + a1 * c1
+            imag_sum2 += a0 * c1 - a1 * c0
+        }
+        let x380 = x_low[base + 38u64 * 2u64]; let x381 = x_low[base + 38u64 * 2u64 + 1u64]
+        let x390 = x_low[base + 39u64 * 2u64]; let x391 = x_low[base + 39u64 * 2u64 + 1u64]
+        let phi010 = real_sum2
+        let phi011 = imag_sum2
+        let phi210 = real_sum0 + x00 * x00 + x01 * x01
+        let phi100 = real_sum0 + x380 * x380 + x381 * x381
+        let phi110 = real_sum1 + x00 * x10 + x01 * x11
+        let phi111 = imag_sum1 + x00 * x11 - x01 * x10
+        let phi000 = real_sum1 + x380 * x390 + x381 * x391
+        let phi001 = imag_sum1 + x380 * x391 - x381 * x390
+
+        let dk = phi210 * phi100 - (phi110 * phi110 + phi111 * phi111) / 1.000001f32
+        let a1r = 0.0f32
+        let a1i = 0.0f32
+        if dk != 0.0f32 {
+            a1r = (phi000 * phi110 - phi001 * phi111 - phi010 * phi100) / dk
+            a1i = (phi000 * phi111 + phi001 * phi110 - phi011 * phi100) / dk
+        }
+        let a0r = 0.0f32
+        let a0i = 0.0f32
+        if phi100 != 0.0f32 {
+            a0r = -(phi000 + a1r * phi110 + a1i * phi111) / phi100
+            a0i = -(phi001 + a1i * phi110 - a1r * phi111) / phi100
+        }
+        if a1r * a1r + a1i * a1i >= 16.0f32 || a0r * a0r + a0i * a0i >= 16.0f32 {
+            a1r = 0.0f32; a1i = 0.0f32; a0r = 0.0f32; a0i = 0.0f32
+        }
+        alpha1[k * 2u64] = a1r; alpha1[k * 2u64 + 1u64] = a1i
+        alpha0[k * 2u64] = a0r; alpha0[k * 2u64 + 1u64] = a0i
+    }
+}
+
+priv fn sbr_chirp(n_q: u32, mut ch: SbrChannelData) {
+    let bw_tab: [f32; 4] = [0.0f32, 0.75f32, 0.9f32, 0.98f32]
+    for i in 0u64..n_q.to_u64() {
+        let m0 = ch.bs_invf_mode[i]
+        let m1 = ch.bs_invf_mode[5u64 + i]
+        let nbw = if m0 + m1 == 1u8 { 0.6f32 } else { bw_tab[m0.to_u64()] }
+        if nbw < ch.bw_array[i] {
+            nbw = 0.75f32 * nbw + 0.25f32 * ch.bw_array[i]
+        } else {
+            nbw = 0.90625f32 * nbw + 0.09375f32 * ch.bw_array[i]
+        }
+        ch.bw_array[i] = if nbw < 0.015625f32 { 0.0f32 } else { nbw }
+    }
+}
+
+priv fn sbr_hf_gen(
+    mut x_high: [f32]
+    x_low: [f32]
+    alpha0: [f32]
+    alpha1: [f32]
+    kx1: u32
+    m1: u32
+    num_patches: u32
+    patch_num_subbands: [u8; 6]
+    patch_start_subband: [u8; 6]
+    n_q: u32
+    f_tablenoise: [u16; 6]
+    bw_array: [f32; 5]
+    t_env: [u8; 8]
+    bs_num_env: u32
+) {
+    let g: i32 = 0i32
+    let k = kx1.to_u64()
+    let start = 2i32 * t_env[0].to_i32()
+    let end = 2i32 * t_env[bs_num_env.to_u64()].to_i32()
+    for j in 0u64..num_patches.to_u64() {
+        let nsub = patch_num_subbands[j].to_u64()
+        let pstart = patch_start_subband[j].to_u64()
+        for x in 0u64..nsub {
+            let p = pstart + x
+            while g <= n_q.to_i32() && k >= f_tablenoise[g.to_u64()].to_u64() { g += 1i32 }
+            g -= 1i32
+            if g < 0i32 { return }
+            let bw = bw_array[g.to_u64()]
+            let a0 = alpha1[p * 2u64] * bw * bw
+            let a1 = alpha1[p * 2u64 + 1u64] * bw * bw
+            let a2 = alpha0[p * 2u64] * bw
+            let a3 = alpha0[p * 2u64 + 1u64] * bw
+            let hbase = k * 40u64 * 2u64
+            let lbase = p * 40u64 * 2u64
+            for t in start..end {
+                let ti = (t + ENVELOPE_ADJUSTMENT_OFFSET).to_u64()
+                let tm1 = ti - 1u64
+                let tm2 = ti - 2u64
+                x_high[hbase + ti * 2u64] =
+                    x_low[lbase + tm2 * 2u64] * a0 - x_low[lbase + tm2 * 2u64 + 1u64] * a1
+                    + x_low[lbase + tm1 * 2u64] * a2 - x_low[lbase + tm1 * 2u64 + 1u64] * a3
+                    + x_low[lbase + ti * 2u64]
+                x_high[hbase + ti * 2u64 + 1u64] =
+                    x_low[lbase + tm2 * 2u64 + 1u64] * a0 + x_low[lbase + tm2 * 2u64] * a1
+                    + x_low[lbase + tm1 * 2u64 + 1u64] * a2 + x_low[lbase + tm1 * 2u64] * a3
+                    + x_low[lbase + ti * 2u64 + 1u64]
+            }
+            k += 1u64
+        }
+    }
+    let lim = (kx1 + m1).to_u64()
+    while k < lim {
+        let base = k * 40u64 * 2u64
+        for i in 0u64..80u64 { x_high[base + i] = 0.0f32 }
+        k += 1u64
+    }
+}
+
+priv fn sbr_mapping_est_gain_assemble(
+    mut sbr: SbrState
+    is_ch1: bool
+) {
+    // Work on data0 or data1 cleanly by copying indices and running mapping, env_estimate, gain_calc, hf_assemble
+    let nenv = if is_ch1 { sbr.data1.bs_num_env } else { sbr.data0.bs_num_env }
+    let nnoi = if is_ch1 { sbr.data1.bs_num_noise } else { sbr.data0.bs_num_noise }
+    let kx1 = sbr.kx[1].to_u64()
+    let m1 = sbr.m[1].to_u64()
+    let e_a = if is_ch1 { sbr.data1.e_a } else { sbr.data0.e_a }
+    let t_env = if is_ch1 { sbr.data1.t_env } else { sbr.data0.t_env }
+    let t_q = if is_ch1 { sbr.data1.t_q } else { sbr.data0.t_q }
+    let bs_freq_res = if is_ch1 { sbr.data1.bs_freq_res } else { sbr.data0.bs_freq_res }
+    let add_harm_flag = if is_ch1 { sbr.data1.bs_add_harmonic_flag } else { sbr.data0.bs_add_harmonic_flag }
+    let add_harm = if is_ch1 { sbr.data1.bs_add_harmonic } else { sbr.data0.bs_add_harmonic }
+
+    // 1. sbr_mapping
+    for i in 48u64..(8u64 * 48u64) {
+        if is_ch1 { sbr.data1.s_indexmapped[i] = 0u8 } else { sbr.data0.s_indexmapped[i] = 0u8 }
+    }
+    for e in 0u64..nenv.to_u64() {
+        let high = bs_freq_res[e + 1u64] != 0u8
+        let ilim = sbr.n[if high { 1u64 } else { 0u64 }].to_u64()
+        let first_t = if high { sbr.f_tablehigh[0].to_u64() } else { sbr.f_tablelow[0].to_u64() }
+        if kx1 != first_t { sbr_turnoff(mut sbr); return }
+        for i in 0u64..ilim {
+            let b0 = if high { sbr.f_tablehigh[i].to_u64() } else { sbr.f_tablelow[i].to_u64() }
+            let b1 = if high { sbr.f_tablehigh[i + 1u64].to_u64() } else { sbr.f_tablelow[i + 1u64].to_u64() }
+            let ev = if is_ch1 { sbr.data1.env_facs[(e + 1u64) * 48u64 + i] } else { sbr.data0.env_facs[(e + 1u64) * 48u64 + i] }
+            for m in b0..b1 { sbr.e_origmapped[e * 48u64 + m - kx1] = ev }
+        }
+        let k_n: u64 = if nnoi > 1u32 && t_env[e] >= t_q[1] { 1u64 } else { 0u64 }
+        for i in 0u64..sbr.n_q.to_u64() {
+            let b0 = sbr.f_tablenoise[i].to_u64()
+            let b1 = sbr.f_tablenoise[i + 1u64].to_u64()
+            let qv = if is_ch1 { sbr.data1.noise_facs[(k_n + 1u64) * 5u64 + i] } else { sbr.data0.noise_facs[(k_n + 1u64) * 5u64 + i] }
+            for m in b0..b1 { sbr.q_mapped[e * 48u64 + m - kx1] = qv }
+        }
+        if add_harm_flag {
+            for i in 0u64..sbr.n[1].to_u64() {
+                let mid = (sbr.f_tablehigh[i].to_u64() + sbr.f_tablehigh[i + 1u64].to_u64()) >> 1u64
+                let prev0 = if is_ch1 { sbr.data1.s_indexmapped[mid - kx1] } else { sbr.data0.s_indexmapped[mid - kx1] }
+                let cond = e.to_i32() >= e_a[1] || prev0 == 1u8
+                let sv: u8 = if add_harm[i] != 0u8 && cond { 1u8 } else { 0u8 }
+                if is_ch1 { sbr.data1.s_indexmapped[(e + 1u64) * 48u64 + mid - kx1] = sv }
+                else { sbr.data0.s_indexmapped[(e + 1u64) * 48u64 + mid - kx1] = sv }
+            }
+        }
+        for i in 0u64..ilim {
+            let b0 = if high { sbr.f_tablehigh[i].to_u64() } else { sbr.f_tablelow[i].to_u64() }
+            let b1 = if high { sbr.f_tablehigh[i + 1u64].to_u64() } else { sbr.f_tablelow[i + 1u64].to_u64() }
+            let present: u8 = 0u8
+            for m in b0..b1 {
+                let sv = if is_ch1 { sbr.data1.s_indexmapped[(e + 1u64) * 48u64 + m - kx1] } else { sbr.data0.s_indexmapped[(e + 1u64) * 48u64 + m - kx1] }
+                if sv != 0u8 { present = 1u8; break }
+            }
+            for m in b0..b1 { sbr.s_mapped[e * 48u64 + m - kx1] = present }
+        }
+    }
+    for m in 0u64..48u64 {
+        if is_ch1 { sbr.data1.s_indexmapped[m] = sbr.data1.s_indexmapped[nenv.to_u64() * 48u64 + m] }
+        else { sbr.data0.s_indexmapped[m] = sbr.data0.s_indexmapped[nenv.to_u64() * 48u64 + m] }
+    }
+
+    // 2. sbr_env_estimate
+    if sbr.bs_interpol_freq != 0u32 {
+        for e in 0u64..nenv.to_u64() {
+            let recip = 0.5f32 / (t_env[e + 1u64] - t_env[e]).to_f32()
+            let ilb = (t_env[e].to_i32() * 2i32 + ENVELOPE_ADJUSTMENT_OFFSET).to_u64()
+            let iub = (t_env[e + 1u64].to_i32() * 2i32 + ENVELOPE_ADJUSTMENT_OFFSET).to_u64()
+            for m in 0u64..m1 {
+                let base = (m + kx1) * 40u64 * 2u64
+                let s0 = 0.0f32
+                let s1 = 0.0f32
+                for t in ilb..iub {
+                    let re = sbr.x_high[base + t * 2u64]
+                    let im = sbr.x_high[base + t * 2u64 + 1u64]
+                    s0 += re * re
+                    s1 += im * im
+                }
+                sbr.e_curr[e * 48u64 + m] = (s0 + s1) * recip
+            }
+        }
+    } else {
+        for e in 0u64..nenv.to_u64() {
+            let env_size = 2u64 * (t_env[e + 1u64] - t_env[e]).to_u64()
+            let ilb = (t_env[e].to_i32() * 2i32 + ENVELOPE_ADJUSTMENT_OFFSET).to_u64()
+            let iub = (t_env[e + 1u64].to_i32() * 2i32 + ENVELOPE_ADJUSTMENT_OFFSET).to_u64()
+            let high = bs_freq_res[e + 1u64] != 0u8
+            let np = sbr.n[if high { 1u64 } else { 0u64 }].to_u64()
+            for p in 0u64..np {
+                let b0 = if high { sbr.f_tablehigh[p].to_u64() } else { sbr.f_tablelow[p].to_u64() }
+                let b1 = if high { sbr.f_tablehigh[p + 1u64].to_u64() } else { sbr.f_tablelow[p + 1u64].to_u64() }
+                let den = (env_size * (b1 - b0)).to_f32()
+                let sum = 0.0f32
+                for k in b0..b1 {
+                    let base = k * 40u64 * 2u64
+                    for t in ilb..iub {
+                        let re = sbr.x_high[base + t * 2u64]
+                        let im = sbr.x_high[base + t * 2u64 + 1u64]
+                        sum += re * re + im * im
+                    }
+                }
+                let val = sum / den
+                for k in b0..b1 { sbr.e_curr[e * 48u64 + k - kx1] = val }
+            }
+        }
+    }
+
+    // 3. sbr_gain_calc
+    let limgain: [f32; 4] = [0.70795f32, 1.0f32, 1.41254f32, 1.0e10f32]
+    let flt_min = std.f32.MIN_POSITIVE
+    let flt_eps = std.f32.EPSILON
+    for e in 0u64..nenv.to_u64() {
+        let delta = !(e.to_i32() == e_a[1] || e.to_i32() == e_a[0])
+        let delta_f = if delta { 1.0f32 } else { 0.0f32 }
+        for k in 0u64..sbr.n_lim.to_u64() {
+            let m0 = sbr.f_tablelim[k].to_u64() - kx1
+            let m_end = sbr.f_tablelim[k + 1u64].to_u64() - kx1
+            let sum0 = 0.0f32
+            let sum1 = 0.0f32
+            for m in m0..m_end {
+                let eo = sbr.e_origmapped[e * 48u64 + m]
+                let qm_in = sbr.q_mapped[e * 48u64 + m]
+                let ec = sbr.e_curr[e * 48u64 + m]
+                let temp = eo / (1.0f32 + qm_in)
+                let sim = if is_ch1 { sbr.data1.s_indexmapped[(e + 1u64) * 48u64 + m] } else { sbr.data0.s_indexmapped[(e + 1u64) * 48u64 + m] }
+                sbr.q_m[e * 48u64 + m] = std.f32.sqrt(temp * qm_in)
+                sbr.s_m[e * 48u64 + m] = std.f32.sqrt(temp * sim.to_f32())
+                let g = if sbr.s_mapped[e * 48u64 + m] == 0u8 {
+                    std.f32.sqrt(eo / ((1.0f32 + ec) * (1.0f32 + qm_in * delta_f)))
+                } else {
+                    std.f32.sqrt(eo * qm_in / ((1.0f32 + ec) * (1.0f32 + qm_in)))
+                }
+                sbr.gain[e * 48u64 + m] = g + flt_min
+                sum0 += eo
+                sum1 += ec
+            }
+            let gmax = limgain[sbr.bs_limiter_gains.to_u64()] * std.f32.sqrt((flt_eps + sum0) / (flt_eps + sum1))
+            if gmax > 100000.0f32 { gmax = 100000.0f32 }
+            for m in m0..m_end {
+                let qmm = sbr.q_m[e * 48u64 + m] * gmax / sbr.gain[e * 48u64 + m]
+                if qmm < sbr.q_m[e * 48u64 + m] { sbr.q_m[e * 48u64 + m] = qmm }
+                if gmax < sbr.gain[e * 48u64 + m] { sbr.gain[e * 48u64 + m] = gmax }
+            }
+            sum0 = 0.0f32
+            sum1 = 0.0f32
+            for m in m0..m_end {
+                let eo = sbr.e_origmapped[e * 48u64 + m]
+                let ec = sbr.e_curr[e * 48u64 + m]
+                let g = sbr.gain[e * 48u64 + m]
+                let sm = sbr.s_m[e * 48u64 + m]
+                let qm = sbr.q_m[e * 48u64 + m]
+                sum0 += eo
+                let qterm = if delta && sm == 0.0f32 { qm * qm } else { 0.0f32 }
+                sum1 += ec * g * g + sm * sm + qterm
+            }
+            let gboost = std.f32.sqrt((flt_eps + sum0) / (flt_eps + sum1))
+            if gboost > 1.584893192f32 { gboost = 1.584893192f32 }
+            for m in m0..m_end {
+                sbr.gain[e * 48u64 + m] = sbr.gain[e * 48u64 + m] * gboost
+                sbr.q_m[e * 48u64 + m] = sbr.q_m[e * 48u64 + m] * gboost
+                sbr.s_m[e * 48u64 + m] = sbr.s_m[e * 48u64 + m] * gboost
+            }
+        }
+    }
+
+    // 4. sbr_hf_assemble
+    let h_sl: u64 = if sbr.bs_smoothing_mode == 0u32 { 4u64 } else { 0u64 }
+    let h_smooth: [f32; 5] = [0.33333333333333f32, 0.30150283239582f32, 0.21816949906249f32, 0.11516383427084f32, 0.03183050093751f32]
+    let t_old = if is_ch1 { sbr.data1.t_env_num_env_old.to_u64() } else { sbr.data0.t_env_num_env_old.to_u64() }
+    let indexnoise = if is_ch1 { sbr.data1.f_indexnoise } else { sbr.data0.f_indexnoise }
+    let indexsine = if is_ch1 { sbr.data1.f_indexsine } else { sbr.data0.f_indexsine }
+    let ypos = if is_ch1 { sbr.data1.ypos } else { sbr.data0.ypos }
+
+    if sbr.reset {
+        for i in 0u64..h_sl {
+            let dst = (i + 2u64 * t_env[0].to_u64()) * 48u64
+            for m in 0u64..m1 {
+                if is_ch1 {
+                    sbr.data1.g_temp[dst + m] = sbr.gain[m]
+                    sbr.data1.q_temp[dst + m] = sbr.q_m[m]
+                } else {
+                    sbr.data0.g_temp[dst + m] = sbr.gain[m]
+                    sbr.data0.q_temp[dst + m] = sbr.q_m[m]
+                }
+            }
+        }
+    } else if h_sl > 0u64 {
+        for i in 0u64..4u64 {
+            let dst = (i + 2u64 * t_env[0].to_u64()) * 48u64
+            let src = (i + 2u64 * t_old) * 48u64
+            for m in 0u64..48u64 {
+                if is_ch1 {
+                    sbr.data1.g_temp[dst + m] = sbr.data1.g_temp[src + m]
+                    sbr.data1.q_temp[dst + m] = sbr.data1.q_temp[src + m]
+                } else {
+                    sbr.data0.g_temp[dst + m] = sbr.data0.g_temp[src + m]
+                    sbr.data0.q_temp[dst + m] = sbr.data0.q_temp[src + m]
+                }
+            }
+        }
+    }
+
+    for e in 0u64..nenv.to_u64() {
+        for i in (2u64 * t_env[e].to_u64())..(2u64 * t_env[e + 1u64].to_u64()) {
+            let dst = (h_sl + i) * 48u64
+            for m in 0u64..m1 {
+                if is_ch1 {
+                    sbr.data1.g_temp[dst + m] = sbr.gain[e * 48u64 + m]
+                    sbr.data1.q_temp[dst + m] = sbr.q_m[e * 48u64 + m]
+                } else {
+                    sbr.data0.g_temp[dst + m] = sbr.gain[e * 48u64 + m]
+                    sbr.data0.q_temp[dst + m] = sbr.q_m[e * 48u64 + m]
+                }
+            }
+        }
+    }
+
+    let g_filt = [0.0f32; 48]
+    let q_filt = [0.0f32; 48]
+    for e in 0u64..nenv.to_u64() {
+        let not_ea = e.to_i32() != e_a[0] && e.to_i32() != e_a[1]
+        for i in (2u64 * t_env[e].to_u64())..(2u64 * t_env[e + 1u64].to_u64()) {
+            if h_sl > 0u64 && not_ea {
+                let idx1 = i + h_sl
+                for m in 0u64..m1 {
+                    let gf = 0.0f32
+                    let qf = 0.0f32
+                    for j in 0u64..=h_sl {
+                        let r = (idx1 - j) * 48u64 + m
+                        if is_ch1 {
+                            gf += sbr.data1.g_temp[r] * h_smooth[j]
+                            qf += sbr.data1.q_temp[r] * h_smooth[j]
+                        } else {
+                            gf += sbr.data0.g_temp[r] * h_smooth[j]
+                            qf += sbr.data0.q_temp[r] * h_smooth[j]
+                        }
+                    }
+                    g_filt[m] = gf
+                    q_filt[m] = qf
+                }
+            } else {
+                let rg = (i + h_sl) * 48u64
+                let rq = i * 48u64
+                for m in 0u64..m1 {
+                    if is_ch1 {
+                        g_filt[m] = sbr.data1.g_temp[rg + m]
+                        q_filt[m] = sbr.data1.q_temp[rq + m]
+                    } else {
+                        g_filt[m] = sbr.data0.g_temp[rg + m]
+                        q_filt[m] = sbr.data0.q_temp[rq + m]
+                    }
+                }
+            }
+
+            let ixh = i + ENVELOPE_ADJUSTMENT_OFFSET.to_u64()
+            let ybase = (ypos * 38u64 * 64u64 + i * 64u64 + kx1) * 2u64
+            for m in 0u64..m1 {
+                let xh = ((m + kx1) * 40u64 + ixh) * 2u64
+                let y0 = sbr.x_high[xh] * g_filt[m]
+                let y1 = sbr.x_high[xh + 1u64] * g_filt[m]
+                if is_ch1 {
+                    sbr.data1.y[ybase + m * 2u64] = y0
+                    sbr.data1.y[ybase + m * 2u64 + 1u64] = y1
+                } else {
+                    sbr.data0.y[ybase + m * 2u64] = y0
+                    sbr.data0.y[ybase + m * 2u64 + 1u64] = y1
+                }
+            }
+
+            if not_ea {
+                let phi0: f32 = if indexsine == 0u32 { 1.0f32 } else if indexsine == 2u32 { -1.0f32 } else { 0.0f32 }
+                let ps1_init: f32 = 1.0f32 - 2.0f32 * (kx1 & 1u64).to_f32()
+                let phi1: f32 = if indexsine == 1u32 { ps1_init } else if indexsine == 3u32 { -ps1_init } else { 0.0f32 }
+                let n_cur = indexnoise
+                for m in 0u64..m1 {
+                    n_cur = (n_cur + 1u32) & 0x1ffu32
+                    let sm = sbr.s_m[e * 48u64 + m]
+                    let dy0: f32 = if sm != 0.0f32 { sm * phi0 } else { q_filt[m] * bffmpeg.avcodec.aac_sbr_tables.SBR_NOISE_TABLE[n_cur.to_u64() * 2u64] }
+                    let dy1: f32 = if sm != 0.0f32 { sm * phi1 } else { q_filt[m] * bffmpeg.avcodec.aac_sbr_tables.SBR_NOISE_TABLE[n_cur.to_u64() * 2u64 + 1u64] }
+                    if is_ch1 {
+                        sbr.data1.y[ybase + m * 2u64] += dy0
+                        sbr.data1.y[ybase + m * 2u64 + 1u64] += dy1
+                    } else {
+                        sbr.data0.y[ybase + m * 2u64] += dy0
+                        sbr.data0.y[ybase + m * 2u64 + 1u64] += dy1
+                    }
+                    phi1 = -phi1
+                }
+            } else {
+                let idx_ri = (indexsine & 1u32).to_u64()
+                let a_sgn: i32 = 1i32 - (((indexsine + (kx1 & 1u64).to_u32()) & 2u32).to_i32())
+                let b_sgn: i32 = (a_sgn ^ -(idx_ri.to_i32())) + idx_ri.to_i32()
+                let a_f = a_sgn.to_f32()
+                let b_f = b_sgn.to_f32()
+                let m: u64 = 0u64
+                while m < m1 {
+                    let s = if (m & 1u64) == 0u64 { a_f } else { b_f }
+                    let add = sbr.s_m[e * 48u64 + m] * s
+                    if is_ch1 { sbr.data1.y[ybase + m * 2u64 + idx_ri] += add }
+                    else { sbr.data0.y[ybase + m * 2u64 + idx_ri] += add }
+                    m += 1u64
+                }
+            }
+            indexnoise = (indexnoise + m1.to_u32()) & 0x1ffu32
+            indexsine = (indexsine + 1u32) & 3u32
+        }
+    }
+    if is_ch1 {
+        sbr.data1.f_indexnoise = indexnoise
+        sbr.data1.f_indexsine = indexsine
+    } else {
+        sbr.data0.f_indexnoise = indexnoise
+        sbr.data0.f_indexsine = indexsine
+    }
+}
+
+priv fn sbr_x_gen(
+    kx0: u32
+    kx1: u32
+    m0: u32
+    m1: u32
+    t_old: u8
+    mut x_out: [f32] // 2 * 38 * 64
+    y: [f32]         // 2 * 38 * 64 * 2
+    y0_idx: u64
+    y1_idx: u64
+    x_low: [f32]
+) {
+    for i in 0u64..(2u64 * 38u64 * 64u64) { x_out[i] = 0.0f32 }
+    let i_temp_i = 2i32 * t_old.to_i32() - 32i32
+    let i_temp: u64 = if i_temp_i > 0i32 { i_temp_i.to_u64() } else { 0u64 }
+    let y0_base = y0_idx * 38u64 * 64u64 * 2u64
+    let y1_base = y1_idx * 38u64 * 64u64 * 2u64
+
+    for k in 0u64..kx0.to_u64() {
+        for i in 0u64..i_temp {
+            let xl = (k * 40u64 + i + 2u64) * 2u64
+            x_out[i * 64u64 + k] = x_low[xl]
+            x_out[38u64 * 64u64 + i * 64u64 + k] = x_low[xl + 1u64]
+        }
+    }
+    for k in kx0.to_u64()..(kx0 + m0).to_u64() {
+        for i in 0u64..i_temp {
+            let yo = y0_base + ((i + 32u64) * 64u64 + k) * 2u64
+            x_out[i * 64u64 + k] = y[yo]
+            x_out[38u64 * 64u64 + i * 64u64 + k] = y[yo + 1u64]
+        }
+    }
+    for k in 0u64..kx1.to_u64() {
+        for i in i_temp..38u64 {
+            let xl = (k * 40u64 + i + 2u64) * 2u64
+            x_out[i * 64u64 + k] = x_low[xl]
+            x_out[38u64 * 64u64 + i * 64u64 + k] = x_low[xl + 1u64]
+        }
+    }
+    for k in kx1.to_u64()..(kx1 + m1).to_u64() {
+        for i in i_temp..32u64 {
+            let yo = y1_base + (i * 64u64 + k) * 2u64
+            x_out[i * 64u64 + k] = y[yo]
+            x_out[38u64 * 64u64 + i * 64u64 + k] = y[yo + 1u64]
+        }
+    }
+}
+
+pub fn sbr_apply(
+    tab: SbrTables
+    ext_sample_rate: u32
+    ps_enabled: bool
+    mut sbr: SbrState
+    id_aac: u8
+    mut l_pcm: [f32]
+    mut r_pcm: [f32]
+) {
+    let downsampled = ext_sample_rate < sbr.sample_rate
+    let nch: u32 = if id_aac == 1u8 { 2u32 } else { 1u32 }
+
+    if id_aac != sbr.id_aac {
+        sbr_turnoff(mut sbr)
+    }
+    if sbr.start && !sbr.ready_for_dequant {
+        sbr_turnoff(mut sbr)
+    }
+    if !sbr.kx_and_m_pushed {
+        sbr.kx[0] = sbr.kx[1]
+        sbr.m[0] = sbr.m[1]
+    } else {
+        sbr.kx_and_m_pushed = false
+    }
+
+    if sbr.start {
+        sbr_dequant(mut sbr, id_aac)
+        sbr.ready_for_dequant = false
+    }
+
+    for ch in 0u32..nch {
+        let is1 = ch == 1u32
+        if is1 {
+            sbr_qmf_analysis(tab.qmf_window_ds.view_of(), r_pcm, mut sbr.data1, mut sbr.qmf_scratch.items.slice_mut(0u64, 320u64))
+            sbr_lf_gen(sbr.kx[0], sbr.kx[1], mut sbr.x_low.items.slice_mut(0u64, 32u64 * 40u64 * 2u64), sbr.data1.w.view_of(), sbr.data1.ypos)
+            sbr.data1.ypos = sbr.data1.ypos ^ 1u64
+        } else {
+            sbr_qmf_analysis(tab.qmf_window_ds.view_of(), l_pcm, mut sbr.data0, mut sbr.qmf_scratch.items.slice_mut(0u64, 320u64))
+            sbr_lf_gen(sbr.kx[0], sbr.kx[1], mut sbr.x_low.items.slice_mut(0u64, 32u64 * 40u64 * 2u64), sbr.data0.w.view_of(), sbr.data0.ypos)
+            sbr.data0.ypos = sbr.data0.ypos ^ 1u64
+        }
+
+        if sbr.start {
+            sbr_hf_inverse_filter(mut sbr.alpha0.items.slice_mut(0u64, 128u64), mut sbr.alpha1.items.slice_mut(0u64, 128u64), sbr.x_low.view_of(), sbr.k[0])
+            if is1 {
+                sbr_chirp(sbr.n_q, mut sbr.data1)
+                sbr_hf_gen(
+                    mut sbr.x_high.items.slice_mut(0u64, 64u64 * 40u64 * 2u64),
+                    sbr.x_low.view_of(), sbr.alpha0.view_of(), sbr.alpha1.view_of(),
+                    sbr.kx[1], sbr.m[1], sbr.num_patches, sbr.patch_num_subbands, sbr.patch_start_subband,
+                    sbr.n_q, sbr.f_tablenoise, sbr.data1.bw_array, sbr.data1.t_env, sbr.data1.bs_num_env
+                )
+            } else {
+                sbr_chirp(sbr.n_q, mut sbr.data0)
+                sbr_hf_gen(
+                    mut sbr.x_high.items.slice_mut(0u64, 64u64 * 40u64 * 2u64),
+                    sbr.x_low.view_of(), sbr.alpha0.view_of(), sbr.alpha1.view_of(),
+                    sbr.kx[1], sbr.m[1], sbr.num_patches, sbr.patch_num_subbands, sbr.patch_start_subband,
+                    sbr.n_q, sbr.f_tablenoise, sbr.data0.bw_array, sbr.data0.t_env, sbr.data0.bs_num_env
+                )
+            }
+            sbr_mapping_est_gain_assemble(mut sbr, is1)
+        }
+
+        if is1 {
+            sbr_x_gen(
+                sbr.kx[0], sbr.kx[1], sbr.m[0], sbr.m[1], sbr.data1.t_env_num_env_old,
+                mut sbr.x1.items.slice_mut(0u64, 2u64 * 38u64 * 64u64),
+                sbr.data1.y.view_of(), 1u64 - sbr.data1.ypos, sbr.data1.ypos, sbr.x_low.view_of()
+            )
+        } else {
+            sbr_x_gen(
+                sbr.kx[0], sbr.kx[1], sbr.m[0], sbr.m[1], sbr.data0.t_env_num_env_old,
+                mut sbr.x0.items.slice_mut(0u64, 2u64 * 38u64 * 64u64),
+                sbr.data0.y.view_of(), 1u64 - sbr.data0.ypos, sbr.data0.ypos, sbr.x_low.view_of()
+            )
+        }
+    }
+
+    if ps_enabled {
+        if sbr.ps.start {
+            bffmpeg.avcodec.aac_ps.ps_apply(
+                tab.ps_tables, mut sbr.ps,
+                mut sbr.x0.items.slice_mut(0u64, 2u64 * 38u64 * 64u64),
+                mut sbr.x1.items.slice_mut(0u64, 2u64 * 38u64 * 64u64),
+                (sbr.kx[1] + sbr.m[1]).to_i32()
+            )
+        } else {
+            for i in 0u64..(2u64 * 38u64 * 64u64) { sbr.x1[i] = sbr.x0[i] }
+        }
+        nch = 2u32
+    }
+
+    sbr_qmf_synthesis(
+        tab.qmf_window_ds.view_of(), mut l_pcm,
+        mut sbr.x0.items.slice_mut(0u64, 2u64 * 38u64 * 64u64),
+        mut sbr.qmf_scratch.items.slice_mut(0u64, 320u64),
+        mut sbr.data0, downsampled
+    )
+    if nch == 2u32 {
+        sbr_qmf_synthesis(
+            tab.qmf_window_ds.view_of(), mut r_pcm,
+            mut sbr.x1.items.slice_mut(0u64, 2u64 * 38u64 * 64u64),
+            mut sbr.qmf_scratch.items.slice_mut(0u64, 320u64),
+            mut sbr.data1, downsampled
+        )
+    }
+}

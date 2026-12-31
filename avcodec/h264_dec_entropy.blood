@@ -1,0 +1,727 @@
+namespace bffmpeg.avcodec.h264_dec
+
+// H.264 / AVC Entropy Coding: Full CABAC Arithmetic Engine & Syntax Decoders + Full CAVLC Decoders.
+// Pure Blood port of FFmpeg n6.1.1 libavcodec/cabac.c, cabac_functions.h, h264_cabac.c, h264_cavlc.c.
+
+// ============================================================
+// 1. MB Type Info Lookups (matching FFmpeg h264data.c)
+// ============================================================
+
+// Returns (mb_type_flags, intra16x16_pred_mode, intra16x16_cbp)
+pub fn h264_i_mb_info(idx: i32) -> (u32, i32, i32) {
+    if idx <= 0 { return (MB_TYPE_INTRA4x4, -1, -1) }
+    if idx >= 25 { return (MB_TYPE_INTRA_PCM, -1, -1) }
+    let m = idx - 1
+    let cbp_luma = if m >= 12 { 15 } else { 0 }
+    let rem = if m >= 12 { m - 12 } else { m }
+    let cbp_chroma = (rem / 4) * 16
+    let pmode_raw = rem & 3
+    // FFmpeg order: idx 1..4 -> pred_mode = 2(DC?), NO! Look at h264data.c:
+    // ITU-T Table 7-11: I_16x16_0_0_0 (idx 1) has pred_mode = 0 (Vertical),
+    // I_16x16_1 (idx 2) = 1 (Horiz), I_16x16_2 (idx 3) = 2 (DC), I_16x16_3 (idx 4) = 3 (Plane)!
+    // (FFmpeg remaps V=2, H=1, DC=0, Plane=3; our h264_pred16x16 uses ITU-T order 0=V, 1=H, 2=DC, 3=Plane!)
+    return (MB_TYPE_INTRA16x16, pmode_raw, cbp_luma + cbp_chroma)
+}
+
+// Returns (mb_type_flags, partition_count)
+pub fn h264_p_mb_info(idx: i32) -> (u32, i32) {
+    if idx == 0 { return (MB_TYPE_16x16 | MB_TYPE_P0L0, 1) }
+    if idx == 1 { return (MB_TYPE_16x8 | MB_TYPE_P0L0 | MB_TYPE_P1L0, 2) }
+    if idx == 2 { return (MB_TYPE_8x16 | MB_TYPE_P0L0 | MB_TYPE_P1L0, 2) }
+    if idx == 3 { return (MB_TYPE_8x8 | MB_TYPE_P0L0 | MB_TYPE_P1L0, 4) }
+    return (MB_TYPE_8x8 | MB_TYPE_P0L0 | MB_TYPE_P1L0 | MB_TYPE_REF0, 4)
+}
+
+pub fn h264_p_sub_mb_info(idx: i32) -> (u32, i32) {
+    if idx == 0 { return (MB_TYPE_16x16 | MB_TYPE_P0L0, 1) }
+    if idx == 1 { return (MB_TYPE_16x8 | MB_TYPE_P0L0, 2) }
+    if idx == 2 { return (MB_TYPE_8x16 | MB_TYPE_P0L0, 2) }
+    return (MB_TYPE_8x8 | MB_TYPE_P0L0, 4)
+}
+
+pub fn h264_b_mb_info(idx: i32) -> (u32, i32) {
+    if idx == 0  { return (MB_TYPE_DIRECT2 | MB_TYPE_L0L1, 1) }
+    if idx == 1  { return (MB_TYPE_16x16 | MB_TYPE_P0L0, 1) }
+    if idx == 2  { return (MB_TYPE_16x16 | MB_TYPE_P0L1, 1) }
+    if idx == 3  { return (MB_TYPE_16x16 | MB_TYPE_P0L0 | MB_TYPE_P0L1, 1) }
+    if idx == 4  { return (MB_TYPE_16x8  | MB_TYPE_P0L0 | MB_TYPE_P1L0, 2) }
+    if idx == 5  { return (MB_TYPE_8x16  | MB_TYPE_P0L0 | MB_TYPE_P1L0, 2) }
+    if idx == 6  { return (MB_TYPE_16x8  | MB_TYPE_P0L1 | MB_TYPE_P1L1, 2) }
+    if idx == 7  { return (MB_TYPE_8x16  | MB_TYPE_P0L1 | MB_TYPE_P1L1, 2) }
+    if idx == 8  { return (MB_TYPE_16x8  | MB_TYPE_P0L0 | MB_TYPE_P1L1, 2) }
+    if idx == 9  { return (MB_TYPE_8x16  | MB_TYPE_P0L0 | MB_TYPE_P1L1, 2) }
+    if idx == 10 { return (MB_TYPE_16x8  | MB_TYPE_P0L1 | MB_TYPE_P1L0, 2) }
+    if idx == 11 { return (MB_TYPE_8x16  | MB_TYPE_P0L1 | MB_TYPE_P1L0, 2) }
+    if idx == 12 { return (MB_TYPE_16x8  | MB_TYPE_P0L0 | MB_TYPE_P1L0 | MB_TYPE_P1L1, 2) }
+    if idx == 13 { return (MB_TYPE_8x16  | MB_TYPE_P0L0 | MB_TYPE_P1L0 | MB_TYPE_P1L1, 2) }
+    if idx == 14 { return (MB_TYPE_16x8  | MB_TYPE_P0L1 | MB_TYPE_P1L0 | MB_TYPE_P1L1, 2) }
+    if idx == 15 { return (MB_TYPE_8x16  | MB_TYPE_P0L1 | MB_TYPE_P1L0 | MB_TYPE_P1L1, 2) }
+    if idx == 16 { return (MB_TYPE_16x8  | MB_TYPE_P0L0 | MB_TYPE_P0L1 | MB_TYPE_P1L0, 2) }
+    if idx == 17 { return (MB_TYPE_8x16  | MB_TYPE_P0L0 | MB_TYPE_P0L1 | MB_TYPE_P1L0, 2) }
+    if idx == 18 { return (MB_TYPE_16x8  | MB_TYPE_P0L0 | MB_TYPE_P0L1 | MB_TYPE_P1L1, 2) }
+    if idx == 19 { return (MB_TYPE_8x16  | MB_TYPE_P0L0 | MB_TYPE_P0L1 | MB_TYPE_P1L1, 2) }
+    if idx == 20 { return (MB_TYPE_16x8  | MB_TYPE_P0L0 | MB_TYPE_P0L1 | MB_TYPE_P1L0 | MB_TYPE_P1L1, 2) }
+    if idx == 21 { return (MB_TYPE_8x16  | MB_TYPE_P0L0 | MB_TYPE_P0L1 | MB_TYPE_P1L0 | MB_TYPE_P1L1, 2) }
+    return (MB_TYPE_8x8 | MB_TYPE_P0L0 | MB_TYPE_P0L1 | MB_TYPE_P1L0 | MB_TYPE_P1L1, 4)
+}
+
+pub fn h264_b_sub_mb_info(idx: i32) -> (u32, i32) {
+    if idx == 0  { return (MB_TYPE_DIRECT2, 1) }
+    if idx == 1  { return (MB_TYPE_16x16 | MB_TYPE_P0L0, 1) }
+    if idx == 2  { return (MB_TYPE_16x16 | MB_TYPE_P0L1, 1) }
+    if idx == 3  { return (MB_TYPE_16x16 | MB_TYPE_P0L0 | MB_TYPE_P0L1, 1) }
+    if idx == 4  { return (MB_TYPE_16x8  | MB_TYPE_P0L0 | MB_TYPE_P1L0, 2) }
+    if idx == 5  { return (MB_TYPE_8x16  | MB_TYPE_P0L0 | MB_TYPE_P1L0, 2) }
+    if idx == 6  { return (MB_TYPE_16x8  | MB_TYPE_P0L1 | MB_TYPE_P1L1, 2) }
+    if idx == 7  { return (MB_TYPE_8x16  | MB_TYPE_P0L1 | MB_TYPE_P1L1, 2) }
+    if idx == 8  { return (MB_TYPE_16x8  | MB_TYPE_P0L0 | MB_TYPE_P0L1 | MB_TYPE_P1L0 | MB_TYPE_P1L1, 2) }
+    if idx == 9  { return (MB_TYPE_8x16  | MB_TYPE_P0L0 | MB_TYPE_P0L1 | MB_TYPE_P1L0 | MB_TYPE_P1L1, 2) }
+    if idx == 10 { return (MB_TYPE_8x8   | MB_TYPE_P0L0 | MB_TYPE_P1L0, 4) }
+    if idx == 11 { return (MB_TYPE_8x8   | MB_TYPE_P0L1 | MB_TYPE_P1L1, 4) }
+    return (MB_TYPE_8x8 | MB_TYPE_P0L0 | MB_TYPE_P0L1 | MB_TYPE_P1L0 | MB_TYPE_P1L1, 4)
+}
+
+pub const H264_GOLOMB_INTRA_CBP_GRAY: [u8; 16] = [
+    15u8, 0u8, 7u8, 11u8, 13u8, 14u8, 3u8, 5u8, 10u8, 12u8, 1u8, 2u8, 4u8, 8u8, 6u8, 9u8,
+]
+pub const H264_GOLOMB_INTER_CBP_GRAY: [u8; 16] = [
+    0u8, 1u8, 2u8, 4u8, 8u8, 3u8, 5u8, 10u8, 12u8, 15u8, 7u8, 11u8, 13u8, 14u8, 6u8, 9u8,
+]
+
+// ============================================================
+// 2. CABAC Arithmetic Decoder (CABAC_BITS = 8, FFmpeg exact)
+// ============================================================
+
+pub struct H264Cabac {
+    pub low: i32,
+    pub range: i32,
+    pub pos: u64,
+    pub end: u64,
+    pub state: Vec<u8>, // 1024 context states
+}
+
+pub fn h264_cabac_empty() -> H264Cabac {
+    return H264Cabac {
+        low: 0,
+        range: 0x1fe,
+        pos: 0u64,
+        end: 0u64,
+        state: Vec.filled(1024u64, 0u8),
+    }
+}
+
+pub fn h264_cabac_init_stream(mut c: H264Cabac, data: [u8], start_byte: u64) -> bool {
+    c.pos = start_byte
+    c.end = data.len()
+    let b0: i32 = if c.pos < c.end { let v = data[c.pos].to_i32(); c.pos += 1u64; v } else { 0 }
+    let b1: i32 = if c.pos < c.end { let v = data[c.pos].to_i32(); c.pos += 1u64; v } else { 0 }
+    c.low = (b0 << 10) + (b1 << 2) + 2
+    c.range = 0x1fe
+    return (c.range << 9) >= c.low
+}
+
+pub fn h264_cabac_init_states(mut c: H264Cabac, slice_type: u8, cabac_init_idc: i32, slice_qp_in: i32, bit_depth: i32) {
+    let qp = h264_iclip(slice_qp_in - 6 * (bit_depth - 8), 0, 51)
+    let is_i = slice_type == SLICE_I || slice_type == SLICE_SI
+    let base_pb = cabac_init_idc.to_u64() * 2048u64
+    for i in 0u64..1024u64 {
+        let m: i32 = if is_i {
+            H264_CABAC_INIT_I[i * 2u64].to_i32()
+        } else {
+            H264_CABAC_INIT_PB[base_pb + i * 2u64].to_i32()
+        }
+        let n: i32 = if is_i {
+            H264_CABAC_INIT_I[i * 2u64 + 1u64].to_i32()
+        } else {
+            H264_CABAC_INIT_PB[base_pb + i * 2u64 + 1u64].to_i32()
+        }
+        let pre = 2 * (((m * qp) >> 4) + n) - 127
+        let sign = pre >> 31
+        let p = pre ^ sign
+        if p > 124 { p = 124 + (p & 1) }
+        c.state[i] = p.to_u8()
+    }
+}
+
+@inline(always)
+priv fn cabac_refill(mut c: H264Cabac, data: [u8]) {
+    let b: i32 = if c.pos < c.end {
+        let v = data[c.pos].to_i32()
+        c.pos += 1u64
+        v
+    } else {
+        0
+    }
+    c.low += (b << 1) - 0xff
+}
+
+@inline(always)
+priv fn cabac_refill2(mut c: H264Cabac, data: [u8]) {
+    let x = (c.low ^ (c.low - 1)).to_u32()
+    let idx = (x >> 7u32) & 511u32
+    let sh = 7 - H264_CABAC_NORM_SHIFT[idx.to_u64()].to_i32()
+    let b: i32 = if c.pos < c.end {
+        let v = data[c.pos].to_i32()
+        c.pos += 1u64
+        v
+    } else {
+        0
+    }
+    let add = (b << 1) - 0xff
+    c.low += add << sh
+}
+
+@inline(always)
+pub fn h264_cabac_bit(mut c: H264Cabac, data: [u8], ctx_idx: u64) -> i32 {
+    let s = c.state[ctx_idx].to_i32()
+    let rlps = H264_CABAC_LPS_RANGE[(2 * (c.range & 0xc0) + s).to_u64()].to_i32()
+    c.range -= rlps
+    let lps_mask = ((c.range << 9) - c.low) >> 31
+    c.low -= (c.range << 9) & lps_mask
+    c.range += (rlps - c.range) & lps_mask
+    let ns = s ^ lps_mask
+    c.state[ctx_idx] = H264_CABAC_MLPS_STATE[(128 + ns).to_u64()]
+    let bit = ns & 1
+    let sh = H264_CABAC_NORM_SHIFT[c.range.to_u64()].to_i32()
+    c.range = c.range << sh
+    c.low = c.low << sh
+    if (c.low & 0xff) == 0 {
+        cabac_refill2(mut c, data)
+    }
+    return bit
+}
+
+@inline(always)
+pub fn h264_cabac_bypass(mut c: H264Cabac, data: [u8]) -> i32 {
+    c.low += c.low
+    if (c.low & 0xff) == 0 {
+        cabac_refill(mut c, data)
+    }
+    let r = c.range << 9
+    if c.low < r {
+        return 0
+    }
+    c.low -= r
+    return 1
+}
+
+@inline(always)
+pub fn h264_cabac_bypass_sign(mut c: H264Cabac, data: [u8], val: i32) -> i32 {
+    c.low += c.low
+    if (c.low & 0xff) == 0 {
+        cabac_refill(mut c, data)
+    }
+    let r = c.range << 9
+    c.low -= r
+    let mask = c.low >> 31
+    c.low += r & mask
+    return (val ^ mask) - mask
+}
+
+@inline(always)
+pub fn h264_cabac_terminate(mut c: H264Cabac, data: [u8]) -> i32 {
+    c.range -= 2
+    if c.low < (c.range << 9) {
+        if c.range < 0x100 {
+            c.range = c.range << 1
+            c.low = c.low << 1
+            if (c.low & 0xff) == 0 {
+                cabac_refill(mut c, data)
+            }
+        }
+        return 0
+    }
+    return 1
+}
+
+// Byte position for I_PCM right after h264_cabac_terminate() returned 1
+pub fn h264_cabac_pcm_byte_pos(c: H264Cabac) -> u64 {
+    let ptr = c.pos
+    if (c.low & 1) != 0 && ptr > 0u64 { ptr -= 1u64 }
+    return ptr
+}
+
+// ---- CABAC Syntax Element Decoders ----
+
+pub fn cabac_decode_intra_mb_type(
+    mut c: H264Cabac,
+    data: [u8],
+    ctx_base: u64,
+    intra_slice: bool,
+    left_type: u32,
+    top_type: u32,
+) -> i32 {
+    let base = ctx_base
+    if intra_slice {
+        let ctx: u64 = 0u64
+        if (left_type & (MB_TYPE_INTRA16x16 | MB_TYPE_INTRA_PCM)) != 0u32 { ctx += 1u64 }
+        if (top_type & (MB_TYPE_INTRA16x16 | MB_TYPE_INTRA_PCM)) != 0u32 { ctx += 1u64 }
+        if h264_cabac_bit(mut c, data, base + ctx) == 0 { return 0 }
+        base += 2u64
+    } else {
+        if h264_cabac_bit(mut c, data, base) == 0 { return 0 }
+    }
+    if h264_cabac_terminate(mut c, data) != 0 { return 25 }
+    let is_u: u64 = if intra_slice { 1u64 } else { 0u64 }
+    let mt = 1
+    mt += 12 * h264_cabac_bit(mut c, data, base + 1u64)
+    if h264_cabac_bit(mut c, data, base + 2u64) != 0 {
+        mt += 4 + 4 * h264_cabac_bit(mut c, data, base + 2u64 + is_u)
+    }
+    mt += 2 * h264_cabac_bit(mut c, data, base + 3u64 + is_u)
+    mt += 1 * h264_cabac_bit(mut c, data, base + 3u64 + 2u64 * is_u)
+    return mt
+}
+
+// Returns (is_intra, raw_idx): if is_intra -> raw_idx in 0..25; else P mb_type idx in 0..3
+pub fn cabac_decode_p_mb_type(mut c: H264Cabac, data: [u8]) -> (bool, i32) {
+    if h264_cabac_bit(mut c, data, 14u64) == 0 {
+        if h264_cabac_bit(mut c, data, 15u64) == 0 {
+            return (false, 3 * h264_cabac_bit(mut c, data, 16u64))
+        }
+        return (false, 2 - h264_cabac_bit(mut c, data, 17u64))
+    }
+    return (true, cabac_decode_intra_mb_type(mut c, data, 17u64, false, 0u32, 0u32))
+}
+
+// Returns (is_intra, raw_idx): if is_intra -> raw_idx in 0..25; else B mb_type idx in 0..22
+pub fn cabac_decode_b_mb_type(mut c: H264Cabac, data: [u8], left_type: u32, top_type: u32) -> (bool, i32) {
+    let ctx: u64 = 0u64
+    if left_type != 0u32 && !h264_is_direct(left_type) && !h264_is_skip(left_type) { ctx += 1u64 }
+    if top_type != 0u32 && !h264_is_direct(top_type) && !h264_is_skip(top_type) { ctx += 1u64 }
+    if h264_cabac_bit(mut c, data, 27u64 + ctx) == 0 { return (false, 0) }
+    if h264_cabac_bit(mut c, data, 30u64) == 0 {
+        return (false, 1 + h264_cabac_bit(mut c, data, 32u64))
+    }
+    let bits = (h264_cabac_bit(mut c, data, 31u64) << 3)
+        + (h264_cabac_bit(mut c, data, 32u64) << 2)
+        + (h264_cabac_bit(mut c, data, 32u64) << 1)
+        + h264_cabac_bit(mut c, data, 32u64)
+    if bits < 8 { return (false, bits + 3) }
+    if bits == 13 { return (true, cabac_decode_intra_mb_type(mut c, data, 32u64, false, 0u32, 0u32)) }
+    if bits == 14 { return (false, 11) }
+    if bits == 15 { return (false, 22) }
+    let b5 = (bits << 1) + h264_cabac_bit(mut c, data, 32u64)
+    return (false, b5 - 4)
+}
+
+pub fn cabac_decode_p_sub_mb_type(mut c: H264Cabac, data: [u8]) -> i32 {
+    if h264_cabac_bit(mut c, data, 21u64) != 0 { return 0 }
+    if h264_cabac_bit(mut c, data, 22u64) == 0 { return 1 }
+    if h264_cabac_bit(mut c, data, 23u64) != 0 { return 2 }
+    return 3
+}
+
+pub fn cabac_decode_b_sub_mb_type(mut c: H264Cabac, data: [u8]) -> i32 {
+    if h264_cabac_bit(mut c, data, 36u64) == 0 { return 0 }
+    if h264_cabac_bit(mut c, data, 37u64) == 0 { return 1 + h264_cabac_bit(mut c, data, 39u64) }
+    let t: i32 = 3
+    if h264_cabac_bit(mut c, data, 38u64) != 0 {
+        if h264_cabac_bit(mut c, data, 39u64) != 0 {
+            return 11 + h264_cabac_bit(mut c, data, 39u64)
+        }
+        t += 4
+    }
+    t += 2 * h264_cabac_bit(mut c, data, 39u64)
+    t += h264_cabac_bit(mut c, data, 39u64)
+    return t
+}
+
+pub fn cabac_decode_intra4x4_pred_mode(mut c: H264Cabac, data: [u8], pred_mode: i32) -> i32 {
+    if h264_cabac_bit(mut c, data, 68u64) != 0 { return pred_mode }
+    let m = h264_cabac_bit(mut c, data, 69u64)
+        + 2 * h264_cabac_bit(mut c, data, 69u64)
+        + 4 * h264_cabac_bit(mut c, data, 69u64)
+    return m + (if m >= pred_mode { 1 } else { 0 })
+}
+
+pub fn cabac_decode_chroma_pred_mode(mut c: H264Cabac, data: [u8], left_nz: bool, top_nz: bool) -> i32 {
+    let ctx: u64 = (if left_nz { 1u64 } else { 0u64 }) + (if top_nz { 1u64 } else { 0u64 })
+    if h264_cabac_bit(mut c, data, 64u64 + ctx) == 0 { return 0 }
+    if h264_cabac_bit(mut c, data, 67u64) == 0 { return 1 }
+    if h264_cabac_bit(mut c, data, 67u64) == 0 { return 2 }
+    return 3
+}
+
+pub fn cabac_decode_cbp_luma(mut c: H264Cabac, data: [u8], left_cbp: i32, top_cbp: i32) -> i32 {
+    let cbp = 0
+    let c0: u64 = (if (left_cbp & 2) == 0 { 1u64 } else { 0u64 }) + (if (top_cbp & 4) == 0 { 2u64 } else { 0u64 })
+    cbp += h264_cabac_bit(mut c, data, 73u64 + c0)
+    let c1: u64 = (if (cbp & 1) == 0 { 1u64 } else { 0u64 }) + (if (top_cbp & 8) == 0 { 2u64 } else { 0u64 })
+    cbp += h264_cabac_bit(mut c, data, 73u64 + c1) << 1
+    let c2: u64 = (if (left_cbp & 8) == 0 { 1u64 } else { 0u64 }) + (if (cbp & 1) == 0 { 2u64 } else { 0u64 })
+    cbp += h264_cabac_bit(mut c, data, 73u64 + c2) << 2
+    let c3: u64 = (if (cbp & 4) == 0 { 1u64 } else { 0u64 }) + (if (cbp & 2) == 0 { 2u64 } else { 0u64 })
+    cbp += h264_cabac_bit(mut c, data, 73u64 + c3) << 3
+    return cbp
+}
+
+pub fn cabac_decode_cbp_chroma(mut c: H264Cabac, data: [u8], left_cbp: i32, top_cbp: i32) -> i32 {
+    let ca = (left_cbp >> 4) & 3
+    let cb = (top_cbp >> 4) & 3
+    let ctx: u64 = (if ca > 0 { 1u64 } else { 0u64 }) + (if cb > 0 { 2u64 } else { 0u64 })
+    if h264_cabac_bit(mut c, data, 77u64 + ctx) == 0 { return 0 }
+    let ctx2: u64 = 4u64 + (if ca == 2 { 1u64 } else { 0u64 }) + (if cb == 2 { 2u64 } else { 0u64 })
+    return 1 + h264_cabac_bit(mut c, data, 77u64 + ctx2)
+}
+
+pub fn cabac_decode_ref_idx(
+    mut c: H264Cabac,
+    data: [u8],
+    is_b: bool,
+    ref_a: i8,
+    ref_b: i8,
+    dir_a: bool,
+    dir_b: bool,
+) -> i32 {
+    let ctx: u64 = 0u64
+    if is_b {
+        if ref_a > 0i8 && !dir_a { ctx += 1u64 }
+        if ref_b > 0i8 && !dir_b { ctx += 2u64 }
+    } else {
+        if ref_a > 0i8 { ctx += 1u64 }
+        if ref_b > 0i8 { ctx += 2u64 }
+    }
+    let r: i32 = 0
+    while h264_cabac_bit(mut c, data, 54u64 + ctx) != 0 {
+        r += 1
+        ctx = (ctx >> 2u64) + 4u64
+        if r >= 32 { return -1 }
+    }
+    return r
+}
+
+// Returns (signed_mvd, clamped_abs_mvd_for_cache)
+pub fn cabac_decode_mvd(mut c: H264Cabac, data: [u8], ctx_base: u64, amvd: i32) -> (i32, i32) {
+    let c0: u64 = (if amvd > 2 { 1u64 } else { 0u64 }) + (if amvd > 32 { 1u64 } else { 0u64 })
+    if h264_cabac_bit(mut c, data, ctx_base + c0) == 0 {
+        return (0, 0)
+    }
+    let mvd: i32 = 1
+    let cb = ctx_base + 3u64
+    while mvd < 9 && h264_cabac_bit(mut c, data, cb) != 0 {
+        if mvd < 4 { cb += 1u64 }
+        mvd += 1
+    }
+    let mvda = mvd
+    if mvd >= 9 {
+        let k: u32 = 3u32
+        while h264_cabac_bypass(mut c, data) != 0 {
+            mvd += 1 << k.to_i32()
+            k += 1u32
+            if k > 24u32 { return (0, 0) }
+        }
+        while k > 0u32 {
+            k -= 1u32
+            mvd += h264_cabac_bypass(mut c, data) << k.to_i32()
+        }
+        mvda = if mvd < 70 { mvd } else { 70 }
+    }
+    let signed = h264_cabac_bypass_sign(mut c, data, -mvd)
+    return (signed, mvda)
+}
+
+pub fn cabac_decode_qp_delta(mut c: H264Cabac, data: [u8], last_dqp_nz: bool, max_qp: i32) -> i32 {
+    let ctx0: u64 = 60u64 + (if last_dqp_nz { 1u64 } else { 0u64 })
+    if h264_cabac_bit(mut c, data, ctx0) == 0 { return 0 }
+    let val: i32 = 1
+    let ctx: u64 = 62u64
+    while h264_cabac_bit(mut c, data, ctx) != 0 {
+        ctx = 63u64
+        val += 1
+        if val > 2 * max_qp { break }
+    }
+    if (val & 1) != 0 { return (val + 1) >> 1 }
+    return -((val + 1) >> 1)
+}
+
+priv const CABAC_CBF_BASE_CTX: [u64; 14] = [
+    85u64, 89u64, 93u64, 97u64, 101u64, 1012u64, 460u64, 464u64, 468u64, 1016u64, 472u64, 476u64, 480u64, 1020u64,
+]
+priv const CABAC_SIG_DC422: [u64; 7] = [0u64, 0u64, 1u64, 1u64, 2u64, 2u64, 2u64]
+priv const CABAC_LVL1_CTX: [u64; 8] = [1u64, 2u64, 3u64, 4u64, 0u64, 0u64, 0u64, 0u64]
+priv const CABAC_LVLGT1_CTX: [u64; 8] = [5u64, 5u64, 5u64, 5u64, 6u64, 7u64, 8u64, 9u64]
+priv const CABAC_LVLGT1_422_CTX: [u64; 8] = [5u64, 5u64, 5u64, 5u64, 6u64, 7u64, 8u64, 8u64]
+priv const CABAC_TRANS0: [u64; 8] = [1u64, 2u64, 3u64, 3u64, 4u64, 5u64, 6u64, 7u64]
+priv const CABAC_TRANS1: [u64; 8] = [4u64, 4u64, 4u64, 4u64, 5u64, 6u64, 7u64, 7u64]
+
+// Generic CABAC residual block decoder (matches FFmpeg decode_cabac_residual_internal).
+// Outputs raster-ordered dequantized (or raw if is_dc) coefficients into `out[0..out_len]`.
+// Returns coeff_count (0 if CBF == 0).
+pub fn cabac_decode_residual_block(
+    mut c: H264Cabac,
+    data: [u8],
+    cat: i32,
+    is_field: bool,
+    is_dc: bool,
+    is_422_dc: bool,
+    read_cbf: bool,
+    nza: i32,
+    nzb: i32,
+    max_coeff: i32,
+    scan: [u8],
+    scan_off: u64,
+    qmul: [i32],
+    qmul_off: u64,
+    mut out: [i32],
+) -> i32 {
+    if read_cbf {
+        let cbf_ctx = CABAC_CBF_BASE_CTX[cat.to_u64()]
+            + (if nza > 0 { 1u64 } else { 0u64 })
+            + (if nzb > 0 { 2u64 } else { 0u64 })
+        if h264_cabac_bit(mut c, data, cbf_ctx) == 0 {
+            return 0
+        }
+    }
+
+    let fi: u64 = if is_field { 1u64 } else { 0u64 }
+    let sig_base = H264_SIG_COEFF_OFFSET[fi * 14u64 + cat.to_u64()].to_u64()
+    let last_base = H264_LAST_COEFF_OFFSET[fi * 14u64 + cat.to_u64()].to_u64()
+    let abs_base = H264_COEFF_ABS_M1_OFFSET[cat.to_u64()].to_u64()
+
+    let indices: [i32; 64] = [0; 64]
+    let coeff_count: i32 = 0
+    let last: i32 = 0
+
+    if !is_dc && max_coeff == 64 {
+        let s8_base = fi * 63u64
+        while last < 63 {
+            let so = H264_SIG_COEFF_OFFSET_8X8[s8_base + last.to_u64()].to_u64()
+            if h264_cabac_bit(mut c, data, sig_base + so) != 0 {
+                indices[coeff_count.to_u64()] = last
+                coeff_count += 1
+                let lo = H264_LAST_COEFF_OFFSET_8X8[last.to_u64()].to_u64()
+                if h264_cabac_bit(mut c, data, last_base + lo) != 0 {
+                    last = 64
+                    break
+                }
+            }
+            last += 1
+        }
+        if last == 63 {
+            indices[coeff_count.to_u64()] = 63
+            coeff_count += 1
+        }
+    } else if is_dc && is_422_dc {
+        while last < 7 {
+            let so = CABAC_SIG_DC422[last.to_u64()]
+            if h264_cabac_bit(mut c, data, sig_base + so) != 0 {
+                indices[coeff_count.to_u64()] = last
+                coeff_count += 1
+                if h264_cabac_bit(mut c, data, last_base + so) != 0 {
+                    last = 8
+                    break
+                }
+            }
+            last += 1
+        }
+        if last == 7 {
+            indices[coeff_count.to_u64()] = 7
+            coeff_count += 1
+        }
+    } else {
+        let lim = max_coeff - 1
+        while last < lim {
+            if h264_cabac_bit(mut c, data, sig_base + last.to_u64()) != 0 {
+                indices[coeff_count.to_u64()] = last
+                coeff_count += 1
+                if h264_cabac_bit(mut c, data, last_base + last.to_u64()) != 0 {
+                    last = max_coeff
+                    break
+                }
+            }
+            last += 1
+        }
+        if last == lim {
+            indices[coeff_count.to_u64()] = lim
+            coeff_count += 1
+        }
+    }
+
+    let node_ctx: u64 = 0u64
+    let ci = coeff_count
+    while ci > 0 {
+        ci -= 1
+        let scan_idx = indices[ci.to_u64()].to_u64()
+        let pos = scan[scan_off + scan_idx].to_u64()
+        let c1 = abs_base + CABAC_LVL1_CTX[node_ctx]
+        if h264_cabac_bit(mut c, data, c1) == 0 {
+            node_ctx = CABAC_TRANS0[node_ctx]
+            if is_dc {
+                out[pos] = h264_cabac_bypass_sign(mut c, data, -1)
+            } else {
+                let qm = qmul[qmul_off + pos]
+                out[pos] = (h264_cabac_bypass_sign(mut c, data, -qm) + 32) >> 6
+            }
+        } else {
+            let gt_ctx = abs_base + (if is_dc && is_422_dc { CABAC_LVLGT1_422_CTX[node_ctx] } else { CABAC_LVLGT1_CTX[node_ctx] })
+            node_ctx = CABAC_TRANS1[node_ctx]
+            let coeff_abs: i32 = 2
+            while coeff_abs < 15 && h264_cabac_bit(mut c, data, gt_ctx) != 0 {
+                coeff_abs += 1
+            }
+            if coeff_abs >= 15 {
+                let k: i32 = 0
+                while k < 23 && h264_cabac_bypass(mut c, data) != 0 {
+                    k += 1
+                }
+                coeff_abs = 1
+                let rem = k
+                while rem > 0 {
+                    rem -= 1
+                    coeff_abs += coeff_abs + h264_cabac_bypass(mut c, data)
+                }
+                coeff_abs += 14
+            }
+            let signed = h264_cabac_bypass_sign(mut c, data, -coeff_abs)
+            if is_dc {
+                out[pos] = signed
+            } else {
+                out[pos] = (signed * qmul[qmul_off + pos] + 32) >> 6
+            }
+        }
+    }
+    return coeff_count
+}
+
+// ============================================================
+// 3. CAVLC Decoders (4x4, 8x8, 4:2:0 DC, 4:2:2 DC)
+// ============================================================
+
+priv fn cavlc_vlc_match(
+    mut gb: H264Gb,
+    data: [u8],
+    lens: [u8],
+    bits: [u8],
+    base: u64,
+    count: u64,
+) -> u64 {
+    for bl in 1u32..=16u32 {
+        let peek = h264_gb_peek(gb, data, bl)
+        for i in 0u64..count {
+            if lens[base + i].to_u32() == bl && bits[base + i].to_u32() == peek {
+                h264_gb_skip(mut gb, bl.to_u64())
+                return i
+            }
+        }
+    }
+    h264_gb_skip(mut gb, 1u64)
+    return 0u64
+}
+
+// nc = -1 -> chroma 4:2:0 DC (4 coeffs)
+// nc = -2 -> chroma 4:2:2 DC (8 coeffs)
+// nc >= 0 -> luma / chroma AC (16 or 15 coeffs)
+priv fn cavlc_decode_coeff_token(mut gb: H264Gb, data: [u8], nc: i32) -> (i32, i32) {
+    if nc == -1 {
+        let idx = cavlc_vlc_match(mut gb, data, H264_CHROMA_DC_CT_LEN, H264_CHROMA_DC_CT_BITS, 0u64, 20u64)
+        return ((idx >> 2u64).to_i32(), (idx & 3u64).to_i32())
+    }
+    if nc == -2 {
+        let idx = cavlc_vlc_match(mut gb, data, H264_CHROMA422_DC_CT_LEN, H264_CHROMA422_DC_CT_BITS, 0u64, 36u64)
+        return ((idx >> 2u64).to_i32(), (idx & 3u64).to_i32())
+    }
+    if nc >= 8 {
+        let v = h264_gb_bits(mut gb, data, 6u32)
+        if v == 3u32 { return (0, 0) }
+        return (((v >> 2u32) + 1u32).to_i32(), (v & 3u32).to_i32())
+    }
+    let tid: u64 = if nc < 2 { 0u64 } else if nc < 4 { 1u64 } else { 2u64 }
+    let idx = cavlc_vlc_match(mut gb, data, H264_COEFF_TOKEN_LEN, H264_COEFF_TOKEN_BITS, tid * 68u64, 68u64)
+    return ((idx >> 2u64).to_i32(), (idx & 3u64).to_i32())
+}
+
+// Decode one CAVLC block into raster-ordered `out`.
+// If `is_dc`, writes raw levels; otherwise writes `(level * qmul[pos] + 32) >> 6`.
+// Returns total_coeff (0..max_coeff).
+pub fn cavlc_decode_residual_block(
+    mut gb: H264Gb,
+    data: [u8],
+    nc: i32,
+    max_coeff: i32,
+    is_dc: bool,
+    scan: [u8],
+    scan_off: u64,
+    qmul: [i32],
+    qmul_off: u64,
+    mut out: [i32],
+) -> i32 {
+    let (tc, t1) = cavlc_decode_coeff_token(mut gb, data, nc)
+    if tc <= 0 || tc > max_coeff { return 0 }
+
+    let levels: [i32; 16] = [0; 16]
+    for i in 0..t1 {
+        let sgn = h264_gb_u1(mut gb, data)
+        levels[i.to_u64()] = if sgn != 0u32 { -1 } else { 1 }
+    }
+    let suffix_len: u32 = if tc > 10 && t1 < 3 { 1u32 } else { 0u32 }
+    for i in t1..tc {
+        let pfx: u32 = 0u32
+        while pfx < 28u32 && h264_gb_u1(mut gb, data) == 0u32 {
+            pfx += 1u32
+        }
+        let level_code: u32 = 0u32
+        if pfx < 14u32 || (pfx == 14u32 && suffix_len > 0u32) {
+            let sfx = if suffix_len > 0u32 { h264_gb_bits(mut gb, data, suffix_len) } else { 0u32 }
+            level_code = (pfx << suffix_len) + sfx
+        } else if pfx == 14u32 {
+            level_code = 14u32 + h264_gb_bits(mut gb, data, 4u32)
+        } else {
+            let ls_bits: u32 = if pfx >= 15u32 { pfx - 3u32 } else { 12u32 }
+            let sfx = h264_gb_bits(mut gb, data, ls_bits)
+            level_code = (15u32 << suffix_len) + sfx
+            if suffix_len == 0u32 { level_code += 15u32 }
+            if pfx >= 16u32 { level_code += (1u32 << (pfx - 3u32)) - 4096u32 }
+        }
+        if i == t1 && t1 < 3 { level_code += 2u32 }
+        let lv: i32 = if (level_code & 1u32) == 0u32 {
+            ((level_code + 2u32) >> 1u32).to_i32()
+        } else {
+            -(((level_code + 1u32) >> 1u32).to_i32())
+        }
+        levels[i.to_u64()] = lv
+        if suffix_len == 0u32 { suffix_len = 1u32 }
+        let alv = h264_iabs(lv)
+        if alv > (3 << (suffix_len - 1u32).to_i32()) && suffix_len < 6u32 {
+            suffix_len += 1u32
+        }
+    }
+
+    let zeros_left: i32 = 0
+    if tc < max_coeff {
+        if max_coeff == 4 {
+            zeros_left = cavlc_vlc_match(mut gb, data, H264_CHROMA_DC_TZ_LEN, H264_CHROMA_DC_TZ_BITS, (tc - 1).to_u64() * 4u64, 4u64).to_i32()
+        } else if max_coeff == 8 {
+            zeros_left = cavlc_vlc_match(mut gb, data, H264_CHROMA422_DC_TZ_LEN, H264_CHROMA422_DC_TZ_BITS, (tc - 1).to_u64() * 8u64, 8u64).to_i32()
+        } else {
+            zeros_left = cavlc_vlc_match(mut gb, data, H264_TOTAL_ZEROS_LEN, H264_TOTAL_ZEROS_BITS, (tc - 1).to_u64() * 16u64, 16u64).to_i32()
+        }
+    }
+
+    let runs: [i32; 16] = [0; 16]
+    for i in 0..(tc - 1) {
+        if zeros_left <= 0 { break }
+        let rtab: u64 = if zeros_left > 6 { 6u64 } else { (zeros_left - 1).to_u64() }
+        let rb = cavlc_vlc_match(mut gb, data, H264_RUN_LEN, H264_RUN_BITS, rtab * 16u64, 16u64).to_i32()
+        runs[i.to_u64()] = rb
+        zeros_left = if rb < zeros_left { zeros_left - rb } else { 0 }
+    }
+    runs[(tc - 1).to_u64()] = zeros_left
+
+    let coeff_num: i32 = -1
+    let idx = tc - 1
+    while idx >= 0 {
+        coeff_num += runs[idx.to_u64()] + 1
+        if coeff_num < max_coeff {
+            let pos = scan[scan_off + coeff_num.to_u64()].to_u64()
+            let lv = levels[idx.to_u64()]
+            if is_dc {
+                out[pos] = lv
+            } else {
+                out[pos] = (lv * qmul[qmul_off + pos] + 32) >> 6
+            }
+        }
+        idx -= 1
+    }
+    return tc
+}

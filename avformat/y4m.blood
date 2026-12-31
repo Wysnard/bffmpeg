@@ -156,7 +156,15 @@ pub fn write_header(
         bffmpeg.avutil.frame.PixFmt.Yuv422p => out.push_str(" C422")
         bffmpeg.avutil.frame.PixFmt.Yuv444p => out.push_str(" C444")
         bffmpeg.avutil.frame.PixFmt.Gray8 => out.push_str(" Cmono")
-        _ => fail bffmpeg.avutil.error.AvError.Unsupported { msg: "Y4M requires yuv420p/yuv422p/yuv444p/gray pixel format" }
+        bffmpeg.avutil.frame.PixFmt.Yuv420p10le => out.push_str(" C420p10")
+        bffmpeg.avutil.frame.PixFmt.Yuv422p10le => out.push_str(" C422p10")
+        bffmpeg.avutil.frame.PixFmt.Yuv444p10le => out.push_str(" C444p10")
+        bffmpeg.avutil.frame.PixFmt.Yuv420p12le => out.push_str(" C420p12")
+        bffmpeg.avutil.frame.PixFmt.Yuv422p12le => out.push_str(" C422p12")
+        bffmpeg.avutil.frame.PixFmt.Yuv444p12le => out.push_str(" C444p12")
+        bffmpeg.avutil.frame.PixFmt.Gray10le => out.push_str(" Cmono10")
+        bffmpeg.avutil.frame.PixFmt.Gray12le => out.push_str(" Cmono12")
+        _ => fail bffmpeg.avutil.error.AvError.Unsupported { msg: "Y4M does not support this pixel format" }
     }
     out.push_byte('\n')
 }

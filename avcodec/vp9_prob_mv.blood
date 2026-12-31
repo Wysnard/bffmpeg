@@ -1,0 +1,931 @@
+namespace bffmpeg.avcodec.vp9_prob_mv
+
+// Bit-exact Pure-Blood port of FFmpeg n6.1.1 vpx_rac.h/c, vp89_rac.h, vp9prob.c, and vp9mvs.c.
+
+pub const NEARESTMV: u8 = 10u8
+pub const NEARMV: u8 = 11u8
+pub const ZEROMV: u8 = 12u8
+pub const NEWMV: u8 = 13u8
+
+pub const PRED_SINGLEREF: u32 = 0u32
+pub const PRED_COMPREF: u32 = 1u32
+pub const PRED_SWITCHABLE: u32 = 2u32
+
+pub const BS_64x64: u32 = 0u32
+pub const BS_64x32: u32 = 1u32
+pub const BS_32x64: u32 = 2u32
+pub const BS_32x32: u32 = 3u32
+pub const BS_32x16: u32 = 4u32
+pub const BS_16x32: u32 = 5u32
+pub const BS_16x16: u32 = 6u32
+pub const BS_16x8: u32 = 7u32
+pub const BS_8x16: u32 = 8u32
+pub const BS_8x8: u32 = 9u32
+pub const BS_8x4: u32 = 10u32
+pub const BS_4x8: u32 = 11u32
+pub const BS_4x4: u32 = 12u32
+
+// ---- VPX Range Coder (exact port of FFmpeg vpx_rac.h / vpx_rac.c) ----
+
+priv const VPX_NORM_SHIFT: [u8; 256] = [
+    8u8,7u8,6u8,6u8,5u8,5u8,5u8,5u8,4u8,4u8,4u8,4u8,4u8,4u8,4u8,4u8,
+    3u8,3u8,3u8,3u8,3u8,3u8,3u8,3u8,3u8,3u8,3u8,3u8,3u8,3u8,3u8,3u8,
+    2u8,2u8,2u8,2u8,2u8,2u8,2u8,2u8,2u8,2u8,2u8,2u8,2u8,2u8,2u8,2u8,
+    2u8,2u8,2u8,2u8,2u8,2u8,2u8,2u8,2u8,2u8,2u8,2u8,2u8,2u8,2u8,2u8,
+    1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,
+    1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,
+    1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,
+    1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8
+]
+
+@derive(Copy)
+pub struct VpxRac {
+    pub high: i32
+    pub bits: i32
+    pub pos: u64
+    pub end: u64
+    pub code_word: u32
+    pub end_reached: i32
+}
+
+pub fn rac_init(data: [u8], start: u64, size: u64) -> VpxRac {
+    let end = if start + size <= data.len() { start + size } else { data.len() }
+    let b0: u32 = if start < end { data[start].to_u32() } else { 0u32 }
+    let b1: u32 = if start + 1u64 < end { data[start + 1u64].to_u32() } else { 0u32 }
+    let b2: u32 = if start + 2u64 < end { data[start + 2u64].to_u32() } else { 0u32 }
+    let cw = (b0 << 16u32) | (b1 << 8u32) | b2
+    let p = if start + 3u64 <= end { start + 3u64 } else { end }
+    VpxRac { high: 255i32, bits: -16i32, pos: p, end, code_word: cw, end_reached: 0i32 }
+}
+
+pub fn rac_is_end(mut c: VpxRac) -> bool {
+    if c.end <= c.pos && c.bits >= 0i32 {
+        c.end_reached += 1i32
+    }
+    c.end_reached > 10i32
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rac_renorm(mut c: VpxRac, data: [u8]) -> u32 {
+    let shift = VPX_NORM_SHIFT[(c.high & 0xffi32).to_u64()].to_i32()
+    let bits = c.bits
+    let cw = c.code_word
+    c.high = c.high << shift
+    cw = cw << shift.to_u32()
+    bits += shift
+    if bits >= 0i32 && c.pos < c.end {
+        let b0: u32 = data[c.pos].to_u32()
+        let b1: u32 = if c.pos + 1u64 < c.end { data[c.pos + 1u64].to_u32() } else { 0u32 }
+        c.pos += if c.pos + 2u64 <= c.end { 2u64 } else { 1u64 }
+        cw = cw | (((b0 << 8u32) | b1) << bits.to_u32())
+        bits -= 16i32
+    }
+    c.bits = bits
+    cw
+}
+
+@inline(always)
+pub fn rac_get_prob(mut c: VpxRac, data: [u8], prob: u8) -> u32 {
+    let cw = rac_renorm(mut c, data)
+    let low = 1u32 + ((((c.high - 1i32).to_u32()) * prob.to_u32()) >> 8u32)
+    let low_shift = low << 16u32
+    if cw >= low_shift {
+        c.high -= low.to_i32()
+        c.code_word = cw - low_shift
+        1u32
+    } else {
+        c.high = low.to_i32()
+        c.code_word = cw
+        0u32
+    }
+}
+
+@inline(always)
+pub fn rac_get(mut c: VpxRac, data: [u8]) -> u32 {
+    rac_get_prob(mut c, data, 128u8)
+}
+
+pub fn rac_get_uint(mut c: VpxRac, data: [u8], nbits: u32) -> u32 {
+    let v: u32 = 0u32
+    for _ in 0u32..nbits {
+        v = (v << 1u32) | rac_get(mut c, data)
+    }
+    v
+}
+
+pub fn rac_get_tree(mut c: VpxRac, data: [u8], tree: [i8], probs: [u8], prob_off: u64) -> i32 {
+    let i: i32 = 0i32
+    loop {
+        let bit = rac_get_prob(mut c, data, probs[prob_off + i.to_u64()]).to_u64()
+        i = tree[i.to_u64() * 2u64 + bit].to_i32()
+        if i <= 0i32 { break }
+    }
+    -i
+}
+
+priv fn inv_recenter_nonneg(v: i32, m: i32) -> i32 {
+    if v > 2i32 * m { return v }
+    if (v & 1i32) != 0i32 { return m - ((v + 1i32) >> 1i32) }
+    m + (v >> 1i32)
+}
+
+pub fn update_prob(mut c: VpxRac, data: [u8], p: u8) -> u8 {
+    let d: u32 = if rac_get(mut c, data) == 0u32 {
+        rac_get_uint(mut c, data, 4u32)
+    } else if rac_get(mut c, data) == 0u32 {
+        rac_get_uint(mut c, data, 4u32) + 16u32
+    } else if rac_get(mut c, data) == 0u32 {
+        rac_get_uint(mut c, data, 5u32) + 32u32
+    } else {
+        let x = rac_get_uint(mut c, data, 7u32)
+        let y = if x >= 65u32 { (x << 1u32) - 65u32 + rac_get(mut c, data) } else { x }
+        y + 64u32
+    }
+    let iv = bffmpeg.avcodec.vp9_data.INV_MAP_TABLE[d.to_u64()].to_i32()
+    let pi = p.to_i32()
+    let res = if pi <= 128i32 {
+        1i32 + inv_recenter_nonneg(iv, pi - 1i32)
+    } else {
+        255i32 - inv_recenter_nonneg(iv, 255i32 - pi)
+    }
+    res.to_u8()
+}
+
+// ---- ProbContext & TileCounts (exact mirror of FFmpeg vp9dec.h) ----
+
+// Flat layout inside ProbContext.flat[311] matches DEFAULT_PROBS_FLAT:
+//   y_mode[4][9]       :   0..36
+//   uv_mode[10][9]     :  36..126
+//   filter[4][2]       : 126..134
+//   mv_mode[7][3]      : 134..155
+//   intra[4]           : 155..159
+//   comp[5]            : 159..164
+//   single_ref[5][2]   : 164..174
+//   comp_ref[5]        : 174..179
+//   tx32p[2][3]        : 179..185
+//   tx16p[2][2]        : 185..189
+//   tx8p[2]            : 189..191
+//   skip[3]            : 191..194
+//   mv_joint[3]        : 194..197
+//   mv_comp[2] (33 ea) : 197..263 (sign=0, classes=1..11, class0=11, bits=12..22, class0_fp=22..28, fp=28..31, class0_hp=31, hp=32)
+//   partition[4][4][3] : 263..311
+
+pub const P_Y_MODE: u64 = 0u64
+pub const P_UV_MODE: u64 = 36u64
+pub const P_FILTER: u64 = 126u64
+pub const P_MV_MODE: u64 = 134u64
+pub const P_INTRA: u64 = 155u64
+pub const P_COMP: u64 = 159u64
+pub const P_SINGLE_REF: u64 = 164u64
+pub const P_COMP_REF: u64 = 174u64
+pub const P_TX32P: u64 = 179u64
+pub const P_TX16P: u64 = 185u64
+pub const P_TX8P: u64 = 189u64
+pub const P_SKIP: u64 = 191u64
+pub const P_MV_JOINT: u64 = 194u64
+pub const P_MV_COMP: u64 = 197u64
+pub const P_PARTITION: u64 = 263u64
+
+pub const MVC_STRIDE: u64 = 33u64
+pub const MVC_SIGN: u64 = 0u64
+pub const MVC_CLASSES: u64 = 1u64
+pub const MVC_CLASS0: u64 = 11u64
+pub const MVC_BITS: u64 = 12u64
+pub const MVC_CLASS0_FP: u64 = 22u64
+pub const MVC_FP: u64 = 28u64
+pub const MVC_CLASS0_HP: u64 = 31u64
+pub const MVC_HP: u64 = 32u64
+
+pub fn default_prob_vec() -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(311u64)
+    for i in 0u64..311u64 { v.push(bffmpeg.avcodec.vp9_data.DEFAULT_PROBS_FLAT[i]) }
+    v
+}
+
+pub fn default_coef_vec() -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(1728u64)
+    for i in 0u64..1728u64 { v.push(bffmpeg.avcodec.vp9_data.DEFAULT_COEF_PROBS[i]) }
+    v
+}
+
+pub struct TileCounts {
+    pub y_mode: Vec<u32>      // [4*10] = 40
+    pub uv_mode: Vec<u32>     // [10*10] = 100
+    pub filter: Vec<u32>      // [4*3] = 12
+    pub mv_mode: Vec<u32>     // [7*4] = 28
+    pub intra: Vec<u32>       // [4*2] = 8
+    pub comp: Vec<u32>        // [5*2] = 10
+    pub single_ref: Vec<u32>  // [5*2*2] = 20
+    pub comp_ref: Vec<u32>    // [5*2] = 10
+    pub tx32p: Vec<u32>       // [2*4] = 8
+    pub tx16p: Vec<u32>       // [2*3] = 6
+    pub tx8p: Vec<u32>        // [2*2] = 4
+    pub skip: Vec<u32>        // [3*2] = 6
+    pub mv_joint: Vec<u32>    // [4]
+    // mv_comp[2]: sign[2], classes[11], class0[2], bits[10*2], class0_fp[2*4], fp[4], class0_hp[2], hp[2] = 51 per comp
+    pub mvc_sign: Vec<u32>        // [2*2]
+    pub mvc_classes: Vec<u32>     // [2*11]
+    pub mvc_class0: Vec<u32>      // [2*2]
+    pub mvc_bits: Vec<u32>        // [2*10*2]
+    pub mvc_class0_fp: Vec<u32>   // [2*2*4]
+    pub mvc_fp: Vec<u32>          // [2*4]
+    pub mvc_class0_hp: Vec<u32>   // [2*2]
+    pub mvc_hp: Vec<u32>          // [2*2]
+    pub partition: Vec<u32>       // [4*4*4] = 64
+    pub coef: Vec<u32>            // [4*2*2*6*6*3] = 1728
+    pub eob: Vec<u32>             // [4*2*2*6*6*2] = 1152
+}
+
+pub fn new_tile_counts() -> TileCounts {
+    TileCounts {
+        y_mode: Vec.filled<u32>(40u64, 0u32),
+        uv_mode: Vec.filled<u32>(100u64, 0u32),
+        filter: Vec.filled<u32>(12u64, 0u32),
+        mv_mode: Vec.filled<u32>(28u64, 0u32),
+        intra: Vec.filled<u32>(8u64, 0u32),
+        comp: Vec.filled<u32>(10u64, 0u32),
+        single_ref: Vec.filled<u32>(20u64, 0u32),
+        comp_ref: Vec.filled<u32>(10u64, 0u32),
+        tx32p: Vec.filled<u32>(8u64, 0u32),
+        tx16p: Vec.filled<u32>(6u64, 0u32),
+        tx8p: Vec.filled<u32>(4u64, 0u32),
+        skip: Vec.filled<u32>(6u64, 0u32),
+        mv_joint: Vec.filled<u32>(4u64, 0u32),
+        mvc_sign: Vec.filled<u32>(4u64, 0u32),
+        mvc_classes: Vec.filled<u32>(22u64, 0u32),
+        mvc_class0: Vec.filled<u32>(4u64, 0u32),
+        mvc_bits: Vec.filled<u32>(40u64, 0u32),
+        mvc_class0_fp: Vec.filled<u32>(16u64, 0u32),
+        mvc_fp: Vec.filled<u32>(8u64, 0u32),
+        mvc_class0_hp: Vec.filled<u32>(4u64, 0u32),
+        mvc_hp: Vec.filled<u32>(4u64, 0u32),
+        partition: Vec.filled<u32>(64u64, 0u32),
+        coef: Vec.filled<u32>(1728u64, 0u32),
+        eob: Vec.filled<u32>(1152u64, 0u32),
+    }
+}
+
+pub fn reset_tile_counts(mut tc: TileCounts, kf_or_intra: bool) {
+    for i in 0u64..1728u64 { tc.coef[i] = 0u32 }
+    for i in 0u64..1152u64 { tc.eob[i] = 0u32 }
+    if kf_or_intra { return }
+    for i in 0u64..40u64 { tc.y_mode[i] = 0u32 }
+    for i in 0u64..100u64 { tc.uv_mode[i] = 0u32 }
+    for i in 0u64..12u64 { tc.filter[i] = 0u32 }
+    for i in 0u64..28u64 { tc.mv_mode[i] = 0u32 }
+    for i in 0u64..8u64 { tc.intra[i] = 0u32 }
+    for i in 0u64..10u64 { tc.comp[i] = 0u32 }
+    for i in 0u64..20u64 { tc.single_ref[i] = 0u32 }
+    for i in 0u64..10u64 { tc.comp_ref[i] = 0u32 }
+    for i in 0u64..8u64 { tc.tx32p[i] = 0u32 }
+    for i in 0u64..6u64 { tc.tx16p[i] = 0u32 }
+    for i in 0u64..4u64 { tc.tx8p[i] = 0u32 }
+    for i in 0u64..6u64 { tc.skip[i] = 0u32 }
+    for i in 0u64..4u64 { tc.mv_joint[i] = 0u32 }
+    for i in 0u64..4u64 { tc.mvc_sign[i] = 0u32 }
+    for i in 0u64..22u64 { tc.mvc_classes[i] = 0u32 }
+    for i in 0u64..4u64 { tc.mvc_class0[i] = 0u32 }
+    for i in 0u64..40u64 { tc.mvc_bits[i] = 0u32 }
+    for i in 0u64..16u64 { tc.mvc_class0_fp[i] = 0u32 }
+    for i in 0u64..8u64 { tc.mvc_fp[i] = 0u32 }
+    for i in 0u64..4u64 { tc.mvc_class0_hp[i] = 0u32 }
+    for i in 0u64..4u64 { tc.mvc_hp[i] = 0u32 }
+    for i in 0u64..64u64 { tc.partition[i] = 0u32 }
+}
+
+// ---- Probability Adaptation (exact port of FFmpeg vp9prob.c) ----
+
+@inline(always)
+priv fn adapt_one(p_in: u8, ct0: u32, ct1: u32, max_count: i64, uf_in: i64) -> u8 {
+    let ct = (ct0 + ct1).to_i64()
+    if ct == 0i64 { return p_in }
+    let cnt = if ct < max_count { ct } else { max_count }
+    let uf = (uf_in * cnt) / max_count
+    let p1 = p_in.to_i64()
+    let p2 = (((ct0.to_i64()) << 8i64) + (ct >> 1i64)) / ct
+    let p2c = if p2 < 1i64 { 1i64 } else if p2 > 255i64 { 255i64 } else { p2 }
+    (p1 + (((p2c - p1) * uf + 128i64) >> 8i64)).to_u8()
+}
+
+pub fn adapt_probs(
+    mut p_dst: [u8]
+    mut coef_dst: [u8]
+    p_frame: [u8]
+    tc: TileCounts
+    kf_or_intra: bool
+    last_kf: bool
+    comppredmode: u32
+    txfmmode: u32
+    filtermode: u32
+    highprecisionmvs: bool
+) {
+    let uf: i64 = if kf_or_intra || !last_kf { 112i64 } else { 128i64 }
+
+    // Coefficients
+    for i in 0u64..4u64 {
+        for j in 0u64..2u64 {
+            for k in 0u64..2u64 {
+                for l in 0u64..6u64 {
+                    for m in 0u64..6u64 {
+                        if l == 0u64 && m >= 3u64 { break }
+                        let b_idx = (((i * 2u64 + j) * 2u64 + k) * 6u64 + l) * 6u64 + m
+                        let ci = b_idx * 3u64
+                        let ei = b_idx * 2u64
+                        coef_dst[ci] = adapt_one(coef_dst[ci], tc.eob[ei], tc.eob[ei + 1u64], 24i64, uf)
+                        coef_dst[ci + 1u64] = adapt_one(coef_dst[ci + 1u64], tc.coef[ci], tc.coef[ci + 1u64] + tc.coef[ci + 2u64], 24i64, uf)
+                        coef_dst[ci + 2u64] = adapt_one(coef_dst[ci + 2u64], tc.coef[ci + 1u64], tc.coef[ci + 2u64], 24i64, uf)
+                    }
+                }
+            }
+        }
+    }
+
+    if kf_or_intra {
+        for i in 0u64..3u64 { p_dst[P_SKIP + i] = p_frame[P_SKIP + i] }
+        for i in 0u64..6u64 { p_dst[P_TX32P + i] = p_frame[P_TX32P + i] }
+        for i in 0u64..4u64 { p_dst[P_TX16P + i] = p_frame[P_TX16P + i] }
+        for i in 0u64..2u64 { p_dst[P_TX8P + i] = p_frame[P_TX8P + i] }
+        return
+    }
+
+    for i in 0u64..3u64 {
+        p_dst[P_SKIP + i] = adapt_one(p_dst[P_SKIP + i], tc.skip[i * 2u64], tc.skip[i * 2u64 + 1u64], 20i64, 128i64)
+    }
+    for i in 0u64..4u64 {
+        p_dst[P_INTRA + i] = adapt_one(p_dst[P_INTRA + i], tc.intra[i * 2u64], tc.intra[i * 2u64 + 1u64], 20i64, 128i64)
+    }
+    if comppredmode == PRED_SWITCHABLE {
+        for i in 0u64..5u64 {
+            p_dst[P_COMP + i] = adapt_one(p_dst[P_COMP + i], tc.comp[i * 2u64], tc.comp[i * 2u64 + 1u64], 20i64, 128i64)
+        }
+    }
+    if comppredmode != PRED_SINGLEREF {
+        for i in 0u64..5u64 {
+            p_dst[P_COMP_REF + i] = adapt_one(p_dst[P_COMP_REF + i], tc.comp_ref[i * 2u64], tc.comp_ref[i * 2u64 + 1u64], 20i64, 128i64)
+        }
+    }
+    if comppredmode != PRED_COMPREF {
+        for i in 0u64..5u64 {
+            let po = P_SINGLE_REF + i * 2u64
+            let co = i * 4u64
+            p_dst[po] = adapt_one(p_dst[po], tc.single_ref[co], tc.single_ref[co + 1u64], 20i64, 128i64)
+            p_dst[po + 1u64] = adapt_one(p_dst[po + 1u64], tc.single_ref[co + 2u64], tc.single_ref[co + 3u64], 20i64, 128i64)
+        }
+    }
+    for i in 0u64..4u64 {
+        for j in 0u64..4u64 {
+            let po = P_PARTITION + (i * 4u64 + j) * 3u64
+            let co = (i * 4u64 + j) * 4u64
+            let c0 = tc.partition[co]
+            let c1 = tc.partition[co + 1u64]
+            let c2 = tc.partition[co + 2u64]
+            let c3 = tc.partition[co + 3u64]
+            p_dst[po] = adapt_one(p_dst[po], c0, c1 + c2 + c3, 20i64, 128i64)
+            p_dst[po + 1u64] = adapt_one(p_dst[po + 1u64], c1, c2 + c3, 20i64, 128i64)
+            p_dst[po + 2u64] = adapt_one(p_dst[po + 2u64], c2, c3, 20i64, 128i64)
+        }
+    }
+    if txfmmode == bffmpeg.avcodec.vp9_dsp.TX_SWITCHABLE {
+        for i in 0u64..2u64 {
+            p_dst[P_TX8P + i] = adapt_one(p_dst[P_TX8P + i], tc.tx8p[i * 2u64], tc.tx8p[i * 2u64 + 1u64], 20i64, 128i64)
+            let p16 = P_TX16P + i * 2u64
+            let c16 = i * 3u64
+            p_dst[p16] = adapt_one(p_dst[p16], tc.tx16p[c16], tc.tx16p[c16 + 1u64] + tc.tx16p[c16 + 2u64], 20i64, 128i64)
+            p_dst[p16 + 1u64] = adapt_one(p_dst[p16 + 1u64], tc.tx16p[c16 + 1u64], tc.tx16p[c16 + 2u64], 20i64, 128i64)
+            let p32 = P_TX32P + i * 3u64
+            let c32 = i * 4u64
+            p_dst[p32] = adapt_one(p_dst[p32], tc.tx32p[c32], tc.tx32p[c32 + 1u64] + tc.tx32p[c32 + 2u64] + tc.tx32p[c32 + 3u64], 20i64, 128i64)
+            p_dst[p32 + 1u64] = adapt_one(p_dst[p32 + 1u64], tc.tx32p[c32 + 1u64], tc.tx32p[c32 + 2u64] + tc.tx32p[c32 + 3u64], 20i64, 128i64)
+            p_dst[p32 + 2u64] = adapt_one(p_dst[p32 + 2u64], tc.tx32p[c32 + 2u64], tc.tx32p[c32 + 3u64], 20i64, 128i64)
+        }
+    }
+    if filtermode == bffmpeg.avcodec.vp9_dsp.FILTER_SWITCHABLE {
+        for i in 0u64..4u64 {
+            let po = P_FILTER + i * 2u64
+            let co = i * 3u64
+            p_dst[po] = adapt_one(p_dst[po], tc.filter[co], tc.filter[co + 1u64] + tc.filter[co + 2u64], 20i64, 128i64)
+            p_dst[po + 1u64] = adapt_one(p_dst[po + 1u64], tc.filter[co + 1u64], tc.filter[co + 2u64], 20i64, 128i64)
+        }
+    }
+    for i in 0u64..7u64 {
+        let po = P_MV_MODE + i * 3u64
+        let co = i * 4u64
+        let c0 = tc.mv_mode[co]
+        let c1 = tc.mv_mode[co + 1u64]
+        let c2 = tc.mv_mode[co + 2u64]
+        let c3 = tc.mv_mode[co + 3u64]
+        p_dst[po] = adapt_one(p_dst[po], c2, c1 + c0 + c3, 20i64, 128i64)
+        p_dst[po + 1u64] = adapt_one(p_dst[po + 1u64], c0, c1 + c3, 20i64, 128i64)
+        p_dst[po + 2u64] = adapt_one(p_dst[po + 2u64], c1, c3, 20i64, 128i64)
+    }
+    {
+        let c0 = tc.mv_joint[0]
+        let c1 = tc.mv_joint[1]
+        let c2 = tc.mv_joint[2]
+        let c3 = tc.mv_joint[3]
+        p_dst[P_MV_JOINT] = adapt_one(p_dst[P_MV_JOINT], c0, c1 + c2 + c3, 20i64, 128i64)
+        p_dst[P_MV_JOINT + 1u64] = adapt_one(p_dst[P_MV_JOINT + 1u64], c1, c2 + c3, 20i64, 128i64)
+        p_dst[P_MV_JOINT + 2u64] = adapt_one(p_dst[P_MV_JOINT + 2u64], c2, c3, 20i64, 128i64)
+    }
+    for i in 0u64..2u64 {
+        let mb = P_MV_COMP + i * MVC_STRIDE
+        p_dst[mb + MVC_SIGN] = adapt_one(p_dst[mb + MVC_SIGN], tc.mvc_sign[i * 2u64], tc.mvc_sign[i * 2u64 + 1u64], 20i64, 128i64)
+        let cb = i * 11u64
+        let c0 = tc.mvc_classes[cb]
+        let c1 = tc.mvc_classes[cb + 1u64]
+        let c2 = tc.mvc_classes[cb + 2u64]
+        let c3 = tc.mvc_classes[cb + 3u64]
+        let c4 = tc.mvc_classes[cb + 4u64]
+        let c5 = tc.mvc_classes[cb + 5u64]
+        let c6 = tc.mvc_classes[cb + 6u64]
+        let c7 = tc.mvc_classes[cb + 7u64]
+        let c8 = tc.mvc_classes[cb + 8u64]
+        let c9 = tc.mvc_classes[cb + 9u64]
+        let c10 = tc.mvc_classes[cb + 10u64]
+        let sum = c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9 + c10
+        let cp = mb + MVC_CLASSES
+        p_dst[cp] = adapt_one(p_dst[cp], c0, sum, 20i64, 128i64)
+        sum -= c1
+        p_dst[cp + 1u64] = adapt_one(p_dst[cp + 1u64], c1, sum, 20i64, 128i64)
+        sum -= c2 + c3
+        p_dst[cp + 2u64] = adapt_one(p_dst[cp + 2u64], c2 + c3, sum, 20i64, 128i64)
+        p_dst[cp + 3u64] = adapt_one(p_dst[cp + 3u64], c2, c3, 20i64, 128i64)
+        sum -= c4 + c5
+        p_dst[cp + 4u64] = adapt_one(p_dst[cp + 4u64], c4 + c5, sum, 20i64, 128i64)
+        p_dst[cp + 5u64] = adapt_one(p_dst[cp + 5u64], c4, c5, 20i64, 128i64)
+        sum -= c6
+        p_dst[cp + 6u64] = adapt_one(p_dst[cp + 6u64], c6, sum, 20i64, 128i64)
+        p_dst[cp + 7u64] = adapt_one(p_dst[cp + 7u64], c7 + c8, c9 + c10, 20i64, 128i64)
+        p_dst[cp + 8u64] = adapt_one(p_dst[cp + 8u64], c7, c8, 20i64, 128i64)
+        p_dst[cp + 9u64] = adapt_one(p_dst[cp + 9u64], c9, c10, 20i64, 128i64)
+
+        p_dst[mb + MVC_CLASS0] = adapt_one(p_dst[mb + MVC_CLASS0], tc.mvc_class0[i * 2u64], tc.mvc_class0[i * 2u64 + 1u64], 20i64, 128i64)
+        for j in 0u64..10u64 {
+            let bo = (i * 10u64 + j) * 2u64
+            p_dst[mb + MVC_BITS + j] = adapt_one(p_dst[mb + MVC_BITS + j], tc.mvc_bits[bo], tc.mvc_bits[bo + 1u64], 20i64, 128i64)
+        }
+        for j in 0u64..2u64 {
+            let po = mb + MVC_CLASS0_FP + j * 3u64
+            let co = (i * 2u64 + j) * 4u64
+            let f0 = tc.mvc_class0_fp[co]
+            let f1 = tc.mvc_class0_fp[co + 1u64]
+            let f2 = tc.mvc_class0_fp[co + 2u64]
+            let f3 = tc.mvc_class0_fp[co + 3u64]
+            p_dst[po] = adapt_one(p_dst[po], f0, f1 + f2 + f3, 20i64, 128i64)
+            p_dst[po + 1u64] = adapt_one(p_dst[po + 1u64], f1, f2 + f3, 20i64, 128i64)
+            p_dst[po + 2u64] = adapt_one(p_dst[po + 2u64], f2, f3, 20i64, 128i64)
+        }
+        {
+            let po = mb + MVC_FP
+            let co = i * 4u64
+            let f0 = tc.mvc_fp[co]
+            let f1 = tc.mvc_fp[co + 1u64]
+            let f2 = tc.mvc_fp[co + 2u64]
+            let f3 = tc.mvc_fp[co + 3u64]
+            p_dst[po] = adapt_one(p_dst[po], f0, f1 + f2 + f3, 20i64, 128i64)
+            p_dst[po + 1u64] = adapt_one(p_dst[po + 1u64], f1, f2 + f3, 20i64, 128i64)
+            p_dst[po + 2u64] = adapt_one(p_dst[po + 2u64], f2, f3, 20i64, 128i64)
+        }
+        if highprecisionmvs {
+            p_dst[mb + MVC_CLASS0_HP] = adapt_one(p_dst[mb + MVC_CLASS0_HP], tc.mvc_class0_hp[i * 2u64], tc.mvc_class0_hp[i * 2u64 + 1u64], 20i64, 128i64)
+            p_dst[mb + MVC_HP] = adapt_one(p_dst[mb + MVC_HP], tc.mvc_hp[i * 2u64], tc.mvc_hp[i * 2u64 + 1u64], 20i64, 128i64)
+        }
+    }
+    // y intra modes
+    for i in 0u64..4u64 {
+        let po = P_Y_MODE + i * 9u64
+        let co = i * 10u64
+        adapt_intra_mode_row(mut p_dst, po, tc.y_mode.view_of(), co)
+    }
+    // uv intra modes
+    for i in 0u64..10u64 {
+        let po = P_UV_MODE + i * 9u64
+        let co = i * 10u64
+        adapt_intra_mode_row(mut p_dst, po, tc.uv_mode.view_of(), co)
+    }
+}
+
+priv fn adapt_intra_mode_row(mut p_dst: [u8], po: u64, c: [u32], co: u64) {
+    let c0 = c[co]
+    let c1 = c[co + 1u64]
+    let c2 = c[co + 2u64]
+    let c3 = c[co + 3u64]
+    let c4 = c[co + 4u64]
+    let c5 = c[co + 5u64]
+    let c6 = c[co + 6u64]
+    let c7 = c[co + 7u64]
+    let c8 = c[co + 8u64]
+    let c9 = c[co + 9u64]
+    let sum = c0 + c1 + c3 + c4 + c5 + c6 + c7 + c8 + c9
+    p_dst[po] = adapt_one(p_dst[po], c2, sum, 20i64, 128i64)
+    sum -= c9
+    p_dst[po + 1u64] = adapt_one(p_dst[po + 1u64], c9, sum, 20i64, 128i64)
+    sum -= c0
+    p_dst[po + 2u64] = adapt_one(p_dst[po + 2u64], c0, sum, 20i64, 128i64)
+    let s2 = c1 + c4 + c5
+    sum -= s2
+    p_dst[po + 3u64] = adapt_one(p_dst[po + 3u64], s2, sum, 20i64, 128i64)
+    let s2b = s2 - c1
+    p_dst[po + 4u64] = adapt_one(p_dst[po + 4u64], c1, s2b, 20i64, 128i64)
+    p_dst[po + 5u64] = adapt_one(p_dst[po + 5u64], c4, c5, 20i64, 128i64)
+    sum -= c3
+    p_dst[po + 6u64] = adapt_one(p_dst[po + 6u64], c3, sum, 20i64, 128i64)
+    sum -= c7
+    p_dst[po + 7u64] = adapt_one(p_dst[po + 7u64], c7, sum, 20i64, 128i64)
+    p_dst[po + 8u64] = adapt_one(p_dst[po + 8u64], c6, c8, 20i64, 128i64)
+}
+
+// ---- Motion Vector Prediction & Parsing (exact port of FFmpeg vp9mvs.c) ----
+
+@derive(Copy, Eq)
+pub struct Vp9Mv {
+    pub x: i16
+    pub y: i16
+}
+
+@derive(Copy)
+pub struct Vp9MvRefPair {
+    pub mv0: Vp9Mv
+    pub mv1: Vp9Mv
+    pub ref0: i8
+    pub ref1: i8
+}
+
+pub fn mv_zero() -> Vp9Mv { Vp9Mv { x: 0i16, y: 0i16 } }
+pub fn mv_eq(a: Vp9Mv, b: Vp9Mv) -> bool { a.x == b.x && a.y == b.y }
+
+priv const MV_REF_BLK_OFF: [i8; 208] = [
+    // BS_64x64
+     3i8,-1i8, -1i8, 3i8,  4i8,-1i8, -1i8, 4i8, -1i8,-1i8,  0i8,-1i8, -1i8, 0i8,  6i8,-1i8,
+    // BS_64x32
+     0i8,-1i8, -1i8, 0i8,  4i8,-1i8, -1i8, 2i8, -1i8,-1i8,  0i8,-3i8, -3i8, 0i8,  2i8,-1i8,
+    // BS_32x64
+    -1i8, 0i8,  0i8,-1i8, -1i8, 4i8,  2i8,-1i8, -1i8,-1i8, -3i8, 0i8,  0i8,-3i8, -1i8, 2i8,
+    // BS_32x32
+     1i8,-1i8, -1i8, 1i8,  2i8,-1i8, -1i8, 2i8, -1i8,-1i8,  0i8,-3i8, -3i8, 0i8, -3i8,-3i8,
+    // BS_32x16
+     0i8,-1i8, -1i8, 0i8,  2i8,-1i8, -1i8,-1i8, -1i8, 1i8,  0i8,-3i8, -3i8, 0i8, -3i8,-3i8,
+    // BS_16x32
+    -1i8, 0i8,  0i8,-1i8, -1i8, 2i8, -1i8,-1i8,  1i8,-1i8, -3i8, 0i8,  0i8,-3i8, -3i8,-3i8,
+    // BS_16x16
+     0i8,-1i8, -1i8, 0i8,  1i8,-1i8, -1i8, 1i8, -1i8,-1i8,  0i8,-3i8, -3i8, 0i8, -3i8,-3i8,
+    // BS_16x8
+     0i8,-1i8, -1i8, 0i8,  1i8,-1i8, -1i8,-1i8,  0i8,-2i8, -2i8, 0i8, -2i8,-1i8, -1i8,-2i8,
+    // BS_8x16
+    -1i8, 0i8,  0i8,-1i8, -1i8, 1i8, -1i8,-1i8, -2i8, 0i8,  0i8,-2i8, -1i8,-2i8, -2i8,-1i8,
+    // BS_8x8
+     0i8,-1i8, -1i8, 0i8, -1i8,-1i8,  0i8,-2i8, -2i8, 0i8, -1i8,-2i8, -2i8,-1i8, -2i8,-2i8,
+    // BS_8x4
+     0i8,-1i8, -1i8, 0i8, -1i8,-1i8,  0i8,-2i8, -2i8, 0i8, -1i8,-2i8, -2i8,-1i8, -2i8,-2i8,
+    // BS_4x8
+     0i8,-1i8, -1i8, 0i8, -1i8,-1i8,  0i8,-2i8, -2i8, 0i8, -1i8,-2i8, -2i8,-1i8, -2i8,-2i8,
+    // BS_4x4
+     0i8,-1i8, -1i8, 0i8, -1i8,-1i8,  0i8,-2i8, -2i8, 0i8, -1i8,-2i8, -2i8,-1i8, -2i8,-2i8
+]
+
+@inline(always)
+priv fn clamp_mv(m: Vp9Mv, min_x: i32, max_x: i32, min_y: i32, max_y: i32) -> Vp9Mv {
+    let x = m.x.to_i32()
+    let y = m.y.to_i32()
+    let cx = if x < min_x { min_x } else if x > max_x { max_x } else { x }
+    let cy = if y < min_y { min_y } else if y > max_y { max_y } else { y }
+    Vp9Mv { x: cx.to_i16(), y: cy.to_i16() }
+}
+
+@inline(always)
+priv fn mv_pack(m: Vp9Mv) -> u32 {
+    (m.x.to_u16().to_u32()) | (m.y.to_u16().to_u32() << 16u32)
+}
+
+@inline(always)
+priv fn mv_unpack(v: u32) -> Vp9Mv {
+    Vp9Mv { x: (v & 0xffffu32).to_u16().to_i16(), y: (v >> 16u32).to_u16().to_i16() }
+}
+
+priv const INVALID_MV_PACK: u32 = 0x80008000u32
+
+priv fn try_cand_mv(
+    cand: Vp9Mv
+    sb: i32
+    idx: u32
+    min_x: i32
+    max_x: i32
+    min_y: i32
+    max_y: i32
+    mut mem: u32
+    mut mem_sub8: u32
+) -> (bool, Vp9Mv) {
+    if sb > 0i32 {
+        let cp = mv_pack(cand)
+        if mem_sub8 == INVALID_MV_PACK {
+            let cl = clamp_mv(cand, min_x, max_x, min_y, max_y)
+            let m = mv_pack(cl)
+            if m != mem { return (true, cl) }
+            mem_sub8 = cp
+        } else if mem_sub8 != cp {
+            let cl = clamp_mv(cand, min_x, max_x, min_y, max_y)
+            let m = mv_pack(cl)
+            if m != mem { return (true, cl) }
+            return (true, mv_zero())
+        }
+        (false, mv_zero())
+    } else {
+        let m = mv_pack(cand)
+        if idx == 0u32 {
+            return (true, clamp_mv(cand, min_x, max_x, min_y, max_y))
+        } else if mem == INVALID_MV_PACK {
+            mem = m
+        } else if m != mem {
+            return (true, clamp_mv(cand, min_x, max_x, min_y, max_y))
+        }
+        (false, mv_zero())
+    }
+}
+
+pub fn find_ref_mvs(
+    bs: u32
+    row: i32
+    col: i32
+    row7: i32
+    tile_col_start: i32
+    cols: i32
+    rows: i32
+    sb_cols8: u64
+    min_x: i32
+    max_x: i32
+    min_y: i32
+    max_y: i32
+    cur_mvs: [Vp9MvRefPair]
+    ref_mvs: [Vp9MvRefPair]
+    use_last_frame_mvs: bool
+    signbias: [u8; 3]
+    above_mv_ctx: [Vp9Mv] // [sb_cols*16 * 2] -> (col*2 + k)*2 + z
+    left_mv_ctx: [Vp9Mv]  // [16 * 2] -> (row7*2 + k)*2 + z
+    b_mv: [Vp9Mv; 8]      // b_mv[sb*2 + z]
+    ref_id: i8
+    z: u64
+    idx: u32
+    sb: i32
+) -> Vp9Mv {
+    let mem = INVALID_MV_PACK
+    let mem_sub8 = INVALID_MV_PACK
+
+    if sb >= 0i32 {
+        if sb == 2i32 || sb == 1i32 {
+            let m = mv_pack(b_mv[z])
+            if idx == 0u32 { return b_mv[z] }
+            else if mem == INVALID_MV_PACK { mem = m }
+            else if m != mem { return b_mv[z] }
+        } else if sb == 3i32 {
+            let cands = [b_mv[4u64 + z], b_mv[2u64 + z], b_mv[z]]
+            for ci in 0u64..3u64 {
+                let m = mv_pack(cands[ci])
+                if idx == 0u32 { return cands[ci] }
+                else if mem == INVALID_MV_PACK { mem = m }
+                else if m != mem { return cands[ci] }
+            }
+        }
+        if row > 0i32 {
+            let p = cur_mvs[(row - 1i32).to_u64() * sb_cols8 + col.to_u64()]
+            let aidx = (2u64 * col.to_u64() + (sb & 1i32).to_u64()) * 2u64
+            if p.ref0 == ref_id {
+                let (done, out) = try_cand_mv(above_mv_ctx[aidx], sb, idx, min_x, max_x, min_y, max_y, mut mem, mut mem_sub8)
+                if done { return out }
+            } else if p.ref1 == ref_id {
+                let (done, out) = try_cand_mv(above_mv_ctx[aidx + 1u64], sb, idx, min_x, max_x, min_y, max_y, mut mem, mut mem_sub8)
+                if done { return out }
+            }
+        }
+        if col > tile_col_start {
+            let p = cur_mvs[row.to_u64() * sb_cols8 + (col - 1i32).to_u64()]
+            let lidx = (2u64 * row7.to_u64() + (sb >> 1i32).to_u64()) * 2u64
+            if p.ref0 == ref_id {
+                let (done, out) = try_cand_mv(left_mv_ctx[lidx], sb, idx, min_x, max_x, min_y, max_y, mut mem, mut mem_sub8)
+                if done { return out }
+            } else if p.ref1 == ref_id {
+                let (done, out) = try_cand_mv(left_mv_ctx[lidx + 1u64], sb, idx, min_x, max_x, min_y, max_y, mut mem, mut mem_sub8)
+                if done { return out }
+            }
+        }
+    }
+
+    let start_i: u64 = if sb >= 0i32 { 2u64 } else { 0u64 }
+    let off_base = bs.to_u64() * 16u64
+    for i in start_i..8u64 {
+        let c = MV_REF_BLK_OFF[off_base + i * 2u64].to_i32() + col
+        let r = MV_REF_BLK_OFF[off_base + i * 2u64 + 1u64].to_i32() + row
+        if c >= tile_col_start && c < cols && r >= 0i32 && r < rows {
+            let p = cur_mvs[r.to_u64() * sb_cols8 + c.to_u64()]
+            if p.ref0 == ref_id {
+                let (done, out) = try_cand_mv(p.mv0, sb, idx, min_x, max_x, min_y, max_y, mut mem, mut mem_sub8)
+                if done { return out }
+            } else if p.ref1 == ref_id {
+                let (done, out) = try_cand_mv(p.mv1, sb, idx, min_x, max_x, min_y, max_y, mut mem, mut mem_sub8)
+                if done { return out }
+            }
+        }
+    }
+
+    if use_last_frame_mvs && ref_mvs.len() > 0u64 {
+        let p = ref_mvs[row.to_u64() * sb_cols8 + col.to_u64()]
+        if p.ref0 == ref_id {
+            let (done, out) = try_cand_mv(p.mv0, sb, idx, min_x, max_x, min_y, max_y, mut mem, mut mem_sub8)
+            if done { return out }
+        } else if p.ref1 == ref_id {
+            let (done, out) = try_cand_mv(p.mv1, sb, idx, min_x, max_x, min_y, max_y, mut mem, mut mem_sub8)
+            if done { return out }
+        }
+    }
+
+    let sb_ref = signbias[ref_id.to_u64()]
+    for i in 0u64..8u64 {
+        let c = MV_REF_BLK_OFF[off_base + i * 2u64].to_i32() + col
+        let r = MV_REF_BLK_OFF[off_base + i * 2u64 + 1u64].to_i32() + row
+        if c >= tile_col_start && c < cols && r >= 0i32 && r < rows {
+            let p = cur_mvs[r.to_u64() * sb_cols8 + c.to_u64()]
+            if p.ref0 != ref_id && p.ref0 >= 0i8 {
+                let cand = if signbias[p.ref0.to_u64()] != sb_ref { Vp9Mv { x: -p.mv0.x, y: -p.mv0.y } } else { p.mv0 }
+                let (done, out) = try_cand_mv(cand, sb, idx, min_x, max_x, min_y, max_y, mut mem, mut mem_sub8)
+                if done { return out }
+            }
+            if p.ref1 != ref_id && p.ref1 >= 0i8 && !mv_eq(p.mv0, p.mv1) {
+                let cand = if signbias[p.ref1.to_u64()] != sb_ref { Vp9Mv { x: -p.mv1.x, y: -p.mv1.y } } else { p.mv1 }
+                let (done, out) = try_cand_mv(cand, sb, idx, min_x, max_x, min_y, max_y, mut mem, mut mem_sub8)
+                if done { return out }
+            }
+        }
+    }
+
+    if use_last_frame_mvs && ref_mvs.len() > 0u64 {
+        let p = ref_mvs[row.to_u64() * sb_cols8 + col.to_u64()]
+        if p.ref0 != ref_id && p.ref0 >= 0i8 {
+            let cand = if signbias[p.ref0.to_u64()] != sb_ref { Vp9Mv { x: -p.mv0.x, y: -p.mv0.y } } else { p.mv0 }
+            let (done, out) = try_cand_mv(cand, sb, idx, min_x, max_x, min_y, max_y, mut mem, mut mem_sub8)
+            if done { return out }
+        }
+        if p.ref1 != ref_id && p.ref1 >= 0i8 && !mv_eq(p.mv0, p.mv1) {
+            let cand = if signbias[p.ref1.to_u64()] != sb_ref { Vp9Mv { x: -p.mv1.x, y: -p.mv1.y } } else { p.mv1 }
+            let (done, out) = try_cand_mv(cand, sb, idx, min_x, max_x, min_y, max_y, mut mem, mut mem_sub8)
+            if done { return out }
+        }
+    }
+
+    clamp_mv(mv_zero(), min_x, max_x, min_y, max_y)
+}
+
+priv fn read_mv_component(mut rac: VpxRac, data: [u8], probs: [u8], mut tc: TileCounts, idx: u64, hp: bool) -> i32 {
+    let mb = P_MV_COMP + idx * MVC_STRIDE
+    let sign = rac_get_prob(mut rac, data, probs[mb + MVC_SIGN])
+    let c = rac_get_tree(mut rac, data, bffmpeg.avcodec.vp9_data.MV_CLASS_TREE, probs, mb + MVC_CLASSES)
+    tc.mvc_sign[idx * 2u64 + sign.to_u64()] += 1u32
+    tc.mvc_classes[idx * 11u64 + c.to_u64()] += 1u32
+
+    let n: i32 = 0i32
+    if c != 0i32 {
+        for m in 0u64..c.to_u64() {
+            let bit = rac_get_prob(mut rac, data, probs[mb + MVC_BITS + m])
+            n = n | (bit.to_i32() << m.to_i32())
+            tc.mvc_bits[(idx * 10u64 + m) * 2u64 + bit.to_u64()] += 1u32
+        }
+        n = n << 3i32
+        let fp = rac_get_tree(mut rac, data, bffmpeg.avcodec.vp9_data.MV_FP_TREE, probs, mb + MVC_FP)
+        n = n | (fp << 1i32)
+        tc.mvc_fp[idx * 4u64 + fp.to_u64()] += 1u32
+        if hp {
+            let bit = rac_get_prob(mut rac, data, probs[mb + MVC_HP])
+            tc.mvc_hp[idx * 2u64 + bit.to_u64()] += 1u32
+            n = n | bit.to_i32()
+        } else {
+            n = n | 1i32
+            tc.mvc_hp[idx * 2u64 + 1u64] += 1u32
+        }
+        n += 8i32 << c
+    } else {
+        let c0 = rac_get_prob(mut rac, data, probs[mb + MVC_CLASS0])
+        tc.mvc_class0[idx * 2u64 + c0.to_u64()] += 1u32
+        let fp = rac_get_tree(mut rac, data, bffmpeg.avcodec.vp9_data.MV_FP_TREE, probs, mb + MVC_CLASS0_FP + c0.to_u64() * 3u64)
+        tc.mvc_class0_fp[(idx * 2u64 + c0.to_u64()) * 4u64 + fp.to_u64()] += 1u32
+        n = (c0.to_i32() << 3i32) | (fp << 1i32)
+        if hp {
+            let bit = rac_get_prob(mut rac, data, probs[mb + MVC_CLASS0_HP])
+            tc.mvc_class0_hp[idx * 2u64 + bit.to_u64()] += 1u32
+            n = n | bit.to_i32()
+        } else {
+            n = n | 1i32
+            tc.mvc_class0_hp[idx * 2u64 + 1u64] += 1u32
+        }
+    }
+    if sign != 0u32 { -(n + 1i32) } else { n + 1i32 }
+}
+
+priv fn round_mv_lp(m: Vp9Mv) -> Vp9Mv {
+    let x = m.x.to_i32()
+    let y = m.y.to_i32()
+    if (y & 1i32) != 0i32 {
+        if y < 0i32 { y += 1i32 } else { y -= 1i32 }
+    }
+    if (x & 1i32) != 0i32 {
+        if x < 0i32 { x += 1i32 } else { x -= 1i32 }
+    }
+    Vp9Mv { x: x.to_i16(), y: y.to_i16() }
+}
+
+@overflow(wrap)
+pub fn fill_mv(
+    mut rac: VpxRac
+    data: [u8]
+    probs: [u8]
+    mut tc: TileCounts
+    highprecisionmvs: bool
+    comp: bool
+    ref0: u8
+    ref1: u8
+    bs: u32
+    row: i32
+    col: i32
+    row7: i32
+    tile_col_start: i32
+    cols: i32
+    rows: i32
+    sb_cols8: u64
+    min_x: i32
+    max_x: i32
+    min_y: i32
+    max_y: i32
+    cur_mvs: [Vp9MvRefPair]
+    ref_mvs: [Vp9MvRefPair]
+    use_last_frame_mvs: bool
+    signbias: [u8; 3]
+    above_mv_ctx: [Vp9Mv]
+    left_mv_ctx: [Vp9Mv]
+    b_mv: [Vp9Mv; 8]
+    mode: u8
+    sb: i32
+) -> (Vp9Mv, Vp9Mv) {
+    if mode == ZEROMV {
+        return (mv_zero(), mv_zero())
+    }
+    let idx: u32 = if mode == NEARMV { 1u32 } else { 0u32 }
+    let sb_arg: i32 = if mode == NEWMV { -1i32 } else { sb }
+
+    let m0 = find_ref_mvs(
+        bs, row, col, row7, tile_col_start, cols, rows, sb_cols8,
+        min_x, max_x, min_y, max_y, cur_mvs, ref_mvs, use_last_frame_mvs,
+        signbias, above_mv_ctx, left_mv_ctx, b_mv, ref0.to_i8(), 0u64, idx, sb_arg
+    )
+    let ax0 = if m0.x < 0i16 { -m0.x.to_i32() } else { m0.x.to_i32() }
+    let ay0 = if m0.y < 0i16 { -m0.y.to_i32() } else { m0.y.to_i32() }
+    let hp0 = highprecisionmvs && ax0 < 64i32 && ay0 < 64i32
+    if (mode == NEWMV || sb == -1i32) && !hp0 {
+        m0 = round_mv_lp(m0)
+    }
+    if mode == NEWMV {
+        let j = rac_get_tree(mut rac, data, bffmpeg.avcodec.vp9_data.MV_JOINT_TREE, probs, P_MV_JOINT)
+        tc.mv_joint[j.to_u64()] += 1u32
+        if j >= 2i32 {
+            let dy = read_mv_component(mut rac, data, probs, mut tc, 0u64, hp0)
+            m0.y = (m0.y.to_i32() + dy).to_i16()
+        }
+        if (j & 1i32) != 0i32 {
+            let dx = read_mv_component(mut rac, data, probs, mut tc, 1u64, hp0)
+            m0.x = (m0.x.to_i32() + dx).to_i16()
+        }
+    }
+
+    let m1 = mv_zero()
+    if comp {
+        m1 = find_ref_mvs(
+            bs, row, col, row7, tile_col_start, cols, rows, sb_cols8,
+            min_x, max_x, min_y, max_y, cur_mvs, ref_mvs, use_last_frame_mvs,
+            signbias, above_mv_ctx, left_mv_ctx, b_mv, ref1.to_i8(), 1u64, idx, sb_arg
+        )
+        let ax1 = if m1.x < 0i16 { -m1.x.to_i32() } else { m1.x.to_i32() }
+        let ay1 = if m1.y < 0i16 { -m1.y.to_i32() } else { m1.y.to_i32() }
+        let hp1 = highprecisionmvs && ax1 < 64i32 && ay1 < 64i32
+        if (mode == NEWMV || sb == -1i32) && !hp1 {
+            m1 = round_mv_lp(m1)
+        }
+        if mode == NEWMV {
+            let j = rac_get_tree(mut rac, data, bffmpeg.avcodec.vp9_data.MV_JOINT_TREE, probs, P_MV_JOINT)
+            tc.mv_joint[j.to_u64()] += 1u32
+            if j >= 2i32 {
+                let dy = read_mv_component(mut rac, data, probs, mut tc, 0u64, hp1)
+                m1.y = (m1.y.to_i32() + dy).to_i16()
+            }
+            if (j & 1i32) != 0i32 {
+                let dx = read_mv_component(mut rac, data, probs, mut tc, 1u64, hp1)
+                m1.x = (m1.x.to_i32() + dx).to_i16()
+            }
+        }
+    }
+    (m0, m1)
+}

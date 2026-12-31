@@ -837,9 +837,13 @@ pub fn encode_vp9_frame(frame: bffmpeg.avutil.frame.VideoFrame, base_q: u32) -> 
     std.bytes.Bytes.into_vec(move out)
 }
 
-// ---- VP9 Keyframe Decoder ----
+// ---- VP9 Decoder (delegates to full Profiles 0-3 decoder in avcodec/vp9_dec.blood) ----
 
 pub fn decode_vp9_frame(pkt: [u8]) -> bffmpeg.avutil.frame.VideoFrame fails { bffmpeg.avutil.error.AvError } {
+    bffmpeg.avcodec.vp9_dec.decode_vp9_single(pkt)?
+}
+
+priv fn _legacy_decode_vp9_frame(pkt: [u8]) -> bffmpeg.avutil.frame.VideoFrame fails { bffmpeg.avutil.error.AvError } {
     if pkt.len() < 12u64 {
         fail bffmpeg.avutil.error.AvError.Truncated { msg: "truncated VP9 frame" }
     }

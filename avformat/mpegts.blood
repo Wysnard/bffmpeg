@@ -13,6 +13,7 @@ pub const PID_AUDIO: u16 = 0x0101u16
 
 pub const STREAM_TYPE_MP3: u8 = 0x03u8
 pub const STREAM_TYPE_AAC: u8 = 0x0fu8
+pub const STREAM_TYPE_AAC_LATM: u8 = 0x11u8
 pub const STREAM_TYPE_H264: u8 = 0x1bu8
 
 pub fn is_mpegts(data: [u8]) -> bool {
@@ -331,7 +332,7 @@ pub fn demux_mpegts(data: [u8]) -> TsDemuxResult fails { bffmpeg.avutil.error.Av
                     let esil = (((sec[j + 3u64] & 0x0fu8).to_u64() << 8u64) | sec[j + 4u64].to_u64())
                     if stype == STREAM_TYPE_H264 || stype == 0x02u8 || stype == 0x24u8 {
                         if video_pid == 0xffffu16 { video_pid = epid; video_type = stype }
-                    } else if stype == STREAM_TYPE_AAC || stype == STREAM_TYPE_MP3 || stype == 0x04u8 {
+                    } else if stype == STREAM_TYPE_AAC || stype == STREAM_TYPE_AAC_LATM || stype == STREAM_TYPE_MP3 || stype == 0x04u8 {
                         if audio_pid == 0xffffu16 { audio_pid = epid; audio_type = stype }
                     }
                     j += 5u64 + esil

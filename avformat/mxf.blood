@@ -1,0 +1,100 @@
+namespace bffmpeg.avformat.mxf
+
+// Lightweight Pure-Blood MXF (SMPTE 377M / 379M) KLV Demuxer.
+// Extracts video essence element packets (H.264 / AVC / XAVC) from frame-wrapped MXF files.
+
+priv const MXF_KEY_PREFIX: [u8; 4] = [0x06u8, 0x0eu8, 0x2bu8, 0x34u8]
+
+priv const MXF_HEADER_PART_PREFIX: [u8; 14] = [
+    0x06u8, 0x0eu8, 0x2bu8, 0x34u8,
+    0x02u8, 0x05u8, 0x01u8, 0x01u8,
+    0x0du8, 0x01u8, 0x02u8, 0x01u8,
+    0x01u8, 0x02u8,
+]
+
+priv const MXF_PIC_ESSENCE_PREFIX: [u8; 13] = [
+    0x06u8, 0x0eu8, 0x2bu8, 0x34u8,
+    0x01u8, 0x02u8, 0x01u8, 0x01u8,
+    0x0du8, 0x01u8, 0x03u8, 0x01u8,
+    0x15u8,
+]
+
+pub fn is_mxf(head: [u8]) -> bool {
+    let n = head.len()
+    if n < 14u64 { return false }
+    let lim = if n > 4096u64 { 4096u64 } else { n }
+    let i: u64 = 0u64
+    while i + 14u64 <= lim {
+        if head[i] == 0x06u8 && head[i + 1u64] == 0x0eu8 && head[i + 2u64] == 0x2bu8 && head[i + 3u64] == 0x34u8 {
+            let ok = true
+            for k in 4u64..14u64 {
+                if head[i + k] != MXF_HEADER_PART_PREFIX[k] {
+                    ok = false
+                    break
+                }
+            }
+            if ok { return true }
+        }
+        i += 1u64
+    }
+    return false
+}
+
+priv fn match_prefix(data: [u8], pos: u64, pref: [u8]) -> bool {
+    if pos + pref.len() > data.len() { return false }
+    for k in 0u64..pref.len() {
+        if data[pos + k] != pref[k] { return false }
+    }
+    return true
+}
+
+pub fn extract_mxf_video_packets(data: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let n = data.len()
+    // Find first KLV key (skip optional run-in up to 65536 bytes)
+    let pos: u64 = 0u64
+    let runin_lim = if n > 65536u64 { 65536u64 } else { n }
+    let found = false
+    while pos + 17u64 <= runin_lim {
+        if match_prefix(data, pos, MXF_KEY_PREFIX) {
+            found = true
+            break
+        }
+        pos += 1u64
+    }
+    if !found { return out }
+
+    while pos + 17u64 <= n {
+        if !match_prefix(data, pos, MXF_KEY_PREFIX) {
+            // Resync to next KLV key
+            pos += 1u64
+            while pos + 17u64 <= n && !match_prefix(data, pos, MXF_KEY_PREFIX) {
+                pos += 1u64
+            }
+            if pos + 17u64 > n { break }
+        }
+        let is_pic = match_prefix(data, pos, MXF_PIC_ESSENCE_PREFIX)
+        let p = pos + 16u64
+        let b = data[p]
+        p += 1u64
+        let vlen: u64 = 0u64
+        if (b & 0x80u8) != 0u8 {
+            let nlen = (b & 0x7fu8).to_u64()
+            if nlen == 0u64 || nlen > 8u64 || p + nlen > n { break }
+            for k in 0u64..nlen {
+                vlen = (vlen << 8u64) | data[p + k].to_u64()
+            }
+            p += nlen
+        } else {
+            vlen = b.to_u64()
+        }
+        let avail = if p <= n { n - p } else { 0u64 }
+        let take = if vlen <= avail { vlen } else { avail }
+        if is_pic && take > 0u64 {
+            out.push(data[p..(p + take)].to_vec())
+        }
+        if vlen > avail { break }
+        pos = p + vlen
+    }
+    return out
+}

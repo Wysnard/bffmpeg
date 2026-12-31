@@ -68,14 +68,18 @@ priv fn dequant_factor(qp: i32, idx: u64) -> i32 {
 // ---- Annex-B / RBSP / Exp-Golomb Helpers ----
 
 pub fn is_annexb_h264(head: [u8]) -> bool {
-    if head.len() < 5u64 { return false }
-    if head[0] == 0u8 && head[1] == 0u8 && head[2] == 0u8 && head[3] == 1u8 {
-        let nt = head[4] & 0x1fu8
-        return nt == 7u8 || nt == 8u8 || nt == 5u8 || nt == 1u8 || nt == 6u8 || nt == 9u8
+    let n = head.len()
+    let i: u64 = 0u64
+    while i + 4u64 <= n && head[i] == 0u8 && head[i + 1u64] == 0u8 && head[i + 2u64] == 0u8 && head[i + 3u64] == 0u8 {
+        i += 1u64
     }
-    if head[0] == 0u8 && head[1] == 0u8 && head[2] == 1u8 {
-        let nt = head[3] & 0x1fu8
-        return nt == 7u8 || nt == 8u8 || nt == 5u8 || nt == 1u8 || nt == 6u8 || nt == 9u8
+    if i + 5u64 <= n && head[i] == 0u8 && head[i + 1u64] == 0u8 && head[i + 2u64] == 0u8 && head[i + 3u64] == 1u8 {
+        let nt = head[i + 4u64] & 0x1fu8
+        return (nt >= 1u8 && nt <= 15u8)
+    }
+    if i + 4u64 <= n && head[i] == 0u8 && head[i + 1u64] == 0u8 && head[i + 2u64] == 1u8 {
+        let nt = head[i + 3u64] & 0x1fu8
+        return (nt >= 1u8 && nt <= 15u8)
     }
     false
 }
@@ -1294,51 +1298,91 @@ priv fn finalize_h264_frame(
 // ---- H.264 Decoder ----
 
 // Parse SPS/PPS NALUs and NALU length-prefix size from an MP4 `stsd` fullbox payload containing `avcC`.
-pub fn parse_avcc_from_stsd(stsd: [u8]) -> (u64, Vec<Vec<u8>>) fails { bffmpeg.avutil.error.AvError } {
-    // Search for child box "avcC" inside the sample entry (after 8-byte stsd header + 86-byte VisualSampleEntry)
-    let n = stsd.len()
-    let avcc_start: u64 = 0u64
-    let avcc_end: u64 = 0u64
-    let pos: u64 = 94u64
-    while pos + 8u64 <= n {
-        let bsz = (stsd[pos].to_u64() << 24u64) | (stsd[pos + 1u64].to_u64() << 16u64) | (stsd[pos + 2u64].to_u64() << 8u64) | stsd[pos + 3u64].to_u64()
-        if bsz < 8u64 || pos + bsz > n { break }
-        if stsd[pos + 4u64] == 'a' && stsd[pos + 5u64] == 'v' && stsd[pos + 6u64] == 'c' && stsd[pos + 7u64] == 'C' {
-            avcc_start = pos + 8u64
-            avcc_end = pos + bsz
-            break
-        }
-        pos += bsz
-    }
-    if avcc_start == 0u64 || avcc_end < avcc_start + 7u64 {
-        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "MP4 H.264 track missing avcC decoder configuration" }
-    }
-    let nal_len_size = ((stsd[avcc_start + 4u64] & 3u8) + 1u8).to_u64()
-    let p = avcc_start + 5u64
-    let num_sps = (stsd[p] & 0x1fu8).to_u64()
+pub struct AvccEntry {
+    pub nal_len_size: u64
+    pub nalus: Vec<Vec<u8>>
+}
+
+priv fn parse_avcc_bytes_opt(avcc: [u8]) -> Option<(u64, Vec<Vec<u8>>)> {
+    let n = avcc.len()
+    if n < 7u64 { return .None }
+    let nal_len_size = ((avcc[4u64] & 3u8) + 1u8).to_u64()
+    let p: u64 = 5u64
+    let num_sps = (avcc[p] & 0x1fu8).to_u64()
     p += 1u64
     let nalus: Vec<Vec<u8>> = []
     for _ in 0u64..num_sps {
-        if p + 2u64 > avcc_end { break }
-        let slen = (stsd[p].to_u64() << 8u64) | stsd[p + 1u64].to_u64()
+        if p + 2u64 > n { break }
+        let slen = (avcc[p].to_u64() << 8u64) | avcc[p + 1u64].to_u64()
         p += 2u64
-        if p + slen > avcc_end { break }
-        nalus.push(stsd[p..(p + slen)].to_vec())
+        if p + slen > n { break }
+        nalus.push(avcc[p..(p + slen)].to_vec())
         p += slen
     }
-    if p < avcc_end {
-        let num_pps = stsd[p].to_u64()
+    if p < n {
+        let num_pps = avcc[p].to_u64()
         p += 1u64
         for _ in 0u64..num_pps {
-            if p + 2u64 > avcc_end { break }
-            let plen = (stsd[p].to_u64() << 8u64) | stsd[p + 1u64].to_u64()
+            if p + 2u64 > n { break }
+            let plen = (avcc[p].to_u64() << 8u64) | avcc[p + 1u64].to_u64()
             p += 2u64
-            if p + plen > avcc_end { break }
-            nalus.push(stsd[p..(p + plen)].to_vec())
+            if p + plen > n { break }
+            nalus.push(avcc[p..(p + plen)].to_vec())
             p += plen
         }
     }
-    (nal_len_size, nalus)
+    .Some((nal_len_size, nalus))
+}
+
+pub fn parse_avcc_bytes(avcc: [u8]) -> (u64, Vec<Vec<u8>>) fails { bffmpeg.avutil.error.AvError } {
+    let .Some(res) = parse_avcc_bytes_opt(avcc) else {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "truncated avcC decoder configuration" }
+    }
+    res
+}
+
+priv fn find_avcc_in_entry(stsd: [u8], entry_start: u64, entry_end: u64) -> Option<(u64, Vec<Vec<u8>>)> {
+    let pos = entry_start + 86u64
+    while pos + 8u64 <= entry_end {
+        let bsz = (stsd[pos].to_u64() << 24u64) | (stsd[pos + 1u64].to_u64() << 16u64) | (stsd[pos + 2u64].to_u64() << 8u64) | stsd[pos + 3u64].to_u64()
+        if bsz < 8u64 || pos + bsz > entry_end { break }
+        if stsd[pos + 4u64] == 'a' && stsd[pos + 5u64] == 'v' && stsd[pos + 6u64] == 'c' && stsd[pos + 7u64] == 'C' {
+            let body = stsd[(pos + 8u64)..(pos + bsz)]
+            return parse_avcc_bytes_opt(body)
+        }
+        pos += bsz
+    }
+    .None
+}
+
+pub fn parse_all_avcc_from_stsd(stsd: [u8]) -> Vec<AvccEntry> fails { bffmpeg.avutil.error.AvError } {
+    let n = stsd.len()
+    let entries: Vec<AvccEntry> = []
+    if n < 16u64 {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "MP4 H.264 track missing avcC decoder configuration" }
+    }
+    let count = (stsd[4u64].to_u64() << 24u64) | (stsd[5u64].to_u64() << 16u64) | (stsd[6u64].to_u64() << 8u64) | stsd[7u64].to_u64()
+    let pos: u64 = 8u64
+    for _ in 0u64..count {
+        if pos + 8u64 > n { break }
+        let esz = (stsd[pos].to_u64() << 24u64) | (stsd[pos + 1u64].to_u64() << 16u64) | (stsd[pos + 2u64].to_u64() << 8u64) | stsd[pos + 3u64].to_u64()
+        if esz < 8u64 || pos + esz > n { break }
+        if find_avcc_in_entry(stsd, pos, pos + esz) is .Some((nls, nalus)) {
+            entries.push(AvccEntry { nal_len_size: nls, nalus })
+        } else {
+            entries.push(AvccEntry { nal_len_size: 4u64, nalus: [] })
+        }
+        pos += esz
+    }
+    if entries.len() == 0u64 {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "MP4 H.264 track missing avcC decoder configuration" }
+    }
+    entries
+}
+
+pub fn parse_avcc_from_stsd(stsd: [u8]) -> (u64, Vec<Vec<u8>>) fails { bffmpeg.avutil.error.AvError } {
+    let entries = parse_all_avcc_from_stsd(stsd)?
+    (entries[0u64].nal_len_size, entries[0u64].nalus.clone())
 }
 
 // Append length-prefixed AVCC sample NALUs into `nalus`.
@@ -1363,6 +1407,10 @@ pub fn decode_annexb(data: [u8]) -> Vec<bffmpeg.avutil.frame.VideoFrame> fails {
 }
 
 pub fn decode_nalus(nalus: Vec<Vec<u8>>) -> Vec<bffmpeg.avutil.frame.VideoFrame> fails { bffmpeg.avutil.error.AvError } {
+    return bffmpeg.avcodec.h264_dec.h264_decode_nalus(nalus)?
+}
+
+priv fn _legacy_decode_nalus(nalus: Vec<Vec<u8>>) -> Vec<bffmpeg.avutil.frame.VideoFrame> fails { bffmpeg.avutil.error.AvError } {
     let sps_opt: Option<H264Sps> = .None
     let pps_opt: Option<H264Pps> = .None
     let frames: Vec<bffmpeg.avutil.frame.VideoFrame> = []

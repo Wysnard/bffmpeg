@@ -103,6 +103,56 @@ priv fn eq_fourcc(d: [u8], off: u64, a: u8, b: u8, c: u8, e: u8) -> bool {
     d[off] == a && d[off + 1u64] == b && d[off + 2u64] == c && d[off + 3u64] == e
 }
 
+// Extract raw AudioSpecificConfig (tag 0x05) bytes from an mp4a stsd_payload.
+pub fn extract_esds_asc(stsd: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if stsd.len() < 44u64 { return out }
+    let entry_start: u64 = 8u64
+    let be = stsd.len()
+    let child = entry_start + 36u64
+    while child + 8u64 <= be {
+        let .Some(cb) = next_box(stsd, child, be) else { break }
+        if eq_fourcc(stsd, cb.kind_off, 'e', 's', 'd', 's') && cb.body_start + 4u64 < cb.box_end {
+            let ep = cb.body_start + 4u64
+            let eend = cb.box_end
+            while ep + 2u64 < eend {
+                let tag = stsd[ep]
+                ep += 1u64
+                let dlen: u64 = 0u64
+                let k: u64 = 0u64
+                while k < 4u64 && ep < eend {
+                    let byte = stsd[ep]
+                    ep += 1u64
+                    dlen = (dlen << 7u64) | (byte & 0x7fu8).to_u64()
+                    k += 1u64
+                    if (byte & 0x80u8) == 0u8 { break }
+                }
+                if tag == 0x03u8 && ep + 3u64 <= eend {
+                    let flags = stsd[ep + 2u64]
+                    ep += 3u64
+                    if (flags & 0x80u8) != 0u8 && ep + 2u64 <= eend { ep += 2u64 }
+                    if (flags & 0x40u8) != 0u8 && ep < eend {
+                        let ulen = stsd[ep].to_u64()
+                        ep += 1u64 + ulen
+                    }
+                    if (flags & 0x20u8) != 0u8 && ep + 2u64 <= eend { ep += 2u64 }
+                } else if tag == 0x04u8 && ep + 13u64 <= eend {
+                    ep += 13u64
+                } else if tag == 0x05u8 && ep < eend {
+                    let avail = eend - ep
+                    let take = if dlen < avail { dlen } else { avail }
+                    for i in 0u64..take { out.push(stsd[ep + i]) }
+                    return out
+                } else {
+                    ep += dlen
+                }
+            }
+        }
+        child = cb.box_end
+    }
+    out
+}
+
 @derive(Copy)
 priv struct BoxSpan {
     pub kind_off: u64

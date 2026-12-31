@@ -1,0 +1,1346 @@
+namespace bffmpeg.avcodec.h264_dec
+
+// H.264 / AVC DSP Kernels: 4x4 & 8x8 IDCT, Hadamard DC (4x4, 2x2, 2x4), Lossless Bypass,
+// Intra Prediction (4x4, 8x8 low-pass, 16x16, Chroma 8x8 / 8x16 / 16x16),
+// 1/4-pel Luma MC, 1/8-pel Chroma MC, Weighted Prediction, and Deblocking Filter Edges.
+// Generic over 8-bit..10-bit+ using u16 pixel buffers (matches FFmpeg n6.1.1 templates).
+
+// ============================================================
+// 1. Inverse Transforms (FFmpeg h264idct_template.c)
+// ============================================================
+
+// 4x4 IDCT on raster-ordered block[0..15] (row*4 + col), adds to dst and clips to [0, bd_max].
+pub fn h264_idct4_add(
+    mut dst: Vec<u16>,
+    dst_off: u64,
+    stride: u64,
+    blk: [i32; 16],
+    bd_max: i32,
+) {
+    let tmp: [i32; 16] = [0; 16]
+    // Horizontal pass (rows)
+    for r in 0u64..4u64 {
+        let b = r * 4u64
+        let c0 = blk[b + 0u64] + if r == 0u64 { 32 } else { 0 }
+        let c1 = blk[b + 1u64]
+        let c2 = blk[b + 2u64]
+        let c3 = blk[b + 3u64]
+        let z0 = c0 + c2
+        let z1 = c0 - c2
+        let z2 = (c1 >> 1) - c3
+        let z3 = c1 + (c3 >> 1)
+        tmp[b + 0u64] = z0 + z3
+        tmp[b + 1u64] = z1 + z2
+        tmp[b + 2u64] = z1 - z2
+        tmp[b + 3u64] = z0 - z3
+    }
+    // Vertical pass (cols)
+    for c in 0u64..4u64 {
+        let t0 = tmp[0u64 + c]
+        let t1 = tmp[4u64 + c]
+        let t2 = tmp[8u64 + c]
+        let t3 = tmp[12u64 + c]
+        let z0 = t0 + t2
+        let z1 = t0 - t2
+        let z2 = (t1 >> 1) - t3
+        let z3 = t1 + (t3 >> 1)
+        dst[dst_off + 0u64 * stride + c] = h264_iclip(dst[dst_off + 0u64 * stride + c].to_i32() + ((z0 + z3) >> 6), 0, bd_max).to_u16()
+        dst[dst_off + 1u64 * stride + c] = h264_iclip(dst[dst_off + 1u64 * stride + c].to_i32() + ((z1 + z2) >> 6), 0, bd_max).to_u16()
+        dst[dst_off + 2u64 * stride + c] = h264_iclip(dst[dst_off + 2u64 * stride + c].to_i32() + ((z1 - z2) >> 6), 0, bd_max).to_u16()
+        dst[dst_off + 3u64 * stride + c] = h264_iclip(dst[dst_off + 3u64 * stride + c].to_i32() + ((z0 - z3) >> 6), 0, bd_max).to_u16()
+    }
+}
+
+pub fn h264_idct4_dc_add(
+    mut dst: Vec<u16>,
+    dst_off: u64,
+    stride: u64,
+    dc_in: i32,
+    bd_max: i32,
+) {
+    let dc = (dc_in + 32) >> 6
+    for y in 0u64..4u64 {
+        let row = dst_off + y * stride
+        for x in 0u64..4u64 {
+            dst[row + x] = h264_iclip(dst[row + x].to_i32() + dc, 0, bd_max).to_u16()
+        }
+    }
+}
+
+// 8x8 IDCT on raster-ordered block[0..63] (row*8 + col), adds to dst and clips to [0, bd_max].
+pub fn h264_idct8_add(
+    mut dst: Vec<u16>,
+    dst_off: u64,
+    stride: u64,
+    blk: [i32; 64],
+    bd_max: i32,
+) {
+    let tmp: [i32; 64] = [0; 64]
+    // Horizontal pass (rows)
+    for r in 0u64..8u64 {
+        let b = r * 8u64
+        let c0 = blk[b + 0u64] + if r == 0u64 { 32 } else { 0 }
+        let c1 = blk[b + 1u64]
+        let c2 = blk[b + 2u64]
+        let c3 = blk[b + 3u64]
+        let c4 = blk[b + 4u64]
+        let c5 = blk[b + 5u64]
+        let c6 = blk[b + 6u64]
+        let c7 = blk[b + 7u64]
+
+        let a0 = c0 + c4
+        let a2 = c0 - c4
+        let a4 = (c2 >> 1) - c6
+        let a6 = (c6 >> 1) + c2
+
+        let b0 = a0 + a6
+        let b2 = a2 + a4
+        let b4 = a2 - a4
+        let b6 = a0 - a6
+
+        let a1 = -c3 + c5 - c7 - (c7 >> 1)
+        let a3 =  c1 + c7 - c3 - (c3 >> 1)
+        let a5 = -c1 + c7 + c5 + (c5 >> 1)
+        let a7 =  c3 + c5 + c1 + (c1 >> 1)
+
+        let b1 = (a7 >> 2) + a1
+        let b3 = a3 + (a5 >> 2)
+        let b5 = (a3 >> 2) - a5
+        let b7 = a7 - (a1 >> 2)
+
+        tmp[b + 0u64] = b0 + b7
+        tmp[b + 1u64] = b2 + b5
+        tmp[b + 2u64] = b4 + b3
+        tmp[b + 3u64] = b6 + b1
+        tmp[b + 4u64] = b6 - b1
+        tmp[b + 5u64] = b4 - b3
+        tmp[b + 6u64] = b2 - b5
+        tmp[b + 7u64] = b0 - b7
+    }
+    // Vertical pass (cols)
+    for c in 0u64..8u64 {
+        let t0 = tmp[0u64 + c]
+        let t1 = tmp[8u64 + c]
+        let t2 = tmp[16u64 + c]
+        let t3 = tmp[24u64 + c]
+        let t4 = tmp[32u64 + c]
+        let t5 = tmp[40u64 + c]
+        let t6 = tmp[48u64 + c]
+        let t7 = tmp[56u64 + c]
+
+        let a0 = t0 + t4
+        let a2 = t0 - t4
+        let a4 = (t2 >> 1) - t6
+        let a6 = (t6 >> 1) + t2
+
+        let b0 = a0 + a6
+        let b2 = a2 + a4
+        let b4 = a2 - a4
+        let b6 = a0 - a6
+
+        let a1 = -t3 + t5 - t7 - (t7 >> 1)
+        let a3 =  t1 + t7 - t3 - (t3 >> 1)
+        let a5 = -t1 + t7 + t5 + (t5 >> 1)
+        let a7 =  t3 + t5 + t1 + (t1 >> 1)
+
+        let b1 = (a7 >> 2) + a1
+        let b3 = a3 + (a5 >> 2)
+        let b5 = (a3 >> 2) - a5
+        let b7 = a7 - (a1 >> 2)
+
+        dst[dst_off + 0u64 * stride + c] = h264_iclip(dst[dst_off + 0u64 * stride + c].to_i32() + ((b0 + b7) >> 6), 0, bd_max).to_u16()
+        dst[dst_off + 1u64 * stride + c] = h264_iclip(dst[dst_off + 1u64 * stride + c].to_i32() + ((b2 + b5) >> 6), 0, bd_max).to_u16()
+        dst[dst_off + 2u64 * stride + c] = h264_iclip(dst[dst_off + 2u64 * stride + c].to_i32() + ((b4 + b3) >> 6), 0, bd_max).to_u16()
+        dst[dst_off + 3u64 * stride + c] = h264_iclip(dst[dst_off + 3u64 * stride + c].to_i32() + ((b6 + b1) >> 6), 0, bd_max).to_u16()
+        dst[dst_off + 4u64 * stride + c] = h264_iclip(dst[dst_off + 4u64 * stride + c].to_i32() + ((b6 - b1) >> 6), 0, bd_max).to_u16()
+        dst[dst_off + 5u64 * stride + c] = h264_iclip(dst[dst_off + 5u64 * stride + c].to_i32() + ((b4 - b3) >> 6), 0, bd_max).to_u16()
+        dst[dst_off + 6u64 * stride + c] = h264_iclip(dst[dst_off + 6u64 * stride + c].to_i32() + ((b2 - b5) >> 6), 0, bd_max).to_u16()
+        dst[dst_off + 7u64 * stride + c] = h264_iclip(dst[dst_off + 7u64 * stride + c].to_i32() + ((b0 - b7) >> 6), 0, bd_max).to_u16()
+    }
+}
+
+// 4x4 Hadamard inverse transform + dequant for I_16x16 luma DC (and 4:4:4 chroma DC).
+// Input dc_in[r*4+c] is raw decoded DC coeffs; qmul = pps.dequant4[i][qp][0] (has << (q/6 + 2)).
+// Returns raster-ordered DC values [r*4+c] scaled ready for h264_idct4_add (same scale as AC coeffs).
+pub fn h264_luma_dc_dequant_idct(dc_in: [i32; 16], qmul: i32, bypass: bool) -> [i32; 16] {
+    if bypass { return dc_in }
+    let tmp: [i32; 16] = [0; 16]
+    for r in 0u64..4u64 {
+        let b = r * 4u64
+        let z0 = dc_in[b + 0u64] + dc_in[b + 2u64]
+        let z1 = dc_in[b + 0u64] - dc_in[b + 2u64]
+        let z2 = dc_in[b + 1u64] - dc_in[b + 3u64]
+        let z3 = dc_in[b + 1u64] + dc_in[b + 3u64]
+        tmp[b + 0u64] = z0 + z3
+        tmp[b + 1u64] = z1 + z2
+        tmp[b + 2u64] = z1 - z2
+        tmp[b + 3u64] = z0 - z3
+    }
+    let out: [i32; 16] = [0; 16]
+    for c in 0u64..4u64 {
+        let z0 = tmp[0u64 + c] + tmp[8u64 + c]
+        let z1 = tmp[0u64 + c] - tmp[8u64 + c]
+        let z2 = tmp[4u64 + c] - tmp[12u64 + c]
+        let z3 = tmp[4u64 + c] + tmp[12u64 + c]
+        out[0u64 + c]  = ((z0 + z3) * qmul + 128) >> 8
+        out[4u64 + c]  = ((z1 + z2) * qmul + 128) >> 8
+        out[8u64 + c]  = ((z1 - z2) * qmul + 128) >> 8
+        out[12u64 + c] = ((z0 - z3) * qmul + 128) >> 8
+    }
+    return out
+}
+
+// 2x2 Hadamard inverse transform + dequant for 4:2:0 chroma DC.
+// Input dc_in[0..3] = [0,0], [0,1], [1,0], [1,1]. qmul = pps.dequant4[i][qp][0].
+pub fn h264_chroma_dc_dequant_idct(dc_in: [i32; 4], qmul: i32, bypass: bool) -> [i32; 4] {
+    if bypass { return dc_in }
+    let a = dc_in[0] + dc_in[1]
+    let e = dc_in[0] - dc_in[1]
+    let c = dc_in[2] + dc_in[3]
+    let b = dc_in[2] - dc_in[3]
+    return [
+        ((a + c) * qmul) >> 7,
+        ((e + b) * qmul) >> 7,
+        ((a - c) * qmul) >> 7,
+        ((e - b) * qmul) >> 7,
+    ]
+}
+
+// 2x4 Hadamard inverse transform + dequant for 4:2:2 chroma DC.
+// Input dc_in[r*2 + c] for r=0..3, c=0..1. qmul = pps.dequant4[i][qp_eff][0] (where qp_eff = qp + 3!).
+// Wait: ITU-T 8.5.12.1.2 for 4:2:2 chroma DC uses qp_dc = qp + 3 and ((f * LevelScale + 128) >> 8)
+// Notice FFmpeg h264_cavlc/cabac passes dequant4[i][qp + 3][0] to chroma422_dc_dequant_idct!
+pub fn h264_chroma422_dc_dequant_idct(dc_in: [i32; 8], qmul: i32, bypass: bool) -> [i32; 8] {
+    if bypass { return dc_in }
+    let tmp: [i32; 8] = [0; 8]
+    for r in 0u64..4u64 {
+        tmp[r * 2u64 + 0u64] = dc_in[r * 2u64 + 0u64] + dc_in[r * 2u64 + 1u64]
+        tmp[r * 2u64 + 1u64] = dc_in[r * 2u64 + 0u64] - dc_in[r * 2u64 + 1u64]
+    }
+    let out: [i32; 8] = [0; 8]
+    for c in 0u64..2u64 {
+        let z0 = tmp[0u64 + c] + tmp[4u64 + c]
+        let z1 = tmp[0u64 + c] - tmp[4u64 + c]
+        let z2 = tmp[2u64 + c] - tmp[6u64 + c]
+        let z3 = tmp[2u64 + c] + tmp[6u64 + c]
+        out[0u64 + c] = ((z0 + z3) * qmul + 128) >> 8
+        out[2u64 + c] = ((z1 + z2) * qmul + 128) >> 8
+        out[4u64 + c] = ((z1 - z2) * qmul + 128) >> 8
+        out[6u64 + c] = ((z0 - z3) * qmul + 128) >> 8
+    }
+    return out
+}
+
+// Lossless bypass direct add (modulo 2^bitdepth, matching FFmpeg h264addpx_template.c)
+pub fn h264_add_pixels4(mut dst: Vec<u16>, dst_off: u64, stride: u64, blk: [i32; 16], bd_max: i32) {
+    for y in 0u64..4u64 {
+        let row = dst_off + y * stride
+        for x in 0u64..4u64 {
+            dst[row + x] = ((dst[row + x].to_i32() + blk[y * 4u64 + x]) & bd_max).to_u16()
+        }
+    }
+}
+
+pub fn h264_add_pixels8(mut dst: Vec<u16>, dst_off: u64, stride: u64, blk: [i32; 64], bd_max: i32) {
+    for y in 0u64..8u64 {
+        let row = dst_off + y * stride
+        for x in 0u64..8u64 {
+            dst[row + x] = ((dst[row + x].to_i32() + blk[y * 8u64 + x]) & bd_max).to_u16()
+        }
+    }
+}
+
+// Lossless DPCM vertical/horizontal intra add for 4x4 and 8x8
+pub fn h264_pred4x4_v_add(mut dst: Vec<u16>, dst_off: u64, stride: u64, blk: [i32; 16], bd_max: i32) {
+    for x in 0u64..4u64 {
+        let v = dst[dst_off - stride + x].to_i32()
+        for y in 0u64..4u64 {
+            v = (v + blk[y * 4u64 + x]) & bd_max
+            dst[dst_off + y * stride + x] = v.to_u16()
+        }
+    }
+}
+
+pub fn h264_pred4x4_h_add(mut dst: Vec<u16>, dst_off: u64, stride: u64, blk: [i32; 16], bd_max: i32) {
+    for y in 0u64..4u64 {
+        let row = dst_off + y * stride
+        let v = dst[row - 1u64].to_i32()
+        for x in 0u64..4u64 {
+            v = (v + blk[y * 4u64 + x]) & bd_max
+            dst[row + x] = v.to_u16()
+        }
+    }
+}
+
+pub fn h264_pred8x8l_v_add(mut dst: Vec<u16>, dst_off: u64, stride: u64, blk: [i32; 64], has_tl: bool, has_tr: bool, filtered: bool, bd_max: i32) {
+    let t: [i32; 8] = [0; 8]
+    if filtered {
+        let tl = if has_tl { dst[dst_off - stride - 1u64].to_i32() } else { dst[dst_off - stride].to_i32() }
+        let tr = if has_tr { dst[dst_off - stride + 8u64].to_i32() } else { dst[dst_off - stride + 7u64].to_i32() }
+        let raw: [i32; 10] = [0; 10]
+        raw[0] = tl
+        for x in 0u64..8u64 { raw[x + 1u64] = dst[dst_off - stride + x].to_i32() }
+        raw[9] = tr
+        for x in 0u64..8u64 { t[x] = (raw[x] + 2 * raw[x + 1u64] + raw[x + 2u64] + 2) >> 2 }
+    } else {
+        for x in 0u64..8u64 { t[x] = dst[dst_off - stride + x].to_i32() }
+    }
+    for x in 0u64..8u64 {
+        let v = t[x]
+        for y in 0u64..8u64 {
+            v = (v + blk[y * 8u64 + x]) & bd_max
+            dst[dst_off + y * stride + x] = v.to_u16()
+        }
+    }
+}
+
+pub fn h264_pred8x8l_h_add(mut dst: Vec<u16>, dst_off: u64, stride: u64, blk: [i32; 64], has_tl: bool, filtered: bool, bd_max: i32) {
+    let l: [i32; 8] = [0; 8]
+    if filtered {
+        let raw: [i32; 10] = [0; 10]
+        raw[0] = if has_tl { dst[dst_off - stride - 1u64].to_i32() } else { dst[dst_off - 1u64].to_i32() }
+        for y in 0u64..8u64 { raw[y + 1u64] = dst[dst_off + y * stride - 1u64].to_i32() }
+        raw[9] = raw[8]
+        for y in 0u64..8u64 { l[y] = (raw[y] + 2 * raw[y + 1u64] + raw[y + 2u64] + 2) >> 2 }
+    } else {
+        for y in 0u64..8u64 { l[y] = dst[dst_off + y * stride - 1u64].to_i32() }
+    }
+    for y in 0u64..8u64 {
+        let row = dst_off + y * stride
+        let v = l[y]
+        for x in 0u64..8u64 {
+            v = (v + blk[y * 8u64 + x]) & bd_max
+            dst[row + x] = v.to_u16()
+        }
+    }
+}
+
+// ============================================================
+// 2. Intra Prediction (FFmpeg h264pred_template.c)
+// ============================================================
+
+// Intra 4x4 modes: 0=V, 1=H, 2=DC, 3=DDL, 4=DDR, 5=VR, 6=HD, 7=VL, 8=HU
+pub fn h264_pred4x4(
+    mut dst: Vec<u16>,
+    dst_off: u64,
+    stride: u64,
+    mode: i32,
+    has_top: bool,
+    has_left: bool,
+    has_tr: bool,
+    bit_depth: i32,
+) {
+    let mid = 1 << (bit_depth - 1)
+    let t: [i32; 8] = [mid; 8]
+    let l: [i32; 4] = [mid; 4]
+    let tl: i32 = mid
+
+    if has_top {
+        for x in 0u64..4u64 { t[x] = dst[dst_off - stride + x].to_i32() }
+        if has_tr {
+            for x in 0u64..4u64 { t[4u64 + x] = dst[dst_off - stride + 4u64 + x].to_i32() }
+        } else {
+            for x in 4u64..8u64 { t[x] = t[3] }
+        }
+    }
+    if has_left {
+        for y in 0u64..4u64 { l[y] = dst[dst_off + y * stride - 1u64].to_i32() }
+    }
+    if has_top && has_left {
+        tl = dst[dst_off - stride - 1u64].to_i32()
+    }
+
+    if mode == 0 {
+        for y in 0u64..4u64 {
+            let row = dst_off + y * stride
+            for x in 0u64..4u64 { dst[row + x] = t[x].to_u16() }
+        }
+    } else if mode == 1 {
+        for y in 0u64..4u64 {
+            let row = dst_off + y * stride
+            let v = l[y].to_u16()
+            for x in 0u64..4u64 { dst[row + x] = v }
+        }
+    } else if mode == 2 {
+        let dc = if has_top && has_left {
+            (t[0] + t[1] + t[2] + t[3] + l[0] + l[1] + l[2] + l[3] + 4) >> 3
+        } else if has_top {
+            (t[0] + t[1] + t[2] + t[3] + 2) >> 2
+        } else if has_left {
+            (l[0] + l[1] + l[2] + l[3] + 2) >> 2
+        } else {
+            mid
+        }
+        let dcu = dc.to_u16()
+        for y in 0u64..4u64 {
+            let row = dst_off + y * stride
+            for x in 0u64..4u64 { dst[row + x] = dcu }
+        }
+    } else if mode == 3 {
+        // Diag down-left
+        let d0 = ((t[0] + 2 * t[1] + t[2] + 2) >> 2).to_u16()
+        let d1 = ((t[1] + 2 * t[2] + t[3] + 2) >> 2).to_u16()
+        let d2 = ((t[2] + 2 * t[3] + t[4] + 2) >> 2).to_u16()
+        let d3 = ((t[3] + 2 * t[4] + t[5] + 2) >> 2).to_u16()
+        let d4 = ((t[4] + 2 * t[5] + t[6] + 2) >> 2).to_u16()
+        let d5 = ((t[5] + 2 * t[6] + t[7] + 2) >> 2).to_u16()
+        let d6 = ((t[6] + 3 * t[7] + 2) >> 2).to_u16()
+        dst[dst_off + 0u64 * stride + 0u64] = d0
+        dst[dst_off + 0u64 * stride + 1u64] = d1; dst[dst_off + 1u64 * stride + 0u64] = d1
+        dst[dst_off + 0u64 * stride + 2u64] = d2; dst[dst_off + 1u64 * stride + 1u64] = d2; dst[dst_off + 2u64 * stride + 0u64] = d2
+        dst[dst_off + 0u64 * stride + 3u64] = d3; dst[dst_off + 1u64 * stride + 2u64] = d3; dst[dst_off + 2u64 * stride + 1u64] = d3; dst[dst_off + 3u64 * stride + 0u64] = d3
+        dst[dst_off + 1u64 * stride + 3u64] = d4; dst[dst_off + 2u64 * stride + 2u64] = d4; dst[dst_off + 3u64 * stride + 1u64] = d4
+        dst[dst_off + 2u64 * stride + 3u64] = d5; dst[dst_off + 3u64 * stride + 2u64] = d5
+        dst[dst_off + 3u64 * stride + 3u64] = d6
+    } else if mode == 4 {
+        // Diag down-right
+        let d0 = ((l[3] + 2 * l[2] + l[1] + 2) >> 2).to_u16()
+        let d1 = ((l[2] + 2 * l[1] + l[0] + 2) >> 2).to_u16()
+        let d2 = ((l[1] + 2 * l[0] + tl + 2) >> 2).to_u16()
+        let d3 = ((l[0] + 2 * tl + t[0] + 2) >> 2).to_u16()
+        let d4 = ((tl + 2 * t[0] + t[1] + 2) >> 2).to_u16()
+        let d5 = ((t[0] + 2 * t[1] + t[2] + 2) >> 2).to_u16()
+        let d6 = ((t[1] + 2 * t[2] + t[3] + 2) >> 2).to_u16()
+        dst[dst_off + 3u64 * stride + 0u64] = d0
+        dst[dst_off + 2u64 * stride + 0u64] = d1; dst[dst_off + 3u64 * stride + 1u64] = d1
+        dst[dst_off + 1u64 * stride + 0u64] = d2; dst[dst_off + 2u64 * stride + 1u64] = d2; dst[dst_off + 3u64 * stride + 2u64] = d2
+        dst[dst_off + 0u64 * stride + 0u64] = d3; dst[dst_off + 1u64 * stride + 1u64] = d3; dst[dst_off + 2u64 * stride + 2u64] = d3; dst[dst_off + 3u64 * stride + 3u64] = d3
+        dst[dst_off + 0u64 * stride + 1u64] = d4; dst[dst_off + 1u64 * stride + 2u64] = d4; dst[dst_off + 2u64 * stride + 3u64] = d4
+        dst[dst_off + 0u64 * stride + 2u64] = d5; dst[dst_off + 1u64 * stride + 3u64] = d5
+        dst[dst_off + 0u64 * stride + 3u64] = d6
+    } else if mode == 5 {
+        // Vertical-right
+        let a0 = ((tl + t[0] + 1) >> 1).to_u16()
+        let a1 = ((t[0] + t[1] + 1) >> 1).to_u16()
+        let a2 = ((t[1] + t[2] + 1) >> 1).to_u16()
+        let a3 = ((t[2] + t[3] + 1) >> 1).to_u16()
+        let b0 = ((l[0] + 2 * tl + t[0] + 2) >> 2).to_u16()
+        let b1 = ((tl + 2 * t[0] + t[1] + 2) >> 2).to_u16()
+        let b2 = ((t[0] + 2 * t[1] + t[2] + 2) >> 2).to_u16()
+        let b3 = ((t[1] + 2 * t[2] + t[3] + 2) >> 2).to_u16()
+        let c0 = ((l[1] + 2 * l[0] + tl + 2) >> 2).to_u16()
+        let c1 = ((l[2] + 2 * l[1] + l[0] + 2) >> 2).to_u16()
+        dst[dst_off + 0u64 * stride + 0u64] = a0; dst[dst_off + 2u64 * stride + 1u64] = a0
+        dst[dst_off + 0u64 * stride + 1u64] = a1; dst[dst_off + 2u64 * stride + 2u64] = a1
+        dst[dst_off + 0u64 * stride + 2u64] = a2; dst[dst_off + 2u64 * stride + 3u64] = a2
+        dst[dst_off + 0u64 * stride + 3u64] = a3
+        dst[dst_off + 1u64 * stride + 0u64] = b0; dst[dst_off + 3u64 * stride + 1u64] = b0
+        dst[dst_off + 1u64 * stride + 1u64] = b1; dst[dst_off + 3u64 * stride + 2u64] = b1
+        dst[dst_off + 1u64 * stride + 2u64] = b2; dst[dst_off + 3u64 * stride + 3u64] = b2
+        dst[dst_off + 1u64 * stride + 3u64] = b3
+        dst[dst_off + 2u64 * stride + 0u64] = c0
+        dst[dst_off + 3u64 * stride + 0u64] = c1
+    } else if mode == 6 {
+        // Horizontal-down
+        let a0 = ((tl + l[0] + 1) >> 1).to_u16()
+        let a1 = ((l[0] + l[1] + 1) >> 1).to_u16()
+        let a2 = ((l[1] + l[2] + 1) >> 1).to_u16()
+        let a3 = ((l[2] + l[3] + 1) >> 1).to_u16()
+        let b0 = ((l[0] + 2 * tl + t[0] + 2) >> 2).to_u16()
+        let b1 = ((tl + 2 * l[0] + l[1] + 2) >> 2).to_u16()
+        let b2 = ((l[0] + 2 * l[1] + l[2] + 2) >> 2).to_u16()
+        let b3 = ((l[1] + 2 * l[2] + l[3] + 2) >> 2).to_u16()
+        let c0 = ((tl + 2 * t[0] + t[1] + 2) >> 2).to_u16()
+        let c1 = ((t[0] + 2 * t[1] + t[2] + 2) >> 2).to_u16()
+        dst[dst_off + 0u64 * stride + 0u64] = a0; dst[dst_off + 1u64 * stride + 2u64] = a0
+        dst[dst_off + 1u64 * stride + 0u64] = a1; dst[dst_off + 2u64 * stride + 2u64] = a1
+        dst[dst_off + 2u64 * stride + 0u64] = a2; dst[dst_off + 3u64 * stride + 2u64] = a2
+        dst[dst_off + 3u64 * stride + 0u64] = a3
+        dst[dst_off + 0u64 * stride + 1u64] = b0; dst[dst_off + 1u64 * stride + 3u64] = b0
+        dst[dst_off + 1u64 * stride + 1u64] = b1; dst[dst_off + 2u64 * stride + 3u64] = b1
+        dst[dst_off + 2u64 * stride + 1u64] = b2; dst[dst_off + 3u64 * stride + 3u64] = b2
+        dst[dst_off + 3u64 * stride + 1u64] = b3
+        dst[dst_off + 0u64 * stride + 2u64] = c0
+        dst[dst_off + 0u64 * stride + 3u64] = c1
+    } else if mode == 7 {
+        // Vertical-left
+        let a0 = ((t[0] + t[1] + 1) >> 1).to_u16()
+        let a1 = ((t[1] + t[2] + 1) >> 1).to_u16()
+        let a2 = ((t[2] + t[3] + 1) >> 1).to_u16()
+        let a3 = ((t[3] + t[4] + 1) >> 1).to_u16()
+        let a4 = ((t[4] + t[5] + 1) >> 1).to_u16()
+        let b0 = ((t[0] + 2 * t[1] + t[2] + 2) >> 2).to_u16()
+        let b1 = ((t[1] + 2 * t[2] + t[3] + 2) >> 2).to_u16()
+        let b2 = ((t[2] + 2 * t[3] + t[4] + 2) >> 2).to_u16()
+        let b3 = ((t[3] + 2 * t[4] + t[5] + 2) >> 2).to_u16()
+        let b4 = ((t[4] + 2 * t[5] + t[6] + 2) >> 2).to_u16()
+        dst[dst_off + 0u64 * stride + 0u64] = a0
+        dst[dst_off + 0u64 * stride + 1u64] = a1; dst[dst_off + 2u64 * stride + 0u64] = a1
+        dst[dst_off + 0u64 * stride + 2u64] = a2; dst[dst_off + 2u64 * stride + 1u64] = a2
+        dst[dst_off + 0u64 * stride + 3u64] = a3; dst[dst_off + 2u64 * stride + 2u64] = a3
+        dst[dst_off + 2u64 * stride + 3u64] = a4
+        dst[dst_off + 1u64 * stride + 0u64] = b0
+        dst[dst_off + 1u64 * stride + 1u64] = b1; dst[dst_off + 3u64 * stride + 0u64] = b1
+        dst[dst_off + 1u64 * stride + 2u64] = b2; dst[dst_off + 3u64 * stride + 1u64] = b2
+        dst[dst_off + 1u64 * stride + 3u64] = b3; dst[dst_off + 3u64 * stride + 2u64] = b3
+        dst[dst_off + 3u64 * stride + 3u64] = b4
+    } else {
+        // Horizontal-up (mode 8)
+        let a0 = ((l[0] + l[1] + 1) >> 1).to_u16()
+        let b0 = ((l[0] + 2 * l[1] + l[2] + 2) >> 2).to_u16()
+        let a1 = ((l[1] + l[2] + 1) >> 1).to_u16()
+        let b1 = ((l[1] + 2 * l[2] + l[3] + 2) >> 2).to_u16()
+        let a2 = ((l[2] + l[3] + 1) >> 1).to_u16()
+        let b2 = ((l[2] + 3 * l[3] + 2) >> 2).to_u16()
+        let c3 = l[3].to_u16()
+        dst[dst_off + 0u64 * stride + 0u64] = a0; dst[dst_off + 0u64 * stride + 1u64] = b0
+        dst[dst_off + 0u64 * stride + 2u64] = a1; dst[dst_off + 0u64 * stride + 3u64] = b1
+        dst[dst_off + 1u64 * stride + 0u64] = a1; dst[dst_off + 1u64 * stride + 1u64] = b1
+        dst[dst_off + 1u64 * stride + 2u64] = a2; dst[dst_off + 1u64 * stride + 3u64] = b2
+        dst[dst_off + 2u64 * stride + 0u64] = a2; dst[dst_off + 2u64 * stride + 1u64] = b2
+        dst[dst_off + 2u64 * stride + 2u64] = c3; dst[dst_off + 2u64 * stride + 3u64] = c3
+        dst[dst_off + 3u64 * stride + 0u64] = c3; dst[dst_off + 3u64 * stride + 1u64] = c3
+        dst[dst_off + 3u64 * stride + 2u64] = c3; dst[dst_off + 3u64 * stride + 3u64] = c3
+    }
+}
+
+// Intra 8x8 luma prediction with 3-tap reference low-pass filtering (ITU-T 8.3.2.2)
+pub fn h264_pred8x8l(
+    mut dst: Vec<u16>,
+    dst_off: u64,
+    stride: u64,
+    mode: i32,
+    has_top: bool,
+    has_left: bool,
+    has_tl: bool,
+    has_tr: bool,
+    bit_depth: i32,
+) {
+    let mid = 1 << (bit_depth - 1)
+    let t: [i32; 16] = [mid; 16]
+    let l: [i32; 8] = [mid; 8]
+    let lt: i32 = mid
+
+    if has_top {
+        let rt: [i32; 17] = [0; 17]
+        rt[0] = if has_tl { dst[dst_off - stride - 1u64].to_i32() } else { dst[dst_off - stride].to_i32() }
+        for x in 0u64..8u64 { rt[x + 1u64] = dst[dst_off - stride + x].to_i32() }
+        if has_tr {
+            for x in 0u64..8u64 { rt[9u64 + x] = dst[dst_off - stride + 8u64 + x].to_i32() }
+        } else {
+            for x in 9u64..17u64 { rt[x] = rt[8] }
+        }
+        for x in 0u64..7u64 { t[x] = (rt[x] + 2 * rt[x + 1u64] + rt[x + 2u64] + 2) >> 2 }
+        t[7] = (rt[7] + 2 * rt[8] + (if has_tr { rt[9] } else { rt[8] }) + 2) >> 2
+        if has_tr {
+            for x in 8u64..15u64 { t[x] = (rt[x] + 2 * rt[x + 1u64] + rt[x + 2u64] + 2) >> 2 }
+            t[15] = (rt[15] + 3 * rt[16] + 2) >> 2
+        } else {
+            // Note: in ITU-T 8.3.2.2.1 / FFmpeg PREDICT_8x8_LOAD_TOPRIGHT, when !has_tr,
+            // raw top[8..15] = raw top[7] so filtered t[8..15] = (raw7 + 2*raw7 + raw7 + 2) >> 2 = raw7!
+            for x in 8u64..16u64 { t[x] = rt[8] }
+        }
+    }
+    if has_left {
+        let rl: [i32; 10] = [0; 10]
+        rl[0] = if has_tl { dst[dst_off - stride - 1u64].to_i32() } else { dst[dst_off - 1u64].to_i32() }
+        for y in 0u64..8u64 { rl[y + 1u64] = dst[dst_off + y * stride - 1u64].to_i32() }
+        rl[9] = rl[8]
+        for y in 0u64..8u64 { l[y] = (rl[y] + 2 * rl[y + 1u64] + rl[y + 2u64] + 2) >> 2 }
+    }
+    if has_top && has_left {
+        let tl_raw = dst[dst_off - stride - 1u64].to_i32()
+        let l0_raw = dst[dst_off - 1u64].to_i32()
+        let t0_raw = dst[dst_off - stride].to_i32()
+        lt = (l0_raw + 2 * tl_raw + t0_raw + 2) >> 2
+    }
+
+    if mode == 0 {
+        for y in 0u64..8u64 {
+            let row = dst_off + y * stride
+            for x in 0u64..8u64 { dst[row + x] = t[x].to_u16() }
+        }
+    } else if mode == 1 {
+        for y in 0u64..8u64 {
+            let row = dst_off + y * stride
+            let v = l[y].to_u16()
+            for x in 0u64..8u64 { dst[row + x] = v }
+        }
+    } else if mode == 2 {
+        let dc = if has_top && has_left {
+            let s = 8
+            for i in 0u64..8u64 { s += t[i] + l[i] }
+            s >> 4
+        } else if has_top {
+            let s = 4
+            for i in 0u64..8u64 { s += t[i] }
+            s >> 3
+        } else if has_left {
+            let s = 4
+            for i in 0u64..8u64 { s += l[i] }
+            s >> 3
+        } else {
+            mid
+        }
+        let dcu = dc.to_u16()
+        for y in 0u64..8u64 {
+            let row = dst_off + y * stride
+            for x in 0u64..8u64 { dst[row + x] = dcu }
+        }
+    } else if mode == 3 {
+        // DDL
+        for y in 0u64..8u64 {
+            let row = dst_off + y * stride
+            for x in 0u64..8u64 {
+                let idx = x + y
+                let v = if idx == 14u64 {
+                    (t[14] + 3 * t[15] + 2) >> 2
+                } else {
+                    (t[idx] + 2 * t[idx + 1u64] + t[idx + 2u64] + 2) >> 2
+                }
+                dst[row + x] = v.to_u16()
+            }
+        }
+    } else if mode == 4 {
+        // DDR: diag array indexed by (x - y + 7) in 0..14
+        // p[-1..15]: p0=l7..p7=l0, p8=lt, p9=t0..p16=t7
+        let p: [i32; 17] = [0; 17]
+        for i in 0u64..8u64 { p[i] = l[7u64 - i] }
+        p[8] = lt
+        for i in 0u64..8u64 { p[9u64 + i] = t[i] }
+        for y in 0u64..8u64 {
+            let row = dst_off + y * stride
+            for x in 0u64..8u64 {
+                let k = (x.to_i32() - y.to_i32() + 7).to_u64()
+                dst[row + x] = ((p[k] + 2 * p[k + 1u64] + p[k + 2u64] + 2) >> 2).to_u16()
+            }
+        }
+    } else if mode == 5 {
+        // VR
+        let p: [i32; 17] = [0; 17]
+        for i in 0u64..8u64 { p[i] = l[7u64 - i] }
+        p[8] = lt
+        for i in 0u64..8u64 { p[9u64 + i] = t[i] }
+        for y in 0u64..8u64 {
+            let row = dst_off + y * stride
+            for x in 0u64..8u64 {
+                let zvr = 2 * x.to_i32() - y.to_i32()
+                let v = if zvr >= 0 {
+                    if (zvr & 1) == 0 {
+                        let k = (8 + (zvr >> 1)).to_u64()
+                        (p[k] + p[k + 1u64] + 1) >> 1
+                    } else {
+                        let k = (8 + ((zvr - 1) >> 1)).to_u64()
+                        (p[k] + 2 * p[k + 1u64] + p[k + 2u64] + 2) >> 2
+                    }
+                } else if zvr == -1 {
+                    (l[0] + 2 * lt + t[0] + 2) >> 2
+                } else {
+                    let k = (9 + zvr).to_u64()
+                    (p[k - 1u64] + 2 * p[k] + p[k + 1u64] + 2) >> 2
+                }
+                dst[row + x] = v.to_u16()
+            }
+        }
+    } else if mode == 6 {
+        // HD
+        let p: [i32; 17] = [0; 17]
+        for i in 0u64..8u64 { p[i] = l[7u64 - i] }
+        p[8] = lt
+        for i in 0u64..8u64 { p[9u64 + i] = t[i] }
+        for y in 0u64..8u64 {
+            let row = dst_off + y * stride
+            for x in 0u64..8u64 {
+                let zhd = 2 * y.to_i32() - x.to_i32()
+                let v = if zhd >= 0 {
+                    if (zhd & 1) == 0 {
+                        let k = (8 - (zhd >> 1)).to_u64()
+                        (p[k] + p[k - 1u64] + 1) >> 1
+                    } else {
+                        let k = (8 - ((zhd + 1) >> 1)).to_u64()
+                        (p[k - 1u64] + 2 * p[k] + p[k + 1u64] + 2) >> 2
+                    }
+                } else if zhd == -1 {
+                    (l[0] + 2 * lt + t[0] + 2) >> 2
+                } else {
+                    let k = (7 - zhd).to_u64()
+                    (p[k - 1u64] + 2 * p[k] + p[k + 1u64] + 2) >> 2
+                }
+                dst[row + x] = v.to_u16()
+            }
+        }
+    } else if mode == 7 {
+        // VL
+        for y in 0u64..8u64 {
+            let row = dst_off + y * stride
+            let sh = y >> 1u64
+            let odd = (y & 1u64) != 0u64
+            for x in 0u64..8u64 {
+                let idx = x + sh
+                let v = if !odd {
+                    (t[idx] + t[idx + 1u64] + 1) >> 1
+                } else {
+                    (t[idx] + 2 * t[idx + 1u64] + t[idx + 2u64] + 2) >> 2
+                }
+                dst[row + x] = v.to_u16()
+            }
+        }
+    } else {
+        // HU (mode 8)
+        for y in 0u64..8u64 {
+            let row = dst_off + y * stride
+            for x in 0u64..8u64 {
+                let zhu = x.to_i32() + 2 * y.to_i32()
+                let v = if zhu < 13 {
+                    let k = (zhu >> 1).to_u64()
+                    if (zhu & 1) == 0 {
+                        (l[k] + l[k + 1u64] + 1) >> 1
+                    } else {
+                        (l[k] + 2 * l[k + 1u64] + l[k + 2u64] + 2) >> 2
+                    }
+                } else if zhu == 13 {
+                    (l[6] + 3 * l[7] + 2) >> 2
+                } else {
+                    l[7]
+                }
+                dst[row + x] = v.to_u16()
+            }
+        }
+    }
+}
+
+// Intra 16x16 prediction (modes: 0=V, 1=H, 2=DC, 3=Plane)
+pub fn h264_pred16x16(
+    mut dst: Vec<u16>,
+    dst_off: u64,
+    stride: u64,
+    mode: i32,
+    has_top: bool,
+    has_left: bool,
+    bit_depth: i32,
+    bd_max: i32,
+) {
+    let mid = 1 << (bit_depth - 1)
+    if mode == 0 {
+        for y in 0u64..16u64 {
+            let row = dst_off + y * stride
+            for x in 0u64..16u64 { dst[row + x] = dst[dst_off - stride + x] }
+        }
+    } else if mode == 1 {
+        for y in 0u64..16u64 {
+            let row = dst_off + y * stride
+            let v = dst[row - 1u64]
+            for x in 0u64..16u64 { dst[row + x] = v }
+        }
+    } else if mode == 2 {
+        let dc = if has_top && has_left {
+            let s = 16
+            for i in 0u64..16u64 {
+                s += dst[dst_off - stride + i].to_i32() + dst[dst_off + i * stride - 1u64].to_i32()
+            }
+            s >> 5
+        } else if has_top {
+            let s = 8
+            for i in 0u64..16u64 { s += dst[dst_off - stride + i].to_i32() }
+            s >> 4
+        } else if has_left {
+            let s = 8
+            for i in 0u64..16u64 { s += dst[dst_off + i * stride - 1u64].to_i32() }
+            s >> 4
+        } else {
+            mid
+        }
+        let dcu = dc.to_u16()
+        for y in 0u64..16u64 {
+            let row = dst_off + y * stride
+            for x in 0u64..16u64 { dst[row + x] = dcu }
+        }
+    } else {
+        // Plane (mode 3)
+        let h_acc: i32 = 0
+        let v_acc: i32 = 0
+        for k in 1i32..=8i32 {
+            let tr = dst[dst_off - stride + (7 + k).to_u64()].to_i32()
+            let tl = if k == 8 { dst[dst_off - stride - 1u64].to_i32() } else { dst[dst_off - stride + (7 - k).to_u64()].to_i32() }
+            let lb = dst[dst_off + (7 + k).to_u64() * stride - 1u64].to_i32()
+            let lt = if k == 8 { dst[dst_off - stride - 1u64].to_i32() } else { dst[dst_off + (7 - k).to_u64() * stride - 1u64].to_i32() }
+            h_acc += k * (tr - tl)
+            v_acc += k * (lb - lt)
+        }
+        let b_val = (5 * h_acc + 32) >> 6
+        let c_val = (5 * v_acc + 32) >> 6
+        let a_val = 16 * (dst[dst_off - stride + 15u64].to_i32() + dst[dst_off + 15u64 * stride - 1u64].to_i32())
+        for y in 0i32..16i32 {
+            let row = dst_off + y.to_u64() * stride
+            for x in 0i32..16i32 {
+                let p = (a_val + b_val * (x - 7) + c_val * (y - 7) + 16) >> 5
+                dst[row + x.to_u64()] = h264_iclip(p, 0, bd_max).to_u16()
+            }
+        }
+    }
+}
+
+// Chroma Intra Prediction: supports 8x8 (4:2:0), 8x16 (4:2:2), and 16x16 (4:4:4)
+// Modes: 0=DC, 1=H, 2=V, 3=Plane
+// left_avail_top / left_avail_bot handle MBAFF + constrained_intra_pred ("mad cow" split-left availability).
+pub fn h264_pred_chroma(
+    mut dst: Vec<u16>,
+    dst_off: u64,
+    stride: u64,
+    w: u64, // 8 or 16
+    h: u64, // 8 or 16
+    mode: i32,
+    has_top: bool,
+    has_left_top: bool,
+    has_left_bot: bool,
+    bit_depth: i32,
+    bd_max: i32,
+) {
+    let has_left = has_left_top && has_left_bot
+    if w == 16u64 && h == 16u64 {
+        // 4:4:4 chroma uses 16x16 mapping: chroma 0=DC(2), 1=H(1), 2=V(0), 3=Plane(3)
+        let m16 = if mode == 0 { 2 } else if mode == 1 { 1 } else if mode == 2 { 0 } else { 3 }
+        h264_pred16x16(mut dst, dst_off, stride, m16, has_top, has_left, bit_depth, bd_max)
+        return
+    }
+    let mid = 1 << (bit_depth - 1)
+    if mode == 1 {
+        // Horizontal
+        for y in 0u64..h {
+            let row = dst_off + y * stride
+            let v = dst[row - 1u64]
+            for x in 0u64..8u64 { dst[row + x] = v }
+        }
+    } else if mode == 2 {
+        // Vertical
+        for y in 0u64..h {
+            let row = dst_off + y * stride
+            for x in 0u64..8u64 { dst[row + x] = dst[dst_off - stride + x] }
+        }
+    } else if mode == 3 {
+        // Plane (8x8 or 8x16)
+        let h_acc: i32 = 0
+        for k in 1i32..=4i32 {
+            let tr = dst[dst_off - stride + (3 + k).to_u64()].to_i32()
+            let tl = if k == 4 { dst[dst_off - stride - 1u64].to_i32() } else { dst[dst_off - stride + (3 - k).to_u64()].to_i32() }
+            h_acc += k * (tr - tl)
+        }
+        let b_val = (17 * h_acc + 16) >> 5
+        let half_h = (h >> 1u64).to_i32()
+        let v_acc: i32 = 0
+        for k in 1i32..=half_h {
+            let lb = dst[dst_off + (half_h - 1 + k).to_u64() * stride - 1u64].to_i32()
+            let lt = if k == half_h { dst[dst_off - stride - 1u64].to_i32() } else { dst[dst_off + (half_h - 1 - k).to_u64() * stride - 1u64].to_i32() }
+            v_acc += k * (lb - lt)
+        }
+        let c_val = if h == 8u64 { (17 * v_acc + 16) >> 5 } else { (5 * v_acc + 32) >> 6 }
+        let a_val = 16 * (dst[dst_off - stride + 7u64].to_i32() + dst[dst_off + (h - 1u64) * stride - 1u64].to_i32())
+        let y_mid = half_h - 1
+        for y in 0i32..h.to_i32() {
+            let row = dst_off + y.to_u64() * stride
+            for x in 0i32..8i32 {
+                let p = (a_val + b_val * (x - 3) + c_val * (y - y_mid) + 16) >> 5
+                dst[row + x.to_u64()] = h264_iclip(p, 0, bd_max).to_u16()
+            }
+        }
+    } else {
+        // DC (mode 0): per 4x4 subblock (2 cols x (h/4) rows)
+        // ITU-T 8.3.4.1 exact rules (handles normal + mad-cow split-left availability!)
+        let ny = h >> 2u64 // 2 for 8x8, 4 for 8x16
+        for by in 0u64..ny {
+            let l_avail = if by < (ny >> 1u64) { has_left_top } else { has_left_bot }
+            let lsum = 0
+            if l_avail {
+                for dy in 0u64..4u64 { lsum += dst[dst_off + (by * 4u64 + dy) * stride - 1u64].to_i32() }
+            }
+            for bx in 0u64..2u64 {
+                let tsum = 0
+                if has_top {
+                    for dx in 0u64..4u64 { tsum += dst[dst_off - stride + bx * 4u64 + dx].to_i32() }
+                }
+                let use_t = has_top && (bx != 0u64 || by == 0u64 || !l_avail)
+                let use_l = l_avail && (bx == 0u64 || by != 0u64 || !has_top)
+                let dc = if use_t && use_l {
+                    (tsum + lsum + 4) >> 3
+                } else if use_t {
+                    (tsum + 2) >> 2
+                } else if use_l {
+                    (lsum + 2) >> 2
+                } else {
+                    mid
+                }
+                let dcu = dc.to_u16()
+                for dy in 0u64..4u64 {
+                    let row = dst_off + (by * 4u64 + dy) * stride + bx * 4u64
+                    for dx in 0u64..4u64 { dst[row + dx] = dcu }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================
+// 3. Motion Compensation & Weighted Prediction
+// ============================================================
+
+@inline(always)
+priv fn fetch_clamped(src: Vec<u16>, base_off: u64, stride: u64, w: i32, h: i32, x: i32, y: i32) -> i32 {
+    let cx = h264_iclip(x, 0, w - 1).to_u64()
+    let cy = h264_iclip(y, 0, h - 1).to_u64()
+    return src[base_off + cy * stride + cx].to_i32()
+}
+
+// 1/4-pel Luma MC (ITU-T H.264 8.4.2.2.1), writes into flat out[0..bw*bh] (stride = bw).
+pub fn h264_mc_luma(
+    mut out: Vec<u16>,
+    src: Vec<u16>,
+    ref_base: u64,
+    ref_stride: u64,
+    ref_w: i32,
+    ref_h: i32,
+    x_int: i32,
+    y_int: i32,
+    dx: i32, // 0..3
+    dy: i32, // 0..3
+    bw: i32,
+    bh: i32,
+    bd_max: i32,
+) {
+    let bwu = bw.to_u64()
+    if dx == 0 && dy == 0 {
+        for y in 0..bh {
+            let cy = h264_iclip(y_int + y, 0, ref_h - 1).to_u64()
+            let srow = ref_base + cy * ref_stride
+            let drow = y.to_u64() * bwu
+            for x in 0..bw {
+                let cx = h264_iclip(x_int + x, 0, ref_w - 1).to_u64()
+                out[drow + x.to_u64()] = src[srow + cx]
+            }
+        }
+        return
+    }
+    if dy == 0 {
+        // Horizontal only: dx = 1, 2, 3
+        for y in 0..bh {
+            let cy = h264_iclip(y_int + y, 0, ref_h - 1).to_u64()
+            let srow = ref_base + cy * ref_stride
+            let drow = y.to_u64() * bwu
+            for x in 0..bw {
+                let sx = x_int + x
+                let p0 = src[srow + h264_iclip(sx - 2, 0, ref_w - 1).to_u64()].to_i32()
+                let p1 = src[srow + h264_iclip(sx - 1, 0, ref_w - 1).to_u64()].to_i32()
+                let p2 = src[srow + h264_iclip(sx + 0, 0, ref_w - 1).to_u64()].to_i32()
+                let p3 = src[srow + h264_iclip(sx + 1, 0, ref_w - 1).to_u64()].to_i32()
+                let p4 = src[srow + h264_iclip(sx + 2, 0, ref_w - 1).to_u64()].to_i32()
+                let p5 = src[srow + h264_iclip(sx + 3, 0, ref_w - 1).to_u64()].to_i32()
+                let hp = h264_iclip((p0 - 5 * p1 + 20 * p2 + 20 * p3 - 5 * p4 + p5 + 16) >> 5, 0, bd_max)
+                let val = if dx == 2 { hp } else if dx == 1 { (p2 + hp + 1) >> 1 } else { (p3 + hp + 1) >> 1 }
+                out[drow + x.to_u64()] = val.to_u16()
+            }
+        }
+        return
+    }
+    if dx == 0 {
+        // Vertical only: dy = 1, 2, 3
+        for y in 0..bh {
+            let sy = y_int + y
+            let r0 = ref_base + h264_iclip(sy - 2, 0, ref_h - 1).to_u64() * ref_stride
+            let r1 = ref_base + h264_iclip(sy - 1, 0, ref_h - 1).to_u64() * ref_stride
+            let r2 = ref_base + h264_iclip(sy + 0, 0, ref_h - 1).to_u64() * ref_stride
+            let r3 = ref_base + h264_iclip(sy + 1, 0, ref_h - 1).to_u64() * ref_stride
+            let r4 = ref_base + h264_iclip(sy + 2, 0, ref_h - 1).to_u64() * ref_stride
+            let r5 = ref_base + h264_iclip(sy + 3, 0, ref_h - 1).to_u64() * ref_stride
+            let drow = y.to_u64() * bwu
+            for x in 0..bw {
+                let cx = h264_iclip(x_int + x, 0, ref_w - 1).to_u64()
+                let p0 = src[r0 + cx].to_i32()
+                let p1 = src[r1 + cx].to_i32()
+                let p2 = src[r2 + cx].to_i32()
+                let p3 = src[r3 + cx].to_i32()
+                let p4 = src[r4 + cx].to_i32()
+                let p5 = src[r5 + cx].to_i32()
+                let hp = h264_iclip((p0 - 5 * p1 + 20 * p2 + 20 * p3 - 5 * p4 + p5 + 16) >> 5, 0, bd_max)
+                let val = if dy == 2 { hp } else if dy == 1 { (p2 + hp + 1) >> 1 } else { (p3 + hp + 1) >> 1 }
+                out[drow + x.to_u64()] = val.to_u16()
+            }
+        }
+        return
+    }
+    if dx == 2 || dy == 2 {
+        // Center half-pel (2,2) or half+quarter (1,2), (3,2), (2,1), (2,3)
+        let tmp_h = bh + 5
+        let mid_raw: Vec<i32> = Vec.filled(tmp_h.to_u64() * bwu, 0)
+        for ty in 0..tmp_h {
+            let cy = h264_iclip(y_int + ty - 2, 0, ref_h - 1).to_u64()
+            let srow = ref_base + cy * ref_stride
+            let mrow = ty.to_u64() * bwu
+            for x in 0..bw {
+                let sx = x_int + x
+                let p0 = src[srow + h264_iclip(sx - 2, 0, ref_w - 1).to_u64()].to_i32()
+                let p1 = src[srow + h264_iclip(sx - 1, 0, ref_w - 1).to_u64()].to_i32()
+                let p2 = src[srow + h264_iclip(sx + 0, 0, ref_w - 1).to_u64()].to_i32()
+                let p3 = src[srow + h264_iclip(sx + 1, 0, ref_w - 1).to_u64()].to_i32()
+                let p4 = src[srow + h264_iclip(sx + 2, 0, ref_w - 1).to_u64()].to_i32()
+                let p5 = src[srow + h264_iclip(sx + 3, 0, ref_w - 1).to_u64()].to_i32()
+                mid_raw[mrow + x.to_u64()] = p0 - 5 * p1 + 20 * p2 + 20 * p3 - 5 * p4 + p5
+            }
+        }
+        for y in 0..bh {
+            let drow = y.to_u64() * bwu
+            let y0 = y.to_u64() * bwu
+            let y1 = (y + 1).to_u64() * bwu
+            let y2 = (y + 2).to_u64() * bwu
+            let y3 = (y + 3).to_u64() * bwu
+            let y4 = (y + 4).to_u64() * bwu
+            let y5 = (y + 5).to_u64() * bwu
+            let sy = y_int + y
+            for x in 0..bw {
+                let xu = x.to_u64()
+                let c_val = h264_iclip(
+                    (mid_raw[y0 + xu] - 5 * mid_raw[y1 + xu] + 20 * mid_raw[y2 + xu]
+                        + 20 * mid_raw[y3 + xu] - 5 * mid_raw[y4 + xu] + mid_raw[y5 + xu] + 512) >> 10,
+                    0, bd_max
+                )
+                let val = if dx == 2 && dy == 2 {
+                    c_val
+                } else if dx == 2 {
+                    // (2, 1) uses h-halfpel at y+0 (mid_raw[y2]); (2, 3) uses h-halfpel at y+1 (mid_raw[y3])
+                    let h_raw = if dy == 1 { mid_raw[y2 + xu] } else { mid_raw[y3 + xu] }
+                    let h_px = h264_iclip((h_raw + 16) >> 5, 0, bd_max)
+                    (c_val + h_px + 1) >> 1
+                } else {
+                    // (1, 2) uses v-halfpel at x+0; (3, 2) uses v-halfpel at x+1
+                    let vx = x_int + x + (if dx == 3 { 1 } else { 0 })
+                    let p0 = fetch_clamped(src, ref_base, ref_stride, ref_w, ref_h, vx, sy - 2)
+                    let p1 = fetch_clamped(src, ref_base, ref_stride, ref_w, ref_h, vx, sy - 1)
+                    let p2 = fetch_clamped(src, ref_base, ref_stride, ref_w, ref_h, vx, sy + 0)
+                    let p3 = fetch_clamped(src, ref_base, ref_stride, ref_w, ref_h, vx, sy + 1)
+                    let p4 = fetch_clamped(src, ref_base, ref_stride, ref_w, ref_h, vx, sy + 2)
+                    let p5 = fetch_clamped(src, ref_base, ref_stride, ref_w, ref_h, vx, sy + 3)
+                    let v_px = h264_iclip((p0 - 5 * p1 + 20 * p2 + 20 * p3 - 5 * p4 + p5 + 16) >> 5, 0, bd_max)
+                    (c_val + v_px + 1) >> 1
+                }
+                out[drow + xu] = val.to_u16()
+            }
+        }
+        return
+    }
+    // Diagonal quarter-pel: (1,1), (3,1), (1,3), (3,3)
+    let hy_off = if dy == 3 { 1 } else { 0 }
+    let vx_off = if dx == 3 { 1 } else { 0 }
+    for y in 0..bh {
+        let sy = y_int + y
+        let drow = y.to_u64() * bwu
+        for x in 0..bw {
+            let sx = x_int + x
+            let hy = sy + hy_off
+            let hp0 = fetch_clamped(src, ref_base, ref_stride, ref_w, ref_h, sx - 2, hy)
+            let hp1 = fetch_clamped(src, ref_base, ref_stride, ref_w, ref_h, sx - 1, hy)
+            let hp2 = fetch_clamped(src, ref_base, ref_stride, ref_w, ref_h, sx + 0, hy)
+            let hp3 = fetch_clamped(src, ref_base, ref_stride, ref_w, ref_h, sx + 1, hy)
+            let hp4 = fetch_clamped(src, ref_base, ref_stride, ref_w, ref_h, sx + 2, hy)
+            let hp5 = fetch_clamped(src, ref_base, ref_stride, ref_w, ref_h, sx + 3, hy)
+            let h_px = h264_iclip((hp0 - 5 * hp1 + 20 * hp2 + 20 * hp3 - 5 * hp4 + hp5 + 16) >> 5, 0, bd_max)
+
+            let vx = sx + vx_off
+            let vp0 = fetch_clamped(src, ref_base, ref_stride, ref_w, ref_h, vx, sy - 2)
+            let vp1 = fetch_clamped(src, ref_base, ref_stride, ref_w, ref_h, vx, sy - 1)
+            let vp2 = fetch_clamped(src, ref_base, ref_stride, ref_w, ref_h, vx, sy + 0)
+            let vp3 = fetch_clamped(src, ref_base, ref_stride, ref_w, ref_h, vx, sy + 1)
+            let vp4 = fetch_clamped(src, ref_base, ref_stride, ref_w, ref_h, vx, sy + 2)
+            let vp5 = fetch_clamped(src, ref_base, ref_stride, ref_w, ref_h, vx, sy + 3)
+            let v_px = h264_iclip((vp0 - 5 * vp1 + 20 * vp2 + 20 * vp3 - 5 * vp4 + vp5 + 16) >> 5, 0, bd_max)
+
+            out[drow + x.to_u64()] = ((h_px + v_px + 1) >> 1).to_u16()
+        }
+    }
+}
+
+// 1/8-pel Chroma MC (ITU-T H.264 8.4.2.2.2), writes into flat out[0..bw*bh] (stride = bw).
+pub fn h264_mc_chroma(
+    mut out: Vec<u16>,
+    src: Vec<u16>,
+    ref_base: u64,
+    ref_stride: u64,
+    ref_w: i32,
+    ref_h: i32,
+    x_int: i32,
+    y_int: i32,
+    dx: i32, // 0..7
+    dy: i32, // 0..7
+    bw: i32,
+    bh: i32,
+) {
+    let a = (8 - dx) * (8 - dy)
+    let b = dx * (8 - dy)
+    let c = (8 - dx) * dy
+    let d = dx * dy
+    let bwu = bw.to_u64()
+    for y in 0..bh {
+        let cy0 = h264_iclip(y_int + y, 0, ref_h - 1).to_u64()
+        let cy1 = h264_iclip(y_int + y + 1, 0, ref_h - 1).to_u64()
+        let r0 = ref_base + cy0 * ref_stride
+        let r1 = ref_base + cy1 * ref_stride
+        let drow = y.to_u64() * bwu
+        for x in 0..bw {
+            let cx0 = h264_iclip(x_int + x, 0, ref_w - 1).to_u64()
+            let cx1 = h264_iclip(x_int + x + 1, 0, ref_w - 1).to_u64()
+            let v = a * src[r0 + cx0].to_i32() + b * src[r0 + cx1].to_i32()
+                + c * src[r1 + cx0].to_i32() + d * src[r1 + cx1].to_i32()
+            out[drow + x.to_u64()] = ((v + 32) >> 6).to_u16()
+        }
+    }
+}
+
+// Store / Weighted Store / Bi-Avg / Bi-Weighted into destination plane
+pub fn h264_put_block(
+    mut dst: Vec<u16>,
+    dst_off: u64,
+    dst_stride: u64,
+    tmp: Vec<u16>,
+    bw: i32,
+    bh: i32,
+) {
+    let bwu = bw.to_u64()
+    for y in 0..bh.to_u64() {
+        let dr = dst_off + y * dst_stride
+        let tr = y * bwu
+        for x in 0u64..bwu { dst[dr + x] = tmp[tr + x] }
+    }
+}
+
+pub fn h264_put_weighted(
+    mut dst: Vec<u16>,
+    dst_off: u64,
+    dst_stride: u64,
+    tmp: Vec<u16>,
+    bw: i32,
+    bh: i32,
+    log2_denom: i32,
+    weight: i32,
+    offset: i32,
+    bit_depth: i32,
+    bd_max: i32,
+) {
+    let bwu = bw.to_u64()
+    let off = (offset << (log2_denom + (bit_depth - 8))) + (if log2_denom > 0 { 1 << (log2_denom - 1) } else { 0 })
+    for y in 0..bh.to_u64() {
+        let dr = dst_off + y * dst_stride
+        let tr = y * bwu
+        for x in 0u64..bwu {
+            let v = (tmp[tr + x].to_i32() * weight + off) >> log2_denom
+            dst[dr + x] = h264_iclip(v, 0, bd_max).to_u16()
+        }
+    }
+}
+
+pub fn h264_put_bi_avg(
+    mut dst: Vec<u16>,
+    dst_off: u64,
+    dst_stride: u64,
+    tmp0: Vec<u16>,
+    tmp1: Vec<u16>,
+    bw: i32,
+    bh: i32,
+) {
+    let bwu = bw.to_u64()
+    for y in 0..bh.to_u64() {
+        let dr = dst_off + y * dst_stride
+        let tr = y * bwu
+        for x in 0u64..bwu {
+            dst[dr + x] = ((tmp0[tr + x].to_i32() + tmp1[tr + x].to_i32() + 1) >> 1).to_u16()
+        }
+    }
+}
+
+pub fn h264_put_bi_weighted(
+    mut dst: Vec<u16>,
+    dst_off: u64,
+    dst_stride: u64,
+    tmp0: Vec<u16>,
+    tmp1: Vec<u16>,
+    bw: i32,
+    bh: i32,
+    log2_denom: i32,
+    w0: i32,
+    w1: i32,
+    off_sum: i32, // o0 + o1 (or 0 for implicit weights)
+    bit_depth: i32,
+    bd_max: i32,
+) {
+    let bwu = bw.to_u64()
+    let o_scaled = off_sum << (bit_depth - 8)
+    let off = ((o_scaled + 1) | 1) << log2_denom
+    let sh = log2_denom + 1
+    for y in 0..bh.to_u64() {
+        let dr = dst_off + y * dst_stride
+        let tr = y * bwu
+        for x in 0u64..bwu {
+            let v = (tmp0[tr + x].to_i32() * w0 + tmp1[tr + x].to_i32() * w1 + off) >> sh
+            dst[dr + x] = h264_iclip(v, 0, bd_max).to_u16()
+        }
+    }
+}
+
+// ============================================================
+// 4. In-Loop Deblocking Filter Edge Primitives (FFmpeg h264dsp_template.c)
+// ============================================================
+
+pub fn h264_filter_luma_edge(
+    mut plane: Vec<u16>,
+    off: u64,
+    xstride: u64,
+    ystride: u64,
+    inner_iters: i32,
+    alpha_in: i32,
+    beta_in: i32,
+    tc0: [i8; 4],
+    bit_depth: i32,
+    bd_max: i32,
+) {
+    let bd8 = bit_depth - 8
+    let alpha = alpha_in << bd8
+    let beta = beta_in << bd8
+    let pix = off
+    for i in 0u64..4u64 {
+        let tc_orig = tc0[i].to_i32() << bd8
+        if tc_orig < 0 {
+            pix += inner_iters.to_u64() * ystride
+            continue
+        }
+        for _ in 0..inner_iters {
+            let p0 = plane[pix - 1u64 * xstride].to_i32()
+            let p1 = plane[pix - 2u64 * xstride].to_i32()
+            let p2 = plane[pix - 3u64 * xstride].to_i32()
+            let q0 = plane[pix].to_i32()
+            let q1 = plane[pix + 1u64 * xstride].to_i32()
+            let q2 = plane[pix + 2u64 * xstride].to_i32()
+            if h264_iabs(p0 - q0) < alpha && h264_iabs(p1 - p0) < beta && h264_iabs(q1 - q0) < beta {
+                let tc = tc_orig
+                if h264_iabs(p2 - p0) < beta {
+                    if tc_orig != 0 {
+                        let dp = h264_iclip(((p2 + ((p0 + q0 + 1) >> 1)) >> 1) - p1, -tc_orig, tc_orig)
+                        plane[pix - 2u64 * xstride] = (p1 + dp).to_u16()
+                    }
+                    tc += 1
+                }
+                if h264_iabs(q2 - q0) < beta {
+                    if tc_orig != 0 {
+                        let dq = h264_iclip(((q2 + ((p0 + q0 + 1) >> 1)) >> 1) - q1, -tc_orig, tc_orig)
+                        plane[pix + 1u64 * xstride] = (q1 + dq).to_u16()
+                    }
+                    tc += 1
+                }
+                let delta = h264_iclip(((q0 - p0) * 4 + (p1 - q1) + 4) >> 3, -tc, tc)
+                plane[pix - 1u64 * xstride] = h264_iclip(p0 + delta, 0, bd_max).to_u16()
+                plane[pix] = h264_iclip(q0 - delta, 0, bd_max).to_u16()
+            }
+            pix += ystride
+        }
+    }
+}
+
+pub fn h264_filter_luma_intra_edge(
+    mut plane: Vec<u16>,
+    off: u64,
+    xstride: u64,
+    ystride: u64,
+    inner_iters: i32,
+    alpha_in: i32,
+    beta_in: i32,
+    bit_depth: i32,
+) {
+    let bd8 = bit_depth - 8
+    let alpha = alpha_in << bd8
+    let beta = beta_in << bd8
+    let pix = off
+    let total = 4 * inner_iters
+    for _ in 0..total {
+        let p2 = plane[pix - 3u64 * xstride].to_i32()
+        let p1 = plane[pix - 2u64 * xstride].to_i32()
+        let p0 = plane[pix - 1u64 * xstride].to_i32()
+        let q0 = plane[pix].to_i32()
+        let q1 = plane[pix + 1u64 * xstride].to_i32()
+        let q2 = plane[pix + 2u64 * xstride].to_i32()
+        if h264_iabs(p0 - q0) < alpha && h264_iabs(p1 - p0) < beta && h264_iabs(q1 - q0) < beta {
+            if h264_iabs(p0 - q0) < ((alpha >> 2) + 2) {
+                if h264_iabs(p2 - p0) < beta {
+                    let p3 = plane[pix - 4u64 * xstride].to_i32()
+                    plane[pix - 1u64 * xstride] = ((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3).to_u16()
+                    plane[pix - 2u64 * xstride] = ((p2 + p1 + p0 + q0 + 2) >> 2).to_u16()
+                    plane[pix - 3u64 * xstride] = ((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3).to_u16()
+                } else {
+                    plane[pix - 1u64 * xstride] = ((2 * p1 + p0 + q1 + 2) >> 2).to_u16()
+                }
+                if h264_iabs(q2 - q0) < beta {
+                    let q3 = plane[pix + 3u64 * xstride].to_i32()
+                    plane[pix] = ((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3).to_u16()
+                    plane[pix + 1u64 * xstride] = ((p0 + q0 + q1 + q2 + 2) >> 2).to_u16()
+                    plane[pix + 2u64 * xstride] = ((2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3).to_u16()
+                } else {
+                    plane[pix] = ((2 * q1 + q0 + p1 + 2) >> 2).to_u16()
+                }
+            } else {
+                plane[pix - 1u64 * xstride] = ((2 * p1 + p0 + q1 + 2) >> 2).to_u16()
+                plane[pix] = ((2 * q1 + q0 + p1 + 2) >> 2).to_u16()
+            }
+        }
+        pix += ystride
+    }
+}
+
+pub fn h264_filter_chroma_edge(
+    mut plane: Vec<u16>,
+    off: u64,
+    xstride: u64,
+    ystride: u64,
+    inner_iters: i32,
+    alpha_in: i32,
+    beta_in: i32,
+    tc0: [i8; 4], // Note: caller passes tc0_table[index_a][bS] (i.e. raw tc0 BEFORE +1, negative if bS==0)
+    bit_depth: i32,
+    bd_max: i32,
+) {
+    let bd8 = bit_depth - 8
+    let alpha = alpha_in << bd8
+    let beta = beta_in << bd8
+    let pix = off
+    for i in 0u64..4u64 {
+        let t0 = tc0[i].to_i32()
+        if t0 < 0 {
+            pix += inner_iters.to_u64() * ystride
+            continue
+        }
+        let tc = (t0 << bd8) + 1
+        for _ in 0..inner_iters {
+            let p0 = plane[pix - 1u64 * xstride].to_i32()
+            let p1 = plane[pix - 2u64 * xstride].to_i32()
+            let q0 = plane[pix].to_i32()
+            let q1 = plane[pix + 1u64 * xstride].to_i32()
+            if h264_iabs(p0 - q0) < alpha && h264_iabs(p1 - p0) < beta && h264_iabs(q1 - q0) < beta {
+                let delta = h264_iclip(((q0 - p0) * 4 + (p1 - q1) + 4) >> 3, -tc, tc)
+                plane[pix - 1u64 * xstride] = h264_iclip(p0 + delta, 0, bd_max).to_u16()
+                plane[pix] = h264_iclip(q0 - delta, 0, bd_max).to_u16()
+            }
+            pix += ystride
+        }
+    }
+}
+
+pub fn h264_filter_chroma_intra_edge(
+    mut plane: Vec<u16>,
+    off: u64,
+    xstride: u64,
+    ystride: u64,
+    inner_iters: i32,
+    alpha_in: i32,
+    beta_in: i32,
+    bit_depth: i32,
+) {
+    let bd8 = bit_depth - 8
+    let alpha = alpha_in << bd8
+    let beta = beta_in << bd8
+    let pix = off
+    let total = 4 * inner_iters
+    for _ in 0..total {
+        let p0 = plane[pix - 1u64 * xstride].to_i32()
+        let p1 = plane[pix - 2u64 * xstride].to_i32()
+        let q0 = plane[pix].to_i32()
+        let q1 = plane[pix + 1u64 * xstride].to_i32()
+        if h264_iabs(p0 - q0) < alpha && h264_iabs(p1 - p0) < beta && h264_iabs(q1 - q0) < beta {
+            plane[pix - 1u64 * xstride] = ((2 * p1 + p0 + q1 + 2) >> 2).to_u16()
+            plane[pix] = ((2 * q1 + q0 + p1 + 2) >> 2).to_u16()
+        }
+        pix += ystride
+    }
+}

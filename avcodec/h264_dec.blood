@@ -1,0 +1,2763 @@
+namespace bffmpeg.avcodec.h264_dec
+
+// H.264 / AVC Top-Level Decoder: CABAC & CAVLC Slice/MB Loops, Reconstruction (Intra/Inter/Lossless),
+// Access-Unit Framing, Field Pairing (PAFF), MBAFF, Gaps in frame_num, Recovery Points, and DPB Output.
+// Pure Blood port of FFmpeg n6.1.1 libavcodec/h264dec.c, h264_slice.c, h264_cabac.c, h264_cavlc.c, h264_mb.c.
+
+// ============================================================
+// 1. Decoder State & Helper Tables
+// ============================================================
+
+// Pixel (x, y) offsets for 16 4x4 blocks in H.264 8x8-raster order
+priv const BLK4_X: [u64; 16] = [
+    0u64, 4u64, 0u64, 4u64, 8u64, 12u64, 8u64, 12u64,
+    0u64, 4u64, 0u64, 4u64, 8u64, 12u64, 8u64, 12u64,
+]
+priv const BLK4_Y: [u64; 16] = [
+    0u64, 0u64, 4u64, 4u64, 0u64, 0u64, 4u64, 4u64,
+    8u64, 8u64, 12u64, 12u64, 8u64, 8u64, 12u64, 12u64,
+]
+
+// Mapping from raster 4x4 DC index (r*4 + c) to H.264 4x4 block index (0..15)
+priv const DC_TO_BLK4: [u64; 16] = [
+    0u64, 1u64, 4u64, 5u64,
+    2u64, 3u64, 6u64, 7u64,
+    8u64, 9u64, 12u64, 13u64,
+    10u64, 11u64, 14u64, 15u64,
+]
+
+// CABAC residual category table: [type 0=DC16, 1=AC16, 2=L4x4, 3=L8x8][plane 0=Y, 1=Cb, 2=Cr]
+priv const CABAC_CAT_LUMA: [i32; 12] = [
+    0, 6, 10,
+    1, 7, 11,
+    2, 8, 12,
+    5, 9, 13,
+]
+
+// PCM sample count per chroma_format_idc: 0=256, 1=384, 2=512, 3=768
+priv const MB_PCM_SAMPLES: [u64; 4] = [256u64, 384u64, 512u64, 768u64]
+
+pub struct H264Decoder {
+    pub sps_list: Vec<H264Sps>,
+    pub pps_list: Vec<H264Pps>,
+    pub dpb: H264Dpb,
+    pub pw: H264PicWork,
+    pub sei: H264SeiInfo,
+
+    pub active_sps_id: i32,
+    pub active_pps_id: i32,
+    pub cur_sps: H264Sps,
+    pub cur_pps: H264Pps,
+    pub has_cur_pic: bool,
+    pub cur_slot: i32,
+    pub first_field: bool,
+    pub cur_pic_structure: u8,
+    pub cur_mb_aff: bool,
+    pub cur_frame_num: i32,
+    pub cur_pps_id: i32,
+    pub cur_nal_ref_idc: u8,
+    pub cur_is_idr: bool,
+    pub cur_idr_pic_id: i32,
+    pub cur_poc_lsb: i32,
+    pub cur_delta_poc_bottom: i32,
+    pub cur_delta_poc0: i32,
+    pub cur_delta_poc1: i32,
+    pub cur_explicit_ref_marking: bool,
+    pub cur_no_output_prior: bool,
+    pub cur_mmco: Vec<H264Mmco>,
+    pub cur_slice_count: i32,
+    pub prev_frame_num: i32,
+    pub prev_frame_num_valid: bool,
+    pub cur_frame_recovered: bool,
+    pub recovery_frame: i32,
+    pub valid_recovery_point: bool,
+    pub cur_mmco_reset_pending: bool,
+    pub container_w: i32,
+    pub container_h: i32,
+    pub in_same_packet: bool,
+    pub pkt_had_slice: bool,
+
+    // Per-slice / per-MB working state
+    pub cache: H264MbCache,
+    pub direct: H264DirectState,
+    pub cabac: H264Cabac,
+    pub ref_list0: Vec<H264RefEntry>,
+    pub ref_list1: Vec<H264RefEntry>,
+    pub pwt: H264PredWeightTable,
+    pub mb_coeffs: Vec<i32>,       // 768
+    pub mb_luma_dc: Vec<i32>,      // 48
+    pub mb_chroma_dc: Vec<i32>,    // 16
+    pub mc_tmp0: Vec<u16>,         // 256
+    pub mc_tmp1: Vec<u16>,         // 256
+    pub pcm_bytes: Vec<u8>,        // scratch copy for current I_PCM MB
+
+    // Dynamic per-slice scalars
+    pub sl_qscale: i32,
+    pub sl_chroma_qp0: i32,
+    pub sl_chroma_qp1: i32,
+    pub sl_last_qscale_diff: i32,
+    pub sl_mb_field: bool,
+    pub sl_prev_mb_skipped: bool,
+    pub sl_next_mb_skipped: bool,
+    pub sl_mb_skip_run: i32,
+    pub sl_intra16x16_mode: i32,
+    pub sl_chroma_pred_mode: i32,
+    pub sl_cbp: i32,
+
+    // Output frames
+    pub out_frames: Vec<bffmpeg.avutil.frame.VideoFrame>,
+}
+
+pub fn h264_decoder_new() -> H264Decoder {
+    let sps_list = Vec.with_capacity<H264Sps>(32u64)
+    for _ in 0u64..32u64 { sps_list.push(h264_sps_empty()) }
+    let pps_list = Vec.with_capacity<H264Pps>(256u64)
+    for _ in 0u64..256u64 { pps_list.push(h264_pps_empty()) }
+    return H264Decoder {
+        sps_list,
+        pps_list,
+        dpb: h264_dpb_new(),
+        pw: h264_pic_work_empty(),
+        sei: h264_sei_empty(),
+        active_sps_id: -1,
+        active_pps_id: -1,
+        cur_sps: h264_sps_empty(),
+        cur_pps: h264_pps_empty(),
+        has_cur_pic: false,
+        cur_slot: -1,
+        first_field: false,
+        cur_pic_structure: PICT_FRAME,
+        cur_mb_aff: false,
+        cur_frame_num: 0,
+        cur_pps_id: -1,
+        cur_nal_ref_idc: 0u8,
+        cur_is_idr: false,
+        cur_idr_pic_id: 0,
+        cur_poc_lsb: 0,
+        cur_delta_poc_bottom: 0,
+        cur_delta_poc0: 0,
+        cur_delta_poc1: 0,
+        cur_explicit_ref_marking: false,
+        cur_no_output_prior: false,
+        cur_mmco: [],
+        cur_slice_count: 0,
+        prev_frame_num: 0,
+        prev_frame_num_valid: false,
+        cur_frame_recovered: false,
+        recovery_frame: -1,
+        valid_recovery_point: false,
+        cur_mmco_reset_pending: false,
+        container_w: 0,
+        container_h: 0,
+        in_same_packet: false,
+        pkt_had_slice: false,
+        cache: h264_mb_cache_new(),
+        direct: h264_direct_state_new(),
+        cabac: h264_cabac_empty(),
+        ref_list0: Vec.filled(48u64, h264_ref_empty()),
+        ref_list1: Vec.filled(48u64, h264_ref_empty()),
+        pwt: h264_pwt_empty(),
+        mb_coeffs: Vec.filled(768u64, 0),
+        mb_luma_dc: Vec.filled(48u64, 0),
+        mb_chroma_dc: Vec.filled(16u64, 0),
+        mc_tmp0: Vec.filled(256u64, 0u16),
+        mc_tmp1: Vec.filled(256u64, 0u16),
+        pcm_bytes: [],
+        sl_qscale: 26,
+        sl_chroma_qp0: 26,
+        sl_chroma_qp1: 26,
+        sl_last_qscale_diff: 0,
+        sl_mb_field: false,
+        sl_prev_mb_skipped: false,
+        sl_next_mb_skipped: false,
+        sl_mb_skip_run: -1,
+        sl_intra16x16_mode: 0,
+        sl_chroma_pred_mode: 0,
+        sl_cbp: 0,
+        out_frames: [],
+    }
+}
+
+// ============================================================
+// 2. Skip MB & CABAC Helpers
+// ============================================================
+
+priv fn decode_mb_skip(
+    mut dec: H264Decoder,
+    sps: H264Sps,
+    pps: H264Pps,
+    sh: H264SliceHdr,
+    slice_num: i32,
+    mb_x: i32,
+    mb_y: i32,
+    mb_xy: i32,
+) {
+    let su = dec.cur_slot.to_u64()
+    let nb = mb_xy.to_u64() * 48u64
+    for k in 0u64..48u64 { dec.pw.non_zero_count[nb + k] = 0u8 }
+
+    let mb_type: u32 = if dec.sl_mb_field { MB_TYPE_INTERLACED } else { 0u32 }
+    if sh.slice_type == SLICE_B {
+        mb_type = mb_type | MB_TYPE_L0L1 | MB_TYPE_DIRECT2 | MB_TYPE_SKIP
+        if sh.direct_spatial_mv_pred {
+            h264_fill_decode_neighbors(mut dec.cache, dec.dpb.pool[su], dec.pw, mb_x, mb_y, mb_type, slice_num, sh.mb_aff_frame, dec.sl_mb_field)
+            h264_fill_decode_caches(mut dec.cache, dec.dpb.pool[su], dec.pw, sps, pps, sh, mb_type, dec.sl_mb_field)
+        }
+        mb_type = h264_pred_direct_motion(mut dec.cache, dec.direct, dec.dpb, sps, sh, dec.ref_list1, mb_x, mb_y, mb_xy, mb_type)
+        mb_type = mb_type | MB_TYPE_SKIP
+    } else {
+        mb_type = mb_type | MB_TYPE_16x16 | MB_TYPE_P0L0 | MB_TYPE_P1L0 | MB_TYPE_SKIP
+        h264_fill_decode_neighbors(mut dec.cache, dec.dpb.pool[su], dec.pw, mb_x, mb_y, mb_type, slice_num, sh.mb_aff_frame, dec.sl_mb_field)
+        h264_pred_pskip_motion(mut dec.cache, dec.dpb.pool[su], sh.mb_aff_frame, dec.sl_mb_field)
+    }
+
+    dec.pw.slice_table[mb_xy.to_u64()] = slice_num
+    dec.dpb.pool[su].mb_type[mb_xy.to_u64()] = mb_type
+    dec.pw.qscale_table[mb_xy.to_u64()] = dec.sl_qscale.to_u8()
+    dec.pw.cbp_table[mb_xy.to_u64()] = 0u16
+    dec.pw.chroma_pred_mode[mb_xy.to_u64()] = 0u8
+    dec.sl_cbp = 0
+    dec.sl_last_qscale_diff = 0
+    dec.sl_prev_mb_skipped = true
+
+    h264_write_back_motion(mut dec.dpb.pool[su], mut dec.pw, dec.cache, mb_x, mb_y, mb_xy, mb_type, sh.slice_type, pps.cabac)
+}
+
+priv fn cabac_mb_skip_ctx(dec: H264Decoder, sh: H264SliceHdr, slice_num: i32, mb_x: i32, mb_y: i32) -> u64 {
+    let su = dec.cur_slot.to_u64()
+    let mb_w = dec.dpb.pool[su].mb_w
+    let mb_h = dec.dpb.pool[su].mb_h
+    let mba_xy: i32 = -1
+    let mbb_xy: i32 = -1
+
+    if sh.mb_aff_frame {
+        let pair_y = mb_y & ~1
+        if mb_x > 0 {
+            mba_xy = pair_y * mb_w + (mb_x - 1)
+            if (mb_y & 1) != 0
+                && dec.pw.slice_table[mba_xy.to_u64()] == slice_num
+                && dec.sl_mb_field == h264_is_interlaced(dec.dpb.pool[su].mb_type[mba_xy.to_u64()])
+            {
+                mba_xy += mb_w
+            }
+        }
+        if dec.sl_mb_field {
+            if pair_y > 0 {
+                mbb_xy = (pair_y - 1) * mb_w + mb_x
+                if (mb_y & 1) == 0
+                    && dec.pw.slice_table[mbb_xy.to_u64()] == slice_num
+                    && h264_is_interlaced(dec.dpb.pool[su].mb_type[mbb_xy.to_u64()])
+                {
+                    mbb_xy -= mb_w
+                }
+            }
+        } else {
+            if mb_y > 0 {
+                mbb_xy = (mb_y - 1) * mb_w + mb_x
+            }
+        }
+    } else {
+        if mb_x > 0 { mba_xy = mb_y * mb_w + (mb_x - 1) }
+        let ty = mb_y - (if sh.pic_structure != PICT_FRAME { 2 } else { 1 })
+        if ty >= 0 && ty < mb_h { mbb_xy = ty * mb_w + mb_x }
+    }
+
+    let ctx: u64 = 0u64
+    if mba_xy >= 0 && dec.pw.slice_table[mba_xy.to_u64()] == slice_num && !h264_is_skip(dec.dpb.pool[su].mb_type[mba_xy.to_u64()]) {
+        ctx += 1u64
+    }
+    if mbb_xy >= 0 && dec.pw.slice_table[mbb_xy.to_u64()] == slice_num && !h264_is_skip(dec.dpb.pool[su].mb_type[mbb_xy.to_u64()]) {
+        ctx += 1u64
+    }
+    if sh.slice_type == SLICE_B { ctx += 13u64 }
+    return 11u64 + ctx
+}
+
+priv fn cabac_field_flag_ctx(dec: H264Decoder, slice_num: i32, mb_x: i32, mb_y: i32) -> u64 {
+    let su = dec.cur_slot.to_u64()
+    let mb_w = dec.dpb.pool[su].mb_w
+    let ctx: u64 = 0u64
+    if mb_x > 0 {
+        let mba_xy = (mb_y * mb_w + (mb_x - 1)).to_u64()
+        if dec.pw.slice_table[mba_xy] == slice_num && h264_is_interlaced(dec.dpb.pool[su].mb_type[mba_xy]) {
+            ctx += 1u64
+        }
+    }
+    if mb_y >= 2 {
+        let mbb_xy = ((mb_y - 2) * mb_w + mb_x).to_u64()
+        if dec.pw.slice_table[mbb_xy] == slice_num && h264_is_interlaced(dec.dpb.pool[su].mb_type[mbb_xy]) {
+            ctx += 1u64
+        }
+    }
+    return 70u64 + ctx
+}
+
+priv fn predict_field_decoding_flag(mut dec: H264Decoder, slice_num: i32, mb_x: i32, mb_y: i32) {
+    let su = dec.cur_slot.to_u64()
+    let mb_w = dec.dpb.pool[su].mb_w
+    let mt: u32 = 0u32
+    if mb_x > 0 {
+        let lxy = (mb_y * mb_w + mb_x - 1).to_u64()
+        if dec.pw.slice_table[lxy] == slice_num {
+            mt = dec.dpb.pool[su].mb_type[lxy]
+        }
+    } else if mb_y > 0 {
+        let txy = ((mb_y - 1) * mb_w + mb_x).to_u64()
+        if dec.pw.slice_table[txy] == slice_num {
+            mt = dec.dpb.pool[su].mb_type[txy]
+        }
+    }
+    dec.sl_mb_field = h264_is_interlaced(mt)
+}
+
+// ============================================================
+// 3. CABAC Residual & MB Decoding
+// ============================================================
+
+priv fn cabac_decode_luma_plane_residual(
+    mut dec: H264Decoder,
+    rbsp: [u8],
+    sps: H264Sps,
+    pps: H264Pps,
+    mb_xy: i32,
+    mb_type: u32,
+    cbp: i32,
+    plane: i32,
+    is_field: bool,
+) {
+    let pu = plane.to_u64()
+    let qp = if plane == 0 { dec.sl_qscale } else if plane == 1 { dec.sl_chroma_qp0 } else { dec.sl_chroma_qp1 }
+    let chroma444 = sps.chroma_format_idc == 3u8
+    let scan = if is_field { H264_FIELD_SCAN4 } else { H264_ZIGZAG4 }
+    let scan8 = if is_field { H264_FIELD_SCAN8 } else { H264_ZIGZAG8 }
+
+    if h264_is_intra16x16(mb_type) {
+        let dc_base = pu * 16u64
+        for k in 0u64..16u64 { dec.mb_luma_dc[dc_base + k] = 0 }
+        let dc_buf: [i32; 16] = [0; 16]
+        let bit_mask = (0x100u16 << plane.to_u16())
+        let nza = if (dec.cache.left_cbp & bit_mask) != 0u16 { 1 } else { 0 }
+        let nzb = if (dec.cache.top_cbp & bit_mask) != 0u16 { 1 } else { 0 }
+        let cat_dc = CABAC_CAT_LUMA[pu]
+        let dc_cnt = cabac_decode_residual_block(
+            mut dec.cabac, rbsp, cat_dc, is_field, true, false, true, nza, nzb, 16,
+            scan, 0u64, pps.dequant4, 0u64, mut dc_buf,
+        )
+        let s_dc = H264_SCAN8[(48 + plane).to_u64()].to_u64()
+        dec.cache.nnz[s_dc] = dc_cnt.to_u8()
+        if dc_cnt > 0 {
+            dec.pw.cbp_table[mb_xy.to_u64()] = dec.pw.cbp_table[mb_xy.to_u64()] | bit_mask
+            for k in 0u64..16u64 { dec.mb_luma_dc[dc_base + k] = dc_buf[k] }
+        }
+
+        if (cbp & 15) != 0 {
+            let qmul_off = (pu * 88u64 + qp.to_u64()) * 16u64
+            let cat_ac = CABAC_CAT_LUMA[3u64 + pu]
+            for i4 in 0i32..16i32 {
+                let b_off = pu * 256u64 + i4.to_u64() * 16u64
+                for k in 0u64..16u64 { dec.mb_coeffs[b_off + k] = 0 }
+                let blk: [i32; 16] = [0; 16]
+                let s8 = H264_SCAN8[(plane * 16 + i4).to_u64()].to_u64()
+                let ca = dec.cache.nnz[s8 - 1u64].to_i32()
+                let cb = dec.cache.nnz[s8 - 8u64].to_i32()
+                let cnt = cabac_decode_residual_block(
+                    mut dec.cabac, rbsp, cat_ac, is_field, false, false, true, ca, cb, 15,
+                    scan, 1u64, pps.dequant4, qmul_off, mut blk,
+                )
+                dec.cache.nnz[s8] = cnt.to_u8()
+                if cnt > 0 {
+                    for k in 0u64..16u64 { dec.mb_coeffs[b_off + k] = blk[k] }
+                }
+            }
+        } else {
+            let s0 = H264_SCAN8[(plane * 16).to_u64()].to_u64()
+            for y in 0u64..4u64 {
+                for x in 0u64..4u64 { dec.cache.nnz[s0 + y * 8u64 + x] = 0u8 }
+            }
+        }
+    } else {
+        let cqm = ((if h264_is_intra(mb_type) { 0 } else { 3 }) + plane).to_u64()
+        let cat4 = CABAC_CAT_LUMA[6u64 + pu]
+        let cat8 = CABAC_CAT_LUMA[9u64 + pu]
+        for i8 in 0i32..4i32 {
+            let s8_base = H264_SCAN8[(plane * 16 + i8 * 4).to_u64()].to_u64()
+            if (cbp & (1 << i8)) != 0 {
+                if h264_is_8x8dct(mb_type) {
+                    let b_off = pu * 256u64 + i8.to_u64() * 64u64
+                    for k in 0u64..64u64 { dec.mb_coeffs[b_off + k] = 0 }
+                    let blk8: [i32; 64] = [0; 64]
+                    let qmul_off = (cqm * 88u64 + qp.to_u64()) * 64u64
+                    let ca = dec.cache.nnz[s8_base - 1u64].to_i32()
+                    let cb = dec.cache.nnz[s8_base - 8u64].to_i32()
+                    let read_cbf = cat8 != 5 || chroma444
+                    let cnt = cabac_decode_residual_block(
+                        mut dec.cabac, rbsp, cat8, is_field, false, false, read_cbf, ca, cb, 64,
+                        scan8, 0u64, pps.dequant8, qmul_off, mut blk8,
+                    )
+                    let cv = cnt.to_u8()
+                    dec.cache.nnz[s8_base] = cv
+                    dec.cache.nnz[s8_base + 1u64] = cv
+                    dec.cache.nnz[s8_base + 8u64] = cv
+                    dec.cache.nnz[s8_base + 9u64] = cv
+                    if cnt > 0 {
+                        for k in 0u64..64u64 { dec.mb_coeffs[b_off + k] = blk8[k] }
+                    }
+                } else {
+                    let qmul_off = (cqm * 88u64 + qp.to_u64()) * 16u64
+                    for i4 in 0i32..4i32 {
+                        let idx = i8 * 4 + i4
+                        let b_off = pu * 256u64 + idx.to_u64() * 16u64
+                        for k in 0u64..16u64 { dec.mb_coeffs[b_off + k] = 0 }
+                        let blk: [i32; 16] = [0; 16]
+                        let s8 = H264_SCAN8[(plane * 16 + idx).to_u64()].to_u64()
+                        let ca = dec.cache.nnz[s8 - 1u64].to_i32()
+                        let cb = dec.cache.nnz[s8 - 8u64].to_i32()
+                        let cnt = cabac_decode_residual_block(
+                            mut dec.cabac, rbsp, cat4, is_field, false, false, true, ca, cb, 16,
+                            scan, 0u64, pps.dequant4, qmul_off, mut blk,
+                        )
+                        dec.cache.nnz[s8] = cnt.to_u8()
+                        if cnt > 0 {
+                            for k in 0u64..16u64 { dec.mb_coeffs[b_off + k] = blk[k] }
+                        }
+                    }
+                }
+            } else {
+                dec.cache.nnz[s8_base] = 0u8
+                dec.cache.nnz[s8_base + 1u64] = 0u8
+                dec.cache.nnz[s8_base + 8u64] = 0u8
+                dec.cache.nnz[s8_base + 9u64] = 0u8
+            }
+        }
+    }
+}
+
+priv fn decode_mb_cabac(
+    mut dec: H264Decoder,
+    rbsp: [u8],
+    sps: H264Sps,
+    pps: H264Pps,
+    sh: H264SliceHdr,
+    slice_num: i32,
+    mb_x: i32,
+    mb_y: i32,
+) -> bool {
+    let su = dec.cur_slot.to_u64()
+    let mb_w = dec.dpb.pool[su].mb_w
+    let mb_xy = mb_x + mb_y * mb_w
+    let dct8x8_allowed = pps.transform_8x8_mode
+    let decode_chroma = sps.chroma_format_idc == 1u8 || sps.chroma_format_idc == 2u8
+    let chroma444 = sps.chroma_format_idc == 3u8
+    let chroma422 = sps.chroma_format_idc == 2u8
+    if sps.transform_bypass {
+        for k in 0u64..768u64 { dec.mb_coeffs[k] = 0 }
+    }
+
+    if sh.slice_type != SLICE_I {
+        let skip = if sh.mb_aff_frame && (mb_y & 1) == 1 && dec.sl_prev_mb_skipped {
+            dec.sl_next_mb_skipped
+        } else {
+            let sctx = cabac_mb_skip_ctx(dec, sh, slice_num, mb_x, mb_y)
+            h264_cabac_bit(mut dec.cabac, rbsp, sctx) != 0
+        }
+        if skip {
+            if sh.mb_aff_frame && (mb_y & 1) == 0 {
+                dec.dpb.pool[su].mb_type[mb_xy.to_u64()] = MB_TYPE_SKIP
+                dec.pw.slice_table[mb_xy.to_u64()] = slice_num
+                let sctx2 = cabac_mb_skip_ctx(dec, sh, slice_num, mb_x, mb_y + 1)
+                dec.sl_next_mb_skipped = h264_cabac_bit(mut dec.cabac, rbsp, sctx2) != 0
+                if !dec.sl_next_mb_skipped {
+                    let fctx = cabac_field_flag_ctx(dec, slice_num, mb_x, mb_y)
+                    dec.sl_mb_field = h264_cabac_bit(mut dec.cabac, rbsp, fctx) != 0
+                }
+            }
+            decode_mb_skip(mut dec, sps, pps, sh, slice_num, mb_x, mb_y, mb_xy)
+            return true
+        }
+    }
+
+    if sh.mb_aff_frame && (mb_y & 1) == 0 {
+        let fctx = cabac_field_flag_ctx(dec, slice_num, mb_x, mb_y)
+        dec.sl_mb_field = h264_cabac_bit(mut dec.cabac, rbsp, fctx) != 0
+    }
+    dec.sl_prev_mb_skipped = false
+
+    let init_mt = if dec.sl_mb_field { MB_TYPE_INTERLACED } else { 0u32 }
+    h264_fill_decode_neighbors(mut dec.cache, dec.dpb.pool[su], dec.pw, mb_x, mb_y, init_mt, slice_num, sh.mb_aff_frame, dec.sl_mb_field)
+
+    let mb_type: u32 = 0u32
+    let part_count: i32 = 0
+    let cbp: i32 = 0
+
+    if sh.slice_type == SLICE_B {
+        let (is_i, idx) = cabac_decode_b_mb_type(mut dec.cabac, rbsp, dec.cache.left_type0, dec.cache.top_type)
+        if is_i {
+            let (mt, pm, icbp) = h264_i_mb_info(idx)
+            mb_type = mt; dec.sl_intra16x16_mode = pm; cbp = icbp; part_count = 0
+        } else {
+            let (mt, pc) = h264_b_mb_info(idx)
+            mb_type = mt; part_count = pc
+        }
+    } else if sh.slice_type == SLICE_P {
+        let (is_i, idx) = cabac_decode_p_mb_type(mut dec.cabac, rbsp)
+        if is_i {
+            let (mt, pm, icbp) = h264_i_mb_info(idx)
+            mb_type = mt; dec.sl_intra16x16_mode = pm; cbp = icbp; part_count = 0
+        } else {
+            let (mt, pc) = h264_p_mb_info(idx)
+            mb_type = mt; part_count = pc
+        }
+    } else {
+        let idx = cabac_decode_intra_mb_type(mut dec.cabac, rbsp, 3u64, true, dec.cache.left_type0, dec.cache.top_type)
+        let (mt, pm, icbp) = h264_i_mb_info(idx)
+        mb_type = mt; dec.sl_intra16x16_mode = pm; cbp = icbp; part_count = 0
+    }
+
+    if dec.sl_mb_field { mb_type = mb_type | MB_TYPE_INTERLACED }
+    dec.pw.slice_table[mb_xy.to_u64()] = slice_num
+
+    if h264_is_intra_pcm(mb_type) {
+        let pcm_pos = h264_cabac_pcm_byte_pos(dec.cabac)
+        let mb_bytes = (MB_PCM_SAMPLES[sps.chroma_format_idc.to_u64()] * sps.bit_depth_luma.to_u64()) >> 3u64
+        if pcm_pos + mb_bytes > rbsp.len() { return false }
+        dec.pcm_bytes = rbsp[pcm_pos..(pcm_pos + mb_bytes)].to_vec()
+        let _ = h264_cabac_init_stream(mut dec.cabac, rbsp, pcm_pos + mb_bytes)
+        dec.pw.cbp_table[mb_xy.to_u64()] = 0xF7EFu16
+        dec.pw.chroma_pred_mode[mb_xy.to_u64()] = 0u8
+        dec.pw.qscale_table[mb_xy.to_u64()] = 0u8
+        let nb = mb_xy.to_u64() * 48u64
+        for k in 0u64..48u64 { dec.pw.non_zero_count[nb + k] = 16u8 }
+        dec.dpb.pool[su].mb_type[mb_xy.to_u64()] = mb_type
+        dec.sl_last_qscale_diff = 0
+        dec.sl_cbp = 0x3F
+        return true
+    }
+
+    h264_fill_decode_caches(mut dec.cache, dec.dpb.pool[su], dec.pw, sps, pps, sh, mb_type, dec.sl_mb_field)
+
+    if h264_is_intra(mb_type) {
+        if h264_is_intra4x4(mb_type) {
+            if dct8x8_allowed && h264_cabac_bit(mut dec.cabac, rbsp, (399 + dec.cache.neighbor_transform_size).to_u64()) != 0 {
+                mb_type = mb_type | MB_TYPE_8x8DCT
+                let i4: i32 = 0
+                while i4 < 16 {
+                    let pred = h264_pred_intra_mode(dec.cache, i4)
+                    let mode = cabac_decode_intra4x4_pred_mode(mut dec.cabac, rbsp, pred).to_i8()
+                    let s8 = H264_SCAN8[i4.to_u64()].to_u64()
+                    dec.cache.i4x4_mode[s8] = mode
+                    dec.cache.i4x4_mode[s8 + 1u64] = mode
+                    dec.cache.i4x4_mode[s8 + 8u64] = mode
+                    dec.cache.i4x4_mode[s8 + 9u64] = mode
+                    i4 += 4
+                }
+            } else {
+                for i4 in 0i32..16i32 {
+                    let pred = h264_pred_intra_mode(dec.cache, i4)
+                    let mode = cabac_decode_intra4x4_pred_mode(mut dec.cabac, rbsp, pred).to_i8()
+                    dec.cache.i4x4_mode[H264_SCAN8[i4.to_u64()].to_u64()] = mode
+                }
+            }
+            h264_write_back_intra_pred_mode(mut dec.pw, dec.cache, mb_xy)
+        }
+        if decode_chroma {
+            let lnz = dec.cache.left_type0 != 0u32 && dec.pw.chroma_pred_mode[dec.cache.left_xy0.to_u64()] != 0u8
+            let tnz = dec.cache.top_type != 0u32 && dec.pw.chroma_pred_mode[dec.cache.top_xy.to_u64()] != 0u8
+            let cpm = cabac_decode_chroma_pred_mode(mut dec.cabac, rbsp, lnz, tnz)
+            dec.pw.chroma_pred_mode[mb_xy.to_u64()] = cpm.to_u8()
+            dec.sl_chroma_pred_mode = cpm
+        } else {
+            dec.sl_chroma_pred_mode = 0
+        }
+    } else if part_count == 4 {
+        let sub_pc: [i32; 4] = [0; 4]
+        let has_dir = false
+        if sh.slice_type == SLICE_B {
+            for i in 0u64..4u64 {
+                let sidx = cabac_decode_b_sub_mb_type(mut dec.cabac, rbsp)
+                let (smt, spc) = h264_b_sub_mb_info(sidx)
+                dec.cache.sub_mb_type[i] = smt
+                sub_pc[i] = spc
+                if h264_is_direct(smt) { has_dir = true }
+            }
+            if has_dir {
+                mb_type = h264_pred_direct_motion(mut dec.cache, dec.direct, dec.dpb, sps, sh, dec.ref_list1, mb_x, mb_y, mb_xy, mb_type)
+                dec.cache.ref0[14u64] = H264_PART_NOT_AVAILABLE
+                dec.cache.ref1[14u64] = H264_PART_NOT_AVAILABLE
+                dec.cache.ref0[30u64] = H264_PART_NOT_AVAILABLE
+                dec.cache.ref1[30u64] = H264_PART_NOT_AVAILABLE
+                for i in 0u64..4u64 {
+                    let s8 = H264_SCAN8[i * 4u64].to_u64()
+                    let dv = ((dec.cache.sub_mb_type[i] >> 1u32) & 0xFFu32).to_u8()
+                    dec.cache.direct[s8] = dv; dec.cache.direct[s8 + 1u64] = dv
+                    dec.cache.direct[s8 + 8u64] = dv; dec.cache.direct[s8 + 9u64] = dv
+                }
+            }
+        } else {
+            for i in 0u64..4u64 {
+                let sidx = cabac_decode_p_sub_mb_type(mut dec.cabac, rbsp)
+                let (smt, spc) = h264_p_sub_mb_info(sidx)
+                dec.cache.sub_mb_type[i] = smt
+                sub_pc[i] = spc
+            }
+        }
+
+        let mb_mbaff = sh.mb_aff_frame && dec.sl_mb_field
+        for list in 0i32..sh.list_count {
+            let rc = (if list == 0 { sh.ref_count0 } else { sh.ref_count1 }) << (if mb_mbaff { 1 } else { 0 })
+            for i in 0i32..4i32 {
+                let smt = dec.cache.sub_mb_type[i.to_u64()]
+                if h264_is_direct(smt) { continue }
+                let s8 = H264_SCAN8[(i * 4).to_u64()].to_u64()
+                let r: i32 = -1
+                if h264_part_uses_list(smt, 0, list) {
+                    if rc > 1 {
+                        let ra = if list == 0 { dec.cache.ref0[s8 - 1u64] } else { dec.cache.ref1[s8 - 1u64] }
+                        let rb = if list == 0 { dec.cache.ref0[s8 - 8u64] } else { dec.cache.ref1[s8 - 8u64] }
+                        let da = sh.slice_type == SLICE_B && (dec.cache.direct[s8 - 1u64] & (MB_TYPE_DIRECT2 >> 1u32).to_u8()) != 0u8
+                        let db = sh.slice_type == SLICE_B && (dec.cache.direct[s8 - 8u64] & (MB_TYPE_DIRECT2 >> 1u32).to_u8()) != 0u8
+                        r = cabac_decode_ref_idx(mut dec.cabac, rbsp, sh.slice_type == SLICE_B, ra, rb, da, db)
+                        if r < 0 || r >= rc { return false }
+                    } else {
+                        r = 0
+                    }
+                }
+                let r8 = r.to_i8()
+                if list == 0 {
+                    dec.cache.ref0[s8 + 1u64] = r8; dec.cache.ref0[s8 + 8u64] = r8; dec.cache.ref0[s8 + 9u64] = r8
+                } else {
+                    dec.cache.ref1[s8 + 1u64] = r8; dec.cache.ref1[s8 + 8u64] = r8; dec.cache.ref1[s8 + 9u64] = r8
+                }
+            }
+        }
+
+        if dct8x8_allowed {
+            dct8x8_allowed = h264_get_dct8x8_allowed(dec.cache, sps.direct_8x8_inference)
+        }
+
+        for list in 0i32..sh.list_count {
+            for i in 0i32..4i32 {
+                let s8 = H264_SCAN8[(i * 4).to_u64()].to_u64()
+                if list == 0 { dec.cache.ref0[s8] = dec.cache.ref0[s8 + 1u64] }
+                else { dec.cache.ref1[s8] = dec.cache.ref1[s8 + 1u64] }
+                let smt = dec.cache.sub_mb_type[i.to_u64()]
+                if h264_is_direct(smt) {
+                    h264_fill_mvd(mut dec.cache, list, s8, 2, 2, 0u8, 0u8)
+                    continue
+                }
+                if h264_part_uses_list(smt, 0, list) {
+                    let bw = if (smt & (MB_TYPE_16x16 | MB_TYPE_16x8)) != 0u32 { 2 } else { 1 }
+                    let bh = if (smt & (MB_TYPE_16x16 | MB_TYPE_8x16)) != 0u32 { 2 } else { 1 }
+                    for j in 0i32..sub_pc[i.to_u64()] {
+                        let bidx = i * 4 + bw * j
+                        let bs8 = H264_SCAN8[bidx.to_u64()].to_u64()
+                        let rcur = if list == 0 { dec.cache.ref0[bs8].to_i32() } else { dec.cache.ref1[bs8].to_i32() }
+                        let (pmx, pmy) = h264_pred_motion(dec.cache, dec.dpb.pool[su], bidx, bw, list, rcur, mb_y, sh.mb_aff_frame, dec.sl_mb_field)
+                        let amx = if list == 0 { dec.cache.mvd0_x[bs8 - 1u64].to_i32() + dec.cache.mvd0_x[bs8 - 8u64].to_i32() }
+                            else { dec.cache.mvd1_x[bs8 - 1u64].to_i32() + dec.cache.mvd1_x[bs8 - 8u64].to_i32() }
+                        let amy = if list == 0 { dec.cache.mvd0_y[bs8 - 1u64].to_i32() + dec.cache.mvd0_y[bs8 - 8u64].to_i32() }
+                            else { dec.cache.mvd1_y[bs8 - 1u64].to_i32() + dec.cache.mvd1_y[bs8 - 8u64].to_i32() }
+                        let (dx, mpx) = cabac_decode_mvd(mut dec.cabac, rbsp, 40u64, amx)
+                        let (dy, mpy) = cabac_decode_mvd(mut dec.cabac, rbsp, 47u64, amy)
+                        h264_fill_mv(mut dec.cache, list, bs8, bw, bh, (pmx + dx).to_i16(), (pmy + dy).to_i16())
+                        h264_fill_mvd(mut dec.cache, list, bs8, bw, bh, mpx.to_u8(), mpy.to_u8())
+                    }
+                } else {
+                    h264_fill_mv(mut dec.cache, list, s8, 2, 2, 0i16, 0i16)
+                    h264_fill_mvd(mut dec.cache, list, s8, 2, 2, 0u8, 0u8)
+                }
+            }
+        }
+    } else if h264_is_direct(mb_type) {
+        mb_type = h264_pred_direct_motion(mut dec.cache, dec.direct, dec.dpb, sps, sh, dec.ref_list1, mb_x, mb_y, mb_xy, mb_type)
+        h264_fill_mvd(mut dec.cache, 0, 12u64, 4, 4, 0u8, 0u8)
+        h264_fill_mvd(mut dec.cache, 1, 12u64, 4, 4, 0u8, 0u8)
+        dct8x8_allowed = dct8x8_allowed && sps.direct_8x8_inference
+    } else {
+        let mb_mbaff = sh.mb_aff_frame && dec.sl_mb_field
+        if (mb_type & MB_TYPE_16x16) != 0u32 {
+            for list in 0i32..sh.list_count {
+                if h264_part_uses_list(mb_type, 0, list) {
+                    let rc = (if list == 0 { sh.ref_count0 } else { sh.ref_count1 }) << (if mb_mbaff { 1 } else { 0 })
+                    let r: i32 = 0
+                    if rc > 1 {
+                        let ra = if list == 0 { dec.cache.ref0[11u64] } else { dec.cache.ref1[11u64] }
+                        let rb = if list == 0 { dec.cache.ref0[4u64] } else { dec.cache.ref1[4u64] }
+                        let da = sh.slice_type == SLICE_B && (dec.cache.direct[11u64] & (MB_TYPE_DIRECT2 >> 1u32).to_u8()) != 0u8
+                        let db = sh.slice_type == SLICE_B && (dec.cache.direct[4u64] & (MB_TYPE_DIRECT2 >> 1u32).to_u8()) != 0u8
+                        r = cabac_decode_ref_idx(mut dec.cabac, rbsp, sh.slice_type == SLICE_B, ra, rb, da, db)
+                        if r < 0 || r >= rc { return false }
+                    }
+                    h264_fill_ref(mut dec.cache, list, 12u64, 4, 4, r.to_i8())
+                }
+            }
+            for list in 0i32..sh.list_count {
+                if h264_part_uses_list(mb_type, 0, list) {
+                    let rcur = if list == 0 { dec.cache.ref0[12u64].to_i32() } else { dec.cache.ref1[12u64].to_i32() }
+                    let (pmx, pmy) = h264_pred_motion(dec.cache, dec.dpb.pool[su], 0, 4, list, rcur, mb_y, sh.mb_aff_frame, dec.sl_mb_field)
+                    let amx = if list == 0 { dec.cache.mvd0_x[11u64].to_i32() + dec.cache.mvd0_x[4u64].to_i32() }
+                        else { dec.cache.mvd1_x[11u64].to_i32() + dec.cache.mvd1_x[4u64].to_i32() }
+                    let amy = if list == 0 { dec.cache.mvd0_y[11u64].to_i32() + dec.cache.mvd0_y[4u64].to_i32() }
+                        else { dec.cache.mvd1_y[11u64].to_i32() + dec.cache.mvd1_y[4u64].to_i32() }
+                    let (dx, mpx) = cabac_decode_mvd(mut dec.cabac, rbsp, 40u64, amx)
+                    let (dy, mpy) = cabac_decode_mvd(mut dec.cabac, rbsp, 47u64, amy)
+                    h264_fill_mv(mut dec.cache, list, 12u64, 4, 4, (pmx + dx).to_i16(), (pmy + dy).to_i16())
+                    h264_fill_mvd(mut dec.cache, list, 12u64, 4, 4, mpx.to_u8(), mpy.to_u8())
+                }
+            }
+        } else if (mb_type & MB_TYPE_16x8) != 0u32 {
+            for list in 0i32..sh.list_count {
+                let rc = (if list == 0 { sh.ref_count0 } else { sh.ref_count1 }) << (if mb_mbaff { 1 } else { 0 })
+                for i in 0i32..2i32 {
+                    let s8 = (12 + 16 * i).to_u64()
+                    if h264_part_uses_list(mb_type, i, list) {
+                        let r: i32 = 0
+                        if rc > 1 {
+                            let ra = if list == 0 { dec.cache.ref0[s8 - 1u64] } else { dec.cache.ref1[s8 - 1u64] }
+                            let rb = if list == 0 { dec.cache.ref0[s8 - 8u64] } else { dec.cache.ref1[s8 - 8u64] }
+                            let da = sh.slice_type == SLICE_B && (dec.cache.direct[s8 - 1u64] & (MB_TYPE_DIRECT2 >> 1u32).to_u8()) != 0u8
+                            let db = sh.slice_type == SLICE_B && (dec.cache.direct[s8 - 8u64] & (MB_TYPE_DIRECT2 >> 1u32).to_u8()) != 0u8
+                            r = cabac_decode_ref_idx(mut dec.cabac, rbsp, sh.slice_type == SLICE_B, ra, rb, da, db)
+                            if r < 0 || r >= rc { return false }
+                        }
+                        h264_fill_ref(mut dec.cache, list, s8, 4, 2, r.to_i8())
+                    } else {
+                        h264_fill_ref(mut dec.cache, list, s8, 4, 2, H264_LIST_NOT_USED)
+                    }
+                }
+            }
+            for list in 0i32..sh.list_count {
+                for i in 0i32..2i32 {
+                    let s8 = (12 + 16 * i).to_u64()
+                    if h264_part_uses_list(mb_type, i, list) {
+                        let rcur = if list == 0 { dec.cache.ref0[s8].to_i32() } else { dec.cache.ref1[s8].to_i32() }
+                        let (pmx, pmy) = h264_pred_16x8_motion(dec.cache, dec.dpb.pool[su], 8 * i, list, rcur, mb_y, sh.mb_aff_frame, dec.sl_mb_field)
+                        let amx = if list == 0 { dec.cache.mvd0_x[s8 - 1u64].to_i32() + dec.cache.mvd0_x[s8 - 8u64].to_i32() }
+                            else { dec.cache.mvd1_x[s8 - 1u64].to_i32() + dec.cache.mvd1_x[s8 - 8u64].to_i32() }
+                        let amy = if list == 0 { dec.cache.mvd0_y[s8 - 1u64].to_i32() + dec.cache.mvd0_y[s8 - 8u64].to_i32() }
+                            else { dec.cache.mvd1_y[s8 - 1u64].to_i32() + dec.cache.mvd1_y[s8 - 8u64].to_i32() }
+                        let (dx, mpx) = cabac_decode_mvd(mut dec.cabac, rbsp, 40u64, amx)
+                        let (dy, mpy) = cabac_decode_mvd(mut dec.cabac, rbsp, 47u64, amy)
+                        h264_fill_mv(mut dec.cache, list, s8, 4, 2, (pmx + dx).to_i16(), (pmy + dy).to_i16())
+                        h264_fill_mvd(mut dec.cache, list, s8, 4, 2, mpx.to_u8(), mpy.to_u8())
+                    } else {
+                        h264_fill_mv(mut dec.cache, list, s8, 4, 2, 0i16, 0i16)
+                        h264_fill_mvd(mut dec.cache, list, s8, 4, 2, 0u8, 0u8)
+                    }
+                }
+            }
+        } else {
+            // 8x16
+            for list in 0i32..sh.list_count {
+                let rc = (if list == 0 { sh.ref_count0 } else { sh.ref_count1 }) << (if mb_mbaff { 1 } else { 0 })
+                for i in 0i32..2i32 {
+                    let s8 = (12 + 2 * i).to_u64()
+                    if h264_part_uses_list(mb_type, i, list) {
+                        let r: i32 = 0
+                        if rc > 1 {
+                            let ra = if list == 0 { dec.cache.ref0[s8 - 1u64] } else { dec.cache.ref1[s8 - 1u64] }
+                            let rb = if list == 0 { dec.cache.ref0[s8 - 8u64] } else { dec.cache.ref1[s8 - 8u64] }
+                            let da = sh.slice_type == SLICE_B && (dec.cache.direct[s8 - 1u64] & (MB_TYPE_DIRECT2 >> 1u32).to_u8()) != 0u8
+                            let db = sh.slice_type == SLICE_B && (dec.cache.direct[s8 - 8u64] & (MB_TYPE_DIRECT2 >> 1u32).to_u8()) != 0u8
+                            r = cabac_decode_ref_idx(mut dec.cabac, rbsp, sh.slice_type == SLICE_B, ra, rb, da, db)
+                            if r < 0 || r >= rc { return false }
+                        }
+                        h264_fill_ref(mut dec.cache, list, s8, 2, 4, r.to_i8())
+                    } else {
+                        h264_fill_ref(mut dec.cache, list, s8, 2, 4, H264_LIST_NOT_USED)
+                    }
+                }
+            }
+            for list in 0i32..sh.list_count {
+                for i in 0i32..2i32 {
+                    let s8 = (12 + 2 * i).to_u64()
+                    if h264_part_uses_list(mb_type, i, list) {
+                        let rcur = if list == 0 { dec.cache.ref0[s8].to_i32() } else { dec.cache.ref1[s8].to_i32() }
+                        let (pmx, pmy) = h264_pred_8x16_motion(dec.cache, dec.dpb.pool[su], 4 * i, list, rcur, mb_y, sh.mb_aff_frame, dec.sl_mb_field)
+                        let amx = if list == 0 { dec.cache.mvd0_x[s8 - 1u64].to_i32() + dec.cache.mvd0_x[s8 - 8u64].to_i32() }
+                            else { dec.cache.mvd1_x[s8 - 1u64].to_i32() + dec.cache.mvd1_x[s8 - 8u64].to_i32() }
+                        let amy = if list == 0 { dec.cache.mvd0_y[s8 - 1u64].to_i32() + dec.cache.mvd0_y[s8 - 8u64].to_i32() }
+                            else { dec.cache.mvd1_y[s8 - 1u64].to_i32() + dec.cache.mvd1_y[s8 - 8u64].to_i32() }
+                        let (dx, mpx) = cabac_decode_mvd(mut dec.cabac, rbsp, 40u64, amx)
+                        let (dy, mpy) = cabac_decode_mvd(mut dec.cabac, rbsp, 47u64, amy)
+                        h264_fill_mv(mut dec.cache, list, s8, 2, 4, (pmx + dx).to_i16(), (pmy + dy).to_i16())
+                        h264_fill_mvd(mut dec.cache, list, s8, 2, 4, mpx.to_u8(), mpy.to_u8())
+                    } else {
+                        h264_fill_mv(mut dec.cache, list, s8, 2, 4, 0i16, 0i16)
+                        h264_fill_mvd(mut dec.cache, list, s8, 2, 4, 0u8, 0u8)
+                    }
+                }
+            }
+        }
+    }
+
+    if !h264_is_intra(mb_type) {
+        dec.pw.chroma_pred_mode[mb_xy.to_u64()] = 0u8
+        h264_write_back_motion(mut dec.dpb.pool[su], mut dec.pw, dec.cache, mb_x, mb_y, mb_xy, mb_type, sh.slice_type, true)
+    }
+
+    if !h264_is_intra16x16(mb_type) {
+        cbp = cabac_decode_cbp_luma(mut dec.cabac, rbsp, dec.cache.left_cbp.to_i32(), dec.cache.top_cbp.to_i32())
+        if decode_chroma {
+            cbp = cbp | (cabac_decode_cbp_chroma(mut dec.cabac, rbsp, dec.cache.left_cbp.to_i32(), dec.cache.top_cbp.to_i32()) << 4)
+        }
+    }
+    dec.pw.cbp_table[mb_xy.to_u64()] = cbp.to_u16()
+    dec.sl_cbp = cbp
+
+    if dct8x8_allowed && (cbp & 15) != 0 && !h264_is_intra(mb_type) {
+        if h264_cabac_bit(mut dec.cabac, rbsp, (399 + dec.cache.neighbor_transform_size).to_u64()) != 0 {
+            mb_type = mb_type | MB_TYPE_8x8DCT
+        }
+    }
+
+    // 4:4:4 8x8DCT NNZ neighbor fixup (standard H.264 / x264 >= 151)
+    if chroma444 && h264_is_8x8dct(mb_type) {
+        for i in 0i32..2i32 {
+            let lt = if i == 0 { dec.cache.left_type0 } else { dec.cache.left_type1 }
+            if lt != 0u32 && !h264_is_8x8dct(lt) {
+                let v: u8 = if h264_is_intra_pcm(lt) { 64u8 } else { 0u8 }
+                let r0 = (3 + 8 * 1 + 16 * i).to_u64()
+                let r1 = (3 + 8 * 2 + 16 * i).to_u64()
+                dec.cache.nnz[r0] = v; dec.cache.nnz[r1] = v
+                dec.cache.nnz[r0 + 40u64] = v; dec.cache.nnz[r1 + 40u64] = v
+                dec.cache.nnz[r0 + 80u64] = v; dec.cache.nnz[r1 + 80u64] = v
+            }
+        }
+        if dec.cache.top_type != 0u32 && !h264_is_8x8dct(dec.cache.top_type) {
+            let v: u8 = if h264_is_intra_pcm(dec.cache.top_type) { 64u8 } else { 0u8 }
+            for k in 0u64..4u64 {
+                dec.cache.nnz[4u64 + k] = v; dec.cache.nnz[44u64 + k] = v; dec.cache.nnz[84u64 + k] = v
+            }
+        }
+    }
+
+    dec.dpb.pool[su].mb_type[mb_xy.to_u64()] = mb_type
+
+    if cbp != 0 || h264_is_intra16x16(mb_type) {
+        let max_qp = 51 + 6 * (sps.bit_depth_luma - 8)
+        let dqp = cabac_decode_qp_delta(mut dec.cabac, rbsp, dec.sl_last_qscale_diff != 0, max_qp)
+        dec.sl_last_qscale_diff = dqp
+        if dqp != 0 {
+            dec.sl_qscale += dqp
+            if dec.sl_qscale < 0 { dec.sl_qscale += max_qp + 1 }
+            else if dec.sl_qscale > max_qp { dec.sl_qscale -= max_qp + 1 }
+            dec.sl_chroma_qp0 = h264_get_chroma_qp(pps, 0, dec.sl_qscale)
+            dec.sl_chroma_qp1 = h264_get_chroma_qp(pps, 1, dec.sl_qscale)
+        }
+
+        let is_field = h264_is_interlaced(mb_type)
+        let scan = if is_field { H264_FIELD_SCAN4 } else { H264_ZIGZAG4 }
+        cabac_decode_luma_plane_residual(mut dec, rbsp, sps, pps, mb_xy, mb_type, cbp, 0, is_field)
+
+        if chroma444 {
+            cabac_decode_luma_plane_residual(mut dec, rbsp, sps, pps, mb_xy, mb_type, cbp, 1, is_field)
+            cabac_decode_luma_plane_residual(mut dec, rbsp, sps, pps, mb_xy, mb_type, cbp, 2, is_field)
+        } else if decode_chroma {
+            if (cbp & 0x30) != 0 {
+                for c in 0i32..2i32 {
+                    let cu = c.to_u64()
+                    for k in 0u64..8u64 { dec.mb_chroma_dc[cu * 8u64 + k] = 0 }
+                    let dc_buf: [i32; 8] = [0; 8]
+                    let nza = ((dec.cache.left_cbp >> (6 + c).to_u16()) & 1u16).to_i32()
+                    let nzb = ((dec.cache.top_cbp >> (6 + c).to_u16()) & 1u16).to_i32()
+                    let cnt = if chroma422 {
+                        cabac_decode_residual_block(
+                            mut dec.cabac, rbsp, 3, is_field, true, true, true, nza, nzb, 8,
+                            H264_CHROMA422_DC_SCAN, 0u64, pps.dequant4, 0u64, mut dc_buf,
+                        )
+                    } else {
+                        cabac_decode_residual_block(
+                            mut dec.cabac, rbsp, 3, is_field, true, false, true, nza, nzb, 4,
+                            H264_CHROMA_DC_SCAN, 0u64, pps.dequant4, 0u64, mut dc_buf,
+                        )
+                    }
+                    dec.cache.nnz[H264_SCAN8[(49 + c).to_u64()].to_u64()] = cnt.to_u8()
+                    if cnt > 0 {
+                        dec.pw.cbp_table[mb_xy.to_u64()] = dec.pw.cbp_table[mb_xy.to_u64()] | (0x40u16 << c.to_u16())
+                        for k in 0u64..8u64 { dec.mb_chroma_dc[cu * 8u64 + k] = dc_buf[k] }
+                    }
+                }
+            } else {
+                dec.cache.nnz[H264_SCAN8[49u64].to_u64()] = 0u8
+                dec.cache.nnz[H264_SCAN8[50u64].to_u64()] = 0u8
+            }
+
+            if (cbp & 0x20) != 0 {
+                let num_c8 = if chroma422 { 2 } else { 1 }
+                for c in 0i32..2i32 {
+                    let cqm = (c + 1 + (if h264_is_intra(mb_type) { 0 } else { 3 })).to_u64()
+                    let cqp = (if c == 0 { dec.sl_chroma_qp0 } else { dec.sl_chroma_qp1 }).to_u64()
+                    let qmul_off = (cqm * 88u64 + cqp) * 16u64
+                    for i8 in 0i32..num_c8 {
+                        for i4 in 0i32..4i32 {
+                            let s_idx = 16 + 16 * c + 8 * i8 + i4
+                            let s8 = H264_SCAN8[s_idx.to_u64()].to_u64()
+                            let b_off = (c + 1).to_u64() * 256u64 + (i8 * 4 + i4).to_u64() * 16u64
+                            for k in 0u64..16u64 { dec.mb_coeffs[b_off + k] = 0 }
+                            let blk: [i32; 16] = [0; 16]
+                            let ca = dec.cache.nnz[s8 - 1u64].to_i32()
+                            let cb = dec.cache.nnz[s8 - 8u64].to_i32()
+                            let cnt = cabac_decode_residual_block(
+                                mut dec.cabac, rbsp, 4, is_field, false, false, true, ca, cb, 15,
+                                scan, 1u64, pps.dequant4, qmul_off, mut blk,
+                            )
+                            dec.cache.nnz[s8] = cnt.to_u8()
+                            if cnt > 0 {
+                                for k in 0u64..16u64 { dec.mb_coeffs[b_off + k] = blk[k] }
+                            }
+                        }
+                    }
+                }
+            } else {
+                for y in 0u64..4u64 {
+                    for x in 0u64..4u64 {
+                        dec.cache.nnz[52u64 + y * 8u64 + x] = 0u8
+                        dec.cache.nnz[92u64 + y * 8u64 + x] = 0u8
+                    }
+                }
+            }
+        }
+    } else {
+        for y in 0u64..4u64 {
+            for x in 0u64..4u64 {
+                dec.cache.nnz[12u64 + y * 8u64 + x] = 0u8
+                dec.cache.nnz[52u64 + y * 8u64 + x] = 0u8
+                dec.cache.nnz[92u64 + y * 8u64 + x] = 0u8
+            }
+        }
+        dec.sl_last_qscale_diff = 0
+    }
+
+    dec.pw.qscale_table[mb_xy.to_u64()] = dec.sl_qscale.to_u8()
+    h264_write_back_non_zero_count(mut dec.pw, dec.cache, mb_xy, sps.chroma_format_idc == 1u8)
+    return true
+}
+
+// ============================================================
+// 4. CAVLC Residual & MB Decoding
+// ============================================================
+
+priv fn cavlc_pred_nc(c: H264MbCache, n: i32) -> i32 {
+    let idx = H264_SCAN8[n.to_u64()].to_u64()
+    let left = c.nnz[idx - 1u64].to_i32()
+    let top = c.nnz[idx - 8u64].to_i32()
+    let s = left + top
+    let v = if s < 64 { (s + 1) >> 1 } else { s }
+    return v & 31
+}
+
+priv fn cavlc_decode_luma_plane_residual(
+    mut dec: H264Decoder,
+    mut gb: H264Gb,
+    rbsp: [u8],
+    pps: H264Pps,
+    mb_type: u32,
+    cbp: i32,
+    plane: i32,
+    is_field: bool,
+) -> i32 {
+    let pu = plane.to_u64()
+    let qp = if plane == 0 { dec.sl_qscale } else if plane == 1 { dec.sl_chroma_qp0 } else { dec.sl_chroma_qp1 }
+    let scan = if is_field { H264_FIELD_SCAN4 } else { H264_ZIGZAG4 }
+    let scan8 = if is_field { H264_FIELD_SCAN8_CAVLC } else { H264_ZIGZAG8_CAVLC }
+
+    if h264_is_intra16x16(mb_type) {
+        let dc_base = pu * 16u64
+        for k in 0u64..16u64 { dec.mb_luma_dc[dc_base + k] = 0 }
+        let dc_buf: [i32; 16] = [0; 16]
+        let nc = cavlc_pred_nc(dec.cache, plane * 16)
+        let dc_cnt = cavlc_decode_residual_block(
+            mut gb, rbsp, nc, 16, true, scan, 0u64, pps.dequant4, 0u64, mut dc_buf,
+        )
+        dec.cache.nnz[H264_SCAN8[(48 + plane).to_u64()].to_u64()] = dc_cnt.to_u8()
+        if dc_cnt > 0 {
+            for k in 0u64..16u64 { dec.mb_luma_dc[dc_base + k] = dc_buf[k] }
+        }
+        if (cbp & 15) != 0 {
+            let qmul_off = (pu * 88u64 + qp.to_u64()) * 16u64
+            for i4 in 0i32..16i32 {
+                let b_off = pu * 256u64 + i4.to_u64() * 16u64
+                for k in 0u64..16u64 { dec.mb_coeffs[b_off + k] = 0 }
+                let blk: [i32; 16] = [0; 16]
+                let n = plane * 16 + i4
+                let nca = cavlc_pred_nc(dec.cache, n)
+                let cnt = cavlc_decode_residual_block(
+                    mut gb, rbsp, nca, 15, false, scan, 1u64, pps.dequant4, qmul_off, mut blk,
+                )
+                dec.cache.nnz[H264_SCAN8[n.to_u64()].to_u64()] = cnt.to_u8()
+                if cnt > 0 {
+                    for k in 0u64..16u64 { dec.mb_coeffs[b_off + k] = blk[k] }
+                }
+            }
+            return 0xF
+        } else {
+            let s0 = H264_SCAN8[(plane * 16).to_u64()].to_u64()
+            for y in 0u64..4u64 {
+                for x in 0u64..4u64 { dec.cache.nnz[s0 + y * 8u64 + x] = 0u8 }
+            }
+            return 0
+        }
+    } else {
+        let cqm = ((if h264_is_intra(mb_type) { 0 } else { 3 }) + plane).to_u64()
+        let new_cbp: i32 = 0
+        for i8 in 0i32..4i32 {
+            let s8_base = H264_SCAN8[(plane * 16 + i8 * 4).to_u64()].to_u64()
+            if (cbp & (1 << i8)) != 0 {
+                if h264_is_8x8dct(mb_type) {
+                    let b_off = pu * 256u64 + i8.to_u64() * 64u64
+                    for k in 0u64..64u64 { dec.mb_coeffs[b_off + k] = 0 }
+                    let blk8: [i32; 64] = [0; 64]
+                    let qmul_off = (cqm * 88u64 + qp.to_u64()) * 64u64
+                    let sum_nnz = 0
+                    for i4 in 0i32..4i32 {
+                        let n = plane * 16 + i8 * 4 + i4
+                        let nc = cavlc_pred_nc(dec.cache, n)
+                        let cnt = cavlc_decode_residual_block(
+                            mut gb, rbsp, nc, 16, false, scan8, i4.to_u64() * 16u64, pps.dequant8, qmul_off, mut blk8,
+                        )
+                        dec.cache.nnz[H264_SCAN8[n.to_u64()].to_u64()] = cnt.to_u8()
+                        sum_nnz += cnt
+                    }
+                    if sum_nnz > 0 {
+                        new_cbp = new_cbp | (1 << i8)
+                        for k in 0u64..64u64 { dec.mb_coeffs[b_off + k] = blk8[k] }
+                    }
+                    dec.cache.nnz[s8_base] = h264_imin(sum_nnz, 255).to_u8()
+                } else {
+                    let qmul_off = (cqm * 88u64 + qp.to_u64()) * 16u64
+                    for i4 in 0i32..4i32 {
+                        let idx = i8 * 4 + i4
+                        let n = plane * 16 + idx
+                        let b_off = pu * 256u64 + idx.to_u64() * 16u64
+                        for k in 0u64..16u64 { dec.mb_coeffs[b_off + k] = 0 }
+                        let blk: [i32; 16] = [0; 16]
+                        let nc = cavlc_pred_nc(dec.cache, n)
+                        let cnt = cavlc_decode_residual_block(
+                            mut gb, rbsp, nc, 16, false, scan, 0u64, pps.dequant4, qmul_off, mut blk,
+                        )
+                        dec.cache.nnz[H264_SCAN8[n.to_u64()].to_u64()] = cnt.to_u8()
+                        if cnt > 0 {
+                            new_cbp = new_cbp | (1 << i8)
+                            for k in 0u64..16u64 { dec.mb_coeffs[b_off + k] = blk[k] }
+                        }
+                    }
+                }
+            } else {
+                dec.cache.nnz[s8_base] = 0u8
+                dec.cache.nnz[s8_base + 1u64] = 0u8
+                dec.cache.nnz[s8_base + 8u64] = 0u8
+                dec.cache.nnz[s8_base + 9u64] = 0u8
+            }
+        }
+        return new_cbp
+    }
+}
+
+priv fn cavlc_read_ref(mut gb: H264Gb, rbsp: [u8], rc: i32) -> i32 {
+    if rc <= 1 { return 0 }
+    if rc == 2 { return (h264_gb_u1(mut gb, rbsp) ^ 1u32).to_i32() }
+    return h264_gb_ue(mut gb, rbsp).to_i32()
+}
+
+priv fn decode_mb_cavlc(
+    mut dec: H264Decoder,
+    mut gb: H264Gb,
+    rbsp: [u8],
+    sps: H264Sps,
+    pps: H264Pps,
+    sh: H264SliceHdr,
+    slice_num: i32,
+    mb_x: i32,
+    mb_y: i32,
+) -> bool {
+    let su = dec.cur_slot.to_u64()
+    let mb_w = dec.dpb.pool[su].mb_w
+    let mb_h = dec.dpb.pool[su].mb_h
+    let mb_xy = mb_x + mb_y * mb_w
+    let dct8x8_allowed = pps.transform_8x8_mode
+    let decode_chroma = sps.chroma_format_idc == 1u8 || sps.chroma_format_idc == 2u8
+    let chroma444 = sps.chroma_format_idc == 3u8
+    let chroma422 = sps.chroma_format_idc == 2u8
+    if sps.transform_bypass {
+        for k in 0u64..768u64 { dec.mb_coeffs[k] = 0 }
+    }
+
+    if sh.slice_type != SLICE_I {
+        if dec.sl_mb_skip_run == -1 {
+            let sr = h264_gb_ue(mut gb, rbsp).to_i32()
+            if sr < 0 || sr > mb_w * mb_h { return false }
+            dec.sl_mb_skip_run = sr
+        }
+        if dec.sl_mb_skip_run > 0 {
+            dec.sl_mb_skip_run -= 1
+            if sh.mb_aff_frame && (mb_y & 1) == 0 && dec.sl_mb_skip_run == 0 {
+                dec.sl_mb_field = h264_gb_u1(mut gb, rbsp) != 0u32
+            }
+            decode_mb_skip(mut dec, sps, pps, sh, slice_num, mb_x, mb_y, mb_xy)
+            return true
+        }
+        // Consumed skip_run == 0; next MB will read a new mb_skip_run
+        dec.sl_mb_skip_run = -1
+    }
+
+    if sh.mb_aff_frame && (mb_y & 1) == 0 {
+        dec.sl_mb_field = h264_gb_u1(mut gb, rbsp) != 0u32
+    }
+    dec.sl_prev_mb_skipped = false
+
+    let raw_mt = h264_gb_ue(mut gb, rbsp).to_i32()
+    if gb.error { return false }
+    let mb_type: u32 = 0u32
+    let part_count: i32 = 0
+    let cbp: i32 = 0
+
+    if sh.slice_type == SLICE_B {
+        if raw_mt < 23 {
+            let (mt, pc) = h264_b_mb_info(raw_mt)
+            mb_type = mt; part_count = pc
+        } else {
+            let idx = raw_mt - 23
+            if idx > 25 { return false }
+            let (mt, pm, icbp) = h264_i_mb_info(idx)
+            mb_type = mt; dec.sl_intra16x16_mode = pm; cbp = icbp
+        }
+    } else if sh.slice_type == SLICE_P {
+        if raw_mt < 5 {
+            let (mt, pc) = h264_p_mb_info(raw_mt)
+            mb_type = mt; part_count = pc
+        } else {
+            let idx = raw_mt - 5
+            if idx > 25 { return false }
+            let (mt, pm, icbp) = h264_i_mb_info(idx)
+            mb_type = mt; dec.sl_intra16x16_mode = pm; cbp = icbp
+        }
+    } else {
+        if raw_mt > 25 { return false }
+        let (mt, pm, icbp) = h264_i_mb_info(raw_mt)
+        mb_type = mt; dec.sl_intra16x16_mode = pm; cbp = icbp
+    }
+
+    if dec.sl_mb_field { mb_type = mb_type | MB_TYPE_INTERLACED }
+    dec.pw.slice_table[mb_xy.to_u64()] = slice_num
+
+    if h264_is_intra_pcm(mb_type) {
+        h264_gb_align(mut gb)
+        let pcm_byte = gb.bit_pos >> 3u64
+        let mb_bytes = (MB_PCM_SAMPLES[sps.chroma_format_idc.to_u64()] * sps.bit_depth_luma.to_u64()) >> 3u64
+        if pcm_byte + mb_bytes > rbsp.len() { return false }
+        dec.pcm_bytes = rbsp[pcm_byte..(pcm_byte + mb_bytes)].to_vec()
+        h264_gb_skip(mut gb, mb_bytes * 8u64)
+        dec.pw.qscale_table[mb_xy.to_u64()] = 0u8
+        let nb = mb_xy.to_u64() * 48u64
+        for k in 0u64..48u64 { dec.pw.non_zero_count[nb + k] = 16u8 }
+        dec.dpb.pool[su].mb_type[mb_xy.to_u64()] = mb_type
+        dec.sl_cbp = 0x3F
+        return true
+    }
+
+    h264_fill_decode_neighbors(mut dec.cache, dec.dpb.pool[su], dec.pw, mb_x, mb_y, mb_type, slice_num, sh.mb_aff_frame, dec.sl_mb_field)
+    h264_fill_decode_caches(mut dec.cache, dec.dpb.pool[su], dec.pw, sps, pps, sh, mb_type, dec.sl_mb_field)
+
+    if h264_is_intra(mb_type) {
+        if h264_is_intra4x4(mb_type) {
+            let di: i32 = 1
+            if dct8x8_allowed && h264_gb_u1(mut gb, rbsp) != 0u32 {
+                mb_type = mb_type | MB_TYPE_8x8DCT
+                di = 4
+            }
+            let i4: i32 = 0
+            while i4 < 16 {
+                let mode = h264_pred_intra_mode(dec.cache, i4)
+                if h264_gb_u1(mut gb, rbsp) == 0u32 {
+                    let rem = h264_gb_bits(mut gb, rbsp, 3u32).to_i32()
+                    mode = rem + (if rem >= mode { 1 } else { 0 })
+                }
+                let s8 = H264_SCAN8[i4.to_u64()].to_u64()
+                if di == 4 {
+                    dec.cache.i4x4_mode[s8] = mode.to_i8()
+                    dec.cache.i4x4_mode[s8 + 1u64] = mode.to_i8()
+                    dec.cache.i4x4_mode[s8 + 8u64] = mode.to_i8()
+                    dec.cache.i4x4_mode[s8 + 9u64] = mode.to_i8()
+                } else {
+                    dec.cache.i4x4_mode[s8] = mode.to_i8()
+                }
+                i4 += di
+            }
+            h264_write_back_intra_pred_mode(mut dec.pw, dec.cache, mb_xy)
+        }
+        if decode_chroma {
+            dec.sl_chroma_pred_mode = h264_gb_ue(mut gb, rbsp).to_i32()
+        } else {
+            dec.sl_chroma_pred_mode = 0
+        }
+    } else if part_count == 4 {
+        let sub_pc: [i32; 4] = [0; 4]
+        let has_dir = false
+        if sh.slice_type == SLICE_B {
+            for i in 0u64..4u64 {
+                let sidx = h264_gb_ue(mut gb, rbsp).to_i32()
+                if sidx < 0 || sidx >= 13 { return false }
+                let (smt, spc) = h264_b_sub_mb_info(sidx)
+                dec.cache.sub_mb_type[i] = smt
+                sub_pc[i] = spc
+                if h264_is_direct(smt) { has_dir = true }
+            }
+            if has_dir {
+                mb_type = h264_pred_direct_motion(mut dec.cache, dec.direct, dec.dpb, sps, sh, dec.ref_list1, mb_x, mb_y, mb_xy, mb_type)
+                dec.cache.ref0[14u64] = H264_PART_NOT_AVAILABLE
+                dec.cache.ref1[14u64] = H264_PART_NOT_AVAILABLE
+                dec.cache.ref0[30u64] = H264_PART_NOT_AVAILABLE
+                dec.cache.ref1[30u64] = H264_PART_NOT_AVAILABLE
+            }
+        } else {
+            for i in 0u64..4u64 {
+                let sidx = h264_gb_ue(mut gb, rbsp).to_i32()
+                if sidx < 0 || sidx >= 4 { return false }
+                let (smt, spc) = h264_p_sub_mb_info(sidx)
+                dec.cache.sub_mb_type[i] = smt
+                sub_pc[i] = spc
+            }
+        }
+
+        let mb_mbaff = sh.mb_aff_frame && dec.sl_mb_field
+        let refs: [i32; 8] = [-1; 8]
+        for list in 0i32..sh.list_count {
+            let rc = if (mb_type & MB_TYPE_REF0) != 0u32 { 1 }
+                else { (if list == 0 { sh.ref_count0 } else { sh.ref_count1 }) << (if mb_mbaff { 1 } else { 0 }) }
+            for i in 0i32..4i32 {
+                let smt = dec.cache.sub_mb_type[i.to_u64()]
+                if h264_is_direct(smt) { continue }
+                if h264_part_uses_list(smt, 0, list) {
+                    let r = cavlc_read_ref(mut gb, rbsp, rc)
+                    if r < 0 || r >= rc { return false }
+                    refs[(list * 4 + i).to_u64()] = r
+                } else {
+                    refs[(list * 4 + i).to_u64()] = -1
+                }
+            }
+        }
+
+        if dct8x8_allowed {
+            dct8x8_allowed = h264_get_dct8x8_allowed(dec.cache, sps.direct_8x8_inference)
+        }
+
+        for list in 0i32..sh.list_count {
+            for i in 0i32..4i32 {
+                let s8 = H264_SCAN8[(i * 4).to_u64()].to_u64()
+                let smt = dec.cache.sub_mb_type[i.to_u64()]
+                if h264_is_direct(smt) {
+                    if list == 0 { dec.cache.ref0[s8] = dec.cache.ref0[s8 + 1u64] }
+                    else { dec.cache.ref1[s8] = dec.cache.ref1[s8 + 1u64] }
+                    continue
+                }
+                let r = refs[(list * 4 + i).to_u64()].to_i8()
+                h264_fill_ref(mut dec.cache, list, s8, 2, 2, r)
+                if h264_part_uses_list(smt, 0, list) {
+                    let bw = if (smt & (MB_TYPE_16x16 | MB_TYPE_16x8)) != 0u32 { 2 } else { 1 }
+                    let bh = if (smt & (MB_TYPE_16x16 | MB_TYPE_8x16)) != 0u32 { 2 } else { 1 }
+                    for j in 0i32..sub_pc[i.to_u64()] {
+                        let bidx = i * 4 + bw * j
+                        let bs8 = H264_SCAN8[bidx.to_u64()].to_u64()
+                        let (pmx, pmy) = h264_pred_motion(dec.cache, dec.dpb.pool[su], bidx, bw, list, r.to_i32(), mb_y, sh.mb_aff_frame, dec.sl_mb_field)
+                        let dx = h264_gb_se(mut gb, rbsp)
+                        let dy = h264_gb_se(mut gb, rbsp)
+                        h264_fill_mv(mut dec.cache, list, bs8, bw, bh, (pmx + dx).to_i16(), (pmy + dy).to_i16())
+                    }
+                } else {
+                    h264_fill_mv(mut dec.cache, list, s8, 2, 2, 0i16, 0i16)
+                }
+            }
+        }
+    } else if h264_is_direct(mb_type) {
+        mb_type = h264_pred_direct_motion(mut dec.cache, dec.direct, dec.dpb, sps, sh, dec.ref_list1, mb_x, mb_y, mb_xy, mb_type)
+        dct8x8_allowed = dct8x8_allowed && sps.direct_8x8_inference
+    } else {
+        let mb_mbaff = sh.mb_aff_frame && dec.sl_mb_field
+        if (mb_type & MB_TYPE_16x16) != 0u32 {
+            for list in 0i32..sh.list_count {
+                if h264_part_uses_list(mb_type, 0, list) {
+                    let rc = (if list == 0 { sh.ref_count0 } else { sh.ref_count1 }) << (if mb_mbaff { 1 } else { 0 })
+                    let r = cavlc_read_ref(mut gb, rbsp, rc)
+                    if r < 0 || r >= rc { return false }
+                    h264_fill_ref(mut dec.cache, list, 12u64, 4, 4, r.to_i8())
+                }
+            }
+            for list in 0i32..sh.list_count {
+                if h264_part_uses_list(mb_type, 0, list) {
+                    let rcur = if list == 0 { dec.cache.ref0[12u64].to_i32() } else { dec.cache.ref1[12u64].to_i32() }
+                    let (pmx, pmy) = h264_pred_motion(dec.cache, dec.dpb.pool[su], 0, 4, list, rcur, mb_y, sh.mb_aff_frame, dec.sl_mb_field)
+                    let dx = h264_gb_se(mut gb, rbsp)
+                    let dy = h264_gb_se(mut gb, rbsp)
+                    h264_fill_mv(mut dec.cache, list, 12u64, 4, 4, (pmx + dx).to_i16(), (pmy + dy).to_i16())
+                }
+            }
+        } else if (mb_type & MB_TYPE_16x8) != 0u32 {
+            for list in 0i32..sh.list_count {
+                let rc = (if list == 0 { sh.ref_count0 } else { sh.ref_count1 }) << (if mb_mbaff { 1 } else { 0 })
+                for i in 0i32..2i32 {
+                    let s8 = (12 + 16 * i).to_u64()
+                    if h264_part_uses_list(mb_type, i, list) {
+                        let r = cavlc_read_ref(mut gb, rbsp, rc)
+                        if r < 0 || r >= rc { return false }
+                        h264_fill_ref(mut dec.cache, list, s8, 4, 2, r.to_i8())
+                    } else {
+                        h264_fill_ref(mut dec.cache, list, s8, 4, 2, H264_LIST_NOT_USED)
+                    }
+                }
+            }
+            for list in 0i32..sh.list_count {
+                for i in 0i32..2i32 {
+                    let s8 = (12 + 16 * i).to_u64()
+                    if h264_part_uses_list(mb_type, i, list) {
+                        let rcur = if list == 0 { dec.cache.ref0[s8].to_i32() } else { dec.cache.ref1[s8].to_i32() }
+                        let (pmx, pmy) = h264_pred_16x8_motion(dec.cache, dec.dpb.pool[su], 8 * i, list, rcur, mb_y, sh.mb_aff_frame, dec.sl_mb_field)
+                        let dx = h264_gb_se(mut gb, rbsp)
+                        let dy = h264_gb_se(mut gb, rbsp)
+                        h264_fill_mv(mut dec.cache, list, s8, 4, 2, (pmx + dx).to_i16(), (pmy + dy).to_i16())
+                    } else {
+                        h264_fill_mv(mut dec.cache, list, s8, 4, 2, 0i16, 0i16)
+                    }
+                }
+            }
+        } else {
+            for list in 0i32..sh.list_count {
+                let rc = (if list == 0 { sh.ref_count0 } else { sh.ref_count1 }) << (if mb_mbaff { 1 } else { 0 })
+                for i in 0i32..2i32 {
+                    let s8 = (12 + 2 * i).to_u64()
+                    if h264_part_uses_list(mb_type, i, list) {
+                        let r = cavlc_read_ref(mut gb, rbsp, rc)
+                        if r < 0 || r >= rc { return false }
+                        h264_fill_ref(mut dec.cache, list, s8, 2, 4, r.to_i8())
+                    } else {
+                        h264_fill_ref(mut dec.cache, list, s8, 2, 4, H264_LIST_NOT_USED)
+                    }
+                }
+            }
+            for list in 0i32..sh.list_count {
+                for i in 0i32..2i32 {
+                    let s8 = (12 + 2 * i).to_u64()
+                    if h264_part_uses_list(mb_type, i, list) {
+                        let rcur = if list == 0 { dec.cache.ref0[s8].to_i32() } else { dec.cache.ref1[s8].to_i32() }
+                        let (pmx, pmy) = h264_pred_8x16_motion(dec.cache, dec.dpb.pool[su], 4 * i, list, rcur, mb_y, sh.mb_aff_frame, dec.sl_mb_field)
+                        let dx = h264_gb_se(mut gb, rbsp)
+                        let dy = h264_gb_se(mut gb, rbsp)
+                        h264_fill_mv(mut dec.cache, list, s8, 2, 4, (pmx + dx).to_i16(), (pmy + dy).to_i16())
+                    } else {
+                        h264_fill_mv(mut dec.cache, list, s8, 2, 4, 0i16, 0i16)
+                    }
+                }
+            }
+        }
+    }
+
+    if !h264_is_intra(mb_type) {
+        h264_write_back_motion(mut dec.dpb.pool[su], mut dec.pw, dec.cache, mb_x, mb_y, mb_xy, mb_type, sh.slice_type, false)
+    }
+
+    if !h264_is_intra16x16(mb_type) {
+        let code = h264_gb_ue(mut gb, rbsp).to_u64()
+        if decode_chroma {
+            if code >= 48u64 { return false }
+            cbp = if h264_is_intra4x4(mb_type) { H264_GOLOMB_INTRA_CBP[code].to_i32() }
+                else { H264_GOLOMB_INTER_CBP[code].to_i32() }
+        } else {
+            if code >= 16u64 { return false }
+            cbp = if h264_is_intra4x4(mb_type) { H264_GOLOMB_INTRA_CBP_GRAY[code].to_i32() }
+                else { H264_GOLOMB_INTER_CBP_GRAY[code].to_i32() }
+        }
+    }
+
+    if dct8x8_allowed && (cbp & 15) != 0 && !h264_is_intra(mb_type) {
+        if h264_gb_u1(mut gb, rbsp) != 0u32 { mb_type = mb_type | MB_TYPE_8x8DCT }
+    }
+    dec.sl_cbp = cbp
+    dec.pw.cbp_table[mb_xy.to_u64()] = cbp.to_u16()
+    dec.dpb.pool[su].mb_type[mb_xy.to_u64()] = mb_type
+
+    if cbp != 0 || h264_is_intra16x16(mb_type) {
+        let max_qp = 51 + 6 * (sps.bit_depth_luma - 8)
+        let dqp = h264_gb_se(mut gb, rbsp)
+        dec.sl_qscale += dqp
+        if dec.sl_qscale < 0 { dec.sl_qscale += max_qp + 1 }
+        else if dec.sl_qscale > max_qp { dec.sl_qscale -= max_qp + 1 }
+        if dec.sl_qscale < 0 || dec.sl_qscale > max_qp { dec.sl_qscale = h264_iclip(dec.sl_qscale, 0, max_qp) }
+        dec.sl_chroma_qp0 = h264_get_chroma_qp(pps, 0, dec.sl_qscale)
+        dec.sl_chroma_qp1 = h264_get_chroma_qp(pps, 1, dec.sl_qscale)
+
+        let is_field = h264_is_interlaced(mb_type)
+        let scan = if is_field { H264_FIELD_SCAN4 } else { H264_ZIGZAG4 }
+        let ret_cbp = cavlc_decode_luma_plane_residual(mut dec, mut gb, rbsp, pps, mb_type, cbp, 0, is_field)
+        dec.pw.cbp_table[mb_xy.to_u64()] = dec.pw.cbp_table[mb_xy.to_u64()] | (ret_cbp.to_u16() << 12u16)
+
+        if chroma444 {
+            let _ = cavlc_decode_luma_plane_residual(mut dec, mut gb, rbsp, pps, mb_type, cbp, 1, is_field)
+            let _ = cavlc_decode_luma_plane_residual(mut dec, mut gb, rbsp, pps, mb_type, cbp, 2, is_field)
+        } else if decode_chroma {
+            let num_c8 = if chroma422 { 2 } else { 1 }
+            if (cbp & 0x30) != 0 {
+                for c in 0i32..2i32 {
+                    let cu = c.to_u64()
+                    for k in 0u64..8u64 { dec.mb_chroma_dc[cu * 8u64 + k] = 0 }
+                    let dc_buf: [i32; 8] = [0; 8]
+                    let cnt = if chroma422 {
+                        cavlc_decode_residual_block(mut gb, rbsp, -2, 8, true, H264_CHROMA422_DC_SCAN, 0u64, pps.dequant4, 0u64, mut dc_buf)
+                    } else {
+                        cavlc_decode_residual_block(mut gb, rbsp, -1, 4, true, H264_CHROMA_DC_SCAN, 0u64, pps.dequant4, 0u64, mut dc_buf)
+                    }
+                    dec.cache.nnz[H264_SCAN8[(49 + c).to_u64()].to_u64()] = cnt.to_u8()
+                    if cnt > 0 {
+                        for k in 0u64..8u64 { dec.mb_chroma_dc[cu * 8u64 + k] = dc_buf[k] }
+                    }
+                }
+            } else {
+                dec.cache.nnz[H264_SCAN8[49u64].to_u64()] = 0u8
+                dec.cache.nnz[H264_SCAN8[50u64].to_u64()] = 0u8
+            }
+
+            if (cbp & 0x20) != 0 {
+                for c in 0i32..2i32 {
+                    let cqm = (c + 1 + (if h264_is_intra(mb_type) { 0 } else { 3 })).to_u64()
+                    let cqp = (if c == 0 { dec.sl_chroma_qp0 } else { dec.sl_chroma_qp1 }).to_u64()
+                    let qmul_off = (cqm * 88u64 + cqp) * 16u64
+                    for i8 in 0i32..num_c8 {
+                        for i4 in 0i32..4i32 {
+                            let s_idx = 16 + 16 * c + 8 * i8 + i4
+                            let b_off = (c + 1).to_u64() * 256u64 + (i8 * 4 + i4).to_u64() * 16u64
+                            for k in 0u64..16u64 { dec.mb_coeffs[b_off + k] = 0 }
+                            let blk: [i32; 16] = [0; 16]
+                            let nc = cavlc_pred_nc(dec.cache, s_idx)
+                            let cnt = cavlc_decode_residual_block(
+                                mut gb, rbsp, nc, 15, false, scan, 1u64, pps.dequant4, qmul_off, mut blk,
+                            )
+                            dec.cache.nnz[H264_SCAN8[s_idx.to_u64()].to_u64()] = cnt.to_u8()
+                            if cnt > 0 {
+                                for k in 0u64..16u64 { dec.mb_coeffs[b_off + k] = blk[k] }
+                            }
+                        }
+                    }
+                }
+            } else {
+                for y in 0u64..4u64 {
+                    for x in 0u64..4u64 {
+                        dec.cache.nnz[52u64 + y * 8u64 + x] = 0u8
+                        dec.cache.nnz[92u64 + y * 8u64 + x] = 0u8
+                    }
+                }
+            }
+        }
+    } else {
+        for y in 0u64..4u64 {
+            for x in 0u64..4u64 {
+                dec.cache.nnz[12u64 + y * 8u64 + x] = 0u8
+                dec.cache.nnz[52u64 + y * 8u64 + x] = 0u8
+                dec.cache.nnz[92u64 + y * 8u64 + x] = 0u8
+            }
+        }
+    }
+
+    dec.pw.qscale_table[mb_xy.to_u64()] = dec.sl_qscale.to_u8()
+    h264_write_back_non_zero_count(mut dec.pw, dec.cache, mb_xy, sps.chroma_format_idc == 1u8)
+    return !gb.error
+}
+
+// ============================================================
+// 5. Macroblock Reconstruction (hl_decode_mb: Intra, Inter, PCM, Lossless)
+// ============================================================
+
+priv fn extract_blk16(coeffs: Vec<i32>, off: u64) -> [i32; 16] {
+    let b: [i32; 16] = [0; 16]
+    for k in 0u64..16u64 { b[k] = coeffs[off + k] }
+    return b
+}
+
+priv fn extract_blk64(coeffs: Vec<i32>, off: u64) -> [i32; 64] {
+    let b: [i32; 64] = [0; 64]
+    for k in 0u64..64u64 { b[k] = coeffs[off + k] }
+    return b
+}
+
+// Lossless DPCM vertical/horizontal add for 16x16 or chroma 8x8 / 8x16 (profile 244)
+priv fn pred_rect_dpcm_add(
+    mut plane: Vec<u16>,
+    dst_off: u64,
+    stride: u64,
+    coeffs: Vec<i32>,
+    c_base: u64,
+    w: u64,
+    h: u64,
+    is_vert: bool,
+    is_luma16: bool,
+    bd_max: i32,
+) {
+    // Build flat WxH residual grid from 4x4 subblocks
+    let res: [i32; 256] = [0; 256]
+    if is_luma16 {
+        for i in 0u64..16u64 {
+            let bx = BLK4_X[i]
+            let by = BLK4_Y[i]
+            let bo = c_base + i * 16u64
+            for y in 0u64..4u64 {
+                for x in 0u64..4u64 {
+                    res[(by + y) * 16u64 + (bx + x)] = coeffs[bo + y * 4u64 + x]
+                }
+            }
+        }
+    } else {
+        let nb = if h == 16u64 { 8u64 } else { 4u64 }
+        for b in 0u64..nb {
+            let bx = (b & 1u64) * 4u64
+            let by = (b >> 1u64) * 4u64
+            let bo = c_base + b * 16u64
+            for y in 0u64..4u64 {
+                for x in 0u64..4u64 {
+                    res[(by + y) * w + (bx + x)] = coeffs[bo + y * 4u64 + x]
+                }
+            }
+        }
+    }
+    if is_vert {
+        for x in 0u64..w {
+            let v = plane[dst_off - stride + x].to_i32()
+            for y in 0u64..h {
+                v = (v + res[y * w + x]) & bd_max
+                plane[dst_off + y * stride + x] = v.to_u16()
+            }
+        }
+    } else {
+        for y in 0u64..h {
+            let row = dst_off + y * stride
+            let v = plane[row - 1u64].to_i32()
+            for x in 0u64..w {
+                v = (v + res[y * w + x]) & bd_max
+                plane[row + x] = v.to_u16()
+            }
+        }
+    }
+}
+
+priv fn reconstruct_luma_plane_intra(
+    mut plane: Vec<u16>,
+    dst_off: u64,
+    stride: u64,
+    c: H264MbCache,
+    mut mb_coeffs: Vec<i32>,
+    mb_luma_dc: Vec<i32>,
+    sps: H264Sps,
+    pps: H264Pps,
+    mb_type: u32,
+    plane_idx: i32,
+    intra16_mode: i32,
+    qscale: i32,
+    bypass: bool,
+    x264_build: i32,
+) {
+    let pu = plane_idx.to_u64()
+    let bd = sps.bit_depth_luma
+    let bd_max = (1 << bd) - 1
+    let dpcm_p244 = bypass && sps.profile_idc == 244u8
+    let filter_8x8_dpcm = x264_build < 0 || x264_build >= 151
+
+    if h264_is_intra4x4(mb_type) {
+        if h264_is_8x8dct(mb_type) {
+            for i8 in 0i32..4i32 {
+                let i = i8 * 4
+                let bx = BLK4_X[i.to_u64()]
+                let by = BLK4_Y[i.to_u64()]
+                let boff = dst_off + by * stride + bx
+                let dir = c.i4x4_mode[H264_SCAN8[i.to_u64()].to_u64()].to_i32()
+                let has_top = ((c.top_avail << i.to_u32()) & 0x8000u32) != 0u32
+                let has_left = ((c.left_avail << i.to_u32()) & 0x8000u32) != 0u32
+                let has_tl = ((c.topleft_avail << i.to_u32()) & 0x8000u32) != 0u32
+                let has_tr = ((c.topright_avail << i.to_u32()) & 0x4000u32) != 0u32
+                let nnz = c.nnz[H264_SCAN8[(plane_idx * 16 + i).to_u64()].to_u64()]
+                if dpcm_p244 && dir <= 1 {
+                    let blk8 = extract_blk64(mb_coeffs, pu * 256u64 + i8.to_u64() * 64u64)
+                    if dir == 0 {
+                        h264_pred8x8l_v_add(mut plane, boff, stride, blk8, has_tl, has_tr, filter_8x8_dpcm, bd_max)
+                    } else {
+                        h264_pred8x8l_h_add(mut plane, boff, stride, blk8, has_tl, filter_8x8_dpcm, bd_max)
+                    }
+                } else {
+                    h264_pred8x8l(mut plane, boff, stride, dir, has_top, has_left, has_tl, has_tr, bd)
+                    if nnz != 0u8 {
+                        let blk8 = extract_blk64(mb_coeffs, pu * 256u64 + i8.to_u64() * 64u64)
+                        if bypass {
+                            h264_add_pixels8(mut plane, boff, stride, blk8, bd_max)
+                        } else {
+                            h264_idct8_add(mut plane, boff, stride, blk8, bd_max)
+                        }
+                    }
+                }
+            }
+        } else {
+            for i in 0i32..16i32 {
+                let iu = i.to_u64()
+                let boff = dst_off + BLK4_Y[iu] * stride + BLK4_X[iu]
+                let dir = c.i4x4_mode[H264_SCAN8[iu].to_u64()].to_i32()
+                let has_top = ((c.top_avail << i.to_u32()) & 0x8000u32) != 0u32
+                let has_left = ((c.left_avail << i.to_u32()) & 0x8000u32) != 0u32
+                let has_tr = ((c.topright_avail << i.to_u32()) & 0x8000u32) != 0u32
+                let nnz = c.nnz[H264_SCAN8[(plane_idx * 16 + i).to_u64()].to_u64()]
+                if dpcm_p244 && dir <= 1 {
+                    let blk = extract_blk16(mb_coeffs, pu * 256u64 + iu * 16u64)
+                    if dir == 0 {
+                        h264_pred4x4_v_add(mut plane, boff, stride, blk, bd_max)
+                    } else {
+                        h264_pred4x4_h_add(mut plane, boff, stride, blk, bd_max)
+                    }
+                } else {
+                    h264_pred4x4(mut plane, boff, stride, dir, has_top, has_left, has_tr, bd)
+                    if nnz != 0u8 {
+                        let co = pu * 256u64 + iu * 16u64
+                        if bypass {
+                            let blk = extract_blk16(mb_coeffs, co)
+                            h264_add_pixels4(mut plane, boff, stride, blk, bd_max)
+                        } else if nnz == 1u8 && mb_coeffs[co] != 0 {
+                            h264_idct4_dc_add(mut plane, boff, stride, mb_coeffs[co], bd_max)
+                        } else {
+                            let blk = extract_blk16(mb_coeffs, co)
+                            h264_idct4_add(mut plane, boff, stride, blk, bd_max)
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        // Intra 16x16
+        let has_top = (c.top_avail & 0x8000u32) != 0u32
+        let has_left = (c.left_avail & 0x8000u32) != 0u32
+        // Prepare DC values into mb_coeffs[p*256 + block*16 + 0]
+        if c.nnz[H264_SCAN8[(48 + plane_idx).to_u64()].to_u64()] != 0u8 {
+            let dc_in: [i32; 16] = [0; 16]
+            for k in 0u64..16u64 { dc_in[k] = mb_luma_dc[pu * 16u64 + k] }
+            let qmul0 = pps.dequant4[(pu * 88u64 + qscale.to_u64()) * 16u64]
+            let dc_out = h264_luma_dc_dequant_idct(dc_in, qmul0, bypass)
+            for k in 0u64..16u64 {
+                mb_coeffs[pu * 256u64 + DC_TO_BLK4[k] * 16u64] = dc_out[k]
+            }
+        } else {
+            for k in 0u64..16u64 {
+                mb_coeffs[pu * 256u64 + k * 16u64] = 0
+            }
+        }
+
+        if dpcm_p244 && intra16_mode <= 1 {
+            pred_rect_dpcm_add(mut plane, dst_off, stride, mb_coeffs, pu * 256u64, 16u64, 16u64, intra16_mode == 0, true, bd_max)
+        } else {
+            h264_pred16x16(mut plane, dst_off, stride, intra16_mode, has_top, has_left, bd, bd_max)
+            for i in 0i32..16i32 {
+                let iu = i.to_u64()
+                let co = pu * 256u64 + iu * 16u64
+                let nnz = c.nnz[H264_SCAN8[(plane_idx * 16 + i).to_u64()].to_u64()]
+                let dc = mb_coeffs[co]
+                let boff = dst_off + BLK4_Y[iu] * stride + BLK4_X[iu]
+                if nnz != 0u8 || dc != 0 {
+                    if bypass {
+                        let blk = extract_blk16(mb_coeffs, co)
+                        h264_add_pixels4(mut plane, boff, stride, blk, bd_max)
+                    } else if nnz == 0u8 {
+                        h264_idct4_dc_add(mut plane, boff, stride, dc, bd_max)
+                    } else {
+                        let blk = extract_blk16(mb_coeffs, co)
+                        h264_idct4_add(mut plane, boff, stride, blk, bd_max)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn reconstruct_luma_plane_inter_res(
+    mut plane: Vec<u16>,
+    dst_off: u64,
+    stride: u64,
+    c: H264MbCache,
+    mb_coeffs: Vec<i32>,
+    mb_type: u32,
+    plane_idx: i32,
+    bypass: bool,
+    bd_max: i32,
+) {
+    let pu = plane_idx.to_u64()
+    if h264_is_8x8dct(mb_type) {
+        for i8 in 0i32..4i32 {
+            let i = i8 * 4
+            if c.nnz[H264_SCAN8[(plane_idx * 16 + i).to_u64()].to_u64()] != 0u8 {
+                let boff = dst_off + BLK4_Y[i.to_u64()] * stride + BLK4_X[i.to_u64()]
+                let blk8 = extract_blk64(mb_coeffs, pu * 256u64 + i8.to_u64() * 64u64)
+                if bypass { h264_add_pixels8(mut plane, boff, stride, blk8, bd_max) }
+                else { h264_idct8_add(mut plane, boff, stride, blk8, bd_max) }
+            }
+        }
+    } else {
+        for i in 0i32..16i32 {
+            let iu = i.to_u64()
+            let nnz = c.nnz[H264_SCAN8[(plane_idx * 16 + i).to_u64()].to_u64()]
+            if nnz != 0u8 {
+                let boff = dst_off + BLK4_Y[iu] * stride + BLK4_X[iu]
+                let co = pu * 256u64 + iu * 16u64
+                if bypass {
+                    let blk = extract_blk16(mb_coeffs, co)
+                    h264_add_pixels4(mut plane, boff, stride, blk, bd_max)
+                } else if nnz == 1u8 && mb_coeffs[co] != 0 {
+                    h264_idct4_dc_add(mut plane, boff, stride, mb_coeffs[co], bd_max)
+                } else {
+                    let blk = extract_blk16(mb_coeffs, co)
+                    h264_idct4_add(mut plane, boff, stride, blk, bd_max)
+                }
+            }
+        }
+    }
+}
+
+// Motion compensation for a single partition (bw x bh luma pixels at offset (px, py) inside MB)
+priv fn mc_partition(
+    mut dec: H264Decoder,
+    sps: H264Sps,
+    pps: H264Pps,
+    sh: H264SliceHdr,
+    n: i32,
+    bw: i32,
+    bh: i32,
+    px: i32,
+    py: i32,
+    list0: bool,
+    list1: bool,
+    mb_x: i32,
+    mb_y: i32,
+    y_off: u64,
+    uv_off: u64,
+    linesize: u64,
+    uvlinesize: u64,
+) {
+    if !list0 && !list1 { return }
+    let su = dec.cur_slot.to_u64()
+    let cf = sps.chroma_format_idc
+    let has_chroma = cf != 0u8
+    let chroma444 = cf == 3u8
+    let chroma422 = cf == 2u8
+    let bd = sps.bit_depth_luma
+    let bd_max = (1 << bd) - 1
+    let mb_field = dec.sl_mb_field
+    let mb_mbaff = sh.mb_aff_frame && mb_field
+    let s8 = H264_SCAN8[n.to_u64()].to_u64()
+
+    let r0_raw = dec.cache.ref0[s8].to_i32()
+    let r1_raw = dec.cache.ref1[s8].to_i32()
+    let refn0 = if list0 {
+        let idx = if mb_mbaff { (16 + r0_raw) ^ (mb_y & 1) } else { r0_raw }
+        if idx >= 0 && idx < 48 { idx } else { 0 }
+    } else { 0 }
+    let refn1 = if list1 {
+        let idx = if mb_mbaff { (16 + r1_raw) ^ (mb_y & 1) } else { r1_raw }
+        if idx >= 0 && idx < 48 { idx } else { 0 }
+    } else { 0 }
+
+    let e0 = dec.ref_list0[refn0.to_u64()]
+    let e1 = dec.ref_list1[refn1.to_u64()]
+    let s0 = if e0.slot >= 0 { e0.slot.to_u64() } else { su }
+    let s1 = if e1.slot >= 0 { e1.slot.to_u64() } else { su }
+
+    let bx = mb_x * 16 + px
+    let by = (mb_y >> (if mb_field { 1 } else { 0 })) * 16 + py
+
+    // Destination offsets for this partition
+    let dst_y = y_off + py.to_u64() * linesize + px.to_u64()
+    let cpx = if chroma444 { px.to_u64() } else { (px >> 1).to_u64() }
+    let cpy = if chroma444 || chroma422 { py.to_u64() } else { (py >> 1).to_u64() }
+    let dst_uv = uv_off + cpy * uvlinesize + cpx
+    let cbw = if chroma444 { bw } else { bw >> 1 }
+    let cbh = if chroma444 || chroma422 { bh } else { bh >> 1 }
+
+    // Weighting mode
+    let explicit_w = (sh.slice_type == SLICE_P && pps.weighted_pred)
+        || (sh.slice_type == SLICE_B && pps.weighted_bipred_idc == 1u8)
+    let implicit_w = sh.slice_type == SLICE_B && pps.weighted_bipred_idc == 2u8 && list0 && list1
+    let use_w_luma = (explicit_w && dec.pwt.use_weight) || implicit_w
+    let use_w_chroma = (explicit_w && dec.pwt.use_weight_chroma) || implicit_w
+
+    // Luma MC
+    if list0 {
+        let is_rf = e0.parity != PICT_FRAME
+        let r_base = if e0.parity == PICT_BOTTOM_FIELD { dec.dpb.pool[s0].y_stride } else { 0u64 }
+        let r_ls = if is_rf { dec.dpb.pool[s0].y_stride * 2u64 } else { dec.dpb.pool[s0].y_stride }
+        let r_w = dec.dpb.pool[s0].mb_w * 16
+        let r_h = if is_rf { dec.dpb.pool[s0].mb_h * 8 } else { dec.dpb.pool[s0].mb_h * 16 }
+        let mvx = dec.cache.mv0_x[s8].to_i32()
+        let mvy = dec.cache.mv0_y[s8].to_i32()
+        h264_mc_luma(mut dec.mc_tmp0, dec.dpb.pool[s0].y, r_base, r_ls, r_w, r_h, bx + (mvx >> 2), by + (mvy >> 2), mvx & 3, mvy & 3, bw, bh, bd_max)
+    }
+    if list1 {
+        let is_rf = e1.parity != PICT_FRAME
+        let r_base = if e1.parity == PICT_BOTTOM_FIELD { dec.dpb.pool[s1].y_stride } else { 0u64 }
+        let r_ls = if is_rf { dec.dpb.pool[s1].y_stride * 2u64 } else { dec.dpb.pool[s1].y_stride }
+        let r_w = dec.dpb.pool[s1].mb_w * 16
+        let r_h = if is_rf { dec.dpb.pool[s1].mb_h * 8 } else { dec.dpb.pool[s1].mb_h * 16 }
+        let mvx = dec.cache.mv1_x[s8].to_i32()
+        let mvy = dec.cache.mv1_y[s8].to_i32()
+        h264_mc_luma(mut dec.mc_tmp1, dec.dpb.pool[s1].y, r_base, r_ls, r_w, r_h, bx + (mvx >> 2), by + (mvy >> 2), mvx & 3, mvy & 3, bw, bh, bd_max)
+    }
+
+    let impl_w1 = if implicit_w {
+        let cp = if mb_field {
+            if (mb_y & 1) == 0 { dec.dpb.pool[su].field_poc0 } else { dec.dpb.pool[su].field_poc1 }
+        } else {
+            dec.dpb.pool[su].poc
+        }
+        h264_calc_implicit_weight(cp, e0, e1)
+    } else { 32 }
+
+    if list0 && list1 {
+        if use_w_luma {
+            if implicit_w {
+                h264_put_bi_weighted(mut dec.dpb.pool[su].y, dst_y, linesize, dec.mc_tmp0, dec.mc_tmp1, bw, bh, 5, 64 - impl_w1, impl_w1, 0, bd, bd_max)
+            } else {
+                let l0i = ((refn0 * 2 + 0) * 2).to_u64()
+                let l1i = ((refn1 * 2 + 1) * 2).to_u64()
+                h264_put_bi_weighted(
+                    mut dec.dpb.pool[su].y, dst_y, linesize, dec.mc_tmp0, dec.mc_tmp1, bw, bh,
+                    dec.pwt.luma_log2_weight_denom, dec.pwt.luma_weight[l0i], dec.pwt.luma_weight[l1i],
+                    dec.pwt.luma_weight[l0i + 1u64] + dec.pwt.luma_weight[l1i + 1u64], bd, bd_max,
+                )
+            }
+        } else {
+            h264_put_bi_avg(mut dec.dpb.pool[su].y, dst_y, linesize, dec.mc_tmp0, dec.mc_tmp1, bw, bh)
+        }
+    } else if list0 {
+        if use_w_luma {
+            let l0i = ((refn0 * 2 + 0) * 2).to_u64()
+            h264_put_weighted(
+                mut dec.dpb.pool[su].y, dst_y, linesize, dec.mc_tmp0, bw, bh,
+                dec.pwt.luma_log2_weight_denom, dec.pwt.luma_weight[l0i], dec.pwt.luma_weight[l0i + 1u64], bd, bd_max,
+            )
+        } else {
+            h264_put_block(mut dec.dpb.pool[su].y, dst_y, linesize, dec.mc_tmp0, bw, bh)
+        }
+    } else {
+        if use_w_luma {
+            let l1i = ((refn1 * 2 + 1) * 2).to_u64()
+            h264_put_weighted(
+                mut dec.dpb.pool[su].y, dst_y, linesize, dec.mc_tmp1, bw, bh,
+                dec.pwt.luma_log2_weight_denom, dec.pwt.luma_weight[l1i], dec.pwt.luma_weight[l1i + 1u64], bd, bd_max,
+            )
+        } else {
+            h264_put_block(mut dec.dpb.pool[su].y, dst_y, linesize, dec.mc_tmp1, bw, bh)
+        }
+    }
+
+    if !has_chroma { return }
+
+    // Chroma MC (comp 0 = U, comp 1 = V)
+    let block_h_c = if cf == 1u8 { 8 } else { 16 }
+    let block_w_c = if chroma444 { 16 } else { 8 }
+    for comp in 0i32..2i32 {
+        if list0 {
+            let is_rf = e0.parity != PICT_FRAME
+            let r_base = if e0.parity == PICT_BOTTOM_FIELD { dec.dpb.pool[s0].uv_stride } else { 0u64 }
+            let r_ls = if is_rf { dec.dpb.pool[s0].uv_stride * 2u64 } else { dec.dpb.pool[s0].uv_stride }
+            let r_w = dec.dpb.pool[s0].mb_w * block_w_c
+            let r_h = if is_rf { dec.dpb.pool[s0].mb_h * (block_h_c >> 1) } else { dec.dpb.pool[s0].mb_h * block_h_c }
+            let mvx = dec.cache.mv0_x[s8].to_i32()
+            let mvy = dec.cache.mv0_y[s8].to_i32()
+            if chroma444 {
+                if comp == 0 {
+                    h264_mc_luma(mut dec.mc_tmp0, dec.dpb.pool[s0].u, r_base, r_ls, r_w, r_h, bx + (mvx >> 2), by + (mvy >> 2), mvx & 3, mvy & 3, bw, bh, bd_max)
+                } else {
+                    h264_mc_luma(mut dec.mc_tmp0, dec.dpb.pool[s0].v, r_base, r_ls, r_w, r_h, bx + (mvx >> 2), by + (mvy >> 2), mvx & 3, mvy & 3, bw, bh, bd_max)
+                }
+            } else {
+                let cmx = bx * 4 + mvx
+                let cmy = by * 4 + mvy
+                if cf == 1u8 && mb_field {
+                    cmy += 2 * ((mb_y & 1) - (e0.parity.to_i32() - 1))
+                }
+                let cx = cmx >> 3
+                let cdx = cmx & 7
+                let cy = if chroma422 { cmy >> 2 } else { cmy >> 3 }
+                let cdy = if chroma422 { (cmy & 3) * 2 } else { cmy & 7 }
+                if comp == 0 {
+                    h264_mc_chroma(mut dec.mc_tmp0, dec.dpb.pool[s0].u, r_base, r_ls, r_w, r_h, cx, cy, cdx, cdy, cbw, cbh)
+                } else {
+                    h264_mc_chroma(mut dec.mc_tmp0, dec.dpb.pool[s0].v, r_base, r_ls, r_w, r_h, cx, cy, cdx, cdy, cbw, cbh)
+                }
+            }
+        }
+        if list1 {
+            let is_rf = e1.parity != PICT_FRAME
+            let r_base = if e1.parity == PICT_BOTTOM_FIELD { dec.dpb.pool[s1].uv_stride } else { 0u64 }
+            let r_ls = if is_rf { dec.dpb.pool[s1].uv_stride * 2u64 } else { dec.dpb.pool[s1].uv_stride }
+            let r_w = dec.dpb.pool[s1].mb_w * block_w_c
+            let r_h = if is_rf { dec.dpb.pool[s1].mb_h * (block_h_c >> 1) } else { dec.dpb.pool[s1].mb_h * block_h_c }
+            let mvx = dec.cache.mv1_x[s8].to_i32()
+            let mvy = dec.cache.mv1_y[s8].to_i32()
+            if chroma444 {
+                if comp == 0 {
+                    h264_mc_luma(mut dec.mc_tmp1, dec.dpb.pool[s1].u, r_base, r_ls, r_w, r_h, bx + (mvx >> 2), by + (mvy >> 2), mvx & 3, mvy & 3, bw, bh, bd_max)
+                } else {
+                    h264_mc_luma(mut dec.mc_tmp1, dec.dpb.pool[s1].v, r_base, r_ls, r_w, r_h, bx + (mvx >> 2), by + (mvy >> 2), mvx & 3, mvy & 3, bw, bh, bd_max)
+                }
+            } else {
+                let cmx = bx * 4 + mvx
+                let cmy = by * 4 + mvy
+                if cf == 1u8 && mb_field {
+                    cmy += 2 * ((mb_y & 1) - (e1.parity.to_i32() - 1))
+                }
+                let cx = cmx >> 3
+                let cdx = cmx & 7
+                let cy = if chroma422 { cmy >> 2 } else { cmy >> 3 }
+                let cdy = if chroma422 { (cmy & 3) * 2 } else { cmy & 7 }
+                if comp == 0 {
+                    h264_mc_chroma(mut dec.mc_tmp1, dec.dpb.pool[s1].u, r_base, r_ls, r_w, r_h, cx, cy, cdx, cdy, cbw, cbh)
+                } else {
+                    h264_mc_chroma(mut dec.mc_tmp1, dec.dpb.pool[s1].v, r_base, r_ls, r_w, r_h, cx, cy, cdx, cdy, cbw, cbh)
+                }
+            }
+        }
+
+        let c0i = (((refn0 * 2 + 0) * 2 + comp) * 2).to_u64()
+        let c1i = (((refn1 * 2 + 1) * 2 + comp) * 2).to_u64()
+        let cw_den = if chroma444 { dec.pwt.luma_log2_weight_denom } else { dec.pwt.chroma_log2_weight_denom }
+        let cw0 = if chroma444 { dec.pwt.luma_weight[((refn0 * 2 + 0) * 2).to_u64()] } else { dec.pwt.chroma_weight[c0i] }
+        let co0 = if chroma444 { dec.pwt.luma_weight[((refn0 * 2 + 0) * 2 + 1).to_u64()] } else { dec.pwt.chroma_weight[c0i + 1u64] }
+        let cw1 = if chroma444 { dec.pwt.luma_weight[((refn1 * 2 + 1) * 2).to_u64()] } else { dec.pwt.chroma_weight[c1i] }
+        let co1 = if chroma444 { dec.pwt.luma_weight[((refn1 * 2 + 1) * 2 + 1).to_u64()] } else { dec.pwt.chroma_weight[c1i + 1u64] }
+        let uw = if chroma444 { use_w_luma } else { use_w_chroma }
+
+        if comp == 0 {
+            if list0 && list1 {
+                if uw {
+                    if implicit_w { h264_put_bi_weighted(mut dec.dpb.pool[su].u, dst_uv, uvlinesize, dec.mc_tmp0, dec.mc_tmp1, cbw, cbh, 5, 64 - impl_w1, impl_w1, 0, bd, bd_max) }
+                    else { h264_put_bi_weighted(mut dec.dpb.pool[su].u, dst_uv, uvlinesize, dec.mc_tmp0, dec.mc_tmp1, cbw, cbh, cw_den, cw0, cw1, co0 + co1, bd, bd_max) }
+                } else { h264_put_bi_avg(mut dec.dpb.pool[su].u, dst_uv, uvlinesize, dec.mc_tmp0, dec.mc_tmp1, cbw, cbh) }
+            } else if list0 {
+                if uw { h264_put_weighted(mut dec.dpb.pool[su].u, dst_uv, uvlinesize, dec.mc_tmp0, cbw, cbh, cw_den, cw0, co0, bd, bd_max) }
+                else { h264_put_block(mut dec.dpb.pool[su].u, dst_uv, uvlinesize, dec.mc_tmp0, cbw, cbh) }
+            } else {
+                if uw { h264_put_weighted(mut dec.dpb.pool[su].u, dst_uv, uvlinesize, dec.mc_tmp1, cbw, cbh, cw_den, cw1, co1, bd, bd_max) }
+                else { h264_put_block(mut dec.dpb.pool[su].u, dst_uv, uvlinesize, dec.mc_tmp1, cbw, cbh) }
+            }
+        } else {
+            if list0 && list1 {
+                if uw {
+                    if implicit_w { h264_put_bi_weighted(mut dec.dpb.pool[su].v, dst_uv, uvlinesize, dec.mc_tmp0, dec.mc_tmp1, cbw, cbh, 5, 64 - impl_w1, impl_w1, 0, bd, bd_max) }
+                    else { h264_put_bi_weighted(mut dec.dpb.pool[su].v, dst_uv, uvlinesize, dec.mc_tmp0, dec.mc_tmp1, cbw, cbh, cw_den, cw0, cw1, co0 + co1, bd, bd_max) }
+                } else { h264_put_bi_avg(mut dec.dpb.pool[su].v, dst_uv, uvlinesize, dec.mc_tmp0, dec.mc_tmp1, cbw, cbh) }
+            } else if list0 {
+                if uw { h264_put_weighted(mut dec.dpb.pool[su].v, dst_uv, uvlinesize, dec.mc_tmp0, cbw, cbh, cw_den, cw0, co0, bd, bd_max) }
+                else { h264_put_block(mut dec.dpb.pool[su].v, dst_uv, uvlinesize, dec.mc_tmp0, cbw, cbh) }
+            } else {
+                if uw { h264_put_weighted(mut dec.dpb.pool[su].v, dst_uv, uvlinesize, dec.mc_tmp1, cbw, cbh, cw_den, cw1, co1, bd, bd_max) }
+                else { h264_put_block(mut dec.dpb.pool[su].v, dst_uv, uvlinesize, dec.mc_tmp1, cbw, cbh) }
+            }
+        }
+    }
+}
+
+priv fn hl_decode_mb(
+    mut dec: H264Decoder,
+    sps: H264Sps,
+    pps: H264Pps,
+    sh: H264SliceHdr,
+    mb_x: i32,
+    mb_y: i32,
+) {
+    let su = dec.cur_slot.to_u64()
+    let mb_w = dec.dpb.pool[su].mb_w
+    let mb_xy = mb_x + mb_y * mb_w
+    let mb_type = dec.dpb.pool[su].mb_type[mb_xy.to_u64()]
+    let cf = sps.chroma_format_idc
+    let has_chroma = cf != 0u8
+    let chroma444 = cf == 3u8
+    let chroma422 = cf == 2u8
+    let block_h: u64 = if cf == 1u8 { 8u64 } else { 16u64 }
+    let block_w: u64 = if chroma444 { 16u64 } else { 8u64 }
+    let bd = sps.bit_depth_luma
+    let bd_max = (1 << bd) - 1
+    let bypass = dec.sl_qscale == 0 && sps.transform_bypass
+
+    let y_ls = dec.dpb.pool[su].y_stride
+    let uv_ls = dec.dpb.pool[su].uv_stride
+    let y_off = mb_x.to_u64() * 16u64 + mb_y.to_u64() * 16u64 * y_ls
+    let uv_off = mb_x.to_u64() * block_w + mb_y.to_u64() * block_h * uv_ls
+    let linesize = y_ls
+    let uvlinesize = uv_ls
+    if dec.sl_mb_field {
+        linesize = y_ls * 2u64
+        uvlinesize = uv_ls * 2u64
+        if (mb_y & 1) != 0 {
+            y_off -= y_ls * 15u64
+            uv_off -= uv_ls * (block_h - 1u64)
+        }
+    }
+
+    // I_PCM macroblock
+    if h264_is_intra_pcm(mb_type) {
+        if bd == 8 {
+            let pos: u64 = 0u64
+            for y in 0u64..16u64 {
+                let row = y_off + y * linesize
+                for x in 0u64..16u64 {
+                    dec.dpb.pool[su].y[row + x] = dec.pcm_bytes[pos].to_u16()
+                    pos += 1u64
+                }
+            }
+            if has_chroma {
+                for y in 0u64..block_h {
+                    let row = uv_off + y * uvlinesize
+                    for x in 0u64..block_w {
+                        dec.dpb.pool[su].u[row + x] = dec.pcm_bytes[pos].to_u16()
+                        pos += 1u64
+                    }
+                }
+                for y in 0u64..block_h {
+                    let row = uv_off + y * uvlinesize
+                    for x in 0u64..block_w {
+                        dec.dpb.pool[su].v[row + x] = dec.pcm_bytes[pos].to_u16()
+                        pos += 1u64
+                    }
+                }
+            }
+        } else {
+            let pgb = h264_gb_init(dec.pcm_bytes, 0u64)
+            let bdu = bd.to_u32()
+            for y in 0u64..16u64 {
+                let row = y_off + y * linesize
+                for x in 0u64..16u64 {
+                    dec.dpb.pool[su].y[row + x] = h264_gb_bits(mut pgb, dec.pcm_bytes, bdu).to_u16()
+                }
+            }
+            if has_chroma {
+                for y in 0u64..block_h {
+                    let row = uv_off + y * uvlinesize
+                    for x in 0u64..block_w {
+                        dec.dpb.pool[su].u[row + x] = h264_gb_bits(mut pgb, dec.pcm_bytes, bdu).to_u16()
+                    }
+                }
+                for y in 0u64..block_h {
+                    let row = uv_off + y * uvlinesize
+                    for x in 0u64..block_w {
+                        dec.dpb.pool[su].v[row + x] = h264_gb_bits(mut pgb, dec.pcm_bytes, bdu).to_u16()
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    if h264_is_intra(mb_type) {
+        reconstruct_luma_plane_intra(
+            mut dec.dpb.pool[su].y, y_off, linesize, dec.cache, mut dec.mb_coeffs, dec.mb_luma_dc,
+            sps, pps, mb_type, 0, dec.sl_intra16x16_mode, dec.sl_qscale, bypass, dec.sei.x264_build,
+        )
+        if chroma444 {
+            reconstruct_luma_plane_intra(
+                mut dec.dpb.pool[su].u, uv_off, uvlinesize, dec.cache, mut dec.mb_coeffs, dec.mb_luma_dc,
+                sps, pps, mb_type, 1, dec.sl_intra16x16_mode, dec.sl_chroma_qp0, bypass, dec.sei.x264_build,
+            )
+            reconstruct_luma_plane_intra(
+                mut dec.dpb.pool[su].v, uv_off, uvlinesize, dec.cache, mut dec.mb_coeffs, dec.mb_luma_dc,
+                sps, pps, mb_type, 2, dec.sl_intra16x16_mode, dec.sl_chroma_qp1, bypass, dec.sei.x264_build,
+            )
+            return
+        }
+        if has_chroma {
+            let has_top = (dec.cache.top_avail & 0x8000u32) != 0u32
+            let has_l_top = (dec.cache.left_avail & 0x8000u32) != 0u32
+            let has_l_bot = (dec.cache.left_avail & 0x0080u32) != 0u32
+            let dpcm_c = bypass && sps.profile_idc == 244u8 && (dec.sl_chroma_pred_mode == 1 || dec.sl_chroma_pred_mode == 2)
+            if !dpcm_c {
+                h264_pred_chroma(mut dec.dpb.pool[su].u, uv_off, uvlinesize, block_w, block_h, dec.sl_chroma_pred_mode, has_top, has_l_top, has_l_bot, bd, bd_max)
+                h264_pred_chroma(mut dec.dpb.pool[su].v, uv_off, uvlinesize, block_w, block_h, dec.sl_chroma_pred_mode, has_top, has_l_top, has_l_bot, bd, bd_max)
+            }
+        }
+    } else {
+        // Inter MC
+        if (mb_type & MB_TYPE_16x16) != 0u32 {
+            mc_partition(mut dec, sps, pps, sh, 0, 16, 16, 0, 0, h264_part_uses_list(mb_type, 0, 0), h264_part_uses_list(mb_type, 0, 1), mb_x, mb_y, y_off, uv_off, linesize, uvlinesize)
+        } else if (mb_type & MB_TYPE_16x8) != 0u32 {
+            mc_partition(mut dec, sps, pps, sh, 0, 16, 8, 0, 0, h264_part_uses_list(mb_type, 0, 0), h264_part_uses_list(mb_type, 0, 1), mb_x, mb_y, y_off, uv_off, linesize, uvlinesize)
+            mc_partition(mut dec, sps, pps, sh, 8, 16, 8, 0, 8, h264_part_uses_list(mb_type, 1, 0), h264_part_uses_list(mb_type, 1, 1), mb_x, mb_y, y_off, uv_off, linesize, uvlinesize)
+        } else if (mb_type & MB_TYPE_8x16) != 0u32 {
+            mc_partition(mut dec, sps, pps, sh, 0, 8, 16, 0, 0, h264_part_uses_list(mb_type, 0, 0), h264_part_uses_list(mb_type, 0, 1), mb_x, mb_y, y_off, uv_off, linesize, uvlinesize)
+            mc_partition(mut dec, sps, pps, sh, 4, 8, 16, 8, 0, h264_part_uses_list(mb_type, 1, 0), h264_part_uses_list(mb_type, 1, 1), mb_x, mb_y, y_off, uv_off, linesize, uvlinesize)
+        } else {
+            // 8x8 sub-partitions
+            for i in 0i32..4i32 {
+                let smt = dec.cache.sub_mb_type[i.to_u64()]
+                let n = i * 4
+                let x8 = (i & 1) * 8
+                let y8 = (i >> 1) * 8
+                let l0 = h264_part_uses_list(smt, 0, 0)
+                let l1 = h264_part_uses_list(smt, 0, 1)
+                if (smt & MB_TYPE_16x16) != 0u32 {
+                    mc_partition(mut dec, sps, pps, sh, n, 8, 8, x8, y8, l0, l1, mb_x, mb_y, y_off, uv_off, linesize, uvlinesize)
+                } else if (smt & MB_TYPE_16x8) != 0u32 {
+                    mc_partition(mut dec, sps, pps, sh, n, 8, 4, x8, y8, l0, l1, mb_x, mb_y, y_off, uv_off, linesize, uvlinesize)
+                    mc_partition(mut dec, sps, pps, sh, n + 2, 8, 4, x8, y8 + 4, l0, l1, mb_x, mb_y, y_off, uv_off, linesize, uvlinesize)
+                } else if (smt & MB_TYPE_8x16) != 0u32 {
+                    mc_partition(mut dec, sps, pps, sh, n, 4, 8, x8, y8, l0, l1, mb_x, mb_y, y_off, uv_off, linesize, uvlinesize)
+                    mc_partition(mut dec, sps, pps, sh, n + 1, 4, 8, x8 + 4, y8, l0, l1, mb_x, mb_y, y_off, uv_off, linesize, uvlinesize)
+                } else {
+                    mc_partition(mut dec, sps, pps, sh, n + 0, 4, 4, x8, y8, l0, l1, mb_x, mb_y, y_off, uv_off, linesize, uvlinesize)
+                    mc_partition(mut dec, sps, pps, sh, n + 1, 4, 4, x8 + 4, y8, l0, l1, mb_x, mb_y, y_off, uv_off, linesize, uvlinesize)
+                    mc_partition(mut dec, sps, pps, sh, n + 2, 4, 4, x8, y8 + 4, l0, l1, mb_x, mb_y, y_off, uv_off, linesize, uvlinesize)
+                    mc_partition(mut dec, sps, pps, sh, n + 3, 4, 4, x8 + 4, y8 + 4, l0, l1, mb_x, mb_y, y_off, uv_off, linesize, uvlinesize)
+                }
+            }
+        }
+
+        if (dec.sl_cbp & 15) != 0 {
+            reconstruct_luma_plane_inter_res(mut dec.dpb.pool[su].y, y_off, linesize, dec.cache, dec.mb_coeffs, mb_type, 0, bypass, bd_max)
+            if chroma444 {
+                reconstruct_luma_plane_inter_res(mut dec.dpb.pool[su].u, uv_off, uvlinesize, dec.cache, dec.mb_coeffs, mb_type, 1, bypass, bd_max)
+                reconstruct_luma_plane_inter_res(mut dec.dpb.pool[su].v, uv_off, uvlinesize, dec.cache, dec.mb_coeffs, mb_type, 2, bypass, bd_max)
+            }
+        }
+        if chroma444 { return }
+    }
+
+    // Chroma residual add for 4:2:0 and 4:2:2 (both Intra and Inter)
+    if has_chroma && !chroma444 && (dec.sl_cbp & 0x30) != 0 {
+        let num_c8 = if chroma422 { 2 } else { 1 }
+        let nb_c = num_c8 * 4
+        let dpcm_c = h264_is_intra(mb_type) && bypass && sps.profile_idc == 244u8 && (dec.sl_chroma_pred_mode == 1 || dec.sl_chroma_pred_mode == 2)
+
+        for c in 0i32..2i32 {
+            let cu = c.to_u64()
+            let c_base = (cu + 1u64) * 256u64
+            let cqp = if c == 0 { dec.sl_chroma_qp0 } else { dec.sl_chroma_qp1 }
+            let cqm = (c + 1 + (if h264_is_intra(mb_type) { 0 } else { 3 })).to_u64()
+
+            // Clear AC blocks if cbp & 0x20 == 0
+            if (dec.sl_cbp & 0x20) == 0 {
+                for b in 0u64..nb_c.to_u64() {
+                    for k in 0u64..16u64 { dec.mb_coeffs[c_base + b * 16u64 + k] = 0 }
+                }
+            }
+            // Transform & insert Chroma DC
+            if dec.cache.nnz[H264_SCAN8[(49 + c).to_u64()].to_u64()] != 0u8 {
+                if chroma422 {
+                    let dcin: [i32; 8] = [0; 8]
+                    for k in 0u64..8u64 { dcin[k] = dec.mb_chroma_dc[cu * 8u64 + k] }
+                    let qmul0 = pps.dequant4[(cqm * 88u64 + (cqp + 3).to_u64()) * 16u64]
+                    let dcout = h264_chroma422_dc_dequant_idct(dcin, qmul0, bypass)
+                    for b in 0u64..8u64 { dec.mb_coeffs[c_base + b * 16u64] = dcout[b] }
+                } else {
+                    let dcin: [i32; 4] = [0; 4]
+                    for k in 0u64..4u64 { dcin[k] = dec.mb_chroma_dc[cu * 8u64 + k] }
+                    let qmul0 = pps.dequant4[(cqm * 88u64 + cqp.to_u64()) * 16u64]
+                    let dcout = h264_chroma_dc_dequant_idct(dcin, qmul0, bypass)
+                    for b in 0u64..4u64 { dec.mb_coeffs[c_base + b * 16u64] = dcout[b] }
+                }
+            } else {
+                for b in 0u64..nb_c.to_u64() { dec.mb_coeffs[c_base + b * 16u64] = 0 }
+            }
+
+            if dpcm_c {
+                if c == 0 {
+                    pred_rect_dpcm_add(mut dec.dpb.pool[su].u, uv_off, uvlinesize, dec.mb_coeffs, c_base, 8u64, block_h, dec.sl_chroma_pred_mode == 2, false, bd_max)
+                } else {
+                    pred_rect_dpcm_add(mut dec.dpb.pool[su].v, uv_off, uvlinesize, dec.mb_coeffs, c_base, 8u64, block_h, dec.sl_chroma_pred_mode == 2, false, bd_max)
+                }
+            } else {
+                for i8 in 0i32..num_c8 {
+                    for i4 in 0i32..4i32 {
+                        let b = (i8 * 4 + i4).to_u64()
+                        let s_idx = 16 + 16 * c + 8 * i8 + i4
+                        let nnz = dec.cache.nnz[H264_SCAN8[s_idx.to_u64()].to_u64()]
+                        let co = c_base + b * 16u64
+                        let dc = dec.mb_coeffs[co]
+                        if nnz != 0u8 || dc != 0 {
+                            let bx = (i4 & 1).to_u64() * 4u64
+                            let by = (i8 * 2 + (i4 >> 1)).to_u64() * 4u64
+                            let boff = uv_off + by * uvlinesize + bx
+                            if bypass {
+                                let blk = extract_blk16(dec.mb_coeffs, co)
+                                if c == 0 { h264_add_pixels4(mut dec.dpb.pool[su].u, boff, uvlinesize, blk, bd_max) }
+                                else { h264_add_pixels4(mut dec.dpb.pool[su].v, boff, uvlinesize, blk, bd_max) }
+                            } else if nnz == 0u8 {
+                                if c == 0 { h264_idct4_dc_add(mut dec.dpb.pool[su].u, boff, uvlinesize, dc, bd_max) }
+                                else { h264_idct4_dc_add(mut dec.dpb.pool[su].v, boff, uvlinesize, dc, bd_max) }
+                            } else {
+                                let blk = extract_blk16(dec.mb_coeffs, co)
+                                if c == 0 { h264_idct4_add(mut dec.dpb.pool[su].u, boff, uvlinesize, blk, bd_max) }
+                                else { h264_idct4_add(mut dec.dpb.pool[su].v, boff, uvlinesize, blk, bd_max) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if has_chroma && !chroma444 && h264_is_intra(mb_type) && bypass && sps.profile_idc == 244u8 && (dec.sl_chroma_pred_mode == 1 || dec.sl_chroma_pred_mode == 2) {
+        // Lossless DPCM chroma with zero residual still needs to predict!
+        let has_top = (dec.cache.top_avail & 0x8000u32) != 0u32
+        let has_l_top = (dec.cache.left_avail & 0x8000u32) != 0u32
+        let has_l_bot = (dec.cache.left_avail & 0x0080u32) != 0u32
+        h264_pred_chroma(mut dec.dpb.pool[su].u, uv_off, uvlinesize, block_w, block_h, dec.sl_chroma_pred_mode, has_top, has_l_top, has_l_bot, bd, bd_max)
+        h264_pred_chroma(mut dec.dpb.pool[su].v, uv_off, uvlinesize, block_w, block_h, dec.sl_chroma_pred_mode, has_top, has_l_top, has_l_bot, bd, bd_max)
+    }
+}
+
+// ============================================================
+// 6. Slice Execution, Picture Framing, Field Pairing, & DPB Output
+// ============================================================
+
+priv fn decode_slice_data(
+    mut dec: H264Decoder,
+    rbsp: [u8],
+    sps: H264Sps,
+    pps: H264Pps,
+    sh: H264SliceHdr,
+    slice_num: i32,
+) {
+    let mb_w = sps.mb_width
+    let mb_h = sps.mb_height
+    let field_or_mbaff = sh.pic_structure != PICT_FRAME || sh.mb_aff_frame
+    let mb_x = sh.first_mb_in_slice % mb_w
+    let mb_y = (sh.first_mb_in_slice / mb_w) << (if field_or_mbaff { 1 } else { 0 })
+    if sh.pic_structure == PICT_BOTTOM_FIELD { mb_y += 1 }
+    if mb_y >= mb_h { return }
+
+    dec.sl_qscale = sh.slice_qp
+    dec.sl_chroma_qp0 = h264_get_chroma_qp(pps, 0, dec.sl_qscale)
+    dec.sl_chroma_qp1 = h264_get_chroma_qp(pps, 1, dec.sl_qscale)
+    dec.sl_last_qscale_diff = 0
+    dec.sl_mb_field = sh.pic_structure != PICT_FRAME
+    dec.sl_prev_mb_skipped = false
+    dec.sl_next_mb_skipped = false
+    dec.sl_mb_skip_run = -1
+
+    if pps.cabac {
+        let start_byte = (sh.data_bit_pos + 7u64) >> 3u64
+        if start_byte >= rbsp.len() { return }
+        let _ = h264_cabac_init_stream(mut dec.cabac, rbsp, start_byte)
+        h264_cabac_init_states(mut dec.cabac, sh.slice_type, sh.cabac_init_idc, sh.slice_qp, sps.bit_depth_luma)
+
+        loop {
+            let ok = decode_mb_cabac(mut dec, rbsp, sps, pps, sh, slice_num, mb_x, mb_y)
+            if ok { hl_decode_mb(mut dec, sps, pps, sh, mb_x, mb_y) }
+
+            if ok && sh.mb_aff_frame {
+                let ok2 = decode_mb_cabac(mut dec, rbsp, sps, pps, sh, slice_num, mb_x, mb_y + 1)
+                if ok2 { hl_decode_mb(mut dec, sps, pps, sh, mb_x, mb_y + 1) }
+                ok = ok2
+            }
+
+            let eos = h264_cabac_terminate(mut dec.cabac, rbsp) != 0
+            if !ok || dec.cabac.pos > dec.cabac.end + 4u64 { break }
+
+            mb_x += 1
+            if mb_x >= mb_w {
+                mb_x = 0
+                mb_y += if field_or_mbaff { 2 } else { 1 }
+                if sh.mb_aff_frame && mb_y < mb_h {
+                    predict_field_decoding_flag(mut dec, slice_num, mb_x, mb_y)
+                }
+            }
+            if eos || mb_y >= mb_h { break }
+        }
+    } else {
+        let gb = h264_gb_init(rbsp, 0u64)
+        gb.bit_pos = sh.data_bit_pos
+        loop {
+            let ok = decode_mb_cavlc(mut dec, mut gb, rbsp, sps, pps, sh, slice_num, mb_x, mb_y)
+            if ok { hl_decode_mb(mut dec, sps, pps, sh, mb_x, mb_y) }
+            if !ok { break }
+
+            if sh.mb_aff_frame {
+                let ok2 = decode_mb_cavlc(mut dec, mut gb, rbsp, sps, pps, sh, slice_num, mb_x, mb_y + 1)
+                if ok2 { hl_decode_mb(mut dec, sps, pps, sh, mb_x, mb_y + 1) }
+                if !ok2 { break }
+            }
+
+            mb_x += 1
+            if mb_x >= mb_w {
+                mb_x = 0
+                mb_y += if field_or_mbaff { 2 } else { 1 }
+                if sh.mb_aff_frame && mb_y < mb_h {
+                    predict_field_decoding_flag(mut dec, slice_num, mb_x, mb_y)
+                }
+            }
+            if mb_y >= mb_h { break }
+            if dec.sl_mb_skip_run <= 0 && !h264_gb_more_rbsp_data(gb) { break }
+        }
+    }
+}
+
+priv fn finish_current_field_or_frame(mut dec: H264Decoder, force_complete_frame: bool) {
+    if !dec.has_cur_pic || dec.cur_slot < 0 { return }
+    let sps = dec.cur_sps
+    let pps = dec.cur_pps
+    let su = dec.cur_slot.to_u64()
+
+    // Deblock the finished field or frame using snapshotted SPS/PPS
+    h264_filter_picture(mut dec.dpb.pool[su], dec.pw, sps, pps, dec.cur_pic_structure, dec.cur_mb_aff)
+
+    // Complete frame if: frame picture, OR second field of a pair, OR forced (unpaired field at EOF / new frame)
+    let is_complete = dec.cur_pic_structure == PICT_FRAME || !dec.first_field || force_complete_frame
+    if is_complete {
+        if dec.dpb.pool[su].field_picture {
+            let p0 = dec.dpb.pool[su].field_poc0
+            let p1 = dec.dpb.pool[su].field_poc1
+            if p0 == 0x7FFFFFFF { dec.dpb.pool[su].poc = p1 }
+            else if p1 == 0x7FFFFFFF { dec.dpb.pool[su].poc = p0 }
+            else { dec.dpb.pool[su].poc = h264_imin(p0, p1) }
+        }
+    }
+
+    // Execute reference picture marking (MMCO / sliding window) AFTER select_output_frame (exact FFmpeg order)
+    // First select output frame for complete picture, while keeping non-IDR I-frame recovery intact.
+    let had_idr_or_rec = dec.dpb.pool[su].recovered
+    let is_field = dec.cur_pic_structure != PICT_FRAME
+    let pps_r0 = pps.ref_count0
+    let pps_r1 = pps.ref_count1
+    let non_idr_i_rec = !had_idr_or_rec
+        && dec.dpb.pool[su].pict_type == SLICE_I
+        && dec.dpb.long_ref_count == 0
+        && (dec.dpb.short_ref_count <= 1
+            || (pps_r0 <= 2 && pps_r1 <= 1 && dec.dpb.has_b_frames > 0)
+            || (pps_r0 <= 1 + (if is_field { 1 } else { 0 }) && pps_r1 <= 1))
+        && pps_r0 <= 2 + (if is_field { 1 } else { 0 }) + (if !dec.dpb.has_recovery_point { 2 } else { 0 })
+    if non_idr_i_rec {
+        dec.dpb.pool[su].recovered = true
+    }
+
+    if is_complete {
+        h264_dpb_push_and_bump(mut dec.dpb, sps, dec.cur_slot, mut dec.out_frames)
+    }
+
+    if dec.cur_nal_ref_idc != 0u8 {
+        let mark_sh = H264SliceHdr {
+            nal_ref_idc: dec.cur_nal_ref_idc,
+            nal_unit_type: if dec.cur_is_idr { NAL_IDR_SLICE } else { NAL_SLICE },
+            first_mb_in_slice: 0,
+            slice_type: SLICE_I,
+            pps_id: dec.cur_pps_id.to_u32(),
+            frame_num: dec.cur_frame_num,
+            field_pic_flag: dec.cur_pic_structure != PICT_FRAME,
+            bottom_field_flag: dec.cur_pic_structure == PICT_BOTTOM_FIELD,
+            pic_structure: dec.cur_pic_structure,
+            mb_aff_frame: dec.cur_mb_aff,
+            idr_pic_id: dec.cur_idr_pic_id,
+            poc_lsb: dec.cur_poc_lsb,
+            delta_poc_bottom: dec.cur_delta_poc_bottom,
+            delta_poc0: dec.cur_delta_poc0,
+            delta_poc1: dec.cur_delta_poc1,
+            redundant_pic_cnt: 0,
+            direct_spatial_mv_pred: false,
+            ref_count0: 0,
+            ref_count1: 0,
+            list_count: 1,
+            ref_mod0: [],
+            ref_mod1: [],
+            pwt: h264_pwt_empty(),
+            no_output_of_prior_pics: dec.cur_no_output_prior,
+            explicit_ref_marking: dec.cur_explicit_ref_marking,
+            mmco: dec.cur_mmco.clone(),
+            cabac_init_idc: 0,
+            slice_qp: 26,
+            disable_deblocking_filter_idc: 0,
+            slice_alpha_c0_offset: 0,
+            slice_beta_offset: 0,
+            curr_pic_num: dec.cur_frame_num,
+            max_pic_num: 1 << sps.log2_max_frame_num.to_i32(),
+            data_bit_pos: 0u64,
+        }
+        let is_sec_field = dec.cur_pic_structure != PICT_FRAME && !dec.first_field
+        h264_execute_ref_pic_marking(mut dec.dpb, sps, mark_sh, dec.cur_slot, is_sec_field)
+        if dec.dpb.mmco_reset {
+            dec.prev_frame_num = 0
+        }
+    }
+
+    if non_idr_i_rec && dec.dpb.has_b_frames == 0 {
+        dec.dpb.frame_recovered = dec.dpb.frame_recovered | 2u8
+    }
+
+    if is_complete {
+        dec.has_cur_pic = false
+        dec.cur_slot = -1
+        dec.first_field = false
+    } else {
+        // First field finished; keep cur_slot open for complementary second field!
+        dec.has_cur_pic = false
+    }
+}
+
+priv fn is_new_picture(dec: H264Decoder, sps: H264Sps, sh: H264SliceHdr) -> bool {
+    if !dec.has_cur_pic { return true }
+    if sh.frame_num != dec.cur_frame_num { return true }
+    if sh.pps_id.to_i32() != dec.cur_pps_id { return true }
+    if sh.pic_structure != dec.cur_pic_structure { return true }
+    if (sh.nal_ref_idc == 0u8) != (dec.cur_nal_ref_idc == 0u8) { return true }
+    let is_idr = sh.nal_unit_type == NAL_IDR_SLICE
+    if is_idr != dec.cur_is_idr { return true }
+    if is_idr && sh.idr_pic_id != dec.cur_idr_pic_id { return true }
+    if sps.poc_type == 0u32 {
+        if sh.poc_lsb != dec.cur_poc_lsb || sh.delta_poc_bottom != dec.cur_delta_poc_bottom { return true }
+    } else if sps.poc_type == 1u32 {
+        if sh.delta_poc0 != dec.cur_delta_poc0 || sh.delta_poc1 != dec.cur_delta_poc1 { return true }
+    }
+    return false
+}
+
+priv fn handle_gaps_in_frame_num(mut dec: H264Decoder, sps: H264Sps, sh: H264SliceHdr) {
+    if !dec.prev_frame_num_valid || sh.nal_unit_type == NAL_IDR_SLICE { return }
+    let max_fn: i32 = 1 << sps.log2_max_frame_num.to_i32()
+    let expected = (dec.prev_frame_num + 1) % max_fn
+    if sh.frame_num == dec.prev_frame_num || sh.frame_num == expected { return }
+
+    let gap = (sh.frame_num - expected + max_fn) % max_fn
+    if gap <= 0 { return }
+    // Shorten gap if larger than ref_frame_count (FFmpeg h264_slice.c:1430)
+    let max_gap = h264_imax(sps.ref_frame_count.to_i32(), 1)
+    let cur_fn = expected
+    if gap > max_gap {
+        cur_fn = (sh.frame_num - max_gap + max_fn) % max_fn
+        gap = max_gap
+    }
+    if !sps.gaps_in_frame_num_allowed {
+        for k in 0u64..16u64 { dec.dpb.last_pocs[k] = -2147483647 }
+    }
+    for _ in 0i32..gap {
+        let prev_slot = if dec.dpb.short_ref_count > 0 { dec.dpb.short_ref[0u64] } else { -1 }
+        let gslot = h264_dpb_alloc_slot(mut dec.dpb, sps)
+        if gslot < 0 { break }
+        let gu = gslot.to_u64()
+        dec.dpb.pool[gu].frame_num = cur_fn
+        dec.dpb.pool[gu].invalid_gap = !sps.gaps_in_frame_num_allowed
+        dec.dpb.pool[gu].needs_output = false
+        dec.dpb.pool[gu].recovered = false
+        // Conceal lost frame by copying previous short-term ref pixels & poc+2 (FFmpeg h264_slice.c:1530)
+        if prev_slot >= 0 {
+            let pu = prev_slot.to_u64()
+            if dec.dpb.pool[pu].mb_w == dec.dpb.pool[gu].mb_w && dec.dpb.pool[pu].mb_h == dec.dpb.pool[gu].mb_h {
+                dec.dpb.pool[gu].y = dec.dpb.pool[pu].y.clone()
+                dec.dpb.pool[gu].u = dec.dpb.pool[pu].u.clone()
+                dec.dpb.pool[gu].v = dec.dpb.pool[pu].v.clone()
+                dec.dpb.pool[gu].poc = dec.dpb.pool[pu].poc + 2
+                dec.dpb.pool[gu].field_poc0 = dec.dpb.pool[pu].field_poc0 + 2
+                dec.dpb.pool[gu].field_poc1 = dec.dpb.pool[pu].field_poc1 + 2
+            }
+        }
+        let gap_sh = H264SliceHdr {
+            nal_ref_idc: 1u8,
+            nal_unit_type: NAL_SLICE,
+            first_mb_in_slice: 0,
+            slice_type: SLICE_P,
+            pps_id: 0u32,
+            frame_num: cur_fn,
+            field_pic_flag: false,
+            bottom_field_flag: false,
+            pic_structure: PICT_FRAME,
+            mb_aff_frame: false,
+            idr_pic_id: 0,
+            poc_lsb: 0,
+            delta_poc_bottom: 0,
+            delta_poc0: 0,
+            delta_poc1: 0,
+            redundant_pic_cnt: 0,
+            direct_spatial_mv_pred: false,
+            ref_count0: 0,
+            ref_count1: 0,
+            list_count: 1,
+            ref_mod0: [],
+            ref_mod1: [],
+            pwt: h264_pwt_empty(),
+            no_output_of_prior_pics: false,
+            explicit_ref_marking: false,
+            mmco: [],
+            cabac_init_idc: 0,
+            slice_qp: 26,
+            disable_deblocking_filter_idc: 0,
+            slice_alpha_c0_offset: 0,
+            slice_beta_offset: 0,
+            curr_pic_num: cur_fn,
+            max_pic_num: max_fn,
+            data_bit_pos: 0u64,
+        }
+        h264_execute_ref_pic_marking(mut dec.dpb, sps, gap_sh, gslot, false)
+        cur_fn = (cur_fn + 1) % max_fn
+    }
+}
+
+pub fn h264_feed_nalu(mut dec: H264Decoder, raw_nal: [u8]) {
+    if raw_nal.is_empty() { return }
+    let hdr_byte = raw_nal[0]
+    if (hdr_byte & 0x80u8) != 0u8 { return }
+    let nal_type = hdr_byte & 0x1Fu8
+
+    if nal_type == NAL_SPS {
+        let rbsp = bffmpeg.avcodec.h264.rbsp_unescape(raw_nal)
+        if h264_parse_sps(rbsp) is .Some(sps) {
+            dec.sps_list[sps.sps_id.to_u64()] = sps
+        }
+        return
+    }
+    if nal_type == NAL_PPS {
+        let rbsp = bffmpeg.avcodec.h264.rbsp_unescape(raw_nal)
+        if h264_parse_pps(rbsp, dec.sps_list) is .Some(pps) {
+            dec.pps_list[pps.pps_id.to_u64()] = pps
+        }
+        return
+    }
+    if nal_type == NAL_SEI {
+        let rbsp = bffmpeg.avcodec.h264.rbsp_unescape(raw_nal)
+        h264_parse_sei(rbsp, mut dec.sei)
+        if dec.sei.has_recovery_point {
+            dec.dpb.has_recovery_point = true
+        }
+        return
+    }
+    if nal_type == NAL_AUD || nal_type == NAL_END_SEQ || nal_type == NAL_END_STREAM {
+        if dec.has_cur_pic {
+            finish_current_field_or_frame(mut dec, nal_type == NAL_END_SEQ || nal_type == NAL_END_STREAM)
+        }
+        if nal_type == NAL_END_SEQ || nal_type == NAL_END_STREAM {
+            if dec.first_field && dec.cur_slot >= 0 {
+                dec.has_cur_pic = true
+                finish_current_field_or_frame(mut dec, true)
+            }
+            h264_dpb_flush(mut dec.dpb, mut dec.out_frames)
+            dec.prev_frame_num_valid = false
+        }
+        return
+    }
+    if nal_type != NAL_SLICE && nal_type != NAL_IDR_SLICE {
+        return
+    }
+
+    let rbsp = bffmpeg.avcodec.h264.rbsp_unescape(raw_nal)
+    let .Some(sh) = h264_parse_slice_header(rbsp, dec.sps_list, dec.pps_list) else { return }
+    if sh.redundant_pic_cnt > 0 { return }
+
+    let pps = dec.pps_list[sh.pps_id.to_u64()]
+    let sps = dec.sps_list[pps.sps_id.to_u64()]
+    if !pps.valid || !sps.valid { return }
+
+    let new_pic = is_new_picture(dec, sps, sh)
+    if new_pic {
+        if dec.has_cur_pic {
+            // Check whether incoming slice is complementary second field of current field pair
+            let is_comp_field = dec.first_field
+                && sh.pic_structure != PICT_FRAME
+                && sh.pic_structure != dec.cur_pic_structure
+                && sh.frame_num == dec.cur_frame_num
+                && pps.sps_id.to_i32() == dec.active_sps_id
+            finish_current_field_or_frame(mut dec, !is_comp_field)
+        }
+
+        // Check if we are starting the complementary second field of an open slot
+        let resume_pair = dec.first_field
+            && dec.cur_slot >= 0
+            && sh.pic_structure != PICT_FRAME
+            && sh.pic_structure != dec.cur_pic_structure
+            && sh.frame_num == dec.cur_frame_num
+            && pps.sps_id.to_i32() == dec.active_sps_id
+
+        if !resume_pair && dec.first_field && dec.cur_slot >= 0 {
+            // Unpaired first field: flush it into DPB before allocating new slot
+            let su = dec.cur_slot.to_u64()
+            let p0 = dec.dpb.pool[su].field_poc0
+            let p1 = dec.dpb.pool[su].field_poc1
+            dec.dpb.pool[su].poc = if p0 == 0x7FFFFFFF { p1 } else if p1 == 0x7FFFFFFF { p0 } else { h264_imin(p0, p1) }
+            h264_dpb_push_and_bump(mut dec.dpb, dec.sps_list[dec.active_sps_id.to_u64()], dec.cur_slot, mut dec.out_frames)
+            dec.cur_slot = -1
+            dec.first_field = false
+        }
+
+        // If SPS dimensions/format changed, flush DPB cleanly
+        if dec.active_sps_id >= 0 && !resume_pair {
+            let old_sps = dec.sps_list[dec.active_sps_id.to_u64()]
+            if old_sps.mb_width != sps.mb_width || old_sps.mb_height != sps.mb_height
+                || old_sps.chroma_format_idc != sps.chroma_format_idc || old_sps.bit_depth_luma != sps.bit_depth_luma
+            {
+                h264_dpb_flush(mut dec.dpb, mut dec.out_frames)
+                dec.prev_frame_num_valid = false
+            }
+        }
+
+        if !resume_pair {
+            handle_gaps_in_frame_num(mut dec, sps, sh)
+            let slot = h264_dpb_alloc_slot(mut dec.dpb, sps)
+            if slot < 0 { return }
+            dec.cur_slot = slot
+            dec.first_field = sh.pic_structure != PICT_FRAME
+            let su = slot.to_u64()
+            dec.dpb.pool[su].frame_num = sh.frame_num
+            dec.dpb.pool[su].field_picture = sh.pic_structure != PICT_FRAME
+            dec.dpb.pool[su].mbaff = sh.mb_aff_frame
+            dec.dpb.pool[su].is_idr = sh.nal_unit_type == NAL_IDR_SLICE
+            dec.dpb.pool[su].pict_type = sh.slice_type
+            dec.dpb.pool[su].field_poc0 = 0x7FFFFFFF
+            dec.dpb.pool[su].field_poc1 = 0x7FFFFFFF
+            dec.dpb.pool[su].needs_output = true
+            dec.dpb.pool[su].recovered = false
+            // Container cropping (FFmpeg h264_slice.c:init_dimensions)
+            if dec.container_w > 0 && dec.container_h > 0 && sps.crop_left == 0 && sps.crop_top == 0 {
+                let sps_w = sps.mb_width * 16 - sps.crop_right
+                let sps_h = sps.mb_height * 16 - sps.crop_bottom
+                if ((dec.container_w + 15) & ~15) == ((sps_w + 15) & ~15)
+                    && ((dec.container_h + 15) & ~15) == ((sps_h + 15) & ~15)
+                    && dec.container_w <= sps_w && dec.container_h <= sps_h
+                {
+                    dec.dpb.pool[su].crop_left = 0
+                    dec.dpb.pool[su].crop_top = 0
+                    dec.dpb.pool[su].crop_right = sps.mb_width * 16 - dec.container_w
+                    dec.dpb.pool[su].crop_bottom = sps.mb_height * 16 - dec.container_h
+                }
+            }
+
+            // Handle recovery_point SEI & IDR recovery (FFmpeg h264_slice.c:1632-1660)
+            let max_fn: i32 = 1 << sps.log2_max_frame_num.to_i32()
+            if dec.sei.has_recovery_point {
+                let rfc = dec.sei.recovery_frame_cnt
+                if sh.frame_num != rfc || sh.slice_type != SLICE_I {
+                    dec.valid_recovery_point = true
+                }
+                let rem = (dec.recovery_frame - sh.frame_num) & (max_fn - 1)
+                if dec.recovery_frame < 0 || rem > rfc {
+                    dec.recovery_frame = (sh.frame_num + rfc) & (max_fn - 1)
+                    if !dec.valid_recovery_point {
+                        dec.recovery_frame = sh.frame_num
+                    }
+                }
+                dec.sei.has_recovery_point = false
+                dec.sei.recovery_frame_cnt = -1
+            }
+            if sh.nal_unit_type == NAL_IDR_SLICE {
+                h264_dpb_remove_all_refs(mut dec.dpb)
+                dec.dpb.prev_frame_num = 0
+                dec.dpb.prev_frame_num_offset = 0
+                dec.dpb.prev_poc_msb = 0
+                dec.dpb.prev_poc_lsb = -1
+                dec.prev_frame_num = 0
+                dec.dpb.has_recovery_point = true
+                dec.recovery_frame = -1
+                dec.dpb.pool[su].recovered = true
+                dec.dpb.frame_recovered = dec.dpb.frame_recovered | 1u8
+                for k in 0u64..16u64 { dec.dpb.last_pocs[k] = -2147483647 }
+            } else if dec.recovery_frame == sh.frame_num && sh.nal_ref_idc != 0u8 {
+                dec.recovery_frame = -1
+                dec.dpb.pool[su].recovered = true
+            }
+            if dec.dpb.frame_recovered != 0u8 {
+                dec.dpb.pool[su].recovered = true
+            }
+            h264_pic_work_reset(mut dec.pw, sps.mb_width, sps.mb_height, true, sh.pic_structure)
+        } else {
+            dec.first_field = false
+            h264_pic_work_reset(mut dec.pw, sps.mb_width, sps.mb_height, false, sh.pic_structure)
+        }
+
+        let keep_first_field_pps = resume_pair && dec.in_same_packet && dec.pkt_had_slice
+        dec.active_sps_id = pps.sps_id.to_i32()
+        dec.active_pps_id = sh.pps_id.to_i32()
+        dec.cur_sps = h264_sps_clone(sps)
+        if !keep_first_field_pps {
+            dec.cur_pps = h264_pps_clone(pps)
+        }
+        dec.has_cur_pic = true
+        dec.cur_pic_structure = sh.pic_structure
+        dec.cur_mb_aff = sh.mb_aff_frame
+        dec.cur_frame_num = sh.frame_num
+        dec.cur_pps_id = sh.pps_id.to_i32()
+        dec.cur_nal_ref_idc = sh.nal_ref_idc
+        dec.cur_is_idr = sh.nal_unit_type == NAL_IDR_SLICE
+        dec.cur_idr_pic_id = sh.idr_pic_id
+        dec.cur_poc_lsb = sh.poc_lsb
+        dec.cur_delta_poc_bottom = sh.delta_poc_bottom
+        dec.cur_delta_poc0 = sh.delta_poc0
+        dec.cur_delta_poc1 = sh.delta_poc1
+        dec.cur_explicit_ref_marking = sh.explicit_ref_marking
+        dec.cur_no_output_prior = sh.no_output_of_prior_pics
+        dec.cur_mmco = sh.mmco.clone()
+        dec.cur_slice_count = 0
+
+        if sh.nal_ref_idc != 0u8 {
+            dec.prev_frame_num = sh.frame_num
+            dec.prev_frame_num_valid = true
+        }
+
+        h264_init_poc(mut dec.dpb, sps, sh, dec.cur_slot)
+    }
+
+    // Build reference lists & prediction weights for this slice
+    let eff_pps = if dec.in_same_packet && dec.cur_pps.valid { dec.cur_pps } else { pps }
+    dec.pwt = sh.pwt.clone()
+    h264_build_ref_list(mut dec.dpb, sh, eff_pps, dec.cur_slot, mut dec.ref_list0, mut dec.ref_list1, mut dec.pwt)
+
+    if sh.slice_type == SLICE_B && !sh.direct_spatial_mv_pred {
+        h264_direct_dist_scale_factor(mut dec.direct, dec.dpb, dec.cur_slot, sh, dec.ref_list0, dec.ref_list1)
+    }
+    if dec.cur_slice_count == 0 {
+        h264_direct_ref_list_init(mut dec.direct, dec.dpb, dec.cur_slot, sh, dec.ref_list0, dec.ref_list1)
+    }
+    let snum = h264_pic_work_add_slice(mut dec.pw, sh, dec.ref_list0, dec.ref_list1)
+    dec.cur_slice_count += 1
+    dec.pkt_had_slice = true
+
+    decode_slice_data(mut dec, rbsp, sps, eff_pps, sh, snum)
+}
+
+pub fn h264_feed_packet(mut dec: H264Decoder, pkt_nalus: Vec<Vec<u8>>) {
+    dec.in_same_packet = true
+    dec.pkt_had_slice = false
+    for i in 0u64..pkt_nalus.len() {
+        h264_feed_nalu(mut dec, pkt_nalus[i])
+    }
+    dec.in_same_packet = false
+    dec.pkt_had_slice = false
+}
+
+pub fn h264_take_frames(mut dec: H264Decoder, mut out: Vec<bffmpeg.avutil.frame.VideoFrame>) {
+    for i in 0u64..dec.out_frames.len() {
+        out.push(dec.out_frames[i].clone())
+    }
+    dec.out_frames.clear()
+}
+
+pub fn h264_decoder_flush(mut dec: H264Decoder) -> Vec<bffmpeg.avutil.frame.VideoFrame> {
+    if dec.has_cur_pic {
+        let is_unpaired_field = dec.cur_pic_structure != PICT_FRAME && dec.first_field
+        if !is_unpaired_field || (dec.out_frames.len() == 0u64 && dec.dpb.delayed_count == 0) {
+            finish_current_field_or_frame(mut dec, true)
+        } else {
+            dec.has_cur_pic = false
+            dec.cur_slot = -1
+            dec.first_field = false
+        }
+    } else if dec.first_field && dec.cur_slot >= 0 {
+        if dec.out_frames.len() == 0u64 && dec.dpb.delayed_count == 0 {
+            let su = dec.cur_slot.to_u64()
+            let p0 = dec.dpb.pool[su].field_poc0
+            let p1 = dec.dpb.pool[su].field_poc1
+            dec.dpb.pool[su].poc = if p0 == 0x7FFFFFFF { p1 } else if p1 == 0x7FFFFFFF { p0 } else { h264_imin(p0, p1) }
+            h264_dpb_push_and_bump(mut dec.dpb, dec.sps_list[dec.active_sps_id.to_u64()], dec.cur_slot, mut dec.out_frames)
+        }
+        dec.cur_slot = -1
+        dec.first_field = false
+    }
+    h264_dpb_flush(mut dec.dpb, mut dec.out_frames)
+    let res = dec.out_frames.clone()
+    dec.out_frames.clear()
+    return res
+}
+
+// ============================================================
+// 7. Public Decoding Entrypoints
+// ============================================================
+
+pub fn h264_decode_nalus(nalus: Vec<Vec<u8>>) -> Vec<bffmpeg.avutil.frame.VideoFrame> fails { bffmpeg.avutil.error.AvError } {
+    let dec = h264_decoder_new()
+    for i in 0u64..nalus.len() {
+        h264_feed_nalu(mut dec, nalus[i])
+    }
+    let frames = h264_decoder_flush(mut dec)
+    return frames
+}
+
+pub fn h264_decode_annexb(data: [u8]) -> Vec<bffmpeg.avutil.frame.VideoFrame> fails { bffmpeg.avutil.error.AvError } {
+    let nalus = bffmpeg.avcodec.h264.split_annexb_nalus(data)
+    return h264_decode_nalus(nalus)?
+}

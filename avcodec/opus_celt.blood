@@ -1,0 +1,1595 @@
+namespace bffmpeg.avcodec.opus_celt
+
+// Exact port of FFmpeg libavcodec/opus_celt.c + opusdec_celt.c + opus_pvq.c + opusdsp.c.
+
+pub const CELT_SHORT_BLOCKSIZE: u64 = 120u64
+pub const CELT_OVERLAP: u64 = 120u64
+pub const CELT_MAX_FRAME_SIZE: u64 = 960u64
+pub const CELT_MAX_BANDS: u64 = 21u64
+priv const CELT_VECTORS: u64 = 11u64
+priv const CELT_ALLOC_STEPS: u32 = 6u32
+priv const CELT_FINE_OFFSET: i32 = 21i32
+priv const CELT_MAX_FINE_BITS: i32 = 8i32
+priv const CELT_QTHETA_OFFSET: i32 = 4i32
+priv const CELT_QTHETA_OFFSET_TWOPHASE: i32 = 16i32
+priv const CELT_POSTFILTER_MINPERIOD: i32 = 15i32
+priv const CELT_ENERGY_SILENCE: f32 = -28.0f32
+priv const CELT_EMPH_COEFF: f32 = 0.8500061035f32
+priv const SQRT1_2: f32 = 0.7071067811865475244f32
+priv const SQRT2: f32 = 1.4142135623730950488f32
+
+priv fn clip_i32(x: i32, lo: i32, hi: i32) -> i32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn round_mul16(a: i32, b: i32) -> i32 {
+    (a * b + 16384i32) >> 15i32
+}
+
+priv fn pvq_u(n: u64, k: u64) -> u32 {
+    let mn = if n < k { n } else { k }
+    let mx = if n > k { n } else { k }
+    let off = bffmpeg.avcodec.opus_tables.CELT_PVQ_U_ROW_OFF[mn] + mx
+    bffmpeg.avcodec.opus_tables.CELT_PVQ_U[off]
+}
+
+priv fn pvq_v(n: u64, k: u64) -> u32 {
+    pvq_u(n, k) + pvq_u(n, k + 1u64)
+}
+
+priv fn celt_cos(x_in: i32) -> i32 {
+    let x = (x_in * x_in + 4096i32) >> 13i32
+    let y = (32767i32 - x) + round_mul16(x, -7651i32 + round_mul16(x, 8277i32 + round_mul16(-626i32, x)))
+    y + 1i32
+}
+
+priv fn celt_log2tan(isin_in: i32, icos_in: i32) -> i32 {
+    let lc = bffmpeg.avcodec.opus_rc.opus_ilog(icos_in.to_u32()).to_i32()
+    let ls = bffmpeg.avcodec.opus_rc.opus_ilog(isin_in.to_u32()).to_i32()
+    let icos = icos_in << (15i32 - lc)
+    let isin = isin_in << (15i32 - ls)
+    (ls << 11i32) - (lc << 11i32)
+        + round_mul16(isin, round_mul16(isin, -2597i32) + 7932i32)
+        - round_mul16(icos, round_mul16(icos, -2597i32) + 7932i32)
+}
+
+priv fn celt_bits2pulses(cache_off: u64, bits_in: i32) -> u32 {
+    let cb = bffmpeg.avcodec.opus_tables.CELT_CACHE_BITS
+    let low: u64 = 0u64
+    let high = cb[cache_off].to_u64()
+    let bits = bits_in - 1i32
+    for _ in 0u64..6u64 {
+        let center = (low + high + 1u64) >> 1u64
+        if cb[cache_off + center].to_i32() >= bits {
+            high = center
+        } else {
+            low = center
+        }
+    }
+    let lo_v: i32 = if low == 0u64 { -1i32 } else { cb[cache_off + low].to_i32() }
+    let hi_v: i32 = cb[cache_off + high].to_i32()
+    if bits - lo_v <= hi_v - bits { low.to_u32() } else { high.to_u32() }
+}
+
+priv fn celt_pulses2bits(cache_off: u64, pulses: u32) -> i32 {
+    if pulses == 0u32 { 0i32 }
+    else { bffmpeg.avcodec.opus_tables.CELT_CACHE_BITS[cache_off + pulses.to_u64()].to_i32() + 1i32 }
+}
+
+pub struct CeltBlock {
+    pub energy: Vec<f32>
+    pub prev_energy0: Vec<f32>
+    pub prev_energy1: Vec<f32>
+    pub collapse_masks: Vec<u8>
+    pub buf: Vec<f32>
+    pub pf_period_new: i32
+    pub pf_gains_new: [f32; 3]
+    pub pf_period: i32
+    pub pf_gains: [f32; 3]
+    pub pf_period_old: i32
+    pub pf_gains_old: [f32; 3]
+    pub emph_coeff: f32
+}
+
+pub struct CeltFrame {
+    pub block: Vec<CeltBlock>
+    pub coeffs: Vec<f32> // 2 * 960 flat buffer: ch0 at 0..960, ch1 at 960..1920
+    pub channels: u64
+    pub output_channels: u64
+    pub apply_phase_inv: bool
+    pub size: u64
+    pub start_band: u64
+    pub end_band: u64
+    pub coded_bands: u64
+    pub transient: bool
+    pub blocks: u64
+    pub blocksize: u64
+    pub silence: bool
+    pub anticollapse_needed: i32
+    pub anticollapse: u32
+    pub intensity_stereo: u64
+    pub dual_stereo: bool
+    pub flushed: bool
+    pub seed: u32
+    pub spread: u32
+    pub alloc_trim: i32
+    pub framebits: i32
+    pub remaining: i32
+    pub remaining2: i32
+    pub caps: Vec<i32>
+    pub fine_bits: Vec<i32>
+    pub fine_priority: Vec<i32>
+    pub pulses: Vec<i32>
+    pub tf_change: Vec<i32>
+    pub qcoeff: Vec<i32>
+    pub hadamard_tmp: Vec<f32>
+}
+
+priv fn new_celt_block() -> CeltBlock {
+    CeltBlock {
+        energy: Vec.filled<f32>(CELT_MAX_BANDS, 0.0f32)
+        prev_energy0: Vec.filled<f32>(CELT_MAX_BANDS, CELT_ENERGY_SILENCE)
+        prev_energy1: Vec.filled<f32>(CELT_MAX_BANDS, CELT_ENERGY_SILENCE)
+        collapse_masks: Vec.filled<u8>(CELT_MAX_BANDS, 0u8)
+        buf: Vec.filled<f32>(2048u64, 0.0f32)
+        pf_period_new: 0i32
+        pf_gains_new: [0.0f32, 0.0f32, 0.0f32]
+        pf_period: 0i32
+        pf_gains: [0.0f32, 0.0f32, 0.0f32]
+        pf_period_old: 0i32
+        pf_gains_old: [0.0f32, 0.0f32, 0.0f32]
+        emph_coeff: 0.0f32
+    }
+}
+
+pub fn celt_init(output_channels: u64) -> CeltFrame {
+    let f = CeltFrame {
+        block: [new_celt_block(), new_celt_block()]
+        coeffs: Vec.filled<f32>(2u64 * CELT_MAX_FRAME_SIZE, 0.0f32)
+        channels: output_channels
+        output_channels
+        apply_phase_inv: true
+        size: 0u64
+        start_band: 0u64
+        end_band: 21u64
+        coded_bands: 21u64
+        transient: false
+        blocks: 1u64
+        blocksize: 960u64
+        silence: false
+        anticollapse_needed: 0i32
+        anticollapse: 0u32
+        intensity_stereo: 0u64
+        dual_stereo: false
+        flushed: false
+        seed: 0u32
+        spread: 2u32
+        alloc_trim: 5i32
+        framebits: 0i32
+        remaining: 0i32
+        remaining2: 0i32
+        caps: Vec.filled<i32>(CELT_MAX_BANDS, 0i32)
+        fine_bits: Vec.filled<i32>(CELT_MAX_BANDS, 0i32)
+        fine_priority: Vec.filled<i32>(CELT_MAX_BANDS, 0i32)
+        pulses: Vec.filled<i32>(CELT_MAX_BANDS, 0i32)
+        tf_change: Vec.filled<i32>(CELT_MAX_BANDS, 0i32)
+        qcoeff: Vec.filled<i32>(256u64, 0i32)
+        hadamard_tmp: Vec.filled<f32>(256u64, 0.0f32)
+    }
+    celt_flush(mut f)
+    f
+}
+
+pub fn celt_flush(mut f: CeltFrame) {
+    if f.flushed { return }
+    for i in 0u64..2u64 {
+        for j in 0u64..CELT_MAX_BANDS {
+            f.block[i].prev_energy0[j] = CELT_ENERGY_SILENCE
+            f.block[i].prev_energy1[j] = CELT_ENERGY_SILENCE
+            f.block[i].energy[j] = 0.0f32
+        }
+        for j in 0u64..2048u64 { f.block[i].buf[j] = 0.0f32 }
+        f.block[i].pf_gains = [0.0f32, 0.0f32, 0.0f32]
+        f.block[i].pf_gains_old = [0.0f32, 0.0f32, 0.0f32]
+        f.block[i].pf_gains_new = [0.0f32, 0.0f32, 0.0f32]
+        f.block[i].emph_coeff = 0.0f32
+    }
+    f.seed = 0u32
+    f.flushed = true
+}
+
+@overflow(wrap)
+priv fn celt_rng(mut f: CeltFrame) -> u32 {
+    f.seed = 1664525u32 * f.seed + 1013904223u32
+    f.seed
+}
+
+priv fn celt_renormalize_vector(mut buf: [f32], off: u64, n: u64, gain: f32) {
+    let g: f32 = 1e-15f32
+    for i in 0u64..n {
+        let v = buf[off + i]
+        g += v * v
+    }
+    let scale = gain / std.f64.sqrt(g.to_f64()).to_f32()
+    for i in 0u64..n {
+        buf[off + i] = buf[off + i] * scale
+    }
+}
+
+priv fn celt_exp_rotation_impl(mut buf: [f32], off: u64, len: u64, stride: u64, c: f32, s: f32) {
+    if len <= stride { return }
+    let lim = len - stride
+    for i in 0u64..lim {
+        let x1 = buf[off + i]
+        let x2 = buf[off + i + stride]
+        buf[off + i + stride] = c * x2 + s * x1
+        buf[off + i] = c * x1 - s * x2
+    }
+    if len > 2u64 * stride {
+        let i: i64 = (len - 2u64 * stride - 1u64).to_i64()
+        while i >= 0i64 {
+            let u = i.to_u64()
+            let x1 = buf[off + u]
+            let x2 = buf[off + u + stride]
+            buf[off + u + stride] = c * x2 + s * x1
+            buf[off + u] = c * x1 - s * x2
+            i -= 1i64
+        }
+    }
+}
+
+priv fn celt_exp_rotation(mut buf: [f32], off: u64, len_in: u64, stride: u64, k_pulses: u64, spread: u32) {
+    if 2u64 * k_pulses >= len_in || spread == 0u32 { return }
+    let gain = len_in.to_f32() / (len_in.to_f32() + ((20u32 - 5u32 * spread).to_u64() * k_pulses).to_f32())
+    let theta = (std.f64.PI * (gain * gain).to_f64()) / 4.0f64
+    let c = std.f64.cos(theta).to_f32()
+    let s = std.f64.sin(theta).to_f32()
+
+    let stride2: u64 = 0u64
+    if len_in >= (stride << 3u64) {
+        stride2 = 1u64
+        while (stride2 * stride2 + stride2) * stride + (stride >> 2u64) < len_in {
+            stride2 += 1u64
+        }
+    }
+    let len = len_in / stride
+    for i in 0u64..stride {
+        if stride2 > 0u64 {
+            celt_exp_rotation_impl(mut buf, off + i * len, len, stride2, s, c)
+        }
+        celt_exp_rotation_impl(mut buf, off + i * len, len, 1u64, c, s)
+    }
+}
+
+priv fn celt_extract_collapse_mask(iy: [i32], n: u64, b: u64) -> u32 {
+    if b <= 1u64 { return 1u32 }
+    let n0 = n / b
+    let mask: u32 = 0u32
+    for i in 0u64..b {
+        for j in 0u64..n0 {
+            if iy[i * n0 + j] != 0i32 {
+                mask = mask | (1u32 << i.to_u32())
+            }
+        }
+    }
+    mask
+}
+
+priv fn celt_stereo_merge(mut buf: [f32], x_off: u64, y_off: u64, mid: f32, n: u64) {
+    let xp: f32 = 0.0f32
+    let side: f32 = 0.0f32
+    for i in 0u64..n {
+        let xi = buf[x_off + i]
+        let yi = buf[y_off + i]
+        xp += xi * yi
+        side += yi * yi
+    }
+    xp = xp * mid
+    let e0 = mid * mid + side - 2.0f32 * xp
+    let e1 = mid * mid + side + 2.0f32 * xp
+    if e0 < 6e-4f32 || e1 < 6e-4f32 {
+        for i in 0u64..n { buf[y_off + i] = buf[x_off + i] }
+        return
+    }
+    let g0 = 1.0f32 / std.f64.sqrt(e0.to_f64()).to_f32()
+    let g1 = 1.0f32 / std.f64.sqrt(e1.to_f64()).to_f32()
+    for i in 0u64..n {
+        let v0 = mid * buf[x_off + i]
+        let v1 = buf[y_off + i]
+        buf[x_off + i] = g0 * (v0 - v1)
+        buf[y_off + i] = g1 * (v0 + v1)
+    }
+}
+
+priv fn celt_interleave_hadamard(mut tmp: [f32], mut buf: [f32], off: u64, n0: u64, stride: u64, hadamard: bool) {
+    let n = n0 * stride
+    let ord_off: u64 = if hadamard { stride - 2u64 } else { 30u64 }
+    for i in 0u64..stride {
+        let oi = bffmpeg.avcodec.opus_tables.CELT_HADAMARD_ORDER[ord_off + i].to_u64()
+        for j in 0u64..n0 {
+            tmp[j * stride + i] = buf[off + oi * n0 + j]
+        }
+    }
+    for i in 0u64..n { buf[off + i] = tmp[i] }
+}
+
+priv fn celt_deinterleave_hadamard(mut tmp: [f32], mut buf: [f32], off: u64, n0: u64, stride: u64, hadamard: bool) {
+    let n = n0 * stride
+    let ord_off: u64 = if hadamard { stride - 2u64 } else { 30u64 }
+    for i in 0u64..stride {
+        let oi = bffmpeg.avcodec.opus_tables.CELT_HADAMARD_ORDER[ord_off + i].to_u64()
+        for j in 0u64..n0 {
+            tmp[oi * n0 + j] = buf[off + j * stride + i]
+        }
+    }
+    for i in 0u64..n { buf[off + i] = tmp[i] }
+}
+
+priv fn celt_haar1(mut buf: [f32], off: u64, n0_in: u64, stride: u64) {
+    let n0 = n0_in >> 1u64
+    for i in 0u64..stride {
+        for j in 0u64..n0 {
+            let i0 = off + stride * (2u64 * j) + i
+            let i1 = off + stride * (2u64 * j + 1u64) + i
+            let x0 = buf[i0]
+            let x1 = buf[i1]
+            buf[i0] = (x0 + x1) * SQRT1_2
+            buf[i1] = (x0 - x1) * SQRT1_2
+        }
+    }
+}
+
+priv fn celt_compute_qn(n: i32, b: i32, offset: i32, pulse_cap: i32, stereo: bool) -> i32 {
+    let n2 = 2i32 * n - 1i32 - (if stereo && n == 2i32 { 1i32 } else { 0i32 })
+    let a = b - pulse_cap - (4i32 << 3i32)
+    let c = (b + n2 * offset) / n2
+    let d = 8i32 << 3i32
+    let qb = if a < c { if a < d { a } else { d } } else { if c < d { c } else { d } }
+    if qb < 4i32 {
+        1i32
+    } else {
+        let e = bffmpeg.avcodec.opus_tables.CELT_QN_EXP2[(qb & 7i32).to_u64()].to_i32()
+        (((e >> (14i32 - (qb >> 3i32))) + 1i32) >> 1i32) << 1i32
+    }
+}
+
+@overflow(wrap)
+priv fn celt_cwrsi(n_in: u64, k_in: u64, i_in: u32, mut y: [i32]) -> u64 {
+    let n = n_in
+    let k = k_in
+    let i = i_in
+    let norm: u64 = 0u64
+    let yp: u64 = 0u64
+    let tbl = bffmpeg.avcodec.opus_tables.CELT_PVQ_U
+    let offs = bffmpeg.avcodec.opus_tables.CELT_PVQ_U_ROW_OFF
+
+    while n > 2u64 {
+        if k >= n {
+            let row_off = offs[n]
+            let p = tbl[row_off + k + 1u64]
+            let s: u32 = if i >= p { 0xffffffffu32 } else { 0u32 }
+            i -= p & s
+            let k0 = k
+            let q = tbl[row_off + n]
+            if q > i {
+                k = n
+                loop {
+                    k -= 1u64
+                    p = tbl[offs[k] + n]
+                    if p <= i { break }
+                }
+            } else {
+                p = tbl[row_off + k]
+                while p > i {
+                    k -= 1u64
+                    p = tbl[row_off + k]
+                }
+            }
+            i -= p
+            let val = (((k0 - k).to_u32() + s) ^ s).to_i32()
+            norm += (val.to_i64() * val.to_i64()).to_u64()
+            y[yp] = val
+            yp += 1u64
+        } else {
+            let p = tbl[offs[k] + n]
+            let q = tbl[offs[k + 1u64] + n]
+            if p <= i && i < q {
+                i -= p
+                y[yp] = 0i32
+                yp += 1u64
+            } else {
+                let s: u32 = if i >= q { 0xffffffffu32 } else { 0u32 }
+                i -= q & s
+                let k0 = k
+                let p2: u32 = 0u32
+                loop {
+                    k -= 1u64
+                    p2 = tbl[offs[k] + n]
+                    if p2 <= i { break }
+                }
+                i -= p2
+                let val = (((k0 - k).to_u32() + s) ^ s).to_i32()
+                norm += (val.to_i64() * val.to_i64()).to_u64()
+                y[yp] = val
+                yp += 1u64
+            }
+        }
+        n -= 1u64
+    }
+
+    // N == 2
+    let p2 = (2u64 * k + 1u64).to_u32()
+    let s2: u32 = if i >= p2 { 0xffffffffu32 } else { 0u32 }
+    i -= p2 & s2
+    let k0 = k
+    k = ((i + 1u32) / 2u32).to_u64()
+    if k > 0u64 { i -= (2u64 * k - 1u64).to_u32() }
+    let val2 = (((k0 - k).to_u32() + s2) ^ s2).to_i32()
+    norm += (val2.to_i64() * val2.to_i64()).to_u64()
+    y[yp] = val2
+    yp += 1u64
+
+    // N == 1
+    let s1 = 0u32 - i
+    let val1 = ((k.to_u32() + s1) ^ s1).to_i32()
+    norm += (val1.to_i64() * val1.to_i64()).to_u64()
+    y[yp] = val1
+    norm
+}
+
+priv fn celt_alg_unquant(
+    mut f: CeltFrame
+    mut rc: bffmpeg.avcodec.opus_rc.OpusRc
+    data: [u8]
+    x_off: u64
+    n: u64
+    k_pulses: u64
+    blocks: u64
+    gain: f32
+) -> u32 {
+    let idx = bffmpeg.avcodec.opus_rc.rc_dec_uint(mut rc, data, pvq_v(n, k_pulses))
+    let qlen = f.qcoeff.len()
+    let norm = celt_cwrsi(n, k_pulses, idx, mut f.qcoeff.items.slice_mut(0u64, qlen))
+    let g = gain / std.f64.sqrt(norm.to_f64()).to_f32()
+    for i in 0u64..n {
+        f.coeffs[x_off + i] = g * f.qcoeff[i].to_f32()
+    }
+    let clen = f.coeffs.len()
+    celt_exp_rotation(mut f.coeffs.items.slice_mut(0u64, clen), x_off, n, blocks, k_pulses, f.spread)
+    celt_extract_collapse_mask(f.qcoeff.view_of(), n, blocks)
+}
+
+priv fn pvq_decode_band(
+    mut f: CeltFrame
+    mut rc: bffmpeg.avcodec.opus_rc.OpusRc
+    data: [u8]
+    band: u64
+    x_off: u64
+    y_off_in: i64
+    n_in: u64
+    b_in: i32
+    blocks_in: u64
+    mut norm: [f32]
+    lowband_in: i64
+    duration_in: i32
+    lowband_out: i64
+    level: i32
+    gain: f32
+    scratch_off: i64
+    fill_in: u32
+) -> u32 {
+    let stereo = y_off_in >= 0i64
+    let split = stereo
+    let y_off = y_off_in
+    let n = n_in
+    let b = b_in
+    let blocks = blocks_in
+    let lowband = lowband_in
+    let duration = duration_in
+    let fill = fill_in
+
+    let n0 = n
+    let n_b = n / blocks
+    let n_b0 = n_b
+    let b0 = blocks
+    let time_divide: u64 = 0u64
+    let recombine: u64 = 0u64
+    let inv = false
+    let mid: f32 = 0.0f32
+    let side: f32 = 0.0f32
+    let longblocks = b0 == 1u64
+    let cm: u32 = 0u32
+
+    if n == 1u64 {
+        let count: u64 = if stereo { 2u64 } else { 1u64 }
+        for i in 0u64..count {
+            let sign: u32 = 0u32
+            if f.remaining2 >= 8i32 {
+                sign = bffmpeg.avcodec.opus_rc.rc_get_raw(mut rc, data, 1u32)
+                f.remaining2 -= 8i32
+            }
+            let off = if i == 0u64 { x_off } else { y_off.to_u64() }
+            f.coeffs[off] = 1.0f32 - 2.0f32 * sign.to_f32()
+        }
+        if lowband_out >= 0i64 {
+            norm[lowband_out.to_u64()] = f.coeffs[x_off]
+        }
+        return 1u32
+    }
+
+    if !stereo && level == 0i32 {
+        let tf_change = f.tf_change[band]
+        if tf_change > 0i32 { recombine = tf_change.to_u64() }
+        if lowband >= 0i64 && (recombine > 0u64 || ((n_b & 1u64) == 0u64 && tf_change < 0i32) || b0 > 1u64) {
+            for i in 0u64..n {
+                norm[scratch_off.to_u64() + i] = norm[lowband.to_u64() + i]
+            }
+            lowband = scratch_off
+        }
+        for k in 0u64..recombine {
+            if lowband >= 0i64 {
+                celt_haar1(mut norm, lowband.to_u64(), n >> k, 1u64 << k)
+            }
+            let bi = bffmpeg.avcodec.opus_tables.CELT_BIT_INTERLEAVE
+            fill = bi[(fill & 0xfu32).to_u64()].to_u32() | (bi[((fill >> 4u32) & 0xfu32).to_u64()].to_u32() << 2u32)
+        }
+        blocks = blocks >> recombine
+        n_b = n_b << recombine
+
+        while (n_b & 1u64) == 0u64 && tf_change < 0i32 {
+            if lowband >= 0i64 {
+                celt_haar1(mut norm, lowband.to_u64(), n_b, blocks)
+            }
+            fill = fill | (fill << blocks.to_u32())
+            blocks = blocks << 1u64
+            n_b = n_b >> 1u64
+            time_divide += 1u64
+            tf_change += 1i32
+        }
+        b0 = blocks
+        n_b0 = n_b
+        if b0 > 1u64 && lowband >= 0i64 {
+            let hlen = f.hadamard_tmp.len()
+            celt_deinterleave_hadamard(
+                mut f.hadamard_tmp.items.slice_mut(0u64, hlen),
+                mut norm, lowband.to_u64(),
+                n_b >> recombine, b0 << recombine, longblocks
+            )
+        }
+    }
+
+    let c_idx = ((duration + 1i32).to_u64()) * CELT_MAX_BANDS + band
+    let cache_off = bffmpeg.avcodec.opus_tables.CELT_CACHE_INDEX[c_idx].to_u64()
+    let cb = bffmpeg.avcodec.opus_tables.CELT_CACHE_BITS
+    if !stereo && duration >= 0i32 && b > cb[cache_off + cb[cache_off].to_u64()].to_i32() + 12i32 && n > 2u64 {
+        n = n >> 1u64
+        y_off = (x_off + n).to_i64()
+        split = true
+        duration -= 1i32
+        if blocks == 1u64 {
+            fill = (fill & 1u32) | (fill << 1u32)
+        }
+        blocks = (blocks + 1u64) >> 1u64
+    }
+
+    if split {
+        let pulse_cap = bffmpeg.avcodec.opus_tables.CELT_LOG_FREQ_RANGE[band].to_i32() + duration * 8i32
+        let offset = (pulse_cap >> 1i32) - (if stereo && n == 2u64 { CELT_QTHETA_OFFSET_TWOPHASE } else { CELT_QTHETA_OFFSET })
+        let qn = if stereo && band >= f.intensity_stereo { 1i32 } else { celt_compute_qn(n.to_i32(), b, offset, pulse_cap, stereo) }
+        let tell = bffmpeg.avcodec.opus_rc.rc_tell_frac(rc).to_i32()
+        let itheta: i32 = 0i32
+        if qn != 1i32 {
+            if stereo && n > 2u64 {
+                itheta = bffmpeg.avcodec.opus_rc.rc_dec_uint_step(mut rc, data, (qn / 2i32).to_u32()).to_i32()
+            } else if stereo || b0 > 1u64 {
+                itheta = bffmpeg.avcodec.opus_rc.rc_dec_uint(mut rc, data, (qn + 1i32).to_u32()).to_i32()
+            } else {
+                itheta = bffmpeg.avcodec.opus_rc.rc_dec_uint_tri(mut rc, data, qn.to_u32()).to_i32()
+            }
+            itheta = (itheta * 16384i32) / qn
+        } else if stereo {
+            let inv_raw = if b > 16i32 && f.remaining2 > 16i32 {
+                bffmpeg.avcodec.opus_rc.rc_dec_log(mut rc, data, 2u32) != 0u32
+            } else { false }
+            inv = if f.apply_phase_inv { inv_raw } else { false }
+            itheta = 0i32
+        }
+        let qalloc = bffmpeg.avcodec.opus_rc.rc_tell_frac(rc).to_i32() - tell
+        b -= qalloc
+
+        let orig_fill = fill
+        let imid: i32 = 0i32
+        let iside: i32 = 0i32
+        let delta: i32 = 0i32
+        if itheta == 0i32 {
+            imid = 32767i32
+            iside = 0i32
+            fill = fill & ((1u32 << blocks.to_u32()) - 1u32)
+            delta = -16384i32
+        } else if itheta == 16384i32 {
+            imid = 0i32
+            iside = 32767i32
+            fill = fill & (((1u32 << blocks.to_u32()) - 1u32) << blocks.to_u32())
+            delta = 16384i32
+        } else {
+            imid = celt_cos(itheta)
+            iside = celt_cos(16384i32 - itheta)
+            delta = round_mul16((n.to_i32() - 1i32) << 7i32, celt_log2tan(iside, imid))
+        }
+        mid = imid.to_f32() / 32768.0f32
+        side = iside.to_f32() / 32768.0f32
+
+        if n == 2u64 && stereo {
+            let sbits: i32 = if itheta != 0i32 && itheta != 16384i32 { 8i32 } else { 0i32 }
+            let mbits = b - sbits
+            let c_swap = itheta > 8192i32
+            f.remaining2 -= qalloc + sbits
+            let x2_off = if c_swap { y_off.to_u64() } else { x_off }
+            let y2_off = if c_swap { x_off } else { y_off.to_u64() }
+            let sign_bit: i32 = if sbits != 0i32 { bffmpeg.avcodec.opus_rc.rc_get_raw(mut rc, data, 1u32).to_i32() } else { 0i32 }
+            let sign_f = (1i32 - 2i32 * sign_bit).to_f32()
+            cm = pvq_decode_band(mut f, mut rc, data, band, x2_off, -1i64, n, mbits, blocks,
+                mut norm, lowband, duration, lowband_out, level, gain, scratch_off, orig_fill)
+            f.coeffs[y2_off] = -sign_f * f.coeffs[x2_off + 1u64]
+            f.coeffs[y2_off + 1u64] = sign_f * f.coeffs[x2_off]
+            f.coeffs[x_off] = f.coeffs[x_off] * mid
+            f.coeffs[x_off + 1u64] = f.coeffs[x_off + 1u64] * mid
+            f.coeffs[y_off.to_u64()] = f.coeffs[y_off.to_u64()] * side
+            f.coeffs[y_off.to_u64() + 1u64] = f.coeffs[y_off.to_u64() + 1u64] * side
+            let t0 = f.coeffs[x_off]
+            f.coeffs[x_off] = t0 - f.coeffs[y_off.to_u64()]
+            f.coeffs[y_off.to_u64()] = t0 + f.coeffs[y_off.to_u64()]
+            let t1 = f.coeffs[x_off + 1u64]
+            f.coeffs[x_off + 1u64] = t1 - f.coeffs[y_off.to_u64() + 1u64]
+            f.coeffs[y_off.to_u64() + 1u64] = t1 + f.coeffs[y_off.to_u64() + 1u64]
+        } else {
+            if b0 > 1u64 && !stereo && (itheta & 0x3fffi32) != 0i32 {
+                if itheta > 8192i32 {
+                    delta -= delta >> (4i32 - duration)
+                } else {
+                    let v = delta + ((n.to_i32() << 3i32) >> (5i32 - duration))
+                    delta = if v < 0i32 { v } else { 0i32 }
+                }
+            }
+            let mbits = clip_i32((b - delta) / 2i32, 0i32, b)
+            let sbits = b - mbits
+            f.remaining2 -= qalloc
+
+            let next_lowband2: i64 = if lowband >= 0i64 && !stereo { lowband + n.to_i64() } else { -1i64 }
+            let next_lowband_out1: i64 = if stereo { lowband_out } else { -1i64 }
+            let next_level: i32 = if stereo { 0i32 } else { level + 1i32 }
+            let shift_cm: u32 = if stereo { 0u32 } else { (b0 >> 1u64).to_u32() }
+            let rebalance = f.remaining2
+
+            if mbits >= sbits {
+                cm = pvq_decode_band(mut f, mut rc, data, band, x_off, -1i64, n, mbits, blocks,
+                    mut norm, lowband, duration, next_lowband_out1, next_level,
+                    if stereo { 1.0f32 } else { gain * mid }, scratch_off, fill)
+                let rb = mbits - (rebalance - f.remaining2)
+                if rb > 24i32 && itheta != 0i32 { sbits += rb - 24i32 }
+                let cmt = pvq_decode_band(mut f, mut rc, data, band, y_off.to_u64(), -1i64, n, sbits, blocks,
+                    mut norm, next_lowband2, duration, -1i64, next_level,
+                    gain * side, -1i64, fill >> blocks.to_u32())
+                cm = cm | (cmt << shift_cm)
+            } else {
+                cm = pvq_decode_band(mut f, mut rc, data, band, y_off.to_u64(), -1i64, n, sbits, blocks,
+                    mut norm, next_lowband2, duration, -1i64, next_level,
+                    gain * side, -1i64, fill >> blocks.to_u32())
+                cm = cm << shift_cm
+                let rb = sbits - (rebalance - f.remaining2)
+                if rb > 24i32 && itheta != 16384i32 { mbits += rb - 24i32 }
+                let cm2 = pvq_decode_band(mut f, mut rc, data, band, x_off, -1i64, n, mbits, blocks,
+                    mut norm, lowband, duration, next_lowband_out1, next_level,
+                    if stereo { 1.0f32 } else { gain * mid }, scratch_off, fill)
+                cm = cm | cm2
+            }
+        }
+    } else {
+        let q = celt_bits2pulses(cache_off, b)
+        let curr_bits = celt_pulses2bits(cache_off, q)
+        f.remaining2 -= curr_bits
+        while f.remaining2 < 0i32 && q > 0u32 {
+            f.remaining2 += curr_bits
+            q -= 1u32
+            curr_bits = celt_pulses2bits(cache_off, q)
+            f.remaining2 -= curr_bits
+        }
+        if q != 0u32 {
+            let k_p: u64 = if q < 8u32 { q.to_u64() } else { ((8u32 + (q & 7u32)) << ((q >> 3u32) - 1u32)).to_u64() }
+            cm = celt_alg_unquant(mut f, mut rc, data, x_off, n, k_p, blocks, gain)
+        } else {
+            let cm_mask = (1u32 << blocks.to_u32()) - 1u32
+            fill = fill & cm_mask
+            if fill != 0u32 {
+                if lowband < 0i64 {
+                    for i in 0u64..n {
+                        let r = celt_rng(mut f).to_i32() >> 20i32
+                        f.coeffs[x_off + i] = r.to_f32()
+                    }
+                    cm = cm_mask
+                } else {
+                    for i in 0u64..n {
+                        let n_bit = if (celt_rng(mut f) & 0x8000u32) != 0u32 { 1.0f32 / 256.0f32 } else { -1.0f32 / 256.0f32 }
+                        f.coeffs[x_off + i] = norm[lowband.to_u64() + i] + n_bit
+                    }
+                    cm = fill
+                }
+                let clen = f.coeffs.len()
+                celt_renormalize_vector(mut f.coeffs.items.slice_mut(0u64, clen), x_off, n, gain)
+            } else {
+                for i in 0u64..n { f.coeffs[x_off + i] = 0.0f32 }
+            }
+        }
+    }
+
+    if stereo {
+        if n > 2u64 {
+            let clen = f.coeffs.len()
+            celt_stereo_merge(mut f.coeffs.items.slice_mut(0u64, clen), x_off, y_off.to_u64(), mid, n)
+        }
+        if inv {
+            for i in 0u64..n { f.coeffs[y_off.to_u64() + i] = -f.coeffs[y_off.to_u64() + i] }
+        }
+    } else if level == 0i32 {
+        if b0 > 1u64 {
+            let hlen = f.hadamard_tmp.len()
+            let clen = f.coeffs.len()
+            celt_interleave_hadamard(
+                mut f.hadamard_tmp.items.slice_mut(0u64, hlen),
+                mut f.coeffs.items.slice_mut(0u64, clen),
+                x_off, n_b >> recombine, b0 << recombine, longblocks
+            )
+        }
+        n_b = n_b0
+        blocks = b0
+        let clen = f.coeffs.len()
+        for _ in 0u64..time_divide {
+            blocks = blocks >> 1u64
+            n_b = n_b << 1u64
+            cm = cm | (cm >> blocks.to_u32())
+            celt_haar1(mut f.coeffs.items.slice_mut(0u64, clen), x_off, n_b, blocks)
+        }
+        for k in 0u64..recombine {
+            cm = bffmpeg.avcodec.opus_tables.CELT_BIT_DEINTERLEAVE[(cm & 0xffu32).to_u64()].to_u32()
+            celt_haar1(mut f.coeffs.items.slice_mut(0u64, clen), x_off, n0 >> k, 1u64 << k)
+        }
+        blocks = blocks << recombine
+        if lowband_out >= 0i64 {
+            let nf = std.f64.sqrt(n0.to_f64()).to_f32()
+            for i in 0u64..n0 { norm[lowband_out.to_u64() + i] = nf * f.coeffs[x_off + i] }
+        }
+        cm = cm & ((1u32 << blocks.to_u32()) - 1u32)
+    }
+    cm
+}
+
+priv fn celt_quant_bands(mut f: CeltFrame, mut rc: bffmpeg.avcodec.opus_rc.OpusRc, data: [u8]) {
+    // norm layout: [0..800) = norm1, [800..1600) = norm2, [1600..1856) = lowband_scratch
+    let norm = Vec.filled<f32>(1856u64, 0.0f32)
+    let norm2_base: i64 = 800i64
+    let scratch_base: i64 = 1600i64
+    let totalbits = (f.framebits << 3i32) - f.anticollapse_needed
+    let update_lowband = true
+    let lowband_offset: u64 = 0u64
+    let fb = bffmpeg.avcodec.opus_tables.CELT_FREQ_BANDS
+    let fr = bffmpeg.avcodec.opus_tables.CELT_FREQ_RANGE
+
+    for i in f.start_band..f.end_band {
+        let cm0: u32 = (1u32 << f.blocks.to_u32()) - 1u32
+        let cm1: u32 = cm0
+        let band_offset = fb[i].to_u64() << f.size
+        let band_size = fr[i].to_u64() << f.size
+        let x_off = band_offset
+        let y_off: i64 = if f.channels == 2u64 { (CELT_MAX_FRAME_SIZE + band_offset).to_i64() } else { -1i64 }
+
+        let consumed = bffmpeg.avcodec.opus_rc.rc_tell_frac(rc).to_i32()
+        let effective_lowband: i64 = -1i64
+        let b: i32 = 0i32
+
+        if i != f.start_band { f.remaining -= consumed }
+        f.remaining2 = totalbits - consumed - 1i32
+        if i < f.coded_bands {
+            let rem_b = f.coded_bands - i
+            let div = if rem_b < 3u64 { rem_b.to_i32() } else { 3i32 }
+            let curr_balance = f.remaining / div
+            let cand = f.pulses[i] + curr_balance
+            let mn = if f.remaining2 + 1i32 < cand { f.remaining2 + 1i32 } else { cand }
+            b = clip_i32(mn, 0i32, 16383i32)
+        }
+
+        if ((fb[i].to_i32() - fr[i].to_i32() >= fb[f.start_band].to_i32()) || i == f.start_band + 1u64)
+            && (update_lowband || lowband_offset == 0u64)
+        {
+            lowband_offset = i
+        }
+
+        if i == f.start_band + 1u64 {
+            let count = (fr[i].to_u64() - fr[i - 1u64].to_u64()) << f.size
+            for k in 0u64..count {
+                norm[band_offset + k] = norm[band_offset - count + k]
+                if f.channels == 2u64 {
+                    norm[norm2_base.to_u64() + band_offset + k] = norm[norm2_base.to_u64() + band_offset - count + k]
+                }
+            }
+        }
+
+        if lowband_offset != 0u64 && (f.spread != 3u32 || f.blocks > 1u64 || f.tf_change[i] < 0i32) {
+            let eff_a = fb[f.start_band].to_i32()
+            let eff_b = fb[lowband_offset].to_i32() - fr[i].to_i32()
+            effective_lowband = (if eff_a > eff_b { eff_a } else { eff_b }).to_i64()
+            let foldstart = lowband_offset
+            loop {
+                foldstart -= 1u64
+                if fb[foldstart].to_i64() <= effective_lowband { break }
+            }
+            let foldend = lowband_offset - 1u64
+            loop {
+                foldend += 1u64
+                if !(foldend < i && fb[foldend].to_i64() < effective_lowband + fr[i].to_i64()) { break }
+            }
+            cm0 = 0u32
+            cm1 = 0u32
+            let ch_last = f.channels - 1u64
+            for j in foldstart..foldend {
+                cm0 = cm0 | f.block[0].collapse_masks[j].to_u32()
+                cm1 = cm1 | f.block[ch_last].collapse_masks[j].to_u32()
+            }
+        }
+
+        if f.dual_stereo && i == f.intensity_stereo {
+            f.dual_stereo = false
+            let j0 = fb[f.start_band].to_u64() << f.size
+            for j in j0..band_offset {
+                norm[j] = (norm[j] + norm[norm2_base.to_u64() + j]) * 0.5f32
+            }
+        }
+
+        let norm_loc1: i64 = if effective_lowband != -1i64 { effective_lowband << f.size.to_i64() } else { -1i64 }
+        let norm_loc2: i64 = if effective_lowband != -1i64 { norm2_base + (effective_lowband << f.size.to_i64()) } else { -1i64 }
+        let nlen = norm.len()
+
+        if f.dual_stereo {
+            cm0 = pvq_decode_band(mut f, mut rc, data, i, x_off, -1i64, band_size, b >> 1i32,
+                f.blocks, mut norm.items.slice_mut(0u64, nlen), norm_loc1, f.size.to_i32(),
+                band_offset.to_i64(), 0i32, 1.0f32, scratch_base, cm0)
+            cm1 = pvq_decode_band(mut f, mut rc, data, i, y_off.to_u64(), -1i64, band_size, b >> 1i32,
+                f.blocks, mut norm.items.slice_mut(0u64, nlen), norm_loc2, f.size.to_i32(),
+                norm2_base + band_offset.to_i64(), 0i32, 1.0f32, scratch_base, cm1)
+        } else {
+            cm0 = pvq_decode_band(mut f, mut rc, data, i, x_off, y_off, band_size, b,
+                f.blocks, mut norm.items.slice_mut(0u64, nlen), norm_loc1, f.size.to_i32(),
+                band_offset.to_i64(), 0i32, 1.0f32, scratch_base, cm0 | cm1)
+            cm1 = cm0
+        }
+
+        f.block[0].collapse_masks[i] = (cm0 & 0xffu32).to_u8()
+        f.block[f.channels - 1u64].collapse_masks[i] = (cm1 & 0xffu32).to_u8()
+        f.remaining += f.pulses[i] + consumed
+        update_lowband = b > (band_size << 3u64).to_i32()
+    }
+}
+
+priv fn normc(bits: i32, channels: u64, size: u64) -> i32 {
+    (bits << (channels - 1u64).to_i32() << size.to_i32()) >> 2i32
+}
+
+priv fn celt_bitalloc(mut f: CeltFrame, mut rc: bffmpeg.avcodec.opus_rc.OpusRc, data: [u8]) {
+    let skip_startband = f.start_band
+    let skip_bit: i32 = 0i32
+    let intensitystereo_bit: i32 = 0i32
+    let dualstereo_bit: i32 = 0i32
+    let dynalloc: u32 = 6u32
+    let extrabits: i32 = 0i32
+
+    let boost = Vec.filled<i32>(CELT_MAX_BANDS, 0i32)
+    let trim_offset = Vec.filled<i32>(CELT_MAX_BANDS, 0i32)
+    let threshold = Vec.filled<i32>(CELT_MAX_BANDS, 0i32)
+    let bits1 = Vec.filled<i32>(CELT_MAX_BANDS, 0i32)
+    let bits2 = Vec.filled<i32>(CELT_MAX_BANDS, 0i32)
+
+    let fb = bffmpeg.avcodec.opus_tables.CELT_FREQ_BANDS
+    let fr = bffmpeg.avcodec.opus_tables.CELT_FREQ_RANGE
+
+    if bffmpeg.avcodec.opus_rc.rc_tell(rc).to_i32() + 4i32 <= f.framebits {
+        f.spread = bffmpeg.avcodec.opus_rc.rc_dec_cdf(mut rc, data, bffmpeg.avcodec.opus_tables.CELT_MODEL_SPREAD, 0u64)
+    } else {
+        f.spread = 2u32
+    }
+
+    let sc_base = (f.size * 2u64 + (f.channels - 1u64)) * CELT_MAX_BANDS
+    for i in 0u64..CELT_MAX_BANDS {
+        let cap_v = bffmpeg.avcodec.opus_tables.CELT_STATIC_CAPS[sc_base + i].to_i32()
+        f.caps[i] = normc((cap_v + 64i32) * fr[i].to_i32(), f.channels, f.size)
+    }
+
+    let tbits_8ths = f.framebits << 3i32
+    for i in f.start_band..f.end_band {
+        let q0 = fr[i].to_i32() << (f.channels - 1u64).to_i32() << f.size.to_i32()
+        let q_lo = if q0 > 48i32 { q0 } else { 48i32 }
+        let quanta = if (q0 << 3i32) < q_lo { q0 << 3i32 } else { q_lo }
+        let b_dynalloc = dynalloc
+        while bffmpeg.avcodec.opus_rc.rc_tell_frac(rc).to_i32() + (b_dynalloc.to_i32() << 3i32) < tbits_8ths && boost[i] < f.caps[i] {
+            let is_boost = bffmpeg.avcodec.opus_rc.rc_dec_log(mut rc, data, b_dynalloc)
+            if is_boost == 0u32 { break }
+            boost[i] += quanta
+            tbits_8ths -= quanta
+            b_dynalloc = 1u32
+        }
+        if boost[i] != 0i32 && dynalloc > 2u32 { dynalloc -= 1u32 }
+    }
+
+    f.alloc_trim = 5i32
+    if bffmpeg.avcodec.opus_rc.rc_tell_frac(rc).to_i32() + 48i32 <= tbits_8ths {
+        f.alloc_trim = bffmpeg.avcodec.opus_rc.rc_dec_cdf(mut rc, data, bffmpeg.avcodec.opus_tables.CELT_MODEL_ALLOC_TRIM, 0u64).to_i32()
+    }
+
+    tbits_8ths = (f.framebits << 3i32) - bffmpeg.avcodec.opus_rc.rc_tell_frac(rc).to_i32() - 1i32
+    f.anticollapse_needed = 0i32
+    if f.transient && f.size >= 2u64 && tbits_8ths >= ((f.size.to_i32() + 2i32) << 3i32) {
+        f.anticollapse_needed = 8i32
+    }
+    tbits_8ths -= f.anticollapse_needed
+
+    if tbits_8ths >= 8i32 { skip_bit = 8i32 }
+    tbits_8ths -= skip_bit
+
+    if f.channels == 2u64 {
+        intensitystereo_bit = bffmpeg.avcodec.opus_tables.CELT_LOG2_FRAC[f.end_band - f.start_band].to_i32()
+        if intensitystereo_bit <= tbits_8ths {
+            tbits_8ths -= intensitystereo_bit
+            if tbits_8ths >= 8i32 {
+                dualstereo_bit = 8i32
+                tbits_8ths -= 8i32
+            }
+        } else {
+            intensitystereo_bit = 0i32
+        }
+    }
+
+    let ch8 = (f.channels << 3u64).to_i32()
+    for i in f.start_band..f.end_band {
+        let trim = f.alloc_trim - 5i32 - f.size.to_i32()
+        let band = fr[i].to_i32() * (f.end_band - i - 1u64).to_i32()
+        let duration = f.size.to_i32() + 3i32
+        let scale = duration + f.channels.to_i32() - 1i32
+        let th_a = (3i32 * fr[i].to_i32() << duration) >> 4i32
+        threshold[i] = if th_a > ch8 { th_a } else { ch8 }
+        trim_offset[i] = (trim * (band << scale)) >> 6i32
+        if (fr[i].to_u64() << f.size) == 1u64 {
+            trim_offset[i] -= ch8
+        }
+    }
+
+    // Bisection 1
+    let low: i32 = 1i32
+    let high: i32 = (CELT_VECTORS - 1u64).to_i32()
+    let salloc = bffmpeg.avcodec.opus_tables.CELT_STATIC_ALLOC
+    while low <= high {
+        let center = (low + high) >> 1i32
+        let done = false
+        let total: i32 = 0i32
+        let ii: i64 = f.end_band.to_i64() - 1i64
+        while ii >= f.start_band.to_i64() {
+            let u = ii.to_u64()
+            let bb = normc(fr[u].to_i32() * salloc[center.to_u64() * CELT_MAX_BANDS + u].to_i32(), f.channels, f.size)
+            if bb != 0i32 {
+                bb = bb + trim_offset[u]
+                if bb < 0i32 { bb = 0i32 }
+            }
+            bb += boost[u]
+            if bb >= threshold[u] || done {
+                done = true
+                total += if bb < f.caps[u] { bb } else { f.caps[u] }
+            } else if bb >= ch8 {
+                total += ch8
+            }
+            ii -= 1i64
+        }
+        if total > tbits_8ths { high = center - 1i32 } else { low = center + 1i32 }
+    }
+    high = low
+    low -= 1i32
+
+    for i in f.start_band..f.end_band {
+        let b1 = normc(fr[i].to_i32() * salloc[low.to_u64() * CELT_MAX_BANDS + i].to_i32(), f.channels, f.size)
+        let b2 = if high >= CELT_VECTORS.to_i32() {
+            f.caps[i]
+        } else {
+            normc(fr[i].to_i32() * salloc[high.to_u64() * CELT_MAX_BANDS + i].to_i32(), f.channels, f.size)
+        }
+        if b1 != 0i32 { b1 = if b1 + trim_offset[i] > 0i32 { b1 + trim_offset[i] } else { 0i32 } }
+        if b2 != 0i32 { b2 = if b2 + trim_offset[i] > 0i32 { b2 + trim_offset[i] } else { 0i32 } }
+        if low != 0i32 { b1 += boost[i] }
+        b2 += boost[i]
+        if boost[i] != 0i32 { skip_startband = i }
+        bits1[i] = b1
+        bits2[i] = if b2 > b1 { b2 - b1 } else { 0i32 }
+    }
+
+    // Bisection 2
+    low = 0i32
+    high = 1i32 << CELT_ALLOC_STEPS.to_i32()
+    for _ in 0u32..CELT_ALLOC_STEPS {
+        let center = (low + high) >> 1i32
+        let done = false
+        let total: i32 = 0i32
+        let jj: i64 = f.end_band.to_i64() - 1i64
+        while jj >= f.start_band.to_i64() {
+            let u = jj.to_u64()
+            let bb = bits1[u] + ((center * bits2[u]) >> CELT_ALLOC_STEPS.to_i32())
+            if bb >= threshold[u] || done {
+                done = true
+                total += if bb < f.caps[u] { bb } else { f.caps[u] }
+            } else if bb >= ch8 {
+                total += ch8
+            }
+            jj -= 1i64
+        }
+        if total > tbits_8ths { high = center } else { low = center }
+    }
+
+    let done = false
+    let total: i32 = 0i32
+    let ii: i64 = f.end_band.to_i64() - 1i64
+    while ii >= f.start_band.to_i64() {
+        let u = ii.to_u64()
+        let bb = bits1[u] + ((low * bits2[u]) >> CELT_ALLOC_STEPS.to_i32())
+        if bb >= threshold[u] || done {
+            done = true
+        } else {
+            bb = if bb >= ch8 { ch8 } else { 0i32 }
+        }
+        if bb > f.caps[u] { bb = f.caps[u] }
+        f.pulses[u] = bb
+        total += bb
+        ii -= 1i64
+    }
+
+    // Band skipping
+    f.coded_bands = f.end_band
+    loop {
+        let j = f.coded_bands - 1u64
+        if j == skip_startband {
+            tbits_8ths += skip_bit
+            break
+        }
+        let rem = tbits_8ths - total
+        let span = fb[j + 1u64].to_i32() - fb[f.start_band].to_i32()
+        let bb = rem / span
+        rem -= bb * span
+        let alloc = f.pulses[j] + bb * fr[j].to_i32()
+        let extra_r = rem - (fb[j].to_i32() - fb[f.start_band].to_i32())
+        if extra_r > 0i32 { alloc += extra_r }
+
+        let th_skip = if threshold[j] > ((f.channels + 1u64) << 3u64).to_i32() {
+            threshold[j]
+        } else {
+            ((f.channels + 1u64) << 3u64).to_i32()
+        }
+        if alloc >= th_skip {
+            let do_not_skip = bffmpeg.avcodec.opus_rc.rc_dec_log(mut rc, data, 1u32)
+            if do_not_skip != 0u32 { break }
+            total += 8i32
+            alloc -= 8i32
+        }
+
+        total -= f.pulses[j]
+        if intensitystereo_bit != 0i32 {
+            total -= intensitystereo_bit
+            intensitystereo_bit = bffmpeg.avcodec.opus_tables.CELT_LOG2_FRAC[j - f.start_band].to_i32()
+            total += intensitystereo_bit
+        }
+        let kept = if alloc >= ch8 { ch8 } else { 0i32 }
+        f.pulses[j] = kept
+        total += kept
+        f.coded_bands -= 1u64
+    }
+
+    f.intensity_stereo = 0u64
+    f.dual_stereo = false
+    if intensitystereo_bit != 0i32 {
+        f.intensity_stereo = f.start_band + bffmpeg.avcodec.opus_rc.rc_dec_uint(mut rc, data, (f.coded_bands + 1u64 - f.start_band).to_u32()).to_u64()
+    }
+    if f.intensity_stereo <= f.start_band {
+        tbits_8ths += dualstereo_bit
+    } else if dualstereo_bit != 0i32 {
+        f.dual_stereo = bffmpeg.avcodec.opus_rc.rc_dec_log(mut rc, data, 1u32) != 0u32
+    }
+
+    let rem = tbits_8ths - total
+    let span = fb[f.coded_bands].to_i32() - fb[f.start_band].to_i32()
+    let bb = rem / span
+    rem -= bb * span
+    for i in f.start_band..f.coded_bands {
+        let bits = if rem < fr[i].to_i32() { rem } else { fr[i].to_i32() }
+        f.pulses[i] += bits + bb * fr[i].to_i32()
+        rem -= bits
+    }
+
+    for i in f.start_band..f.coded_bands {
+        let n = (fr[i].to_u64() << f.size).to_i32()
+        let prev_extra = extrabits
+        f.pulses[i] += extrabits
+        if n > 1i32 {
+            extrabits = if f.pulses[i] > f.caps[i] { f.pulses[i] - f.caps[i] } else { 0i32 }
+            f.pulses[i] -= extrabits
+            let is_dof: i32 = if f.channels == 2u64 && n > 2i32 && !f.dual_stereo && i < f.intensity_stereo { 1i32 } else { 0i32 }
+            let dof = n * f.channels.to_i32() + is_dof
+            let temp = dof * (bffmpeg.avcodec.opus_tables.CELT_LOG_FREQ_RANGE[i].to_i32() + (f.size.to_i32() << 3i32))
+            let offset = (temp >> 1i32) - dof * CELT_FINE_OFFSET
+            if n == 2i32 { offset += dof << 1i32 }
+            if f.pulses[i] + offset < 2i32 * (dof << 3i32) {
+                offset += temp >> 2i32
+            } else if f.pulses[i] + offset < 3i32 * (dof << 3i32) {
+                offset += temp >> 3i32
+            }
+            let fine_bits = (f.pulses[i] + offset + (dof << 2i32)) / (dof << 3i32)
+            let mb0 = (f.pulses[i] >> 3i32) >> (f.channels - 1u64).to_i32()
+            let max_bits = clip_i32(mb0, 0i32, CELT_MAX_FINE_BITS)
+            f.fine_bits[i] = clip_i32(fine_bits, 0i32, max_bits)
+            f.fine_priority[i] = if f.fine_bits[i] * (dof << 3i32) >= f.pulses[i] + offset { 1i32 } else { 0i32 }
+            f.pulses[i] -= (f.fine_bits[i] << (f.channels - 1u64).to_i32()) << 3i32
+        } else {
+            extrabits = if f.pulses[i] > ch8 { f.pulses[i] - ch8 } else { 0i32 }
+            f.pulses[i] -= extrabits
+            f.fine_bits[i] = 0i32
+            f.fine_priority[i] = 1i32
+        }
+        if extrabits > 0i32 {
+            let fe0 = extrabits >> (f.channels.to_i32() + 2i32)
+            let fe1 = CELT_MAX_FINE_BITS - f.fine_bits[i]
+            let fineextra = if fe0 < fe1 { fe0 } else { fe1 }
+            f.fine_bits[i] += fineextra
+            let fe_bits = fineextra << (f.channels.to_i32() + 2i32)
+            f.fine_priority[i] = if fe_bits >= extrabits - prev_extra { 1i32 } else { 0i32 }
+            extrabits -= fe_bits
+        }
+    }
+    f.remaining = extrabits
+
+    for i in f.coded_bands..f.end_band {
+        f.fine_bits[i] = (f.pulses[i] >> (f.channels - 1u64).to_i32()) >> 3i32
+        f.pulses[i] = 0i32
+        f.fine_priority[i] = if f.fine_bits[i] < 1i32 { 1i32 } else { 0i32 }
+    }
+}
+
+priv fn celt_decode_coarse_energy(mut f: CeltFrame, mut rc: bffmpeg.avcodec.opus_rc.OpusRc, data: [u8]) {
+    let prev: [f32; 2] = [0.0f32, 0.0f32]
+    let alpha = bffmpeg.avcodec.opus_tables.CELT_ALPHA_COEF[f.size]
+    let beta = bffmpeg.avcodec.opus_tables.CELT_BETA_COEF[f.size]
+    let intra: u64 = 0u64
+
+    if bffmpeg.avcodec.opus_rc.rc_tell(rc).to_i32() + 3i32 <= f.framebits
+        && bffmpeg.avcodec.opus_rc.rc_dec_log(mut rc, data, 3u32) != 0u32
+    {
+        alpha = 0.0f32
+        beta = 1.0f32 - (4915.0f32 / 32768.0f32)
+        intra = 1u64
+    }
+    let model_base = (f.size * 2u64 + intra) * 42u64
+
+    for i in 0u64..CELT_MAX_BANDS {
+        for j in 0u64..f.channels {
+            if i < f.start_band || i >= f.end_band {
+                f.block[j].energy[i] = 0.0f32
+                continue
+            }
+            let avail = f.framebits - bffmpeg.avcodec.opus_rc.rc_tell(rc).to_i32()
+            let val: f32 = if avail >= 15i32 {
+                let k = (if i < 20u64 { i } else { 20u64 }) << 1u64
+                let p0 = bffmpeg.avcodec.opus_tables.CELT_COARSE_ENERGY_DIST[model_base + k].to_u32() << 7u32
+                let dec = bffmpeg.avcodec.opus_tables.CELT_COARSE_ENERGY_DIST[model_base + k + 1u64].to_u32() << 6u32
+                bffmpeg.avcodec.opus_rc.rc_dec_laplace(mut rc, data, p0, dec).to_f32()
+            } else if avail >= 2i32 {
+                let x = bffmpeg.avcodec.opus_rc.rc_dec_cdf(mut rc, data, bffmpeg.avcodec.opus_tables.CELT_MODEL_ENERGY_SMALL, 0u64).to_i32()
+                ((x >> 1i32) ^ -(x & 1i32)).to_f32()
+            } else if avail >= 1i32 {
+                -(bffmpeg.avcodec.opus_rc.rc_dec_log(mut rc, data, 1u32).to_f32())
+            } else {
+                -1.0f32
+            }
+            let old_e = f.block[j].energy[i]
+            let clamped_e = if old_e > -9.0f32 { old_e } else { -9.0f32 }
+            f.block[j].energy[i] = clamped_e * alpha + prev[j] + val
+            prev[j] += beta * val
+        }
+    }
+}
+
+priv fn celt_decode_fine_energy(mut f: CeltFrame, mut rc: bffmpeg.avcodec.opus_rc.OpusRc, data: [u8]) {
+    for i in f.start_band..f.end_band {
+        let fb = f.fine_bits[i]
+        if fb == 0i32 { continue }
+        for j in 0u64..f.channels {
+            let q2 = bffmpeg.avcodec.opus_rc.rc_get_raw(mut rc, data, fb.to_u32())
+            let offset = (q2.to_f32() + 0.5f32) * ((1i32 << (14i32 - fb)).to_f32()) / 16384.0f32 - 0.5f32
+            f.block[j].energy[i] += offset
+        }
+    }
+}
+
+priv fn celt_decode_final_energy(mut f: CeltFrame, mut rc: bffmpeg.avcodec.opus_rc.OpusRc, data: [u8]) {
+    let bits_left = f.framebits - bffmpeg.avcodec.opus_rc.rc_tell(rc).to_i32()
+    for priority in 0i32..2i32 {
+        for i in f.start_band..f.end_band {
+            if bits_left < f.channels.to_i32() { break }
+            if f.fine_priority[i] != priority || f.fine_bits[i] >= CELT_MAX_FINE_BITS { continue }
+            for j in 0u64..f.channels {
+                let q2 = bffmpeg.avcodec.opus_rc.rc_get_raw(mut rc, data, 1u32)
+                let offset = (q2.to_f32() - 0.5f32) * ((1i32 << (13i32 - f.fine_bits[i])).to_f32()) / 16384.0f32
+                f.block[j].energy[i] += offset
+                bits_left -= 1i32
+            }
+        }
+    }
+}
+
+priv fn celt_decode_tf_changes(mut f: CeltFrame, mut rc: bffmpeg.avcodec.opus_rc.OpusRc, data: [u8]) {
+    let diff: u32 = 0u32
+    let tf_select: u64 = 0u64
+    let tf_changed: u64 = 0u64
+    let bits: u32 = if f.transient { 2u32 } else { 4u32 }
+    let consumed = bffmpeg.avcodec.opus_rc.rc_tell(rc).to_i32()
+    let tf_select_bit: i32 = if f.size != 0u64 && consumed + bits.to_i32() + 1i32 <= f.framebits { 1i32 } else { 0i32 }
+
+    for i in f.start_band..f.end_band {
+        if consumed + bits.to_i32() + tf_select_bit <= f.framebits {
+            diff = diff ^ bffmpeg.avcodec.opus_rc.rc_dec_log(mut rc, data, bits)
+            consumed = bffmpeg.avcodec.opus_rc.rc_tell(rc).to_i32()
+            tf_changed = tf_changed | diff.to_u64()
+        }
+        f.tf_change[i] = diff.to_i32()
+        bits = if f.transient { 4u32 } else { 5u32 }
+    }
+
+    let tr: u64 = if f.transient { 1u64 } else { 0u64 }
+    let tfs = bffmpeg.avcodec.opus_tables.CELT_TF_SELECT
+    let base = (f.size * 2u64 + tr) * 4u64
+    if tf_select_bit != 0i32 && tfs[base + tf_changed] != tfs[base + 2u64 + tf_changed] {
+        tf_select = bffmpeg.avcodec.opus_rc.rc_dec_log(mut rc, data, 1u32).to_u64()
+    }
+    for i in f.start_band..f.end_band {
+        f.tf_change[i] = tfs[base + tf_select * 2u64 + f.tf_change[i].to_u64()].to_i32()
+    }
+}
+
+priv fn celt_denormalize(mut f: CeltFrame, ch: u64) {
+    let base = ch * CELT_MAX_FRAME_SIZE
+    for i in f.start_band..f.end_band {
+        let off = base + (bffmpeg.avcodec.opus_tables.CELT_FREQ_BANDS[i].to_u64() << f.size)
+        let cnt = bffmpeg.avcodec.opus_tables.CELT_FREQ_RANGE[i].to_u64() << f.size
+        let log_norm = f.block[ch].energy[i] + bffmpeg.avcodec.opus_tables.CELT_MEAN_ENERGY[i]
+        let clamped = if log_norm < 32.0f32 { log_norm } else { 32.0f32 }
+        let norm = std.f64.exp2(clamped.to_f64()).to_f32()
+        for j in 0u64..cnt { f.coeffs[off + j] = f.coeffs[off + j] * norm }
+    }
+}
+
+priv fn celt_postfilter_apply_transition(mut blk: CeltBlock, off: u64) {
+    if blk.pf_gains[0] == 0.0f32 && blk.pf_gains_old[0] == 0.0f32 { return }
+    let t0 = blk.pf_period_old.to_u64()
+    let t1 = blk.pf_period.to_u64()
+    let g00 = blk.pf_gains_old[0]
+    let g01 = blk.pf_gains_old[1]
+    let g02 = blk.pf_gains_old[2]
+    let g10 = blk.pf_gains[0]
+    let g11 = blk.pf_gains[1]
+    let g12 = blk.pf_gains[2]
+
+    let x1 = blk.buf[off - t1 + 1u64]
+    let x2 = blk.buf[off - t1]
+    let x3 = blk.buf[off - t1 - 1u64]
+    let x4 = blk.buf[off - t1 - 2u64]
+    let win2 = bffmpeg.avcodec.opus_tables.CELT_WINDOW2
+
+    for i in 0u64..CELT_OVERLAP {
+        let w = win2[i]
+        let x0 = blk.buf[off + i - t1 + 2u64]
+        blk.buf[off + i] += (1.0f32 - w) * g00 * blk.buf[off + i - t0]
+            + (1.0f32 - w) * g01 * (blk.buf[off + i - t0 - 1u64] + blk.buf[off + i - t0 + 1u64])
+            + (1.0f32 - w) * g02 * (blk.buf[off + i - t0 - 2u64] + blk.buf[off + i - t0 + 2u64])
+            + w * g10 * x2
+            + w * g11 * (x1 + x3)
+            + w * g12 * (x0 + x4)
+        x4 = x3
+        x3 = x2
+        x2 = x1
+        x1 = x0
+    }
+}
+
+priv fn celt_postfilter_steady(mut blk: CeltBlock, off: u64, len: u64) {
+    let period = blk.pf_period.to_u64()
+    let g0 = blk.pf_gains[0]
+    let g1 = blk.pf_gains[1]
+    let g2 = blk.pf_gains[2]
+    let x4 = blk.buf[off - period - 2u64]
+    let x3 = blk.buf[off - period - 1u64]
+    let x2 = blk.buf[off - period]
+    let x1 = blk.buf[off - period + 1u64]
+    for i in 0u64..len {
+        let x0 = blk.buf[off + i - period + 2u64]
+        blk.buf[off + i] += g0 * x2 + g1 * (x1 + x3) + g2 * (x0 + x4)
+        x4 = x3
+        x3 = x2
+        x2 = x1
+        x1 = x0
+    }
+}
+
+priv fn celt_postfilter(f: CeltFrame, mut blk: CeltBlock) {
+    let len = f.blocksize * f.blocks
+    celt_postfilter_apply_transition(mut blk, 1024u64)
+    blk.pf_period_old = blk.pf_period
+    blk.pf_gains_old = blk.pf_gains
+    blk.pf_period = blk.pf_period_new
+    blk.pf_gains = blk.pf_gains_new
+
+    if len > CELT_OVERLAP {
+        celt_postfilter_apply_transition(mut blk, 1024u64 + CELT_OVERLAP)
+        if blk.pf_gains[0] > 1.1920929e-7f32 && len > 2u64 * CELT_OVERLAP {
+            celt_postfilter_steady(mut blk, 1024u64 + 2u64 * CELT_OVERLAP, len - 2u64 * CELT_OVERLAP)
+        }
+        blk.pf_period_old = blk.pf_period
+        blk.pf_gains_old = blk.pf_gains
+    }
+    let keep = 1024u64 + CELT_OVERLAP / 2u64
+    for i in 0u64..keep {
+        blk.buf[i] = blk.buf[i + len]
+    }
+}
+
+priv fn parse_postfilter(mut f: CeltFrame, mut rc: bffmpeg.avcodec.opus_rc.OpusRc, data: [u8], consumed_in: i32) -> i32 {
+    f.block[0].pf_gains_new = [0.0f32, 0.0f32, 0.0f32]
+    f.block[1].pf_gains_new = [0.0f32, 0.0f32, 0.0f32]
+    let consumed = consumed_in
+    if f.start_band == 0u64 && consumed + 16i32 <= f.framebits {
+        let has_pf = bffmpeg.avcodec.opus_rc.rc_dec_log(mut rc, data, 1u32)
+        if has_pf != 0u32 {
+            let octave = bffmpeg.avcodec.opus_rc.rc_dec_uint(mut rc, data, 6u32)
+            let period = ((16u32 << octave) + bffmpeg.avcodec.opus_rc.rc_get_raw(mut rc, data, 4u32 + octave)).to_i32() - 1i32
+            let gain = 0.09375f32 * (bffmpeg.avcodec.opus_rc.rc_get_raw(mut rc, data, 3u32) + 1u32).to_f32()
+            let tapset = if bffmpeg.avcodec.opus_rc.rc_tell(rc).to_i32() + 2i32 <= f.framebits {
+                bffmpeg.avcodec.opus_rc.rc_dec_cdf(mut rc, data, bffmpeg.avcodec.opus_tables.CELT_MODEL_TAPSET, 0u64).to_u64()
+            } else { 0u64 }
+            let eff_p = if period > CELT_POSTFILTER_MINPERIOD { period } else { CELT_POSTFILTER_MINPERIOD }
+            let taps = bffmpeg.avcodec.opus_tables.CELT_POSTFILTER_TAPS
+            for i in 0u64..2u64 {
+                f.block[i].pf_period_new = eff_p
+                f.block[i].pf_gains_new = [
+                    gain * taps[tapset * 3u64],
+                    gain * taps[tapset * 3u64 + 1u64],
+                    gain * taps[tapset * 3u64 + 2u64]
+                ]
+            }
+        }
+        consumed = bffmpeg.avcodec.opus_rc.rc_tell(rc).to_i32()
+    }
+    consumed
+}
+
+priv fn process_anticollapse(mut f: CeltFrame, ch: u64) {
+    let base = ch * CELT_MAX_FRAME_SIZE
+    let fb = bffmpeg.avcodec.opus_tables.CELT_FREQ_BANDS
+    let fr = bffmpeg.avcodec.opus_tables.CELT_FREQ_RANGE
+
+    for i in f.start_band..f.end_band {
+        let renormalize = false
+        let band_n = fr[i].to_u64() << f.size
+        let depth = (1i32 + f.pulses[i]) / band_n.to_i32()
+        let thresh = std.f64.exp2((-1.0f32 - 0.125f32 * depth.to_f32()).to_f64()).to_f32()
+        let sqrt_1 = 1.0f32 / std.f64.sqrt(band_n.to_f64()).to_f32()
+        let x_off = base + (fb[i].to_u64() << f.size)
+
+        let prev0 = f.block[ch].prev_energy0[i]
+        let prev1 = f.block[ch].prev_energy1[i]
+        if f.channels == 1u64 {
+            if f.block[1].prev_energy0[i] > prev0 { prev0 = f.block[1].prev_energy0[i] }
+            if f.block[1].prev_energy1[i] > prev1 { prev1 = f.block[1].prev_energy1[i] }
+        }
+        let mn_prev = if prev0 < prev1 { prev0 } else { prev1 }
+        let ediff = f.block[ch].energy[i] - mn_prev
+        if ediff < 0.0f32 { ediff = 0.0f32 }
+        let r = std.f64.exp2((1.0f32 - ediff).to_f64()).to_f32()
+        if f.size == 3u64 { r = r * SQRT2 }
+        r = (if thresh < r { thresh } else { r }) * sqrt_1
+
+        let n_k = 1u64 << f.size
+        for k in 0u64..n_k {
+            if (f.block[ch].collapse_masks[i].to_u32() & (1u32 << k.to_u32())) == 0u32 {
+                for j in 0u64..fr[i].to_u64() {
+                    let s = if (celt_rng(mut f) & 0x8000u32) != 0u32 { r } else { -r }
+                    f.coeffs[x_off + (j << f.size) + k] = s
+                }
+                renormalize = true
+            }
+        }
+        if renormalize {
+            let clen = f.coeffs.len()
+            celt_renormalize_vector(mut f.coeffs.items.slice_mut(0u64, clen), x_off, band_n, 1.0f32)
+        }
+    }
+}
+
+// Half-IMDCT matching FFmpeg av_tx AV_TX_FLOAT_MDCT inv with scale = -1/32768.
+// Uses audio_dsp.imdct(spec, +1/32768)[blocksize/2 .. 3*blocksize/2].
+priv fn celt_imdct_half(coeffs: [f32], src_off: u64, stride: u64, blocksize: u64, mut dst: [f32], dst_off: u64) {
+    let spec = Vec.with_capacity<f64>(blocksize)
+    for k in 0u64..blocksize {
+        spec.push(coeffs[src_off + k * stride].to_f64())
+    }
+    let full = bffmpeg.avcodec.audio_dsp.imdct(spec.view_of(), 1.0f64 / 32768.0f64)
+    let half = blocksize >> 1u64
+    for i in 0u64..blocksize {
+        dst[dst_off + i] = full[half + i].to_f32()
+    }
+}
+
+priv fn vector_fmul_window(mut buf: [f32], dst_off: u64, src0_off: u64, src1_off: u64, len: u64) {
+    // ff_celt_window is CELT_WINDOW_PADDED[8..]
+    let win = bffmpeg.avcodec.opus_tables.CELT_WINDOW_PADDED
+    let w_mid = 8u64 + len
+    let d_mid = dst_off + len
+    let s0_mid = src0_off + len
+    for k in 0u64..len {
+        let i_off = len - k // -len .. -1 => mid - i_off
+        let j_off = len - 1u64 - k // len-1 .. 0
+        let s0 = buf[s0_mid - i_off]
+        let s1 = buf[src1_off + j_off]
+        let wi = win[w_mid - i_off]
+        let wj = win[w_mid + j_off]
+        buf[d_mid - i_off] = s0 * wj - s1 * wi
+        buf[d_mid + j_off] = s0 * wi + s1 * wj
+    }
+}
+
+pub fn celt_decode_frame(
+    mut f: CeltFrame
+    mut rc: bffmpeg.avcodec.opus_rc.OpusRc
+    data: [u8]
+    mut out0: [f32]
+    mut out1: [f32]
+    out_off: u64
+    channels: u64
+    frame_size: u64
+    start_band: u64
+    end_band: u64
+) {
+    f.silence = false
+    f.transient = false
+    f.anticollapse = 0u32
+    f.flushed = false
+    f.channels = channels
+    f.start_band = start_band
+    f.end_band = end_band
+    f.framebits = (rc.rb_bytes * 8u32).to_i32()
+    f.size = bffmpeg.avcodec.opus_rc.av_log2((frame_size / CELT_SHORT_BLOCKSIZE).to_u32()).to_u64()
+
+    for ch in 0u64..f.channels {
+        let base = ch * CELT_MAX_FRAME_SIZE
+        for k in 0u64..CELT_MAX_FRAME_SIZE { f.coeffs[base + k] = 0.0f32 }
+        for k in 0u64..CELT_MAX_BANDS { f.block[ch].collapse_masks[k] = 0u8 }
+    }
+
+    let consumed = bffmpeg.avcodec.opus_rc.rc_tell(rc).to_i32()
+    if consumed >= f.framebits {
+        f.silence = true
+    } else if consumed == 1i32 {
+        f.silence = bffmpeg.avcodec.opus_rc.rc_dec_log(mut rc, data, 15u32) != 0u32
+    }
+
+    if f.silence {
+        consumed = f.framebits
+        rc.total_bits += (f.framebits - bffmpeg.avcodec.opus_rc.rc_tell(rc).to_i32()).to_u32()
+    }
+
+    consumed = parse_postfilter(mut f, mut rc, data, consumed)
+
+    if f.size != 0u64 && consumed + 3i32 <= f.framebits {
+        f.transient = bffmpeg.avcodec.opus_rc.rc_dec_log(mut rc, data, 3u32) != 0u32
+    }
+
+    f.blocks = if f.transient { 1u64 << f.size } else { 1u64 }
+    f.blocksize = frame_size / f.blocks
+
+    if channels == 1u64 {
+        for i in 0u64..CELT_MAX_BANDS {
+            if f.block[1].energy[i] > f.block[0].energy[i] {
+                f.block[0].energy[i] = f.block[1].energy[i]
+            }
+        }
+    }
+
+    celt_decode_coarse_energy(mut f, mut rc, data)
+    celt_decode_tf_changes(mut f, mut rc, data)
+    celt_bitalloc(mut f, mut rc, data)
+    celt_decode_fine_energy(mut f, mut rc, data)
+    celt_quant_bands(mut f, mut rc, data)
+
+    if f.anticollapse_needed != 0i32 {
+        f.anticollapse = bffmpeg.avcodec.opus_rc.rc_get_raw(mut rc, data, 1u32)
+    }
+
+    celt_decode_final_energy(mut f, mut rc, data)
+
+    for ch in 0u64..f.channels {
+        if f.anticollapse != 0u32 {
+            process_anticollapse(mut f, ch)
+        }
+        celt_denormalize(mut f, ch)
+    }
+
+    let downmix = false
+    if f.output_channels < f.channels {
+        for k in 0u64..frame_size {
+            f.coeffs[k] += f.coeffs[CELT_MAX_FRAME_SIZE + k]
+        }
+        downmix = true
+    } else if f.output_channels > f.channels {
+        for k in 0u64..frame_size {
+            f.coeffs[CELT_MAX_FRAME_SIZE + k] = f.coeffs[k]
+        }
+    }
+
+    if f.silence {
+        for ch in 0u64..2u64 {
+            for j in 0u64..CELT_MAX_BANDS { f.block[ch].energy[j] = CELT_ENERGY_SILENCE }
+        }
+        for k in 0u64..(2u64 * CELT_MAX_FRAME_SIZE) { f.coeffs[k] = 0.0f32 }
+    }
+
+    for ch in 0u64..f.output_channels {
+        let base = ch * CELT_MAX_FRAME_SIZE
+        let blen = f.block[ch].buf.len()
+        for j in 0u64..f.blocks {
+            let dst_off = 1024u64 + j * f.blocksize
+            celt_imdct_half(f.coeffs.view_of(), base + j, f.blocks, f.blocksize,
+                mut f.block[ch].buf.items.slice_mut(0u64, blen), dst_off + CELT_OVERLAP / 2u64)
+            vector_fmul_window(mut f.block[ch].buf.items.slice_mut(0u64, blen),
+                dst_off, dst_off, dst_off + CELT_OVERLAP / 2u64, CELT_OVERLAP / 2u64)
+        }
+        if downmix {
+            for k in 0u64..frame_size {
+                f.block[ch].buf[1024u64 + k] = f.block[ch].buf[1024u64 + k] * 0.5f32
+            }
+        }
+        celt_postfilter(f, mut f.block[ch])
+
+        let coeff = f.block[ch].emph_coeff
+        let src_start = 1024u64 - frame_size
+        for k in 0u64..frame_size {
+            coeff = f.block[ch].buf[src_start + k] + coeff * CELT_EMPH_COEFF
+            if ch == 0u64 { out0[out_off + k] = coeff } else { out1[out_off + k] = coeff }
+        }
+        f.block[ch].emph_coeff = coeff
+    }
+
+    if channels == 1u64 {
+        for j in 0u64..CELT_MAX_BANDS { f.block[1].energy[j] = f.block[0].energy[j] }
+    }
+
+    for ch in 0u64..2u64 {
+        if !f.transient {
+            for j in 0u64..CELT_MAX_BANDS {
+                f.block[ch].prev_energy1[j] = f.block[ch].prev_energy0[j]
+                f.block[ch].prev_energy0[j] = f.block[ch].energy[j]
+            }
+        } else {
+            for j in 0u64..CELT_MAX_BANDS {
+                if f.block[ch].energy[j] < f.block[ch].prev_energy0[j] {
+                    f.block[ch].prev_energy0[j] = f.block[ch].energy[j]
+                }
+            }
+        }
+        for j in 0u64..f.start_band {
+            f.block[ch].prev_energy0[j] = CELT_ENERGY_SILENCE
+            f.block[ch].energy[j] = 0.0f32
+        }
+        for j in f.end_band..CELT_MAX_BANDS {
+            f.block[ch].prev_energy0[j] = CELT_ENERGY_SILENCE
+            f.block[ch].energy[j] = 0.0f32
+        }
+    }
+    f.seed = rc.range
+}

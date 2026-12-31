@@ -1,0 +1,1535 @@
+namespace bffmpeg.avcodec.av1_dec
+
+// AV1 Post-Processing Filters: Deblocking Loopfilter, CDEF, Loop Restoration (Wiener + SGR), and Film Grain Synthesis
+// Pure Blood port of VideoLAN dav1d loopfilter_tmpl.c, lf_mask.c, cdef_tmpl.c, cdef_apply_tmpl.c,
+// looprestoration_tmpl.c, lr_apply_tmpl.c, filmgrain_tmpl.c, fg_apply_tmpl.c.
+
+// ============================================================
+// 1. Deblocking Loop Filter
+// ============================================================
+
+@derive(Copy)
+pub struct Av1FilterLut {
+    pub e: [u8; 64],
+    pub i: [u8; 64],
+}
+
+pub fn av1_calc_eih(sharpness: i32) -> Av1FilterLut {
+    let lut = Av1FilterLut { e: [0u8; 64], i: [0u8; 64] }
+    for level in 0i32..64i32 {
+        let lim = level
+        if sharpness > 0 {
+            lim = lim >> ((sharpness + 3) >> 2)
+            lim = av1_imin(lim, 9 - sharpness)
+        }
+        lim = av1_imax(lim, 1)
+        lut.i[level.to_u64()] = lim.to_u8()
+        lut.e[level.to_u64()] = (2 * (level + 2) + lim).to_u8()
+    }
+    return lut
+}
+
+// lflvl_values: [seg * 64 + dir_or_pl * 16 + ref * 2 + is_zeromv] (8 * 4 * 8 * 2 = 512)
+priv fn calc_lf_val_one(
+    mut out: Vec<u8>,
+    base_off: u64,
+    base_lvl: i32,
+    lf_delta: i32,
+    seg_delta: i32,
+    use_mr: bool,
+    ref_delta: [i8; 8],
+    mode_delta: [i8; 2],
+) {
+    let base = av1_iclip(av1_iclip(base_lvl + lf_delta, 0, 63) + seg_delta, 0, 63)
+    if !use_mr {
+        for i in 0u64..16u64 { out[base_off + i] = base.to_u8() }
+    } else {
+        let sh = if base >= 32 { 1 } else { 0 }
+        let v0 = av1_iclip(base + (ref_delta[0].to_i32() << sh), 0, 63).to_u8()
+        out[base_off + 0u64] = v0
+        out[base_off + 1u64] = v0
+        for r in 1u64..8u64 {
+            for m in 0u64..2u64 {
+                let d = mode_delta[m].to_i32() + ref_delta[r].to_i32()
+                out[base_off + r * 2u64 + m] = av1_iclip(base + (d << sh), 0, 63).to_u8()
+            }
+        }
+    }
+}
+
+pub fn av1_calc_lf_values(mut out: Vec<u8>, hdr: Av1FrameHdr, lf_delta: [i8; 4]) {
+    let n_seg: u64 = if hdr.seg_enabled { 8u64 } else { 1u64 }
+    if hdr.lf_level_y0 == 0 && hdr.lf_level_y1 == 0 {
+        for i in 0..(n_seg * 64u64) { out[i] = 0u8 }
+        return
+    }
+    let use_mr = hdr.lf_mode_ref_delta_enabled
+    for s in 0..n_seg {
+        let sbase = s * 64u64
+        let seg_yv = if hdr.seg_enabled { hdr.seg_data.d[s].delta_lf_y_v.to_i32() } else { 0 }
+        let seg_yh = if hdr.seg_enabled { hdr.seg_data.d[s].delta_lf_y_h.to_i32() } else { 0 }
+        let seg_u = if hdr.seg_enabled { hdr.seg_data.d[s].delta_lf_u.to_i32() } else { 0 }
+        let seg_v = if hdr.seg_enabled { hdr.seg_data.d[s].delta_lf_v.to_i32() } else { 0 }
+        let d0 = lf_delta[0].to_i32()
+        let d1 = if hdr.delta_lf_multi { lf_delta[1].to_i32() } else { d0 }
+        let d2 = if hdr.delta_lf_multi { lf_delta[2].to_i32() } else { d0 }
+        let d3 = if hdr.delta_lf_multi { lf_delta[3].to_i32() } else { d0 }
+        calc_lf_val_one(mut out, sbase + 0u64, hdr.lf_level_y0, d0, seg_yv, use_mr, hdr.lf_ref_delta, hdr.lf_mode_delta)
+        calc_lf_val_one(mut out, sbase + 16u64, hdr.lf_level_y1, d1, seg_yh, use_mr, hdr.lf_ref_delta, hdr.lf_mode_delta)
+        if hdr.lf_level_u == 0 {
+            for i in 0u64..16u64 { out[sbase + 32u64 + i] = 0u8 }
+        } else {
+            calc_lf_val_one(mut out, sbase + 32u64, hdr.lf_level_u, d2, seg_u, use_mr, hdr.lf_ref_delta, hdr.lf_mode_delta)
+        }
+        if hdr.lf_level_v == 0 {
+            for i in 0u64..16u64 { out[sbase + 48u64 + i] = 0u8 }
+        } else {
+            calc_lf_val_one(mut out, sbase + 48u64, hdr.lf_level_v, d3, seg_v, use_mr, hdr.lf_ref_delta, hdr.lf_mode_delta)
+        }
+    }
+}
+
+priv fn loop_filter_edge(
+    mut plane: Vec<u16>,
+    off: u64,
+    e_in: i32,
+    i_in: i32,
+    h_in: i32,
+    stridea: u64,
+    strideb: u64,
+    wd: i32,
+    bitdepth: i32,
+    bd_max: i32,
+) {
+    let bd8 = bitdepth - 8
+    let f_lim = 1 << bd8
+    let e_lim = e_in << bd8
+    let i_lim = i_in << bd8
+    let h_lim = h_in << bd8
+    let diff_lo = -(128 << bd8)
+    let diff_hi = (128 << bd8) - 1
+
+    for k in 0u64..4u64 {
+        let base = off + k * stridea
+        let p1 = plane[base - 2u64 * strideb].to_i32()
+        let p0 = plane[base - strideb].to_i32()
+        let q0 = plane[base].to_i32()
+        let q1 = plane[base + strideb].to_i32()
+
+        let fm = av1_iabs(p1 - p0) <= i_lim && av1_iabs(q1 - q0) <= i_lim
+            && (av1_iabs(p0 - q0) * 2 + (av1_iabs(p1 - q1) >> 1)) <= e_lim
+        if !fm { continue }
+
+        let p2 = 0
+        let q2 = 0
+        let p3 = 0
+        let q3 = 0
+        if wd > 4 {
+            p2 = plane[base - 3u64 * strideb].to_i32()
+            q2 = plane[base + 2u64 * strideb].to_i32()
+            if av1_iabs(p2 - p1) > i_lim || av1_iabs(q2 - q1) > i_lim { continue }
+            if wd > 6 {
+                p3 = plane[base - 4u64 * strideb].to_i32()
+                q3 = plane[base + 3u64 * strideb].to_i32()
+                if av1_iabs(p3 - p2) > i_lim || av1_iabs(q3 - q2) > i_lim { continue }
+            }
+        }
+
+        let flat8in = false
+        if wd >= 6 {
+            flat8in = av1_iabs(p2 - p0) <= f_lim && av1_iabs(p1 - p0) <= f_lim
+                && av1_iabs(q1 - q0) <= f_lim && av1_iabs(q2 - q0) <= f_lim
+        }
+        if wd >= 8 {
+            flat8in = flat8in && av1_iabs(p3 - p0) <= f_lim && av1_iabs(q3 - q0) <= f_lim
+        }
+
+        let p4 = 0
+        let p5 = 0
+        let p6 = 0
+        let q4 = 0
+        let q5 = 0
+        let q6 = 0
+        let flat8out = false
+        if wd >= 16 && flat8in {
+            p6 = plane[base - 7u64 * strideb].to_i32()
+            p5 = plane[base - 6u64 * strideb].to_i32()
+            p4 = plane[base - 5u64 * strideb].to_i32()
+            q4 = plane[base + 4u64 * strideb].to_i32()
+            q5 = plane[base + 5u64 * strideb].to_i32()
+            q6 = plane[base + 6u64 * strideb].to_i32()
+            flat8out = av1_iabs(p6 - p0) <= f_lim && av1_iabs(p5 - p0) <= f_lim
+                && av1_iabs(p4 - p0) <= f_lim && av1_iabs(q4 - q0) <= f_lim
+                && av1_iabs(q5 - q0) <= f_lim && av1_iabs(q6 - q0) <= f_lim
+        }
+
+        if wd >= 16 && flat8in && flat8out {
+            plane[base - 6u64 * strideb] = ((p6 * 7 + p5 * 2 + p4 * 2 + p3 + p2 + p1 + p0 + q0 + 8) >> 4).to_u16()
+            plane[base - 5u64 * strideb] = ((p6 * 5 + p5 * 2 + p4 * 2 + p3 * 2 + p2 + p1 + p0 + q0 + q1 + 8) >> 4).to_u16()
+            plane[base - 4u64 * strideb] = ((p6 * 4 + p5 + p4 * 2 + p3 * 2 + p2 * 2 + p1 + p0 + q0 + q1 + q2 + 8) >> 4).to_u16()
+            plane[base - 3u64 * strideb] = ((p6 * 3 + p5 + p4 + p3 * 2 + p2 * 2 + p1 * 2 + p0 + q0 + q1 + q2 + q3 + 8) >> 4).to_u16()
+            plane[base - 2u64 * strideb] = ((p6 * 2 + p5 + p4 + p3 + p2 * 2 + p1 * 2 + p0 * 2 + q0 + q1 + q2 + q3 + q4 + 8) >> 4).to_u16()
+            plane[base - 1u64 * strideb] = ((p6 + p5 + p4 + p3 + p2 + p1 * 2 + p0 * 2 + q0 * 2 + q1 + q2 + q3 + q4 + q5 + 8) >> 4).to_u16()
+            plane[base + 0u64 * strideb] = ((p5 + p4 + p3 + p2 + p1 + p0 * 2 + q0 * 2 + q1 * 2 + q2 + q3 + q4 + q5 + q6 + 8) >> 4).to_u16()
+            plane[base + 1u64 * strideb] = ((p4 + p3 + p2 + p1 + p0 + q0 * 2 + q1 * 2 + q2 * 2 + q3 + q4 + q5 + q6 * 2 + 8) >> 4).to_u16()
+            plane[base + 2u64 * strideb] = ((p3 + p2 + p1 + p0 + q0 + q1 * 2 + q2 * 2 + q3 * 2 + q4 + q5 + q6 * 3 + 8) >> 4).to_u16()
+            plane[base + 3u64 * strideb] = ((p2 + p1 + p0 + q0 + q1 + q2 * 2 + q3 * 2 + q4 * 2 + q5 + q6 * 4 + 8) >> 4).to_u16()
+            plane[base + 4u64 * strideb] = ((p1 + p0 + q0 + q1 + q2 + q3 * 2 + q4 * 2 + q5 * 2 + q6 * 5 + 8) >> 4).to_u16()
+            plane[base + 5u64 * strideb] = ((p0 + q0 + q1 + q2 + q3 + q4 * 2 + q5 * 2 + q6 * 7 + 8) >> 4).to_u16()
+        } else if wd >= 8 && flat8in {
+            plane[base - 3u64 * strideb] = ((p3 * 3 + 2 * p2 + p1 + p0 + q0 + 4) >> 3).to_u16()
+            plane[base - 2u64 * strideb] = ((p3 * 2 + p2 + 2 * p1 + p0 + q0 + q1 + 4) >> 3).to_u16()
+            plane[base - 1u64 * strideb] = ((p3 + p2 + p1 + 2 * p0 + q0 + q1 + q2 + 4) >> 3).to_u16()
+            plane[base + 0u64 * strideb] = ((p2 + p1 + p0 + 2 * q0 + q1 + q2 + q3 + 4) >> 3).to_u16()
+            plane[base + 1u64 * strideb] = ((p1 + p0 + q0 + 2 * q1 + q2 + q3 * 2 + 4) >> 3).to_u16()
+            plane[base + 2u64 * strideb] = ((p0 + q0 + q1 + 2 * q2 + q3 * 3 + 4) >> 3).to_u16()
+        } else if wd == 6 && flat8in {
+            plane[base - 2u64 * strideb] = ((3 * p2 + 2 * p1 + 2 * p0 + q0 + 4) >> 3).to_u16()
+            plane[base - 1u64 * strideb] = ((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3).to_u16()
+            plane[base + 0u64 * strideb] = ((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3).to_u16()
+            plane[base + 1u64 * strideb] = ((p0 + 2 * q0 + 2 * q1 + 3 * q2 + 4) >> 3).to_u16()
+        } else {
+            let hev = av1_iabs(p1 - p0) > h_lim || av1_iabs(q1 - q0) > h_lim
+            if hev {
+                let f = av1_iclip(p1 - q1, diff_lo, diff_hi)
+                f = av1_iclip(3 * (q0 - p0) + f, diff_lo, diff_hi)
+                let f1 = av1_imin(f + 4, diff_hi) >> 3
+                let f2 = av1_imin(f + 3, diff_hi) >> 3
+                plane[base - strideb] = av1_iclip(p0 + f2, 0, bd_max).to_u16()
+                plane[base] = av1_iclip(q0 - f1, 0, bd_max).to_u16()
+            } else {
+                let f = av1_iclip(3 * (q0 - p0), diff_lo, diff_hi)
+                let f1 = av1_imin(f + 4, diff_hi) >> 3
+                let f2 = av1_imin(f + 3, diff_hi) >> 3
+                plane[base - strideb] = av1_iclip(p0 + f2, 0, bd_max).to_u16()
+                plane[base] = av1_iclip(q0 - f1, 0, bd_max).to_u16()
+                let f3 = (f1 + 1) >> 1
+                plane[base - 2u64 * strideb] = av1_iclip(p1 + f3, 0, bd_max).to_u16()
+                plane[base + strideb] = av1_iclip(q1 - f3, 0, bd_max).to_u16()
+            }
+        }
+    }
+}
+
+// Full-frame loopfilter state stored at 4x4 grid resolution
+pub struct Av1LfGrid {
+    pub b4_stride: u64,
+    pub uv_b4_stride: u64,
+    pub lvl_y_v: Vec<u8>,
+    pub lvl_y_h: Vec<u8>,
+    pub lvl_u: Vec<u8>,
+    pub lvl_v: Vec<u8>,
+    pub tx_lw_y: Vec<u8>,
+    pub tx_lh_y: Vec<u8>,
+    pub edge_y: Vec<u8>,    // bit 0 = vert left edge, bit 1 = horiz top edge
+    pub tx_lw_uv: Vec<u8>,
+    pub tx_lh_uv: Vec<u8>,
+    pub edge_uv: Vec<u8>,   // bit 0 = vert left edge, bit 1 = horiz top edge
+}
+
+pub fn av1_lf_grid_new(w4: i32, h4: i32, ss_hor: i32, ss_ver: i32) -> Av1LfGrid {
+    let b4s = ((w4 + 31) & -32).to_u64()
+    let b4h = ((h4 + 31) & -32).to_u64()
+    let uv_s = b4s >> ss_hor.to_u64()
+    let uv_h = b4h >> ss_ver.to_u64()
+    let yn = b4s * b4h
+    let uvn = uv_s * uv_h
+    return Av1LfGrid {
+        b4_stride: b4s,
+        uv_b4_stride: uv_s,
+        lvl_y_v: Vec.filled(yn, 0u8),
+        lvl_y_h: Vec.filled(yn, 0u8),
+        lvl_u: Vec.filled(uvn, 0u8),
+        lvl_v: Vec.filled(uvn, 0u8),
+        tx_lw_y: Vec.filled(yn, 0u8),
+        tx_lh_y: Vec.filled(yn, 0u8),
+        edge_y: Vec.filled(yn, 0u8),
+        tx_lw_uv: Vec.filled(uvn, 0u8),
+        tx_lh_uv: Vec.filled(uvn, 0u8),
+        edge_uv: Vec.filled(uvn, 0u8),
+    }
+}
+
+pub fn av1_lf_record_intra(
+    mut g: Av1LfGrid,
+    bx: i32,
+    by: i32,
+    iw: i32,
+    ih: i32,
+    bs: u8,
+    ytx: u8,
+    uvtx: u8,
+    has_chroma: bool,
+    ss_hor: i32,
+    ss_ver: i32,
+    lv_yv: u8,
+    lv_yh: u8,
+    lv_u: u8,
+    lv_v: u8,
+) {
+    let bw4 = av1_imin(iw - bx, AV1_BLOCK_DIMS[bs.to_u64() * 4u64].to_i32())
+    let bh4 = av1_imin(ih - by, AV1_BLOCK_DIMS[bs.to_u64() * 4u64 + 1u64].to_i32())
+    if bw4 > 0 && bh4 > 0 {
+        let td = ytx.to_u64() * 8u64
+        let tw = AV1_TXFM_DIMS[td + 0u64].to_i32()
+        let th = AV1_TXFM_DIMS[td + 1u64].to_i32()
+        let lwc = av1_imin(2, AV1_TXFM_DIMS[td + 2u64].to_i32()).to_u8()
+        let lhc = av1_imin(2, AV1_TXFM_DIMS[td + 3u64].to_i32()).to_u8()
+        let s = g.b4_stride
+        for y in 0..bh4 {
+            let row = (by + y).to_u64() * s + bx.to_u64()
+            let is_top_edge = (y % th) == 0
+            for x in 0..bw4 {
+                let idx = row + x.to_u64()
+                g.lvl_y_v[idx] = lv_yv
+                g.lvl_y_h[idx] = lv_yh
+                g.tx_lw_y[idx] = lwc
+                g.tx_lh_y[idx] = lhc
+                let eb: u8 = (if (x % tw) == 0 { 1u8 } else { 0u8 })
+                    | (if is_top_edge { 2u8 } else { 0u8 })
+                g.edge_y[idx] = g.edge_y[idx] | eb
+            }
+        }
+    }
+    if !has_chroma { return }
+    let cbw4 = av1_imin(((iw + ss_hor) >> ss_hor) - (bx >> ss_hor), (AV1_BLOCK_DIMS[bs.to_u64() * 4u64].to_i32() + ss_hor) >> ss_hor)
+    let cbh4 = av1_imin(((ih + ss_ver) >> ss_ver) - (by >> ss_ver), (AV1_BLOCK_DIMS[bs.to_u64() * 4u64 + 1u64].to_i32() + ss_ver) >> ss_ver)
+    if cbw4 <= 0 || cbh4 <= 0 { return }
+    let td = uvtx.to_u64() * 8u64
+    let tw = AV1_TXFM_DIMS[td + 0u64].to_i32()
+    let th = AV1_TXFM_DIMS[td + 1u64].to_i32()
+    let lwc: u8 = if AV1_TXFM_DIMS[td + 2u64] != 0u8 { 1u8 } else { 0u8 }
+    let lhc: u8 = if AV1_TXFM_DIMS[td + 3u64] != 0u8 { 1u8 } else { 0u8 }
+    let s = g.uv_b4_stride
+    let cbx = bx >> ss_hor
+    let cby = by >> ss_ver
+    for y in 0..cbh4 {
+        let row = (cby + y).to_u64() * s + cbx.to_u64()
+        let is_top_edge = (y % th) == 0
+        for x in 0..cbw4 {
+            let idx = row + x.to_u64()
+            g.lvl_u[idx] = lv_u
+            g.lvl_v[idx] = lv_v
+            g.tx_lw_uv[idx] = lwc
+            g.tx_lh_uv[idx] = lhc
+            let eb: u8 = (if (x % tw) == 0 { 1u8 } else { 0u8 })
+                | (if is_top_edge { 2u8 } else { 0u8 })
+            g.edge_uv[idx] = g.edge_uv[idx] | eb
+        }
+    }
+}
+
+priv fn decomp_tx_into_grid(
+    mut g: Av1LfGrid,
+    bx: i32,
+    by: i32,
+    end_x: i32,
+    end_y: i32,
+    from: u8,
+    depth: i32,
+    y_off: i32,
+    x_off: i32,
+    tx_mask0: u16,
+    tx_mask1: u16,
+    skip: bool,
+) {
+    let td = from.to_u64() * 8u64
+    let tw = AV1_TXFM_DIMS[td + 0u64].to_i32()
+    let th = AV1_TXFM_DIMS[td + 1u64].to_i32()
+    let is_split = if from == 0u8 || depth > 1 {
+        false
+    } else {
+        let m = if depth == 0 { tx_mask0 } else { tx_mask1 }
+        ((m >> (y_off * 4 + x_off).to_u16()) & 1u16) != 0u16
+    }
+    if is_split {
+        let sub = AV1_TXFM_DIMS[td + 6u64]
+        let htw = tw >> 1
+        let hth = th >> 1
+        decomp_tx_into_grid(mut g, bx, by, end_x, end_y, sub, depth + 1, y_off * 2, x_off * 2, tx_mask0, tx_mask1, skip)
+        if tw >= th {
+            decomp_tx_into_grid(mut g, bx + htw, by, end_x, end_y, sub, depth + 1, y_off * 2, x_off * 2 + 1, tx_mask0, tx_mask1, skip)
+        }
+        if th >= tw {
+            decomp_tx_into_grid(mut g, bx, by + hth, end_x, end_y, sub, depth + 1, y_off * 2 + 1, x_off * 2, tx_mask0, tx_mask1, skip)
+            if tw >= th {
+                decomp_tx_into_grid(mut g, bx + htw, by + hth, end_x, end_y, sub, depth + 1, y_off * 2 + 1, x_off * 2 + 1, tx_mask0, tx_mask1, skip)
+            }
+        }
+    } else {
+        let lwc = av1_imin(2, AV1_TXFM_DIMS[td + 2u64].to_i32()).to_u8()
+        let lhc = av1_imin(2, AV1_TXFM_DIMS[td + 3u64].to_i32()).to_u8()
+        let s = g.b4_stride
+        let ymax = av1_imin(by + th, end_y)
+        let xmax = av1_imin(bx + tw, end_x)
+        for y in by..ymax {
+            let row = y.to_u64() * s
+            for x in bx..xmax {
+                let idx = row + x.to_u64()
+                g.tx_lw_y[idx] = lwc
+                g.tx_lh_y[idx] = lhc
+                if !skip {
+                    let eb: u8 = (if x == bx { 1u8 } else { 0u8 })
+                        | (if y == by { 2u8 } else { 0u8 })
+                    g.edge_y[idx] = g.edge_y[idx] | eb
+                }
+            }
+        }
+    }
+}
+
+pub fn av1_lf_record_inter(
+    mut g: Av1LfGrid,
+    bx: i32,
+    by: i32,
+    iw: i32,
+    ih: i32,
+    skip: bool,
+    bs: u8,
+    max_ytx: u8,
+    tx_mask0: u16,
+    tx_mask1: u16,
+    uvtx: u8,
+    has_chroma: bool,
+    ss_hor: i32,
+    ss_ver: i32,
+    lv_yv: u8,
+    lv_yh: u8,
+    lv_u: u8,
+    lv_v: u8,
+) {
+    let bw4 = av1_imin(iw - bx, AV1_BLOCK_DIMS[bs.to_u64() * 4u64].to_i32())
+    let bh4 = av1_imin(ih - by, AV1_BLOCK_DIMS[bs.to_u64() * 4u64 + 1u64].to_i32())
+    if bw4 > 0 && bh4 > 0 {
+        let s = g.b4_stride
+        for y in 0..bh4 {
+            let row = (by + y).to_u64() * s + bx.to_u64()
+            for x in 0..bw4 {
+                g.lvl_y_v[row + x.to_u64()] = lv_yv
+                g.lvl_y_h[row + x.to_u64()] = lv_yh
+            }
+            g.edge_y[row] = g.edge_y[row] | 1u8
+        }
+        let top_row = by.to_u64() * s + bx.to_u64()
+        for x in 0..bw4.to_u64() {
+            g.edge_y[top_row + x] = g.edge_y[top_row + x] | 2u8
+        }
+        let td = max_ytx.to_u64() * 8u64
+        let mtw = AV1_TXFM_DIMS[td + 0u64].to_i32()
+        let mth = AV1_TXFM_DIMS[td + 1u64].to_i32()
+        let y_off: i32 = 0
+        let y: i32 = 0
+        while y < bh4 {
+            let x_off: i32 = 0
+            let x: i32 = 0
+            while x < bw4 {
+                decomp_tx_into_grid(mut g, bx + x, by + y, bx + bw4, by + bh4, max_ytx, 0, y_off, x_off, tx_mask0, tx_mask1, skip)
+                x += mtw
+                x_off += 1
+            }
+            y += mth
+            y_off += 1
+        }
+    }
+    if !has_chroma { return }
+    let cbw4 = av1_imin(((iw + ss_hor) >> ss_hor) - (bx >> ss_hor), (AV1_BLOCK_DIMS[bs.to_u64() * 4u64].to_i32() + ss_hor) >> ss_hor)
+    let cbh4 = av1_imin(((ih + ss_ver) >> ss_ver) - (by >> ss_ver), (AV1_BLOCK_DIMS[bs.to_u64() * 4u64 + 1u64].to_i32() + ss_ver) >> ss_ver)
+    if cbw4 <= 0 || cbh4 <= 0 { return }
+    let td = uvtx.to_u64() * 8u64
+    let tw = AV1_TXFM_DIMS[td + 0u64].to_i32()
+    let th = AV1_TXFM_DIMS[td + 1u64].to_i32()
+    let lwc: u8 = if AV1_TXFM_DIMS[td + 2u64] != 0u8 { 1u8 } else { 0u8 }
+    let lhc: u8 = if AV1_TXFM_DIMS[td + 3u64] != 0u8 { 1u8 } else { 0u8 }
+    let s = g.uv_b4_stride
+    let cbx = bx >> ss_hor
+    let cby = by >> ss_ver
+    for y in 0..cbh4 {
+        let row = (cby + y).to_u64() * s + cbx.to_u64()
+        let is_top_edge = if skip { y == 0 } else { (y % th) == 0 }
+        for x in 0..cbw4 {
+            let idx = row + x.to_u64()
+            g.lvl_u[idx] = lv_u
+            g.lvl_v[idx] = lv_v
+            g.tx_lw_uv[idx] = lwc
+            g.tx_lh_uv[idx] = lhc
+            let is_left_edge = if skip { x == 0 } else { (x % tw) == 0 }
+            let eb: u8 = (if is_left_edge { 1u8 } else { 0u8 })
+                | (if is_top_edge { 2u8 } else { 0u8 })
+            g.edge_uv[idx] = g.edge_uv[idx] | eb
+        }
+    }
+}
+
+pub fn av1_apply_loopfilter(
+    mut py: Vec<u16>,
+    mut pu: Vec<u16>,
+    mut pv: Vec<u16>,
+    y_stride: u64,
+    uv_stride: u64,
+    w4: i32,
+    h4: i32,
+    has_chroma: bool,
+    ss_hor: i32,
+    ss_ver: i32,
+    hdr: Av1FrameHdr,
+    g: Av1LfGrid,
+    bitdepth: i32,
+    bd_max: i32,
+) {
+    if hdr.lf_level_y0 == 0 && hdr.lf_level_y1 == 0 { return }
+    let lut = av1_calc_eih(hdr.lf_sharpness)
+    let ys = g.b4_stride
+
+    // 1. Luma vertical edges (x = 1..w4-1)
+    for y in 0..h4 {
+        let row = y.to_u64() * ys
+        for x in 1..w4 {
+            let idx = row + x.to_u64()
+            if (g.edge_y[idx] & 1u8) == 0u8 { continue }
+            let lv = if g.lvl_y_v[idx] != 0u8 { g.lvl_y_v[idx] } else { g.lvl_y_v[idx - 1u64] }
+            if lv == 0u8 { continue }
+            let wd_idx = av1_imin(g.tx_lw_y[idx].to_i32(), g.tx_lw_y[idx - 1u64].to_i32())
+            let wd = 4 << wd_idx
+            let lvu = lv.to_u64()
+            let px_off = (y * 4).to_u64() * y_stride + (x * 4).to_u64()
+            loop_filter_edge(mut py, px_off, lut.e[lvu].to_i32(), lut.i[lvu].to_i32(), (lv >> 4u8).to_i32(), y_stride, 1u64, wd, bitdepth, bd_max)
+        }
+    }
+    // 2. Luma horizontal edges (y = 1..h4-1)
+    for y in 1..h4 {
+        let row = y.to_u64() * ys
+        let prev = (y - 1).to_u64() * ys
+        for x in 0..w4 {
+            let idx = row + x.to_u64()
+            if (g.edge_y[idx] & 2u8) == 0u8 { continue }
+            let lv = if g.lvl_y_h[idx] != 0u8 { g.lvl_y_h[idx] } else { g.lvl_y_h[prev + x.to_u64()] }
+            if lv == 0u8 { continue }
+            let wd_idx = av1_imin(g.tx_lh_y[idx].to_i32(), g.tx_lh_y[prev + x.to_u64()].to_i32())
+            let wd = 4 << wd_idx
+            let lvu = lv.to_u64()
+            let px_off = (y * 4).to_u64() * y_stride + (x * 4).to_u64()
+            loop_filter_edge(mut py, px_off, lut.e[lvu].to_i32(), lut.i[lvu].to_i32(), (lv >> 4u8).to_i32(), 1u64, y_stride, wd, bitdepth, bd_max)
+        }
+    }
+
+    if !has_chroma || (hdr.lf_level_u == 0 && hdr.lf_level_v == 0) { return }
+    let uv_w4 = (w4 + ss_hor) >> ss_hor
+    let uv_h4 = (h4 + ss_ver) >> ss_ver
+    let uvs = g.uv_b4_stride
+
+    // 3. Chroma vertical edges
+    for y in 0..uv_h4 {
+        let row = y.to_u64() * uvs
+        for x in 1..uv_w4 {
+            let idx = row + x.to_u64()
+            if (g.edge_uv[idx] & 1u8) == 0u8 { continue }
+            let wd = 4 + 2 * av1_imin(g.tx_lw_uv[idx].to_i32(), g.tx_lw_uv[idx - 1u64].to_i32())
+            let px_off = (y * 4).to_u64() * uv_stride + (x * 4).to_u64()
+            if hdr.lf_level_u != 0 {
+                let lu = if g.lvl_u[idx] != 0u8 { g.lvl_u[idx] } else { g.lvl_u[idx - 1u64] }
+                if lu != 0u8 {
+                    let lvu = lu.to_u64()
+                    loop_filter_edge(mut pu, px_off, lut.e[lvu].to_i32(), lut.i[lvu].to_i32(), (lu >> 4u8).to_i32(), uv_stride, 1u64, wd, bitdepth, bd_max)
+                }
+            }
+            if hdr.lf_level_v != 0 {
+                let lv = if g.lvl_v[idx] != 0u8 { g.lvl_v[idx] } else { g.lvl_v[idx - 1u64] }
+                if lv != 0u8 {
+                    let lvu = lv.to_u64()
+                    loop_filter_edge(mut pv, px_off, lut.e[lvu].to_i32(), lut.i[lvu].to_i32(), (lv >> 4u8).to_i32(), uv_stride, 1u64, wd, bitdepth, bd_max)
+                }
+            }
+        }
+    }
+    // 4. Chroma horizontal edges
+    for y in 1..uv_h4 {
+        let row = y.to_u64() * uvs
+        let prev = (y - 1).to_u64() * uvs
+        for x in 0..uv_w4 {
+            let idx = row + x.to_u64()
+            if (g.edge_uv[idx] & 2u8) == 0u8 { continue }
+            let wd = 4 + 2 * av1_imin(g.tx_lh_uv[idx].to_i32(), g.tx_lh_uv[prev + x.to_u64()].to_i32())
+            let px_off = (y * 4).to_u64() * uv_stride + (x * 4).to_u64()
+            if hdr.lf_level_u != 0 {
+                let lu = if g.lvl_u[idx] != 0u8 { g.lvl_u[idx] } else { g.lvl_u[prev + x.to_u64()] }
+                if lu != 0u8 {
+                    let lvu = lu.to_u64()
+                    loop_filter_edge(mut pu, px_off, lut.e[lvu].to_i32(), lut.i[lvu].to_i32(), (lu >> 4u8).to_i32(), 1u64, uv_stride, wd, bitdepth, bd_max)
+                }
+            }
+            if hdr.lf_level_v != 0 {
+                let lv = if g.lvl_v[idx] != 0u8 { g.lvl_v[idx] } else { g.lvl_v[prev + x.to_u64()] }
+                if lv != 0u8 {
+                    let lvu = lv.to_u64()
+                    loop_filter_edge(mut pv, px_off, lut.e[lvu].to_i32(), lut.i[lvu].to_i32(), (lv >> 4u8).to_i32(), 1u64, uv_stride, wd, bitdepth, bd_max)
+                }
+            }
+        }
+    }
+}
+
+// ============================================================
+// 2. CDEF (Constrained Directional Enhancement Filter)
+// ============================================================
+
+const CDEF_DIV_TBL: [u32; 7] = [840u32, 420u32, 280u32, 210u32, 168u32, 140u32, 120u32]
+const CDEF_UV_DIR_422: [i32; 8] = [7, 0, 2, 4, 5, 6, 6, 6]
+
+priv fn cdef_find_dir(img: Vec<u16>, off: u64, stride: u64, bd8: i32) -> (i32, u32) {
+    let hv0: [i32; 8] = [0; 8]
+    let hv1: [i32; 8] = [0; 8]
+    let d0: [i32; 15] = [0; 15]
+    let d1: [i32; 15] = [0; 15]
+    let a0: [i32; 11] = [0; 11]
+    let a1: [i32; 11] = [0; 11]
+    let a2: [i32; 11] = [0; 11]
+    let a3: [i32; 11] = [0; 11]
+
+    for y in 0i32..8i32 {
+        let row = off + y.to_u64() * stride
+        for x in 0i32..8i32 {
+            let px = (img[row + x.to_u64()].to_i32() >> bd8) - 128
+            d0[(y + x).to_u64()] += px
+            a0[(y + (x >> 1)).to_u64()] += px
+            hv0[y.to_u64()] += px
+            a1[(3 + y - (x >> 1)).to_u64()] += px
+            d1[(7 + y - x).to_u64()] += px
+            a2[(3 - (y >> 1) + x).to_u64()] += px
+            hv1[x.to_u64()] += px
+            a3[((y >> 1) + x).to_u64()] += px
+        }
+    }
+
+    let cost: [u32; 8] = [0u32; 8]
+    for n in 0u64..8u64 {
+        cost[2] += (hv0[n] * hv0[n]).to_u32()
+        cost[6] += (hv1[n] * hv1[n]).to_u32()
+    }
+    cost[2] = cost[2] * 105u32
+    cost[6] = cost[6] * 105u32
+
+    for n in 0u64..7u64 {
+        let d = CDEF_DIV_TBL[n]
+        cost[0] += ((d0[n] * d0[n] + d0[14u64 - n] * d0[14u64 - n]).to_u32()) * d
+        cost[4] += ((d1[n] * d1[n] + d1[14u64 - n] * d1[14u64 - n]).to_u32()) * d
+    }
+    cost[0] += (d0[7] * d0[7]).to_u32() * 105u32
+    cost[4] += (d1[7] * d1[7]).to_u32() * 105u32
+
+    for m in 0u64..5u64 {
+        cost[1] += (a0[3u64 + m] * a0[3u64 + m]).to_u32()
+        cost[3] += (a1[3u64 + m] * a1[3u64 + m]).to_u32()
+        cost[5] += (a2[3u64 + m] * a2[3u64 + m]).to_u32()
+        cost[7] += (a3[3u64 + m] * a3[3u64 + m]).to_u32()
+    }
+    cost[1] = cost[1] * 105u32
+    cost[3] = cost[3] * 105u32
+    cost[5] = cost[5] * 105u32
+    cost[7] = cost[7] * 105u32
+    for m in 0u64..3u64 {
+        let d = CDEF_DIV_TBL[2u64 * m + 1u64]
+        cost[1] += ((a0[m] * a0[m] + a0[10u64 - m] * a0[10u64 - m]).to_u32()) * d
+        cost[3] += ((a1[m] * a1[m] + a1[10u64 - m] * a1[10u64 - m]).to_u32()) * d
+        cost[5] += ((a2[m] * a2[m] + a2[10u64 - m] * a2[10u64 - m]).to_u32()) * d
+        cost[7] += ((a3[m] * a3[m] + a3[10u64 - m] * a3[10u64 - m]).to_u32()) * d
+    }
+
+    let best_dir: i32 = 0
+    let best_cost = cost[0]
+    for n in 1u64..8u64 {
+        if cost[n] > best_cost {
+            best_cost = cost[n]
+            best_dir = n.to_i32()
+        }
+    }
+    let variance = (best_cost - cost[(best_dir ^ 4).to_u64()]) >> 10u32
+    return (best_dir, variance)
+}
+
+@inline(always)
+priv fn cdef_constrain(diff: i32, thresh: i32, shift: i32) -> i32 {
+    let ad = av1_iabs(diff)
+    return av1_apply_sign(av1_imin(ad, av1_imax(0, thresh - (ad >> shift))), diff)
+}
+
+priv fn cdef_filter_block(
+    mut dst: Vec<u16>,
+    src: Vec<u16>,
+    stride: u64,
+    x0: i32,
+    y0: i32,
+    bw: i32,
+    bh: i32,
+    fw: i32,
+    fh: i32,
+    pri: i32,
+    sec: i32,
+    dir: i32,
+    damping: i32,
+    bd8: i32,
+) {
+    // 12x12 temp buffer; invalid pixels marked -32768
+    let tmp: [i32; 144] = [-32768; 144]
+    for dy in -2i32..(bh + 2) {
+        let yy = y0 + dy
+        if yy < 0 || yy >= fh { continue }
+        let srow = yy.to_u64() * stride
+        let trow = (dy + 2).to_u64() * 12u64
+        for dx in -2i32..(bw + 2) {
+            let xx = x0 + dx
+            if xx < 0 || xx >= fw { continue }
+            tmp[trow + (dx + 2).to_u64()] = src[srow + xx.to_u64()].to_i32()
+        }
+    }
+
+    let pri_tap = 4 - ((pri >> bd8) & 1)
+    let pri_shift = if pri > 0 { av1_imax(0, damping - av1_ulog2(pri.to_u32())) } else { 0 }
+    let sec_shift = if sec > 0 { av1_imax(0, damping - av1_ulog2(sec.to_u32())) } else { 0 }
+
+    for y in 0i32..bh {
+        let drow = (y0 + y).to_u64() * stride + x0.to_u64()
+        let tbase = (y + 2) * 12 + 2
+        for x in 0i32..bw {
+            let px = tmp[(tbase + x).to_u64()]
+            let sum: i32 = 0
+            let mn = px
+            let mx = px
+            let ptap = pri_tap
+            for k in 0u64..2u64 {
+                if pri > 0 {
+                    let o1 = AV1_CDEF_DIRS[(dir + 2).to_u64() * 2u64 + k].to_i32()
+                    let p0 = tmp[(tbase + x + o1).to_u64()]
+                    let p1 = tmp[(tbase + x - o1).to_u64()]
+                    if p0 != -32768 {
+                        sum += ptap * cdef_constrain(p0 - px, pri, pri_shift)
+                        if p0 < mn { mn = p0 }
+                        if p0 > mx { mx = p0 }
+                    }
+                    if p1 != -32768 {
+                        sum += ptap * cdef_constrain(p1 - px, pri, pri_shift)
+                        if p1 < mn { mn = p1 }
+                        if p1 > mx { mx = p1 }
+                    }
+                    ptap = (ptap & 3) | 2
+                }
+                if sec > 0 {
+                    let o2 = AV1_CDEF_DIRS[(dir + 4).to_u64() * 2u64 + k].to_i32()
+                    let o3 = AV1_CDEF_DIRS[dir.to_u64() * 2u64 + k].to_i32()
+                    let stap = 2 - k.to_i32()
+                    let s0 = tmp[(tbase + x + o2).to_u64()]
+                    let s1 = tmp[(tbase + x - o2).to_u64()]
+                    let s2 = tmp[(tbase + x + o3).to_u64()]
+                    let s3 = tmp[(tbase + x - o3).to_u64()]
+                    if s0 != -32768 {
+                        sum += stap * cdef_constrain(s0 - px, sec, sec_shift)
+                        if s0 < mn { mn = s0 }
+                        if s0 > mx { mx = s0 }
+                    }
+                    if s1 != -32768 {
+                        sum += stap * cdef_constrain(s1 - px, sec, sec_shift)
+                        if s1 < mn { mn = s1 }
+                        if s1 > mx { mx = s1 }
+                    }
+                    if s2 != -32768 {
+                        sum += stap * cdef_constrain(s2 - px, sec, sec_shift)
+                        if s2 < mn { mn = s2 }
+                        if s2 > mx { mx = s2 }
+                    }
+                    if s3 != -32768 {
+                        sum += stap * cdef_constrain(s3 - px, sec, sec_shift)
+                        if s3 < mn { mn = s3 }
+                        if s3 > mx { mx = s3 }
+                    }
+                }
+            }
+            let delta = (sum - (if sum < 0 { 1 } else { 0 }) + 8) >> 4
+            let res = if pri > 0 && sec > 0 {
+                av1_iclip(px + delta, mn, mx)
+            } else {
+                px + delta
+            }
+            dst[drow + x.to_u64()] = res.to_u16()
+        }
+    }
+}
+
+pub fn av1_apply_cdef(
+    mut py: Vec<u16>,
+    mut pu: Vec<u16>,
+    mut pv: Vec<u16>,
+    src_y: Vec<u16>,
+    src_u: Vec<u16>,
+    src_v: Vec<u16>,
+    y_stride: u64,
+    uv_stride: u64,
+    bw4: i32,
+    bh4: i32,
+    layout: u8,
+    hdr: Av1FrameHdr,
+    cdef_idx_grid: Vec<i8>,  // per 64x64 block: [sb64y * sb64w + sb64x]
+    sb64w: i32,
+    noskip_8x8: Vec<u8>,     // per 8x8 block: [by8 * bw8 + bx8], != 0 if any 4x4 inside is non-skip
+    bw8: i32,
+    bitdepth: i32,
+) {
+    let bd8 = bitdepth - 8
+    let damping = hdr.cdef_damping + bd8
+    let ss_ver = if layout == AV1_LAYOUT_I420 { 1 } else { 0 }
+    let ss_hor = if layout != AV1_LAYOUT_I444 { 1 } else { 0 }
+    let has_chroma = layout != AV1_LAYOUT_I400
+    let fw_y = bw4 * 4
+    let fh_y = bh4 * 4
+    let fw_uv = fw_y >> ss_hor
+    let fh_uv = fh_y >> ss_ver
+    let cbw = 8 >> ss_hor
+    let cbh = 8 >> ss_ver
+    let bh8 = bh4 >> 1
+
+    for by8 in 0..bh8 {
+        let sb64y = by8 >> 3
+        for bx8 in 0..bw8 {
+            if noskip_8x8[by8.to_u64() * bw8.to_u64() + bx8.to_u64()] == 0u8 { continue }
+            let sb64x = bx8 >> 3
+            let cidx = cdef_idx_grid[sb64y.to_u64() * sb64w.to_u64() + sb64x.to_u64()].to_i32()
+            if cidx < 0 { continue }
+            let y_lvl = hdr.cdef_y_strength[cidx.to_u64()].to_i32()
+            let uv_lvl = if has_chroma { hdr.cdef_uv_strength[cidx.to_u64()].to_i32() } else { 0 }
+            if y_lvl == 0 && uv_lvl == 0 { continue }
+
+            let y_pri = (y_lvl >> 2) << bd8
+            let y_sec_raw = y_lvl & 3
+            let y_sec = (y_sec_raw + if y_sec_raw == 3 { 1 } else { 0 }) << bd8
+
+            let uv_pri = (uv_lvl >> 2) << bd8
+            let uv_sec_raw = uv_lvl & 3
+            let uv_sec = (uv_sec_raw + if uv_sec_raw == 3 { 1 } else { 0 }) << bd8
+
+            let x_y = bx8 * 8
+            let y_y = by8 * 8
+            let dir: i32 = 0
+            let variance: u32 = 0u32
+            if y_pri > 0 || uv_pri > 0 {
+                let (d, v) = cdef_find_dir(src_y, y_y.to_u64() * y_stride + x_y.to_u64(), y_stride, bd8)
+                dir = d
+                variance = v
+            }
+            if y_lvl > 0 {
+                let adj_pri = if y_pri > 0 {
+                    if variance == 0u32 {
+                        0
+                    } else {
+                        let i = if (variance >> 6u32) != 0u32 {
+                            av1_imin(av1_ulog2(variance >> 6u32), 12)
+                        } else {
+                            0
+                        }
+                        (y_pri * (4 + i) + 8) >> 4
+                    }
+                } else {
+                    0
+                }
+                if adj_pri > 0 || y_sec > 0 {
+                    cdef_filter_block(mut py, src_y, y_stride, x_y, y_y, 8, 8, fw_y, fh_y, adj_pri, y_sec, if y_pri > 0 { dir } else { 0 }, damping, bd8)
+                }
+            }
+            if uv_lvl > 0 {
+                let uvdir = if uv_pri > 0 {
+                    if layout == AV1_LAYOUT_I422 { CDEF_UV_DIR_422[dir.to_u64()] } else { dir }
+                } else {
+                    0
+                }
+                let x_uv = x_y >> ss_hor
+                let y_uv = y_y >> ss_ver
+                cdef_filter_block(mut pu, src_u, uv_stride, x_uv, y_uv, cbw, cbh, fw_uv, fh_uv, uv_pri, uv_sec, uvdir, damping - 1, bd8)
+                cdef_filter_block(mut pv, src_v, uv_stride, x_uv, y_uv, cbw, cbh, fw_uv, fh_uv, uv_pri, uv_sec, uvdir, damping - 1, bd8)
+            }
+        }
+    }
+}
+
+// ============================================================
+// 3. Loop Restoration (Wiener 7x7 + Self-Guided SGR)
+// ============================================================
+
+@derive(Copy)
+pub struct Av1LrUnit {
+    pub lr_type: u8, // 0=NONE, 2=WIENER, 3+=SGR (idx = lr_type - 3)
+    pub fh0: i8,
+    pub fh1: i8,
+    pub fh2: i8,
+    pub fv0: i8,
+    pub fv1: i8,
+    pub fv2: i8,
+    pub sgr_w0: i8,
+    pub sgr_w1: i8,
+}
+
+pub fn av1_lr_unit_none() -> Av1LrUnit {
+    return Av1LrUnit {
+        lr_type: 0u8, fh0: 0i8, fh1: 0i8, fh2: 0i8,
+        fv0: 0i8, fv1: 0i8, fv2: 0i8, sgr_w0: 0i8, sgr_w1: 0i8,
+    }
+}
+
+@inline(always)
+priv fn lr_fetch_px(
+    pre_lr: Vec<u16>,
+    lpf: Vec<u16>,
+    stride: u64,
+    x: i32,
+    y: i32,
+    y0: i32,
+    y1: i32,
+    y_min: i32,
+    y_max: i32,
+    fw: i32,
+    fh: i32,
+) -> i32 {
+    let cx = av1_iclip(x, 0, fw - 1).to_u64()
+    let cy = av1_iclip(y, y_min, y_max)
+    if cy < y0 || cy >= y1 {
+        let ly = av1_iclip(cy, 0, fh - 1).to_u64()
+        return lpf[ly * stride + cx].to_i32()
+    }
+    return pre_lr[cy.to_u64() * stride + cx].to_i32()
+}
+
+priv fn lr_stripe_wiener(
+    mut dst: Vec<u16>,
+    pre_lr: Vec<u16>,
+    lpf: Vec<u16>,
+    stride: u64,
+    x0: i32,
+    y0: i32,
+    uw: i32,
+    sh: i32,
+    fw: i32,
+    fh: i32,
+    have_top: bool,
+    have_bot: bool,
+    u: Av1LrUnit,
+    bitdepth: i32,
+    bd_max: i32,
+) {
+    let y1 = y0 + sh
+    let y_min = if have_top { y0 - 2 } else { y0 }
+    let y_max = if have_bot { y1 + 1 } else { y1 - 1 }
+
+    let fh_tap: [i32; 7] = [
+        u.fh0.to_i32(), u.fh1.to_i32(), u.fh2.to_i32(),
+        128 - 2 * (u.fh0.to_i32() + u.fh1.to_i32() + u.fh2.to_i32()),
+        u.fh2.to_i32(), u.fh1.to_i32(), u.fh0.to_i32(),
+    ]
+    let fv_tap: [i32; 7] = [
+        u.fv0.to_i32(), u.fv1.to_i32(), u.fv2.to_i32(),
+        128 - 2 * (u.fv0.to_i32() + u.fv1.to_i32() + u.fv2.to_i32()),
+        u.fv2.to_i32(), u.fv1.to_i32(), u.fv0.to_i32(),
+    ]
+
+    let rb_h = 3 + if bitdepth == 12 { 2 } else { 0 }
+    let roff_h = 1 << (rb_h - 1)
+    let clip_h = (1 << (bitdepth + 1 + 7 - rb_h)) - 1
+    let off_h = 1 << (bitdepth + 6)
+    let rb_v = 11 - if bitdepth == 12 { 2 } else { 0 }
+    let roff_v = 1 << (rb_v - 1)
+    let off_v = 1 << (bitdepth + rb_v - 1)
+
+    let total_rows = sh + 6
+    let uwu = uw.to_u64()
+    let hor: Vec<i32> = Vec.filled(total_rows.to_u64() * uwu, 0)
+    for r in 0..total_rows {
+        let yy = y0 + r - 3
+        let hrow = r.to_u64() * uwu
+        for x in 0..uw {
+            let s = off_h
+            for k in 0i32..7i32 {
+                let px = lr_fetch_px(pre_lr, lpf, stride, x0 + x + k - 3, yy, y0, y1, y_min, y_max, fw, fh)
+                s += px * fh_tap[k.to_u64()]
+            }
+            hor[hrow + x.to_u64()] = av1_iclip((s + roff_h) >> rb_h, 0, clip_h)
+        }
+    }
+    for r in 0..sh {
+        let drow = (y0 + r).to_u64() * stride + x0.to_u64()
+        for x in 0..uw.to_u64() {
+            let s = -off_v
+            for k in 0i32..7i32 {
+                s += hor[(r + k).to_u64() * uwu + x] * fv_tap[k.to_u64()]
+            }
+            dst[drow + x] = av1_iclip((s + roff_v) >> rb_v, 0, bd_max).to_u16()
+        }
+    }
+}
+
+priv fn sgr_box_row_ab(
+    pre_lr: Vec<u16>,
+    lpf: Vec<u16>,
+    stride: u64,
+    x0: i32,
+    r_y: i32,
+    y0: i32,
+    y1: i32,
+    y_min: i32,
+    y_max: i32,
+    uw: i32,
+    fw: i32,
+    fh: i32,
+    rad: i32, // 1 for 3x3, 2 for 5x5
+    s_param: i32,
+    n_cnt: i32,
+    one_by_x: i64,
+    bd8: i32,
+    mut out_a: Vec<i32>,
+    mut out_b: Vec<i32>,
+    out_off: u64,
+) {
+    let sh_sq = 2 * bd8
+    let rnd_sq = if sh_sq > 0 { 1 << (sh_sq - 1) } else { 0 }
+    let rnd_s = if bd8 > 0 { 1 << (bd8 - 1) } else { 0 }
+    let n_u = (uw + 2).to_u64()
+    for i in 0..n_u {
+        let cx = x0 + i.to_i32() - 1
+        let sum: i32 = 0
+        let sumsq: i32 = 0
+        for dy in -rad..=rad {
+            for dx in -rad..=rad {
+                let p = lr_fetch_px(pre_lr, lpf, stride, cx + dx, r_y + dy, y0, y1, y_min, y_max, fw, fh)
+                sum += p
+                sumsq += p * p
+            }
+        }
+        let a = (sumsq + rnd_sq) >> sh_sq
+        let b = (sum + rnd_s) >> bd8
+        let p_val = av1_imax(a * n_cnt - b * b, 0).to_i64()
+        let z = ((p_val * s_param.to_i64() + 524288i64) >> 20i64).to_i32()
+        let x = AV1_SGR_X_BY_X[av1_imin(z, 255).to_u64()].to_i64()
+        out_a[out_off + i] = ((x * sum.to_i64() * one_by_x + 2048i64) >> 12i64).to_i32()
+        out_b[out_off + i] = x.to_i32()
+    }
+}
+
+priv fn lr_stripe_sgr(
+    mut dst: Vec<u16>,
+    pre_lr: Vec<u16>,
+    lpf: Vec<u16>,
+    stride: u64,
+    x0: i32,
+    y0: i32,
+    uw: i32,
+    sh: i32,
+    fw: i32,
+    fh: i32,
+    have_top: bool,
+    have_bot: bool,
+    u: Av1LrUnit,
+    bitdepth: i32,
+    bd_max: i32,
+) {
+    let sgr_idx = (u.lr_type - 3u8).to_u64()
+    let s0 = AV1_SGR_PARAMS[sgr_idx * 2u64 + 0u64].to_i32()
+    let s1 = AV1_SGR_PARAMS[sgr_idx * 2u64 + 1u64].to_i32()
+    let w0 = u.sgr_w0.to_i32()
+    let w1 = 128 - (u.sgr_w0.to_i32() + u.sgr_w1.to_i32())
+    let bd8 = bitdepth - 8
+    let y1 = y0 + sh
+    let y_min = if have_top { y0 - 2 } else { y0 }
+    let y_max = if have_bot { y1 + 1 } else { y1 - 1 }
+    let uwu = uw.to_u64()
+    let row_len = (uw + 2).to_u64()
+
+    let t5: Vec<i32> = Vec.filled(sh.to_u64() * uwu, 0)
+    let t3: Vec<i32> = Vec.filled(sh.to_u64() * uwu, 0)
+
+    if s0 != 0 {
+        let n_odd = ((sh + 1) / 2 + 1).to_u64()
+        let a5: Vec<i32> = Vec.filled(n_odd * row_len, 0)
+        let b5: Vec<i32> = Vec.filled(n_odd * row_len, 0)
+        for k in 0..n_odd {
+            let ry = y0 + k.to_i32() * 2 - 1
+            sgr_box_row_ab(pre_lr, lpf, stride, x0, ry, y0, y1, y_min, y_max, uw, fw, fh, 2, s0, 25, 164i64, bd8, mut a5, mut b5, k * row_len)
+        }
+        for r in 0..sh {
+            let sr = (y0 + r).to_u64() * stride + x0.to_u64()
+            let tr = r.to_u64() * uwu
+            if (r & 1) == 0 {
+                let k0 = (r >> 1).to_u64() * row_len
+                let k1 = ((r >> 1) + 1).to_u64() * row_len
+                for i in 0..uwu {
+                    let c = i + 1u64
+                    let a = (b5[k0 + c] + b5[k1 + c]) * 6
+                        + (b5[k0 + c - 1u64] + b5[k1 + c - 1u64] + b5[k0 + c + 1u64] + b5[k1 + c + 1u64]) * 5
+                    let b = (a5[k0 + c] + a5[k1 + c]) * 6
+                        + (a5[k0 + c - 1u64] + a5[k1 + c - 1u64] + a5[k0 + c + 1u64] + a5[k1 + c + 1u64]) * 5
+                    t5[tr + i] = (b - a * pre_lr[sr + i].to_i32() + 256) >> 9
+                }
+            } else {
+                let k1 = ((r >> 1) + 1).to_u64() * row_len
+                for i in 0..uwu {
+                    let c = i + 1u64
+                    let a = b5[k1 + c] * 6 + (b5[k1 + c - 1u64] + b5[k1 + c + 1u64]) * 5
+                    let b = a5[k1 + c] * 6 + (a5[k1 + c - 1u64] + a5[k1 + c + 1u64]) * 5
+                    t5[tr + i] = (b - a * pre_lr[sr + i].to_i32() + 128) >> 8
+                }
+            }
+        }
+    }
+
+    if s1 != 0 {
+        let n_all = (sh + 2).to_u64()
+        let a3: Vec<i32> = Vec.filled(n_all * row_len, 0)
+        let b3: Vec<i32> = Vec.filled(n_all * row_len, 0)
+        for k in 0..n_all {
+            let ry = y0 + k.to_i32() - 1
+            sgr_box_row_ab(pre_lr, lpf, stride, x0, ry, y0, y1, y_min, y_max, uw, fw, fh, 1, s1, 9, 455i64, bd8, mut a3, mut b3, k * row_len)
+        }
+        for r in 0..sh {
+            let sr = (y0 + r).to_u64() * stride + x0.to_u64()
+            let tr = r.to_u64() * uwu
+            let k0 = r.to_u64() * row_len
+            let k1 = (r + 1).to_u64() * row_len
+            let k2 = (r + 2).to_u64() * row_len
+            for i in 0..uwu {
+                let c = i + 1u64
+                let a = (b3[k1 + c] + b3[k1 + c - 1u64] + b3[k1 + c + 1u64] + b3[k0 + c] + b3[k2 + c]) * 4
+                    + (b3[k0 + c - 1u64] + b3[k2 + c - 1u64] + b3[k0 + c + 1u64] + b3[k2 + c + 1u64]) * 3
+                let b = (a3[k1 + c] + a3[k1 + c - 1u64] + a3[k1 + c + 1u64] + a3[k0 + c] + a3[k2 + c]) * 4
+                    + (a3[k0 + c - 1u64] + a3[k2 + c - 1u64] + a3[k0 + c + 1u64] + a3[k2 + c + 1u64]) * 3
+                t3[tr + i] = (b - a * pre_lr[sr + i].to_i32() + 256) >> 9
+            }
+        }
+    }
+
+    for r in 0..sh {
+        let dr = (y0 + r).to_u64() * stride + x0.to_u64()
+        let tr = r.to_u64() * uwu
+        for i in 0..uwu {
+            let v = (if s0 != 0 { w0 * t5[tr + i] } else { 0 })
+                + (if s1 != 0 { w1 * t3[tr + i] } else { 0 })
+            dst[dr + i] = av1_iclip(dst[dr + i].to_i32() + ((v + 1024) >> 11), 0, bd_max).to_u16()
+        }
+    }
+}
+
+// lr_units: [((sby128 * sr_sb128w + sbx128) * 3 + plane) * 4 + unit_idx]
+pub fn av1_apply_lr_plane(
+    mut dst: Vec<u16>,
+    pre_lr: Vec<u16>,
+    lpf: Vec<u16>,
+    stride: u64,
+    fw: i32,
+    fh: i32,
+    plane: i32,
+    ss_hor: i32,
+    ss_ver: i32,
+    hdr: Av1FrameHdr,
+    lr_units: Vec<Av1LrUnit>,
+    sr_sb128w: i32,
+    bitdepth: i32,
+    bd_max: i32,
+) {
+    if hdr.lr_type[plane.to_u64()] == AV1_RESTORE_NONE { return }
+    let unit_size = 1 << hdr.lr_unit_size[if plane > 0 { 1 } else { 0 }]
+    let half_us = unit_size >> 1
+    let max_us = unit_size + half_us
+    let shift_hor = 7 - ss_hor
+
+    let y: i32 = 0
+    while y < fh {
+        let stripe_h = av1_imin((64 - if y == 0 { 8 } else { 0 }) >> ss_ver, fh - y)
+        let row_y = y + if y > 0 { 8 >> ss_ver } else { 0 }
+        let aligned_y = row_y & -(unit_size)
+        if aligned_y > 0 && aligned_y + half_us > fh {
+            aligned_y -= unit_size
+        }
+        let ay_luma = aligned_y << ss_ver
+        let sb_row_idx = (ay_luma >> 7) * sr_sb128w
+        let u_y_idx = ((ay_luma >> 6) & 1) << 1
+        let have_top = y > 0
+        let have_bot = y + stripe_h < fh
+
+        let x: i32 = 0
+        while x < fw {
+            let uw = if x + max_us <= fw { unit_size } else { fw - x }
+            let u_idx = u_y_idx + ((x >> (shift_hor - 1)) & 1)
+            let sb_idx = sb_row_idx + (x >> shift_hor)
+            let lu = lr_units[((sb_idx * 3 + plane) * 4 + u_idx).to_u64()]
+            if lu.lr_type == AV1_RESTORE_WIENER {
+                lr_stripe_wiener(mut dst, pre_lr, lpf, stride, x, y, uw, stripe_h, fw, fh, have_top, have_bot, lu, bitdepth, bd_max)
+            } else if lu.lr_type >= AV1_RESTORE_SGRPROJ {
+                lr_stripe_sgr(mut dst, pre_lr, lpf, stride, x, y, uw, stripe_h, fw, fh, have_top, have_bot, lu, bitdepth, bd_max)
+            }
+            x += uw
+        }
+        y += stripe_h
+    }
+}
+
+// ============================================================
+// 4. Film Grain Synthesis (dav1d/src/filmgrain_tmpl.c & fg_apply_tmpl.c)
+// ============================================================
+
+const FG_GRAIN_W: i32 = 82
+const FG_GRAIN_H: i32 = 73
+const FG_SUB_W: i32 = 44
+const FG_SUB_H: i32 = 38
+
+@inline(always)
+priv fn fg_rand(bits: i32, mut state: u32) -> i32 {
+    let r = state
+    let bit = ((r >> 0u32) ^ (r >> 1u32) ^ (r >> 3u32) ^ (r >> 12u32)) & 1u32
+    state = (r >> 1u32) | (bit << 15u32)
+    return ((state >> (16 - bits).to_u32()) & ((1u32 << bits.to_u32()) - 1u32)).to_i32()
+}
+
+@inline(always)
+priv fn fg_round2(x: i32, sh: i32) -> i32 {
+    return (x + ((1 << sh) >> 1)) >> sh
+}
+
+priv fn fg_gen_scaling(bitdepth: i32, vals: [u8; 14], scales: [u8; 14], num: i32) -> Vec<u8> {
+    let shift_x = bitdepth - 8
+    let sz = (1 << bitdepth).to_u64()
+    let sc: Vec<u8> = Vec.filled(sz, 0u8)
+    if num == 0 { return sc }
+    let p0x = (vals[0].to_i32() << shift_x).to_u64()
+    for i in 0..p0x { sc[i] = scales[0] }
+    for i in 0..(num - 1).to_u64() {
+        let bx = vals[i].to_i32()
+        let by = scales[i].to_i32()
+        let ex = vals[i + 1u64].to_i32()
+        let ey = scales[i + 1u64].to_i32()
+        let dx = ex - bx
+        let dy = ey - by
+        let delta = dy * ((65536 + (dx >> 1)) / dx)
+        let d = 32768
+        for x in 0..dx {
+            sc[((bx + x) << shift_x).to_u64()] = (by + (d >> 16)).to_u8()
+            d += delta
+        }
+    }
+    let last_x = (vals[(num - 1).to_u64()].to_i32() << shift_x).to_u64()
+    let last_v = scales[(num - 1).to_u64()]
+    for i in last_x..sz { sc[i] = last_v }
+    if shift_x > 0 {
+        let pad = 1 << shift_x
+        let rnd = pad >> 1
+        for i in 0..(num - 1).to_u64() {
+            let bx = vals[i].to_i32() << shift_x
+            let ex = vals[i + 1u64].to_i32() << shift_x
+            let x = bx
+            while x < ex {
+                let v0 = sc[x.to_u64()].to_i32()
+                let rng = sc[(x + pad).to_u64()].to_i32() - v0
+                let r = rnd
+                for n in 1..pad {
+                    r += rng
+                    sc[(x + n).to_u64()] = (v0 + (r >> shift_x)).to_u8()
+                }
+                x += pad
+            }
+        }
+    }
+    return sc
+}
+
+priv fn fg_gen_grain_y(d: Av1FilmGrainData, bd8: i32) -> Vec<i16> {
+    let buf: Vec<i16> = Vec.filled((FG_GRAIN_H * FG_GRAIN_W).to_u64(), 0i16)
+    let seed = d.seed
+    let sh = 4 - bd8 + d.grain_scale_shift
+    let gctr = 128 << bd8
+    let gmin = -gctr
+    let gmax = gctr - 1
+    for y in 0..FG_GRAIN_H {
+        for x in 0..FG_GRAIN_W {
+            let idx = fg_rand(11, mut seed)
+            buf[(y * FG_GRAIN_W + x).to_u64()] = fg_round2(AV1_GAUSSIAN_SEQ[idx.to_u64()].to_i32(), sh).to_i16()
+        }
+    }
+    let lag = d.ar_coeff_lag
+    for y in 3..FG_GRAIN_H {
+        for x in 3..(FG_GRAIN_W - 3) {
+            let ci: u64 = 0u64
+            let sum: i32 = 0
+            for dy in -lag..=0 {
+                for dx in -lag..=lag {
+                    if dx == 0 && dy == 0 { break }
+                    sum += d.ar_coeffs_y[ci].to_i32() * buf[((y + dy) * FG_GRAIN_W + (x + dx)).to_u64()].to_i32()
+                    ci += 1u64
+                }
+            }
+            let p = (y * FG_GRAIN_W + x).to_u64()
+            buf[p] = av1_iclip(buf[p].to_i32() + fg_round2(sum, d.ar_coeff_shift), gmin, gmax).to_i16()
+        }
+    }
+    return buf
+}
+
+priv fn fg_gen_grain_uv(buf_y: Vec<i16>, d: Av1FilmGrainData, uv: u64, subx: i32, suby: i32, bd8: i32) -> Vec<i16> {
+    let buf: Vec<i16> = Vec.filled((FG_GRAIN_H * FG_GRAIN_W).to_u64(), 0i16)
+    let seed = d.seed ^ (if uv != 0u64 { 0x49d8u32 } else { 0xb524u32 })
+    let sh = 4 - bd8 + d.grain_scale_shift
+    let gctr = 128 << bd8
+    let gmin = -gctr
+    let gmax = gctr - 1
+    let cw = if subx != 0 { FG_SUB_W } else { FG_GRAIN_W }
+    let ch = if suby != 0 { FG_SUB_H } else { FG_GRAIN_H }
+    for y in 0..ch {
+        for x in 0..cw {
+            let idx = fg_rand(11, mut seed)
+            buf[(y * FG_GRAIN_W + x).to_u64()] = fg_round2(AV1_GAUSSIAN_SEQ[idx.to_u64()].to_i32(), sh).to_i16()
+        }
+    }
+    let lag = d.ar_coeff_lag
+    let cbase = uv * 28u64
+    for y in 3..ch {
+        for x in 3..(cw - 3) {
+            let ci = cbase
+            let sum: i32 = 0
+            for dy in -lag..=0 {
+                for dx in -lag..=lag {
+                    if dx == 0 && dy == 0 {
+                        if d.num_y_points == 0 { break }
+                        let luma: i32 = 0
+                        let lx = ((x - 3) << subx) + 3
+                        let ly = ((y - 3) << suby) + 3
+                        for i in 0..=suby {
+                            for j in 0..=subx {
+                                luma += buf_y[((ly + i) * FG_GRAIN_W + (lx + j)).to_u64()].to_i32()
+                            }
+                        }
+                        luma = fg_round2(luma, subx + suby)
+                        sum += luma * d.ar_coeffs_uv[ci].to_i32()
+                        break
+                    }
+                    sum += d.ar_coeffs_uv[ci].to_i32() * buf[((y + dy) * FG_GRAIN_W + (x + dx)).to_u64()].to_i32()
+                    ci += 1u64
+                }
+            }
+            let p = (y * FG_GRAIN_W + x).to_u64()
+            buf[p] = av1_iclip(buf[p].to_i32() + fg_round2(sum, d.ar_coeff_shift), gmin, gmax).to_i16()
+        }
+    }
+    return buf
+}
+
+@inline(always)
+priv fn fg_sample_lut(lut: Vec<i16>, off_val: i32, subx: i32, suby: i32, bx: i32, by: i32, x: i32, y: i32) -> i32 {
+    let offx = 3 + (2 >> subx) * (3 + (off_val >> 4))
+    let offy = 3 + (2 >> suby) * (3 + (off_val & 15))
+    let gy = offy + y + (32 >> suby) * by
+    let gx = offx + x + (32 >> subx) * bx
+    return lut[(gy * FG_GRAIN_W + gx).to_u64()].to_i32()
+}
+
+pub fn av1_apply_film_grain(
+    mut py: Vec<u16>,
+    mut pu: Vec<u16>,
+    mut pv: Vec<u16>,
+    y_stride: u64,
+    uv_stride: u64,
+    pw: i32,
+    ph: i32,
+    layout: u8,
+    mtrx: u8,
+    d: Av1FilmGrainData,
+    bitdepth: i32,
+    bd_max: i32,
+) {
+    let bd8 = bitdepth - 8
+    let gctr = 128 << bd8
+    let gmin = -gctr
+    let gmax = gctr - 1
+    let ss_x = if layout != AV1_LAYOUT_I444 { 1 } else { 0 }
+    let ss_y = if layout == AV1_LAYOUT_I420 { 1 } else { 0 }
+    let has_chroma = layout != AV1_LAYOUT_I400
+    let is_id = mtrx == 0u8
+
+    let src_y = py.clone()
+    let src_u = pu.clone()
+    let src_v = pv.clone()
+
+    let lut_y = fg_gen_grain_y(d, bd8)
+    let sc_y = if d.num_y_points > 0 || d.chroma_scaling_from_luma {
+        fg_gen_scaling(bitdepth, d.y_points_val, d.y_points_scale, d.num_y_points)
+    } else {
+        []
+    }
+
+    let min_y = if d.clip_to_restricted_range { 16 << bd8 } else { 0 }
+    let max_y = if d.clip_to_restricted_range { 235 << bd8 } else { bd_max }
+    let min_uv = if d.clip_to_restricted_range { 16 << bd8 } else { 0 }
+    let max_uv = if d.clip_to_restricted_range { (if is_id { 235 } else { 240 }) << bd8 } else { bd_max }
+
+    let w_y0: [i32; 2] = [27, 17]
+    let w_y1: [i32; 2] = [17, 27]
+    let n_rows = (ph + 31) / 32
+
+    // Y plane
+    if d.num_y_points > 0 {
+        for row_num in 0..n_rows {
+            let bh = av1_imin(ph - row_num * 32, 32)
+            let rows: i32 = 1 + if d.overlap_flag && row_num > 0 { 1 } else { 0 }
+            let seed: [u32; 2] = [0u32; 2]
+            for i in 0..rows {
+                let s = d.seed
+                s = s ^ ((((row_num - i) * 37 + 178) & 255).to_u32() << 8u32)
+                s = s ^ (((row_num - i) * 173 + 105) & 255).to_u32()
+                seed[i.to_u64()] = s
+            }
+            let offs: [i32; 4] = [0; 4] // [bx * 2 + by]
+            let bx = 0
+            while bx < pw {
+                let bw = av1_imin(32, pw - bx)
+                if d.overlap_flag && bx > 0 {
+                    for i in 0..rows { offs[2u64 + i.to_u64()] = offs[i.to_u64()] }
+                }
+                for i in 0..rows {
+                    let st = seed[i.to_u64()]
+                    offs[i.to_u64()] = fg_rand(8, mut st)
+                    seed[i.to_u64()] = st
+                }
+                let ystart = if d.overlap_flag && row_num > 0 { av1_imin(2, bh) } else { 0 }
+                let xstart = if d.overlap_flag && bx > 0 { av1_imin(2, bw) } else { 0 }
+                for y in 0..bh {
+                    let r_off = (row_num * 32 + y).to_u64() * y_stride + bx.to_u64()
+                    for x in 0..bw {
+                        let g: i32 = 0
+                        if y < ystart && x < xstart {
+                            let wx0 = w_y0[x.to_u64()]
+                            let wx1 = w_y1[x.to_u64()]
+                            let wy0 = w_y0[y.to_u64()]
+                            let wy1 = w_y1[y.to_u64()]
+                            let top = fg_sample_lut(lut_y, offs[1], 0, 0, 0, 1, x, y)
+                            let old = fg_sample_lut(lut_y, offs[3], 0, 0, 1, 1, x, y)
+                            top = av1_iclip(fg_round2(old * wx0 + top * wx1, 5), gmin, gmax)
+                            let cur = fg_sample_lut(lut_y, offs[0], 0, 0, 0, 0, x, y)
+                            let old0 = fg_sample_lut(lut_y, offs[2], 0, 0, 1, 0, x, y)
+                            cur = av1_iclip(fg_round2(old0 * wx0 + cur * wx1, 5), gmin, gmax)
+                            g = av1_iclip(fg_round2(top * wy0 + cur * wy1, 5), gmin, gmax)
+                        } else if y < ystart {
+                            let cur = fg_sample_lut(lut_y, offs[0], 0, 0, 0, 0, x, y)
+                            let old = fg_sample_lut(lut_y, offs[1], 0, 0, 0, 1, x, y)
+                            g = av1_iclip(fg_round2(old * w_y0[y.to_u64()] + cur * w_y1[y.to_u64()], 5), gmin, gmax)
+                        } else if x < xstart {
+                            let cur = fg_sample_lut(lut_y, offs[0], 0, 0, 0, 0, x, y)
+                            let old = fg_sample_lut(lut_y, offs[2], 0, 0, 1, 0, x, y)
+                            g = av1_iclip(fg_round2(old * w_y0[x.to_u64()] + cur * w_y1[x.to_u64()], 5), gmin, gmax)
+                        } else {
+                            g = fg_sample_lut(lut_y, offs[0], 0, 0, 0, 0, x, y)
+                        }
+                        let sp = src_y[r_off + x.to_u64()].to_i32()
+                        let noise = fg_round2(sc_y[sp.to_u64()].to_i32() * g, d.scaling_shift)
+                        py[r_off + x.to_u64()] = av1_iclip(sp + noise, min_y, max_y).to_u16()
+                    }
+                }
+                bx += 32
+            }
+        }
+    }
+
+    if !has_chroma { return }
+    if d.num_uv_points[0] == 0 && d.num_uv_points[1] == 0 && !d.chroma_scaling_from_luma { return }
+
+    // Extend odd-width luma edge pixel if subsampled
+    if (pw & ss_x) != 0 {
+        for y in 0..ph.to_u64() {
+            src_y[y * y_stride + pw.to_u64()] = src_y[y * y_stride + (pw - 1).to_u64()]
+        }
+    }
+
+    let cpw = (pw + ss_x) >> ss_x
+    for pl in 0u64..2u64 {
+        if !d.chroma_scaling_from_luma && d.num_uv_points[pl] == 0 { continue }
+        let lut_uv = fg_gen_grain_uv(lut_y, d, pl, ss_x, ss_y, bd8)
+        let sc_uv_own: Vec<u8> = if d.chroma_scaling_from_luma {
+            []
+        } else {
+            let pv_arr: [u8; 14] = [0u8; 14]
+            let ps_arr: [u8; 14] = [0u8; 14]
+            for i in 0..d.num_uv_points[pl].to_u64() {
+                pv_arr[i] = d.uv_points_val[pl * 10u64 + i]
+                ps_arr[i] = d.uv_points_scale[pl * 10u64 + i]
+            }
+            fg_gen_scaling(bitdepth, pv_arr, ps_arr, d.num_uv_points[pl])
+        }
+
+        for row_num in 0..n_rows {
+            let bh = (av1_imin(ph - row_num * 32, 32) + ss_y) >> ss_y
+            let rows: i32 = 1 + if d.overlap_flag && row_num > 0 { 1 } else { 0 }
+            let seed: [u32; 2] = [0u32; 2]
+            for i in 0..rows {
+                let s = d.seed
+                s = s ^ ((((row_num - i) * 37 + 178) & 255).to_u32() << 8u32)
+                s = s ^ (((row_num - i) * 173 + 105) & 255).to_u32()
+                seed[i.to_u64()] = s
+            }
+            let offs: [i32; 4] = [0; 4]
+            let step_x = 32 >> ss_x
+            let bx = 0
+            while bx < cpw {
+                let bw = av1_imin(step_x, cpw - bx)
+                if d.overlap_flag && bx > 0 {
+                    for i in 0..rows { offs[2u64 + i.to_u64()] = offs[i.to_u64()] }
+                }
+                for i in 0..rows {
+                    let st = seed[i.to_u64()]
+                    offs[i.to_u64()] = fg_rand(8, mut st)
+                    seed[i.to_u64()] = st
+                }
+                let ystart = if d.overlap_flag && row_num > 0 { av1_imin(2 >> ss_y, bh) } else { 0 }
+                let xstart = if d.overlap_flag && bx > 0 { av1_imin(2 >> ss_x, bw) } else { 0 }
+                for y in 0..bh {
+                    let uv_row = ((row_num * (32 >> ss_y) + y).to_u64()) * uv_stride + bx.to_u64()
+                    let y_row = ((row_num * 32 + (y << ss_y)).to_u64()) * y_stride + (bx << ss_x).to_u64()
+                    for x in 0..bw {
+                        let wx0 = if ss_x != 0 { 23 } else { w_y0[x.to_u64()] }
+                        let wx1 = if ss_x != 0 { 22 } else { w_y1[x.to_u64()] }
+                        let wy0 = if ss_y != 0 { 23 } else { w_y0[y.to_u64()] }
+                        let wy1 = if ss_y != 0 { 22 } else { w_y1[y.to_u64()] }
+                        let g: i32 = 0
+                        if y < ystart && x < xstart {
+                            let top = fg_sample_lut(lut_uv, offs[1], ss_x, ss_y, 0, 1, x, y)
+                            let old = fg_sample_lut(lut_uv, offs[3], ss_x, ss_y, 1, 1, x, y)
+                            top = av1_iclip(fg_round2(old * wx0 + top * wx1, 5), gmin, gmax)
+                            let cur = fg_sample_lut(lut_uv, offs[0], ss_x, ss_y, 0, 0, x, y)
+                            let old0 = fg_sample_lut(lut_uv, offs[2], ss_x, ss_y, 1, 0, x, y)
+                            cur = av1_iclip(fg_round2(old0 * wx0 + cur * wx1, 5), gmin, gmax)
+                            g = av1_iclip(fg_round2(top * wy0 + cur * wy1, 5), gmin, gmax)
+                        } else if y < ystart {
+                            let cur = fg_sample_lut(lut_uv, offs[0], ss_x, ss_y, 0, 0, x, y)
+                            let old = fg_sample_lut(lut_uv, offs[1], ss_x, ss_y, 0, 1, x, y)
+                            g = av1_iclip(fg_round2(old * wy0 + cur * wy1, 5), gmin, gmax)
+                        } else if x < xstart {
+                            let cur = fg_sample_lut(lut_uv, offs[0], ss_x, ss_y, 0, 0, x, y)
+                            let old = fg_sample_lut(lut_uv, offs[2], ss_x, ss_y, 1, 0, x, y)
+                            g = av1_iclip(fg_round2(old * wx0 + cur * wx1, 5), gmin, gmax)
+                        } else {
+                            g = fg_sample_lut(lut_uv, offs[0], ss_x, ss_y, 0, 0, x, y)
+                        }
+                        let lx = (x << ss_x).to_u64()
+                        let avg = src_y[y_row + lx].to_i32()
+                        if ss_x != 0 {
+                            avg = (avg + src_y[y_row + lx + 1u64].to_i32() + 1) >> 1
+                        }
+                        let sp = if pl == 0u64 { src_u[uv_row + x.to_u64()].to_i32() } else { src_v[uv_row + x.to_u64()].to_i32() }
+                        let val = if d.chroma_scaling_from_luma {
+                            avg
+                        } else {
+                            let comb = avg * d.uv_luma_mult[pl] + sp * d.uv_mult[pl]
+                            av1_iclip((comb >> 6) + (d.uv_offset[pl] << bd8), 0, bd_max)
+                        }
+                        let sc_val = if d.chroma_scaling_from_luma { sc_y[val.to_u64()].to_i32() } else { sc_uv_own[val.to_u64()].to_i32() }
+                        let noise = fg_round2(sc_val * g, d.scaling_shift)
+                        let out_px = av1_iclip(sp + noise, min_uv, max_uv).to_u16()
+                        if pl == 0u64 {
+                            pu[uv_row + x.to_u64()] = out_px
+                        } else {
+                            pv[uv_row + x.to_u64()] = out_px
+                        }
+                    }
+                }
+                bx += step_x
+            }
+        }
+    }
+}

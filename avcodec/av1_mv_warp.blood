@@ -1,0 +1,1405 @@
+namespace bffmpeg.avcodec.av1_dec
+
+// AV1 Motion Vector Prediction, Reference MVs (spatial + temporal MFMV),
+// Warped Motion estimation, Wedge/InterIntra Masks, and BlockContext helpers.
+// Pure Blood port of VideoLAN dav1d src/refmvs.c, src/warpmv.c, src/wedge.c, src/env.h.
+
+pub const AV1_INVALID_MV_X: i16 = -32768i16
+pub const AV1_INVALID_MV_Y: i16 = -32768i16
+pub const AV1_INVALID_REF2CUR: i8 = -32i8
+
+@derive(Copy)
+pub struct Av1Mv {
+    pub y: i16,
+    pub x: i16,
+}
+
+@inline(always)
+pub fn av1_mv_zero() -> Av1Mv { Av1Mv { y: 0i16, x: 0i16 } }
+
+@inline(always)
+pub fn av1_mv_invalid() -> Av1Mv { Av1Mv { y: AV1_INVALID_MV_Y, x: AV1_INVALID_MV_X } }
+
+@inline(always)
+pub fn av1_mv_is_invalid(m: Av1Mv) -> bool {
+    return m.y == AV1_INVALID_MV_Y && m.x == AV1_INVALID_MV_X
+}
+
+@inline(always)
+pub fn av1_mv_eq(a: Av1Mv, b: Av1Mv) -> bool {
+    return a.y == b.y && a.x == b.x
+}
+
+@inline(always)
+pub fn av1_fix_int_mv_precision(m: Av1Mv) -> Av1Mv {
+    let mx = m.x.to_i32()
+    let my = m.y.to_i32()
+    let rx = ((mx - (mx >> 15) + 3) & -8).to_i16()
+    let ry = ((my - (my >> 15) + 3) & -8).to_i16()
+    return Av1Mv { y: ry, x: rx }
+}
+
+@inline(always)
+pub fn av1_fix_mv_precision(hdr: Av1FrameHdr, m: Av1Mv) -> Av1Mv {
+    if hdr.force_integer_mv {
+        return av1_fix_int_mv_precision(m)
+    } else if !hdr.hp {
+        let mx = m.x.to_i32()
+        let my = m.y.to_i32()
+        let rx = ((mx - (mx >> 15)) & -2).to_i16()
+        let ry = ((my - (my >> 15)) & -2).to_i16()
+        return Av1Mv { y: ry, x: rx }
+    }
+    return m
+}
+
+pub fn av1_get_gmv_2d(
+    gmv: Av1WarpedMotionParams,
+    bx4: i32,
+    by4: i32,
+    bw4: i32,
+    bh4: i32,
+    hdr: Av1FrameHdr,
+) -> Av1Mv {
+    if gmv.wm_type == AV1_WM_IDENTITY {
+        return av1_mv_zero()
+    }
+    if gmv.wm_type == AV1_WM_TRANSLATION {
+        let res = Av1Mv {
+            y: (gmv.matrix[0] >> 13).to_i16(),
+            x: (gmv.matrix[1] >> 13).to_i16(),
+        }
+        return if hdr.force_integer_mv { av1_fix_int_mv_precision(res) } else { res }
+    }
+    let x = bx4 * 4 + bw4 * 2 - 1
+    let y = by4 * 4 + bh4 * 2 - 1
+    let xc = (gmv.matrix[2] - 65536) * x + gmv.matrix[3] * y + gmv.matrix[0]
+    let yc = (gmv.matrix[5] - 65536) * y + gmv.matrix[4] * x + gmv.matrix[1]
+    let no_hp = if hdr.hp { 0 } else { 1 }
+    let shift = 16 - (3 - no_hp)
+    let round = (1 << shift) >> 1
+    let res = Av1Mv {
+        y: av1_apply_sign(((av1_iabs(yc) + round) >> shift) << no_hp, yc).to_i16(),
+        x: av1_apply_sign(((av1_iabs(xc) + round) >> shift) << no_hp, xc).to_i16(),
+    }
+    return if hdr.force_integer_mv { av1_fix_int_mv_precision(res) } else { res }
+}
+
+// ---- Warped Motion Parameter Derivation (dav1d/src/warpmv.c) ----
+
+const WARP_DIV_LUT: [u16; 257] = [
+    16384, 16320, 16257, 16194, 16132, 16070, 16009, 15948, 15888, 15828, 15768,
+    15709, 15650, 15592, 15534, 15477, 15420, 15364, 15308, 15252, 15197, 15142,
+    15087, 15033, 14980, 14926, 14873, 14821, 14769, 14717, 14665, 14614, 14564,
+    14513, 14463, 14413, 14364, 14315, 14266, 14218, 14170, 14122, 14075, 14028,
+    13981, 13935, 13888, 13843, 13797, 13752, 13707, 13662, 13618, 13574, 13530,
+    13487, 13443, 13400, 13358, 13315, 13273, 13231, 13190, 13148, 13107, 13066,
+    13026, 12985, 12945, 12906, 12866, 12827, 12788, 12749, 12710, 12672, 12633,
+    12596, 12558, 12520, 12483, 12446, 12409, 12373, 12336, 12300, 12264, 12228,
+    12193, 12157, 12122, 12087, 12053, 12018, 11984, 11950, 11916, 11882, 11848,
+    11815, 11782, 11749, 11716, 11683, 11651, 11619, 11586, 11555, 11523, 11491,
+    11460, 11429, 11398, 11367, 11336, 11305, 11275, 11245, 11215, 11185, 11155,
+    11125, 11096, 11067, 11038, 11009, 10980, 10951, 10923, 10894, 10866, 10838,
+    10810, 10782, 10755, 10727, 10700, 10673, 10645, 10618, 10592, 10565, 10538,
+    10512, 10486, 10460, 10434, 10408, 10382, 10356, 10331, 10305, 10280, 10255,
+    10230, 10205, 10180, 10156, 10131, 10107, 10082, 10058, 10034, 10010,  9986,
+     9963,  9939,  9916,  9892,  9869,  9846,  9823,  9800,  9777,  9754,  9732,
+     9709,  9687,  9664,  9642,  9620,  9598,  9576,  9554,  9533,  9511,  9489,
+     9468,  9447,  9425,  9404,  9383,  9362,  9341,  9321,  9300,  9279,  9259,
+     9239,  9218,  9198,  9178,  9158,  9138,  9118,  9098,  9079,  9059,  9039,
+     9020,  9001,  8981,  8962,  8943,  8924,  8905,  8886,  8867,  8849,  8830,
+     8812,  8793,  8775,  8756,  8738,  8720,  8702,  8684,  8666,  8648,  8630,
+     8613,  8595,  8577,  8560,  8542,  8525,  8508,  8490,  8473,  8456,  8439,
+     8422,  8405,  8389,  8372,  8355,  8339,  8322,  8306,  8289,  8273,  8257,
+     8240,  8224,  8208,  8192,
+]
+
+@inline(always)
+priv fn iclip_wmp(v: i32) -> i16 {
+    let cv = av1_iclip(v, -32768, 32767)
+    return (av1_apply_sign((av1_iabs(cv) + 32) >> 6, cv) << 6).to_i16()
+}
+
+priv fn resolve_divisor_32(d: u32) -> (i32, i32) {
+    let sh = av1_ulog2(d)
+    let e = d.to_i32() - (1 << sh)
+    let f = if sh > 8 { (e + (1 << (sh - 9))) >> (sh - 8) } else { e << (8 - sh) }
+    return (WARP_DIV_LUT[f.to_u64()].to_i32(), sh + 14)
+}
+
+priv fn resolve_divisor_64(d: u64) -> (i32, i32) {
+    let sh = av1_u64log2(d)
+    let e = d.to_i64() - (1i64 << sh.to_i64())
+    let f = if sh > 8 {
+        ((e + (1i64 << (sh - 9).to_i64())) >> (sh - 8).to_i64()).to_i32()
+    } else {
+        (e << (8 - sh).to_i64()).to_i32()
+    }
+    return (WARP_DIV_LUT[f.to_u64()].to_i32(), sh + 14)
+}
+
+// Returns true on error (invalid shear), false on success
+pub fn av1_get_shear_params(mut wm: Av1WarpedMotionParams) -> bool {
+    if wm.matrix[2] <= 0 { return true }
+    wm.alpha = iclip_wmp(wm.matrix[2] - 65536)
+    wm.beta = iclip_wmp(wm.matrix[3])
+    let (div_y, shift) = resolve_divisor_32(av1_iabs(wm.matrix[2]).to_u32())
+    let y = av1_apply_sign(div_y, wm.matrix[2])
+    let v1: i64 = (wm.matrix[4].to_i64() * 65536i64) * y.to_i64()
+    let rnd: i64 = (1i64 << shift.to_i64()) >> 1i64
+    wm.gamma = iclip_wmp(av1_apply_sign64(((av1_i64abs(v1) + rnd) >> shift.to_i64()).to_i32(), v1))
+    let v2: i64 = (wm.matrix[3].to_i64() * wm.matrix[4].to_i64()) * y.to_i64()
+    wm.delta = iclip_wmp(
+        wm.matrix[5]
+            - av1_apply_sign64(((av1_i64abs(v2) + rnd) >> shift.to_i64()).to_i32(), v2)
+            - 65536,
+    )
+    let bad1 = 4 * av1_iabs(wm.alpha.to_i32()) + 7 * av1_iabs(wm.beta.to_i32()) >= 65536
+    let bad2 = 4 * av1_iabs(wm.gamma.to_i32()) + 4 * av1_iabs(wm.delta.to_i32()) >= 65536
+    return bad1 || bad2
+}
+
+priv fn get_mult_shift_ndiag(px: i64, idet: i32, shift: i32) -> i32 {
+    let v1 = px * idet.to_i64()
+    let v2 = av1_apply_sign64(((av1_i64abs(v1) + ((1i64 << shift.to_i64()) >> 1i64)) >> shift.to_i64()).to_i32(), v1)
+    return av1_iclip(v2, -0x1fff, 0x1fff)
+}
+
+priv fn get_mult_shift_diag(px: i64, idet: i32, shift: i32) -> i32 {
+    let v1 = px * idet.to_i64()
+    let v2 = av1_apply_sign64(((av1_i64abs(v1) + ((1i64 << shift.to_i64()) >> 1i64)) >> shift.to_i64()).to_i32(), v1)
+    return av1_iclip(v2, 0xe001, 0x11fff)
+}
+
+pub fn av1_set_affine_mv2d(
+    bw4: i32,
+    bh4: i32,
+    m: Av1Mv,
+    mut wm: Av1WarpedMotionParams,
+    bx4: i32,
+    by4: i32,
+) {
+    let rsuy = 2 * bh4 - 1
+    let rsux = 2 * bw4 - 1
+    let isuy = by4 * 4 + rsuy
+    let isux = bx4 * 4 + rsux
+    wm.matrix[0] = av1_iclip(m.x.to_i32() * 8192 - (isux * (wm.matrix[2] - 65536) + isuy * wm.matrix[3]), -0x800000, 0x7fffff)
+    wm.matrix[1] = av1_iclip(m.y.to_i32() * 8192 - (isux * wm.matrix[4] + isuy * (wm.matrix[5] - 65536)), -0x800000, 0x7fffff)
+}
+
+// pts: [i*4 + 0] = sx, [i*4 + 1] = sy, [i*4 + 2] = dx, [i*4 + 3] = dy
+// Returns true on error (det == 0), false on success
+pub fn av1_find_affine_int(
+    pts: [i32; 32],
+    np: i32,
+    bw4: i32,
+    bh4: i32,
+    m: Av1Mv,
+    mut wm: Av1WarpedMotionParams,
+    bx4: i32,
+    by4: i32,
+) -> bool {
+    let a00: i32 = 0
+    let a01: i32 = 0
+    let a11: i32 = 0
+    let bx0: i32 = 0
+    let bx1: i32 = 0
+    let by0: i32 = 0
+    let by1: i32 = 0
+    let rsuy = 2 * bh4 - 1
+    let rsux = 2 * bw4 - 1
+    let suy = rsuy * 8
+    let sux = rsux * 8
+    let duy = suy + m.y.to_i32()
+    let dux = sux + m.x.to_i32()
+    let isuy = by4 * 4 + rsuy
+    let isux = bx4 * 4 + rsux
+
+    for i in 0..np.to_u64() {
+        let sx = pts[i * 4u64 + 0u64] - sux
+        let sy = pts[i * 4u64 + 1u64] - suy
+        let dx = pts[i * 4u64 + 2u64] - dux
+        let dy = pts[i * 4u64 + 3u64] - duy
+        if av1_iabs(sx - dx) < 256 && av1_iabs(sy - dy) < 256 {
+            a00 += ((sx * sx) >> 2) + sx * 2 + 8
+            a01 += ((sx * sy) >> 2) + sx + sy + 4
+            a11 += ((sy * sy) >> 2) + sy * 2 + 8
+            bx0 += ((sx * dx) >> 2) + sx + dx + 8
+            bx1 += ((sy * dx) >> 2) + sy + dx + 4
+            by0 += ((sx * dy) >> 2) + sx + dy + 4
+            by1 += ((sy * dy) >> 2) + sy + dy + 8
+        }
+    }
+    let det: i64 = a00.to_i64() * a11.to_i64() - a01.to_i64() * a01.to_i64()
+    if det == 0i64 { return true }
+    let (div_d, sh0) = resolve_divisor_64(av1_i64abs(det).to_u64())
+    let idet = av1_apply_sign64(div_d, det)
+    let shift = sh0 - 16
+    if shift < 0 {
+        idet = idet << (-shift)
+        shift = 0
+    }
+    wm.matrix[2] = get_mult_shift_diag(a11.to_i64() * bx0.to_i64() - a01.to_i64() * bx1.to_i64(), idet, shift)
+    wm.matrix[3] = get_mult_shift_ndiag(a00.to_i64() * bx1.to_i64() - a01.to_i64() * bx0.to_i64(), idet, shift)
+    wm.matrix[4] = get_mult_shift_ndiag(a11.to_i64() * by0.to_i64() - a01.to_i64() * by1.to_i64(), idet, shift)
+    wm.matrix[5] = get_mult_shift_diag(a00.to_i64() * by1.to_i64() - a01.to_i64() * by0.to_i64(), idet, shift)
+    wm.matrix[0] = av1_iclip(m.x.to_i32() * 8192 - (isux * (wm.matrix[2] - 65536) + isuy * wm.matrix[3]), -0x800000, 0x7fffff)
+    wm.matrix[1] = av1_iclip(m.y.to_i32() * 8192 - (isux * wm.matrix[4] + isuy * (wm.matrix[5] - 65536)), -0x800000, 0x7fffff)
+    return false
+}
+
+// ---- Reference MVs (dav1d/src/refmvs.c) ----
+
+@derive(Copy)
+pub struct Av1TemporalBlock {
+    pub mv: Av1Mv,
+    pub ref_idx: u8,
+}
+
+@derive(Copy)
+pub struct Av1RefMvsBlock {
+    pub mv0: Av1Mv,
+    pub mv1: Av1Mv,
+    pub ref0: i8, // 0 = intra, 1..7 = ref+1
+    pub ref1: i8, // -1 = single, 1..7 = ref+1
+    pub bs: u8,
+    pub mf: u8,   // 1 = globalmv+affine, 2 = newmv
+}
+
+@derive(Copy)
+pub struct Av1MvCandidate {
+    pub mv0: Av1Mv,
+    pub mv1: Av1Mv,
+    pub weight: i32,
+}
+
+pub fn av1_refmvs_block_empty() -> Av1RefMvsBlock {
+    return Av1RefMvsBlock {
+        mv0: av1_mv_zero(), mv1: av1_mv_zero(),
+        ref0: 0i8, ref1: -1i8, bs: 21u8, mf: 0u8,
+    }
+}
+
+// Simplified single-threaded refmvs storage:
+// Store full frame 4x4 grid of Av1RefMvsBlock (ih4 * r_stride) and full frame 8x8 rp (ih8 * rp_stride)!
+// Memory: for 1920x1080 -> 480 * 270 = 129,600 blocks * 12B = 1.5 MB! Completely clean and bug-free!
+pub struct Av1RefMvsFrame {
+    pub iw4: i32,
+    pub ih4: i32,
+    pub iw8: i32,
+    pub ih8: i32,
+    pub r_stride: u64,
+    pub rp_stride: u64,
+    pub use_ref_frame_mvs: bool,
+    pub sign_bias: [u8; 7],
+    pub mfmv_sign: [u8; 7],
+    pub pocdiff: [i8; 7],
+    pub mfmv_ref: [u8; 3],
+    pub mfmv_ref2cur: [i8; 3],
+    pub mfmv_ref2ref: [u8; 21], // [n * 7 + m]
+    pub n_mfmvs: i32,
+    pub r: Vec<Av1RefMvsBlock>,       // ih4 * r_stride
+    pub rp: Vec<Av1TemporalBlock>,    // ih8 * rp_stride (saved for future frames)
+    pub rp_proj: Vec<Av1TemporalBlock>, // 16 * rp_stride (current sbrow projection)
+}
+
+pub fn av1_refmvs_frame_empty() -> Av1RefMvsFrame {
+    return Av1RefMvsFrame {
+        iw4: 0, ih4: 0, iw8: 0, ih8: 0, r_stride: 0u64, rp_stride: 0u64,
+        use_ref_frame_mvs: false,
+        sign_bias: [0u8; 7], mfmv_sign: [0u8; 7], pocdiff: [0i8; 7],
+        mfmv_ref: [0u8; 3], mfmv_ref2cur: [0i8; 3], mfmv_ref2ref: [0u8; 21],
+        n_mfmvs: 0,
+        r: [], rp: [], rp_proj: [],
+    }
+}
+
+const MV_DIV_MULT: [u16; 32] = [
+       0, 16384, 8192, 5461, 4096, 3276, 2730, 2340,
+    2048,  1820, 1638, 1489, 1365, 1260, 1170, 1092,
+    1024,   963,  910,  862,  819,  780,  744,  712,
+     682,   655,  630,  606,  585,  564,  546,  528,
+]
+
+@inline(always)
+priv fn mv_projection(m: Av1Mv, num: i32, den: i32) -> Av1Mv {
+    let frac = num * MV_DIV_MULT[den.to_u64()].to_i32()
+    let y = m.y.to_i32() * frac
+    let x = m.x.to_i32() * frac
+    return Av1Mv {
+        y: av1_iclip((y + 8192 + (y >> 31)) >> 14, -0x3fff, 0x3fff).to_i16(),
+        x: av1_iclip((x + 8192 + (x >> 31)) >> 14, -0x3fff, 0x3fff).to_i16(),
+    }
+}
+
+pub fn av1_refmvs_init_frame(
+    seq_hdr: Av1SeqHdr,
+    frm_hdr: Av1FrameHdr,
+    ref_poc: [u8; 7],
+    ref_ref_poc: [u8; 49], // [i * 7 + j]
+    ref_has_rp: [bool; 7],
+) -> Av1RefMvsFrame {
+    let rp_stride = (((frm_hdr.width0 + 127) & -128) >> 3).to_u64()
+    let r_stride = rp_stride * 2u64
+    let iw8 = (frm_hdr.width0 + 7) >> 3
+    let ih8 = (frm_hdr.height + 7) >> 3
+    let iw4 = iw8 << 1
+    let ih4 = ih8 << 1
+    let sbsz_h = (frm_hdr.height + 127) & -128
+    let ih4_alloc = (sbsz_h >> 2).to_u64()
+    let ih8_alloc = (sbsz_h >> 3).to_u64()
+
+    let rf = Av1RefMvsFrame {
+        iw4: iw4, ih4: ih4, iw8: iw8, ih8: ih8,
+        r_stride: r_stride, rp_stride: rp_stride,
+        use_ref_frame_mvs: false,
+        sign_bias: [0u8; 7], mfmv_sign: [0u8; 7], pocdiff: [0i8; 7],
+        mfmv_ref: [0u8; 3], mfmv_ref2cur: [0i8; 3], mfmv_ref2ref: [0u8; 21],
+        n_mfmvs: 0,
+        r: Vec.filled(ih4_alloc * r_stride, av1_refmvs_block_empty()),
+        rp: Vec.filled(ih8_alloc * rp_stride, Av1TemporalBlock { mv: av1_mv_zero(), ref_idx: 0u8 }),
+        rp_proj: Vec.filled(16u64 * rp_stride, Av1TemporalBlock { mv: av1_mv_invalid(), ref_idx: 0u8 }),
+    }
+
+    let poc = frm_hdr.frame_offset.to_i32()
+    for i in 0u64..7u64 {
+        let pd = av1_get_poc_diff(seq_hdr.order_hint_n_bits, ref_poc[i].to_i32(), poc)
+        rf.sign_bias[i] = if pd > 0 { 1u8 } else { 0u8 }
+        rf.mfmv_sign[i] = if pd < 0 { 1u8 } else { 0u8 }
+        rf.pocdiff[i] = av1_iclip(av1_get_poc_diff(seq_hdr.order_hint_n_bits, poc, ref_poc[i].to_i32()), -31, 31).to_i8()
+    }
+
+    if frm_hdr.use_ref_frame_mvs && seq_hdr.order_hint_n_bits > 0 {
+        let total: i32 = 2
+        if ref_has_rp[0] && ref_ref_poc[0u64 * 7u64 + 6u64] != ref_poc[3] {
+            rf.mfmv_ref[rf.n_mfmvs.to_u64()] = 0u8
+            rf.n_mfmvs += 1
+            total = 3
+        }
+        if ref_has_rp[4] && av1_get_poc_diff(seq_hdr.order_hint_n_bits, ref_poc[4].to_i32(), poc) > 0 {
+            rf.mfmv_ref[rf.n_mfmvs.to_u64()] = 4u8
+            rf.n_mfmvs += 1
+        }
+        if ref_has_rp[5] && av1_get_poc_diff(seq_hdr.order_hint_n_bits, ref_poc[5].to_i32(), poc) > 0 {
+            rf.mfmv_ref[rf.n_mfmvs.to_u64()] = 5u8
+            rf.n_mfmvs += 1
+        }
+        if rf.n_mfmvs < total && ref_has_rp[6]
+            && av1_get_poc_diff(seq_hdr.order_hint_n_bits, ref_poc[6].to_i32(), poc) > 0
+        {
+            rf.mfmv_ref[rf.n_mfmvs.to_u64()] = 6u8
+            rf.n_mfmvs += 1
+        }
+        if rf.n_mfmvs < total && ref_has_rp[1] {
+            rf.mfmv_ref[rf.n_mfmvs.to_u64()] = 1u8
+            rf.n_mfmvs += 1
+        }
+
+        for n in 0..rf.n_mfmvs.to_u64() {
+            let ri = rf.mfmv_ref[n].to_u64()
+            let rpoc = ref_poc[ri].to_i32()
+            let diff1 = av1_get_poc_diff(seq_hdr.order_hint_n_bits, rpoc, poc)
+            if av1_iabs(diff1) > 31 {
+                rf.mfmv_ref2cur[n] = AV1_INVALID_REF2CUR
+            } else {
+                rf.mfmv_ref2cur[n] = (if ri < 4u64 { -diff1 } else { diff1 }).to_i8()
+                for m in 0u64..7u64 {
+                    let rrpoc = ref_ref_poc[ri * 7u64 + m].to_i32()
+                    let diff2 = av1_get_poc_diff(seq_hdr.order_hint_n_bits, rpoc, rrpoc)
+                    rf.mfmv_ref2ref[n * 7u64 + m] = if diff2 < 0 || diff2 > 31 { 0u8 } else { diff2.to_u8() }
+                }
+            }
+        }
+    }
+    rf.use_ref_frame_mvs = rf.n_mfmvs > 0
+    return rf
+}
+
+pub fn av1_refmvs_splat(mut rf: Av1RefMvsFrame, rmv: Av1RefMvsBlock, bx4: i32, by4: i32, bw4: i32, bh4: i32) {
+    let rs = rf.r_stride
+    for y in by4..(by4 + bh4) {
+        let base = y.to_u64() * rs + bx4.to_u64()
+        for x in 0..bw4.to_u64() {
+            rf.r[base + x] = rmv
+        }
+    }
+}
+
+pub fn av1_refmvs_save_tmvs(
+    mut rf: Av1RefMvsFrame,
+    col_start8: i32,
+    col_end8_in: i32,
+    row_start8: i32,
+    row_end8_in: i32,
+) {
+    let row_end8 = av1_imin(row_end8_in, rf.ih8)
+    let col_end8 = av1_imin(col_end8_in, rf.iw8)
+    let rs = rf.r_stride
+    let rps = rf.rp_stride
+    for y in row_start8..row_end8 {
+        let r_row = (y * 2 + 1).to_u64() * rs
+        let rp_row = y.to_u64() * rps
+        let x = col_start8
+        while x < col_end8 {
+            let cand = rf.r[r_row + (x * 2 + 1).to_u64()]
+            let bw8 = (AV1_BLOCK_DIMS[cand.bs.to_u64() * 4u64].to_i32() + 1) >> 1
+            if cand.ref1 > 0i8 && rf.mfmv_sign[(cand.ref1 - 1i8).to_u64()] != 0u8
+                && (av1_iabs(cand.mv1.y.to_i32()) | av1_iabs(cand.mv1.x.to_i32())) < 4096
+            {
+                let tmv = Av1TemporalBlock { mv: cand.mv1, ref_idx: cand.ref1.to_u8() }
+                for n in 0..bw8 {
+                    if x + n < col_end8 { rf.rp[rp_row + (x + n).to_u64()] = tmv }
+                }
+            } else if cand.ref0 > 0i8 && rf.mfmv_sign[(cand.ref0 - 1i8).to_u64()] != 0u8
+                && (av1_iabs(cand.mv0.y.to_i32()) | av1_iabs(cand.mv0.x.to_i32())) < 4096
+            {
+                let tmv = Av1TemporalBlock { mv: cand.mv0, ref_idx: cand.ref0.to_u8() }
+                for n in 0..bw8 {
+                    if x + n < col_end8 { rf.rp[rp_row + (x + n).to_u64()] = tmv }
+                }
+            } else {
+                let z = Av1TemporalBlock { mv: av1_mv_zero(), ref_idx: 0u8 }
+                for n in 0..bw8 {
+                    if x + n < col_end8 { rf.rp[rp_row + (x + n).to_u64()] = z }
+                }
+            }
+            x += bw8
+        }
+    }
+}
+
+pub fn av1_refmvs_load_tmvs_one(
+    mut rf: Av1RefMvsFrame,
+    n: u64,
+    ref_rp: [Av1TemporalBlock],
+    ref_rp_stride: u64,
+    col_start8: i32,
+    col_end8: i32,
+    row_start8: i32,
+    row_end8_in: i32,
+) {
+    let ref2cur = rf.mfmv_ref2cur[n].to_i32()
+    if ref2cur == AV1_INVALID_REF2CUR.to_i32() { return }
+    let row_end8 = av1_imin(row_end8_in, rf.ih8)
+    let col_start8i = av1_imax(col_start8 - 8, 0)
+    let col_end8i = av1_imin(col_end8 + 8, rf.iw8)
+    let rps = rf.rp_stride
+    let ref_sign = rf.mfmv_ref[n].to_i32() - 4
+
+    for y in row_start8..row_end8 {
+        let y_sb_align = y & -8
+        let y_proj_start = av1_imax(y_sb_align, row_start8)
+        let y_proj_end = av1_imin(y_sb_align + 8, row_end8)
+        let r_base = y.to_u64() * ref_rp_stride
+        let x = col_start8i
+        while x < col_end8i {
+            let rb = ref_rp[r_base + x.to_u64()]
+            let b_ref = rb.ref_idx.to_i32()
+            if b_ref == 0 { x += 1; continue }
+            let ref2ref = rf.mfmv_ref2ref[n * 7u64 + (b_ref - 1).to_u64()].to_i32()
+            if ref2ref == 0 { x += 1; continue }
+            let b_mv = rb.mv
+            let offset = mv_projection(b_mv, ref2cur, ref2ref)
+            let pos_x = x + av1_apply_sign(av1_iabs(offset.x.to_i32()) >> 6, offset.x.to_i32() ^ ref_sign)
+            let pos_y = y + av1_apply_sign(av1_iabs(offset.y.to_i32()) >> 6, offset.y.to_i32() ^ ref_sign)
+            if pos_y >= y_proj_start && pos_y < y_proj_end {
+                let pos_row = (pos_y & 15).to_u64() * rps
+                loop {
+                    let x_sb_align = x & -8
+                    if pos_x >= av1_imax(x_sb_align - 8, col_start8)
+                        && pos_x < av1_imin(x_sb_align + 16, col_end8)
+                    {
+                        rf.rp_proj[pos_row + pos_x.to_u64()] = Av1TemporalBlock {
+                            mv: b_mv,
+                            ref_idx: ref2ref.to_u8(),
+                        }
+                    }
+                    x += 1
+                    if x >= col_end8i { break }
+                    let nxt = ref_rp[r_base + x.to_u64()]
+                    if nxt.ref_idx.to_i32() != b_ref || !av1_mv_eq(nxt.mv, b_mv) { break }
+                    pos_x += 1
+                }
+            } else {
+                loop {
+                    x += 1
+                    if x >= col_end8i { break }
+                    let nxt = ref_rp[r_base + x.to_u64()]
+                    if nxt.ref_idx.to_i32() != b_ref || !av1_mv_eq(nxt.mv, b_mv) { break }
+                }
+            }
+        }
+    }
+}
+
+pub fn av1_refmvs_clear_proj(mut rf: Av1RefMvsFrame, col_start8: i32, col_end8: i32, row_start8: i32, row_end8_in: i32) {
+    let row_end8 = av1_imin(row_end8_in, rf.ih8)
+    let rps = rf.rp_stride
+    let inv = Av1TemporalBlock { mv: av1_mv_invalid(), ref_idx: 0u8 }
+    for y in row_start8..row_end8 {
+        let base = (y & 15).to_u64() * rps
+        for x in col_start8..col_end8 {
+            rf.rp_proj[base + x.to_u64()] = inv
+        }
+    }
+}
+
+priv fn add_spatial_cand(
+    mut stack: [Av1MvCandidate; 8],
+    mut cnt: i32,
+    weight: i32,
+    b: Av1RefMvsBlock,
+    ref0: i8,
+    ref1: i8,
+    gmv0: Av1Mv,
+    gmv1: Av1Mv,
+    mut have_newmv: i32,
+    mut have_refmv: i32,
+) {
+    if ref1 == -1i8 {
+        for n in 0..2 {
+            let br = if n == 0 { b.ref0 } else { b.ref1 }
+            if br == ref0 {
+                let bm = if n == 0 { b.mv0 } else { b.mv1 }
+                let cand_mv = if (b.mf & 1u8) != 0u8 && !av1_mv_is_invalid(gmv0) { gmv0 } else { bm }
+                if av1_mv_is_invalid(cand_mv) { return }
+                have_refmv = 1
+                have_newmv = have_newmv | (b.mf >> 1u8).to_i32()
+                for m in 0..cnt.to_u64() {
+                    if av1_mv_eq(stack[m].mv0, cand_mv) {
+                        stack[m].weight += weight
+                        return
+                    }
+                }
+                if cnt < 8 {
+                    stack[cnt.to_u64()] = Av1MvCandidate { mv0: cand_mv, mv1: av1_mv_zero(), weight: weight }
+                    cnt += 1
+                }
+                return
+            }
+        }
+    } else if b.ref0 == ref0 && b.ref1 == ref1 {
+        let c0 = if (b.mf & 1u8) != 0u8 && !av1_mv_is_invalid(gmv0) { gmv0 } else { b.mv0 }
+        let c1 = if (b.mf & 1u8) != 0u8 && !av1_mv_is_invalid(gmv1) { gmv1 } else { b.mv1 }
+        have_refmv = 1
+        have_newmv = have_newmv | (b.mf >> 1u8).to_i32()
+        for n in 0..cnt.to_u64() {
+            if av1_mv_eq(stack[n].mv0, c0) && av1_mv_eq(stack[n].mv1, c1) {
+                stack[n].weight += weight
+                return
+            }
+        }
+        if cnt < 8 {
+            stack[cnt.to_u64()] = Av1MvCandidate { mv0: c0, mv1: c1, weight: weight }
+            cnt += 1
+        }
+    }
+}
+
+priv fn scan_row(
+    rf: Av1RefMvsFrame,
+    row_base: u64,
+    mut stack: [Av1MvCandidate; 8],
+    mut cnt: i32,
+    ref0: i8,
+    ref1: i8,
+    gmv0: Av1Mv,
+    gmv1: Av1Mv,
+    bw4: i32,
+    w4: i32,
+    max_rows: i32,
+    step: i32,
+    mut have_newmv: i32,
+    mut have_refmv: i32,
+) -> i32 {
+    let cand_b = rf.r[row_base]
+    let d_off = cand_b.bs.to_u64() * 4u64
+    let cand_bw4 = AV1_BLOCK_DIMS[d_off].to_i32()
+    let cand_bh4 = AV1_BLOCK_DIMS[d_off + 1u64].to_i32()
+    let len = av1_imax(step, av1_imin(bw4, cand_bw4))
+    if bw4 <= cand_bw4 {
+        let weight = if bw4 == 1 { 2 } else { av1_imax(2, av1_imin(2 * max_rows, cand_bh4)) }
+        add_spatial_cand(mut stack, mut cnt, len * weight, cand_b, ref0, ref1, gmv0, gmv1, mut have_newmv, mut have_refmv)
+        return weight >> 1
+    }
+    let x: i32 = 0
+    loop {
+        add_spatial_cand(mut stack, mut cnt, len * 2, cand_b, ref0, ref1, gmv0, gmv1, mut have_newmv, mut have_refmv)
+        x += len
+        if x >= w4 { return 1 }
+        cand_b = rf.r[row_base + x.to_u64()]
+        cand_bw4 = AV1_BLOCK_DIMS[cand_b.bs.to_u64() * 4u64].to_i32()
+        len = av1_imax(step, cand_bw4)
+    }
+}
+
+priv fn scan_col(
+    rf: Av1RefMvsFrame,
+    y0: i32,
+    x_col: i32,
+    mut stack: [Av1MvCandidate; 8],
+    mut cnt: i32,
+    ref0: i8,
+    ref1: i8,
+    gmv0: Av1Mv,
+    gmv1: Av1Mv,
+    bh4: i32,
+    h4: i32,
+    max_cols: i32,
+    step: i32,
+    mut have_newmv: i32,
+    mut have_refmv: i32,
+) -> i32 {
+    let rs = rf.r_stride
+    let cand_b = rf.r[y0.to_u64() * rs + x_col.to_u64()]
+    let d_off = cand_b.bs.to_u64() * 4u64
+    let cand_bw4 = AV1_BLOCK_DIMS[d_off].to_i32()
+    let cand_bh4 = AV1_BLOCK_DIMS[d_off + 1u64].to_i32()
+    let len = av1_imax(step, av1_imin(bh4, cand_bh4))
+    if bh4 <= cand_bh4 {
+        let weight = if bh4 == 1 { 2 } else { av1_imax(2, av1_imin(2 * max_cols, cand_bw4)) }
+        add_spatial_cand(mut stack, mut cnt, len * weight, cand_b, ref0, ref1, gmv0, gmv1, mut have_newmv, mut have_refmv)
+        return weight >> 1
+    }
+    let y: i32 = 0
+    loop {
+        add_spatial_cand(mut stack, mut cnt, len * 2, cand_b, ref0, ref1, gmv0, gmv1, mut have_newmv, mut have_refmv)
+        y += len
+        if y >= h4 { return 1 }
+        cand_b = rf.r[(y0 + y).to_u64() * rs + x_col.to_u64()]
+        cand_bh4 = AV1_BLOCK_DIMS[cand_b.bs.to_u64() * 4u64 + 1u64].to_i32()
+        len = av1_imax(step, cand_bh4)
+    }
+}
+
+priv fn add_temporal_cand(
+    rf: Av1RefMvsFrame,
+    frm_hdr: Av1FrameHdr,
+    mut stack: [Av1MvCandidate; 8],
+    mut cnt: i32,
+    rb: Av1TemporalBlock,
+    ref0: i8,
+    ref1: i8,
+    set_gmv_ctx: bool,
+    mut globalmv_ctx: i32,
+    tgmv0: Av1Mv,
+    weight: i32,
+) {
+    if av1_mv_is_invalid(rb.mv) { return }
+    let m0 = av1_fix_mv_precision(
+        frm_hdr,
+        mv_projection(rb.mv, rf.pocdiff[(ref0 - 1i8).to_u64()].to_i32(), rb.ref_idx.to_i32()),
+    )
+    if ref1 == -1i8 {
+        if set_gmv_ctx {
+            let d = av1_iabs(m0.x.to_i32() - tgmv0.x.to_i32()) | av1_iabs(m0.y.to_i32() - tgmv0.y.to_i32())
+            globalmv_ctx = if d >= 16 { 1 } else { 0 }
+        }
+        for n in 0..cnt.to_u64() {
+            if av1_mv_eq(stack[n].mv0, m0) {
+                stack[n].weight += weight
+                return
+            }
+        }
+        if cnt < 8 {
+            stack[cnt.to_u64()] = Av1MvCandidate { mv0: m0, mv1: av1_mv_zero(), weight: weight }
+            cnt += 1
+        }
+    } else {
+        let m1 = av1_fix_mv_precision(
+            frm_hdr,
+            mv_projection(rb.mv, rf.pocdiff[(ref1 - 1i8).to_u64()].to_i32(), rb.ref_idx.to_i32()),
+        )
+        for n in 0..cnt.to_u64() {
+            if av1_mv_eq(stack[n].mv0, m0) && av1_mv_eq(stack[n].mv1, m1) {
+                stack[n].weight += weight
+                return
+            }
+        }
+        if cnt < 8 {
+            stack[cnt.to_u64()] = Av1MvCandidate { mv0: m0, mv1: m1, weight: weight }
+            cnt += 1
+        }
+    }
+}
+
+@inline(always)
+priv fn mv_apply_sign(m: Av1Mv, s: i32) -> Av1Mv {
+    return Av1Mv {
+        y: av1_apply_sign_bool(m.y.to_i32(), s).to_i16(),
+        x: av1_apply_sign_bool(m.x.to_i32(), s).to_i16(),
+    }
+}
+
+priv fn sort_mvstack(mut stack: [Av1MvCandidate; 8], start: i32, end: i32) {
+    let i = start + 1
+    while i < end {
+        if stack[i.to_u64()].weight > stack[(i - 1).to_u64()].weight {
+            let tmp = stack[i.to_u64()]
+            let j = i
+            while j > start && tmp.weight > stack[(j - 1).to_u64()].weight {
+                stack[j.to_u64()] = stack[(j - 1).to_u64()]
+                j -= 1
+            }
+            stack[j.to_u64()] = tmp
+        }
+        i += 1
+    }
+}
+
+pub fn av1_refmvs_find(
+    rf: Av1RefMvsFrame,
+    frm_hdr: Av1FrameHdr,
+    tc_start: i32,
+    tc_end: i32,
+    tr_start: i32,
+    tr_end: i32,
+    ref0: i8,
+    ref1: i8,
+    bs: u8,
+    edge_flags: u8,
+    by4: i32,
+    bx4: i32,
+) -> ([Av1MvCandidate; 8], i32, i32) {
+    let empty_c = Av1MvCandidate { mv0: av1_mv_zero(), mv1: av1_mv_zero(), weight: 0 }
+    let stack: [Av1MvCandidate; 8] = [empty_c; 8]
+    let cnt: i32 = 0
+    let bw4 = AV1_BLOCK_DIMS[bs.to_u64() * 4u64].to_i32()
+    let bh4 = AV1_BLOCK_DIMS[bs.to_u64() * 4u64 + 1u64].to_i32()
+    let w4 = av1_imin(av1_imin(bw4, 16), tc_end - bx4)
+    let h4 = av1_imin(av1_imin(bh4, 16), tr_end - by4)
+    let tgmv0 = av1_mv_zero()
+    let tgmv1 = av1_mv_zero()
+    let gmv0 = av1_mv_invalid()
+    let gmv1 = av1_mv_invalid()
+
+    if ref0 > 0i8 {
+        let wmp = frm_hdr.gmv[(ref0 - 1i8).to_u64()]
+        if wmp.wm_type != AV1_WM_IDENTITY {
+            tgmv0 = av1_get_gmv_2d(wmp, bx4, by4, bw4, bh4, frm_hdr)
+            if wmp.wm_type > AV1_WM_TRANSLATION { gmv0 = tgmv0 }
+        }
+    }
+    if ref1 > 0i8 {
+        let wmp = frm_hdr.gmv[(ref1 - 1i8).to_u64()]
+        if wmp.wm_type != AV1_WM_IDENTITY {
+            tgmv1 = av1_get_gmv_2d(wmp, bx4, by4, bw4, bh4, frm_hdr)
+            if wmp.wm_type > AV1_WM_TRANSLATION { gmv1 = tgmv1 }
+        }
+    }
+
+    let rs = rf.r_stride
+    let have_newmv: i32 = 0
+    let have_col_mvs: i32 = 0
+    let have_row_mvs: i32 = 0
+    let max_rows: i32 = 0
+    let n_rows: i32 = -1
+    let top_base: u64 = 0u64
+    if by4 > tr_start {
+        max_rows = av1_imin((by4 - tr_start + 1) >> 1, 2 + if bh4 > 1 { 1 } else { 0 })
+        top_base = (by4 - 1).to_u64() * rs + bx4.to_u64()
+        n_rows = scan_row(
+            rf, top_base, mut stack, mut cnt, ref0, ref1, gmv0, gmv1,
+            bw4, w4, max_rows, if bw4 >= 16 { 4 } else { 1 }, mut have_newmv, mut have_row_mvs,
+        )
+    }
+
+    let max_cols: i32 = 0
+    let n_cols: i32 = -1
+    if bx4 > tc_start {
+        max_cols = av1_imin((bx4 - tc_start + 1) >> 1, 2 + if bw4 > 1 { 1 } else { 0 })
+        n_cols = scan_col(
+            rf, by4, bx4 - 1, mut stack, mut cnt, ref0, ref1, gmv0, gmv1,
+            bh4, h4, max_cols, if bh4 >= 16 { 4 } else { 1 }, mut have_newmv, mut have_col_mvs,
+        )
+    }
+
+    // top/right
+    if n_rows != -1 && (edge_flags & EDGE_I444_TOP_HAS_RIGHT) != 0u8
+        && av1_imax(bw4, bh4) <= 16 && bw4 + bx4 < tc_end
+    {
+        add_spatial_cand(
+            mut stack, mut cnt, 4, rf.r[top_base + bw4.to_u64()],
+            ref0, ref1, gmv0, gmv1, mut have_newmv, mut have_row_mvs,
+        )
+    }
+
+    let nearest_match = have_col_mvs + have_row_mvs
+    let nearest_cnt = cnt
+    for n in 0..nearest_cnt.to_u64() {
+        stack[n].weight += 640
+    }
+
+    // temporal
+    let globalmv_ctx: i32 = if frm_hdr.use_ref_frame_mvs { 1 } else { 0 }
+    if rf.use_ref_frame_mvs {
+        let rps = rf.rp_stride
+        let by8 = by4 >> 1
+        let bx8 = bx4 >> 1
+        let step_h = if bw4 >= 16 { 2 } else { 1 }
+        let step_v = if bh4 >= 16 { 2 } else { 1 }
+        let w8 = av1_imin((w4 + 1) >> 1, 8)
+        let h8 = av1_imin((h4 + 1) >> 1, 8)
+        let first = true
+        let y: i32 = 0
+        while y < h8 {
+            let row_off = ((by8 + y) & 15).to_u64() * rps + bx8.to_u64()
+            let x: i32 = 0
+            while x < w8 {
+                add_temporal_cand(
+                    rf, frm_hdr, mut stack, mut cnt, rf.rp_proj[row_off + x.to_u64()],
+                    ref0, ref1, first, mut globalmv_ctx, tgmv0, 2,
+                )
+                first = false
+                x += step_h
+            }
+            y += step_v
+        }
+        if av1_imin(bw4, bh4) >= 2 && av1_imax(bw4, bh4) < 16 {
+            let bh8 = bh4 >> 1
+            let bw8 = bw4 >> 1
+            let bot_y8 = by8 + bh8
+            let has_bot = bot_y8 < av1_imin(tr_end >> 1, (by8 & -8) + 8)
+            let bot_row = (bot_y8 & 15).to_u64() * rps + bx8.to_u64()
+            if has_bot && bx8 - 1 >= av1_imax(tc_start >> 1, bx8 & -8) {
+                add_temporal_cand(
+                    rf, frm_hdr, mut stack, mut cnt, rf.rp_proj[bot_row - 1u64],
+                    ref0, ref1, false, mut globalmv_ctx, tgmv0, 2,
+                )
+            }
+            if bx8 + bw8 < av1_imin(tc_end >> 1, (bx8 & -8) + 8) {
+                if has_bot {
+                    add_temporal_cand(
+                        rf, frm_hdr, mut stack, mut cnt, rf.rp_proj[bot_row + bw8.to_u64()],
+                        ref0, ref1, false, mut globalmv_ctx, tgmv0, 2,
+                    )
+                }
+                if by8 + bh8 - 1 < av1_imin(tr_end >> 1, (by8 & -8) + 8) {
+                    let prev_row = ((bot_y8 - 1) & 15).to_u64() * rps + (bx8 + bw8).to_u64()
+                    add_temporal_cand(
+                        rf, frm_hdr, mut stack, mut cnt, rf.rp_proj[prev_row],
+                        ref0, ref1, false, mut globalmv_ctx, tgmv0, 2,
+                    )
+                }
+            }
+        }
+    }
+
+    // top/left
+    let dummy_newmv: i32 = 0
+    if n_rows != -1 && n_cols != -1 {
+        add_spatial_cand(
+            mut stack, mut cnt, 4, rf.r[top_base - 1u64],
+            ref0, ref1, gmv0, gmv1, mut dummy_newmv, mut have_row_mvs,
+        )
+    }
+
+    // secondary top & left (8x8 resolution)
+    for n in 2i32..=3i32 {
+        if n_rows != -1 && n > n_rows && n <= max_rows {
+            let ry = (by4 - 2 * n + 1) | 1
+            let rx = bx4 | 1
+            n_rows += scan_row(
+                rf, ry.to_u64() * rs + rx.to_u64(), mut stack, mut cnt,
+                ref0, ref1, gmv0, gmv1, bw4, w4, 1 + max_rows - n,
+                if bw4 >= 16 { 4 } else { 2 }, mut dummy_newmv, mut have_row_mvs,
+            )
+        }
+        if n_cols != -1 && n > n_cols && n <= max_cols {
+            let ry = by4 | 1
+            let rx = (bx4 - 2 * n + 1) | 1
+            n_cols += scan_col(
+                rf, ry, rx, mut stack, mut cnt, ref0, ref1, gmv0, gmv1,
+                bh4, h4, 1 + max_cols - n,
+                if bh4 >= 16 { 4 } else { 2 }, mut dummy_newmv, mut have_col_mvs,
+            )
+        }
+    }
+
+    let ref_match_count = have_col_mvs + have_row_mvs
+    let refmv_ctx: i32 = 0
+    let newmv_ctx: i32 = 0
+    if nearest_match == 0 {
+        refmv_ctx = av1_imin(2, ref_match_count)
+        newmv_ctx = if ref_match_count > 0 { 1 } else { 0 }
+    } else if nearest_match == 1 {
+        refmv_ctx = av1_imin(ref_match_count * 3, 4)
+        newmv_ctx = 3 - have_newmv
+    } else {
+        refmv_ctx = 5
+        newmv_ctx = 5 - have_newmv
+    }
+
+    sort_mvstack(mut stack, 0, nearest_cnt)
+    sort_mvstack(mut stack, nearest_cnt, cnt)
+
+    if ref1 > 0i8 {
+        if cnt < 2 {
+            let sign0 = rf.sign_bias[(ref0 - 1i8).to_u64()].to_i32()
+            let sign1 = rf.sign_bias[(ref1 - 1i8).to_u64()].to_i32()
+            let sz4 = av1_imin(w4, h4)
+            let same0: [Av1Mv; 2] = [av1_mv_zero(); 2]
+            let same1: [Av1Mv; 2] = [av1_mv_zero(); 2]
+            let diff0: [Av1Mv; 2] = [av1_mv_zero(); 2]
+            let diff1: [Av1Mv; 2] = [av1_mv_zero(); 2]
+            let sc0: i32 = 0
+            let sc1: i32 = 0
+            let dc0: i32 = 0
+            let dc1: i32 = 0
+
+            if n_rows != -1 {
+                let x: i32 = 0
+                while x < sz4 {
+                    let cb = rf.r[top_base + x.to_u64()]
+                    for k in 0..2 {
+                        let cr = if k == 0 { cb.ref0 } else { cb.ref1 }
+                        if cr <= 0i8 { break }
+                        let cm = if k == 0 { cb.mv0 } else { cb.mv1 }
+                        let sb = rf.sign_bias[(cr - 1i8).to_u64()].to_i32()
+                        if cr == ref0 {
+                            if sc0 < 2 { same0[sc0.to_u64()] = cm; sc0 += 1 }
+                            if dc1 < 2 { diff1[dc1.to_u64()] = mv_apply_sign(cm, sign1 ^ sb); dc1 += 1 }
+                        } else if cr == ref1 {
+                            if sc1 < 2 { same1[sc1.to_u64()] = cm; sc1 += 1 }
+                            if dc0 < 2 { diff0[dc0.to_u64()] = mv_apply_sign(cm, sign0 ^ sb); dc0 += 1 }
+                        } else {
+                            if dc0 < 2 { diff0[dc0.to_u64()] = mv_apply_sign(cm, sign0 ^ sb); dc0 += 1 }
+                            if dc1 < 2 { diff1[dc1.to_u64()] = mv_apply_sign(cm, sign1 ^ sb); dc1 += 1 }
+                        }
+                    }
+                    x += AV1_BLOCK_DIMS[cb.bs.to_u64() * 4u64].to_i32()
+                }
+            }
+            if n_cols != -1 {
+                let y: i32 = 0
+                while y < sz4 {
+                    let cb = rf.r[(by4 + y).to_u64() * rs + (bx4 - 1).to_u64()]
+                    for k in 0..2 {
+                        let cr = if k == 0 { cb.ref0 } else { cb.ref1 }
+                        if cr <= 0i8 { break }
+                        let cm = if k == 0 { cb.mv0 } else { cb.mv1 }
+                        let sb = rf.sign_bias[(cr - 1i8).to_u64()].to_i32()
+                        if cr == ref0 {
+                            if sc0 < 2 { same0[sc0.to_u64()] = cm; sc0 += 1 }
+                            if dc1 < 2 { diff1[dc1.to_u64()] = mv_apply_sign(cm, sign1 ^ sb); dc1 += 1 }
+                        } else if cr == ref1 {
+                            if sc1 < 2 { same1[sc1.to_u64()] = cm; sc1 += 1 }
+                            if dc0 < 2 { diff0[dc0.to_u64()] = mv_apply_sign(cm, sign0 ^ sb); dc0 += 1 }
+                        } else {
+                            if dc0 < 2 { diff0[dc0.to_u64()] = mv_apply_sign(cm, sign0 ^ sb); dc0 += 1 }
+                            if dc1 < 2 { diff1[dc1.to_u64()] = mv_apply_sign(cm, sign1 ^ sb); dc1 += 1 }
+                        }
+                    }
+                    y += AV1_BLOCK_DIMS[cb.bs.to_u64() * 4u64 + 1u64].to_i32()
+                }
+            }
+
+            let m = sc0
+            if m < 2 {
+                if dc0 > 0 {
+                    same0[m.to_u64()] = diff0[0]
+                    m += 1
+                    if m < 2 && dc0 == 2 { same0[1] = diff0[1]; m = 2 }
+                }
+                while m < 2 { same0[m.to_u64()] = tgmv0; m += 1 }
+            }
+            m = sc1
+            if m < 2 {
+                if dc1 > 0 {
+                    same1[m.to_u64()] = diff1[0]
+                    m += 1
+                    if m < 2 && dc1 == 2 { same1[1] = diff1[1]; m = 2 }
+                }
+                while m < 2 { same1[m.to_u64()] = tgmv1; m += 1 }
+            }
+            if cnt == 1 && av1_mv_eq(stack[0].mv0, same0[0]) && av1_mv_eq(stack[0].mv1, same1[0]) {
+                stack[1] = Av1MvCandidate { mv0: same0[1], mv1: same1[1], weight: 2 }
+            } else if cnt == 1 {
+                stack[1] = Av1MvCandidate { mv0: same0[0], mv1: same1[0], weight: 2 }
+            } else {
+                stack[0] = Av1MvCandidate { mv0: same0[0], mv1: same1[0], weight: 2 }
+                stack[1] = Av1MvCandidate { mv0: same0[1], mv1: same1[1], weight: 2 }
+            }
+            cnt = 2
+        }
+
+        let left = -(bx4 + bw4 + 4) * 32
+        let right = (rf.iw4 - bx4 + 4) * 32
+        let top = -(by4 + bh4 + 4) * 32
+        let bottom = (rf.ih4 - by4 + 4) * 32
+        for n in 0..cnt.to_u64() {
+            stack[n].mv0.x = av1_iclip(stack[n].mv0.x.to_i32(), left, right).to_i16()
+            stack[n].mv0.y = av1_iclip(stack[n].mv0.y.to_i32(), top, bottom).to_i16()
+            stack[n].mv1.x = av1_iclip(stack[n].mv1.x.to_i32(), left, right).to_i16()
+            stack[n].mv1.y = av1_iclip(stack[n].mv1.y.to_i32(), top, bottom).to_i16()
+        }
+        let ctx_out = match refmv_ctx >> 1 {
+            0 => av1_imin(newmv_ctx, 1),
+            1 => 1 + av1_imin(newmv_ctx, 3),
+            _ => av1_iclip(3 + newmv_ctx, 4, 7),
+        }
+        return (stack, cnt, ctx_out)
+    } else if cnt < 2 && ref0 > 0i8 {
+        let sign = rf.sign_bias[(ref0 - 1i8).to_u64()].to_i32()
+        let sz4 = av1_imin(w4, h4)
+        if n_rows != -1 {
+            let x: i32 = 0
+            while x < sz4 && cnt < 2 {
+                let cb = rf.r[top_base + x.to_u64()]
+                for k in 0..2 {
+                    let cr = if k == 0 { cb.ref0 } else { cb.ref1 }
+                    if cr <= 0i8 { break }
+                    let cm = mv_apply_sign(
+                        if k == 0 { cb.mv0 } else { cb.mv1 },
+                        sign ^ rf.sign_bias[(cr - 1i8).to_u64()].to_i32(),
+                    )
+                    let dup = false
+                    for m in 0..cnt.to_u64() {
+                        if av1_mv_eq(stack[m].mv0, cm) { dup = true; break }
+                    }
+                    if !dup && cnt < 8 {
+                        stack[cnt.to_u64()] = Av1MvCandidate { mv0: cm, mv1: av1_mv_zero(), weight: 2 }
+                        cnt += 1
+                    }
+                }
+                x += AV1_BLOCK_DIMS[cb.bs.to_u64() * 4u64].to_i32()
+            }
+        }
+        if n_cols != -1 {
+            let y: i32 = 0
+            while y < sz4 && cnt < 2 {
+                let cb = rf.r[(by4 + y).to_u64() * rs + (bx4 - 1).to_u64()]
+                for k in 0..2 {
+                    let cr = if k == 0 { cb.ref0 } else { cb.ref1 }
+                    if cr <= 0i8 { break }
+                    let cm = mv_apply_sign(
+                        if k == 0 { cb.mv0 } else { cb.mv1 },
+                        sign ^ rf.sign_bias[(cr - 1i8).to_u64()].to_i32(),
+                    )
+                    let dup = false
+                    for m in 0..cnt.to_u64() {
+                        if av1_mv_eq(stack[m].mv0, cm) { dup = true; break }
+                    }
+                    if !dup && cnt < 8 {
+                        stack[cnt.to_u64()] = Av1MvCandidate { mv0: cm, mv1: av1_mv_zero(), weight: 2 }
+                        cnt += 1
+                    }
+                }
+                y += AV1_BLOCK_DIMS[cb.bs.to_u64() * 4u64 + 1u64].to_i32()
+            }
+        }
+    }
+
+    if cnt > 0 {
+        let left = -(bx4 + bw4 + 4) * 32
+        let right = (rf.iw4 - bx4 + 4) * 32
+        let top = -(by4 + bh4 + 4) * 32
+        let bottom = (rf.ih4 - by4 + 4) * 32
+        for n in 0..cnt.to_u64() {
+            stack[n].mv0.x = av1_iclip(stack[n].mv0.x.to_i32(), left, right).to_i16()
+            stack[n].mv0.y = av1_iclip(stack[n].mv0.y.to_i32(), top, bottom).to_i16()
+        }
+    }
+    let n = cnt
+    while n < 2 {
+        stack[n.to_u64()].mv0 = tgmv0
+        n += 1
+    }
+    let ctx_out = (refmv_ctx << 4) | (globalmv_ctx << 3) | newmv_ctx
+    return (stack, cnt, ctx_out)
+}
+
+// ---- Wedge & InterIntra Masks (dav1d/src/wedge.c) ----
+
+const WEDGE_MASTER_BORDER: [u8; 24] = [
+    1,  2,  6, 18, 37, 53, 60, 63, // ODD
+    1,  4, 11, 27, 46, 58, 62, 63, // EVEN
+    0,  2,  7, 21, 43, 57, 62, 64, // VERT
+]
+
+// Each entry: dir, x_off, y_off
+const WEDGE_CB_HGTW: [u8; 48] = [
+    2,4,4, 3,4,4, 4,4,4, 5,4,4, 0,4,2, 0,4,4, 0,4,6, 1,4,4,
+    2,4,2, 2,4,6, 5,4,2, 5,4,6, 3,2,4, 3,6,4, 4,2,4, 4,6,4,
+]
+const WEDGE_CB_HLTW: [u8; 48] = [
+    2,4,4, 3,4,4, 4,4,4, 5,4,4, 1,2,4, 1,4,4, 1,6,4, 0,4,4,
+    2,4,2, 2,4,6, 5,4,2, 5,4,6, 3,2,4, 3,6,4, 4,2,4, 4,6,4,
+]
+const WEDGE_CB_HEQW: [u8; 48] = [
+    2,4,4, 3,4,4, 4,4,4, 5,4,4, 0,4,2, 0,4,6, 1,2,4, 1,6,4,
+    2,4,2, 2,4,6, 5,4,2, 5,4,6, 3,2,4, 3,6,4, 4,2,4, 4,6,4,
+]
+
+const II_WEIGHTS_1D: [u8; 32] = [
+    60, 52, 45, 39, 34, 30, 26, 22, 19, 17, 15, 13, 11, 10,  8,  7,
+     6,  6,  5,  4,  4,  3,  3,  2,  2,  2,  2,  1,  1,  1,  1,  1,
+]
+
+pub struct Av1WedgeMasks {
+    pub data: Vec<u8>,
+    // wedge_off[(c * 11 + (bs - 7)) * 32 + sign * 16 + idx]
+    pub wedge_off: Vec<u32>,
+    // ii_off[(c * 11 + (bs - 7)) * 4 + mode]
+    pub ii_off: Vec<u32>,
+}
+
+priv fn insert_border_64(mut dst: Vec<u8>, dst_off: u64, border_off: u64, ctr: i32) {
+    if ctr > 4 {
+        for i in 0..(ctr - 4).to_u64() { dst[dst_off + i] = 0u8 }
+    }
+    let d0 = av1_imax(ctr, 4) - 4
+    let s0 = av1_imax(4 - ctr, 0)
+    // wait: dav1d does memcpy(dst + imax(ctr, 4) - 4, src + imax(4 - ctr, 0), imin(64 - ctr, 8))
+    // Note for ctr in [16..48]: ctr>=4 and 64-ctr>=8, so d0=ctr-4, s0=0, len=8!
+    let copy_len = av1_imin(64 - ctr, 8)
+    for i in 0..copy_len.to_u64() {
+        if s0 + i.to_i32() < 8 && d0 + i.to_i32() < 64 {
+            dst[dst_off + (d0 + i.to_i32()).to_u64()] = WEDGE_MASTER_BORDER[border_off + (s0 + i.to_i32()).to_u64()]
+        }
+    }
+    if ctr < 60 {
+        for i in (ctr + 4)..64 { dst[dst_off + i.to_u64()] = 64u8 }
+    }
+}
+
+priv fn wedge_alloc_append(mut buf: Vec<u8>, sz: u64) -> u32 {
+    let off = buf.len().to_u32()
+    for _i in 0..sz { buf.push(0u8) }
+    return off
+}
+
+priv fn fill_wedge_bs(
+    mut m: Av1WedgeMasks,
+    master: Vec<u8>,
+    w: i32,
+    h: i32,
+    bs_idx: u64, // bs - BS_32x32 (0..=10)
+    cb_kind: i32, // 0=heqw, 1=hltw, 2=hgtw
+    signs_in: u32,
+) {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let n444 = wu * hu
+    let n422 = n444 >> 1u64
+    let n420 = n444 >> 2u64
+    let signs = signs_in
+    for n in 0u64..16u64 {
+        let sign = (signs & 1u32).to_i32()
+        signs = signs >> 1u32
+        let dir = if cb_kind == 0 { WEDGE_CB_HEQW[n * 3u64] }
+            else if cb_kind == 1 { WEDGE_CB_HLTW[n * 3u64] }
+            else { WEDGE_CB_HGTW[n * 3u64] }
+        let x_o = if cb_kind == 0 { WEDGE_CB_HEQW[n * 3u64 + 1u64] }
+            else if cb_kind == 1 { WEDGE_CB_HLTW[n * 3u64 + 1u64] }
+            else { WEDGE_CB_HGTW[n * 3u64 + 1u64] }
+        let y_o = if cb_kind == 0 { WEDGE_CB_HEQW[n * 3u64 + 2u64] }
+            else if cb_kind == 1 { WEDGE_CB_HLTW[n * 3u64 + 2u64] }
+            else { WEDGE_CB_HGTW[n * 3u64 + 2u64] }
+
+        let x_off = 32 - ((w * x_o.to_i32()) >> 3)
+        let y_off = 32 - ((h * y_o.to_i32()) >> 3)
+        let off444 = wedge_alloc_append(mut m.data, n444)
+        let mbase = dir.to_u64() * 4096u64 + y_off.to_u64() * 64u64 + x_off.to_u64()
+        for y in 0..hu {
+            for x in 0..wu {
+                let v = master[mbase + y * 64u64 + x]
+                m.data[off444.to_u64() + y * wu + x] = if sign != 0 { 64u8 - v } else { v }
+            }
+        }
+        m.wedge_off[(0u64 * 11u64 + bs_idx) * 32u64 + 0u64 * 16u64 + n] = off444
+        m.wedge_off[(0u64 * 11u64 + bs_idx) * 32u64 + 1u64 * 16u64 + n] = off444
+
+        // 422 sign 0 & 1
+        let off422_0 = wedge_alloc_append(mut m.data, n422)
+        let off422_1 = wedge_alloc_append(mut m.data, n422)
+        for y in 0..hu {
+            let x: u64 = 0u64
+            while x < wu {
+                let s = m.data[off444.to_u64() + y * wu + x].to_i32()
+                    + m.data[off444.to_u64() + y * wu + x + 1u64].to_i32() + 1
+                m.data[off422_0.to_u64() + y * (wu >> 1u64) + (x >> 1u64)] = (s >> 1).to_u8()
+                m.data[off422_1.to_u64() + y * (wu >> 1u64) + (x >> 1u64)] = ((s - 1) >> 1).to_u8()
+                x += 2u64
+            }
+        }
+        m.wedge_off[(1u64 * 11u64 + bs_idx) * 32u64 + 0u64 * 16u64 + n] = off422_0
+        m.wedge_off[(1u64 * 11u64 + bs_idx) * 32u64 + 1u64 * 16u64 + n] = off422_1
+
+        // 420 sign 0 & 1
+        let off420_0 = wedge_alloc_append(mut m.data, n420)
+        let off420_1 = wedge_alloc_append(mut m.data, n420)
+        let y: u64 = 0u64
+        while y < hu {
+            let x: u64 = 0u64
+            while x < wu {
+                let s = m.data[off444.to_u64() + y * wu + x].to_i32()
+                    + m.data[off444.to_u64() + y * wu + x + 1u64].to_i32() + 1
+                    + m.data[off444.to_u64() + (y + 1u64) * wu + x].to_i32()
+                    + m.data[off444.to_u64() + (y + 1u64) * wu + x + 1u64].to_i32() + 1
+                m.data[off420_0.to_u64() + (y >> 1u64) * (wu >> 1u64) + (x >> 1u64)] = (s >> 2).to_u8()
+                m.data[off420_1.to_u64() + (y >> 1u64) * (wu >> 1u64) + (x >> 1u64)] = ((s - 1) >> 2).to_u8()
+                x += 2u64
+            }
+            y += 2u64
+        }
+        m.wedge_off[(2u64 * 11u64 + bs_idx) * 32u64 + 0u64 * 16u64 + n] = off420_0
+        m.wedge_off[(2u64 * 11u64 + bs_idx) * 32u64 + 1u64 * 16u64 + n] = off420_1
+    }
+}
+
+priv fn build_nondc_ii(mut buf: Vec<u8>, w: i32, h: i32, step: i32) -> (u32, u32, u32) {
+    let sz = (w * h).to_u64()
+    let off_v = wedge_alloc_append(mut buf, sz)
+    let off_h = wedge_alloc_append(mut buf, sz)
+    let off_sm = wedge_alloc_append(mut buf, sz)
+    for y in 0..h {
+        let row = (y * w).to_u64()
+        let wv = II_WEIGHTS_1D[(y * step).to_u64()]
+        for x in 0..w {
+            buf[off_v.to_u64() + row + x.to_u64()] = wv
+            buf[off_h.to_u64() + row + x.to_u64()] = II_WEIGHTS_1D[(x * step).to_u64()]
+            buf[off_sm.to_u64() + row + x.to_u64()] = II_WEIGHTS_1D[(av1_imin(x, y) * step).to_u64()]
+        }
+    }
+    return (off_v, off_h, off_sm)
+}
+
+pub fn av1_wedge_masks_new() -> Av1WedgeMasks {
+    let master: Vec<u8> = Vec.filled(6u64 * 4096u64, 0u8)
+    for y in 0u64..64u64 {
+        insert_border_64(mut master, 1u64 * 4096u64 + y * 64u64, 16u64, 32)
+    }
+    let ctr: i32 = 48
+    let y: i32 = 0
+    while y < 64 {
+        insert_border_64(mut master, 3u64 * 4096u64 + y.to_u64() * 64u64, 8u64, ctr)
+        insert_border_64(mut master, 3u64 * 4096u64 + (y + 1).to_u64() * 64u64, 0u64, ctr - 1)
+        y += 2
+        ctr -= 1
+    }
+    // transpose: 2=OBLIQUE27 <- 3=OBLIQUE63; 0=HOR <- 1=VERT
+    for yy in 0u64..64u64 {
+        for xx in 0u64..64u64 {
+            master[2u64 * 4096u64 + xx * 64u64 + yy] = master[3u64 * 4096u64 + yy * 64u64 + xx]
+            master[0u64 * 4096u64 + xx * 64u64 + yy] = master[1u64 * 4096u64 + yy * 64u64 + xx]
+        }
+    }
+    // hflip: 4=OBLIQUE117 <- 3; 5=OBLIQUE153 <- 2
+    for yy in 0u64..64u64 {
+        for xx in 0u64..64u64 {
+            master[4u64 * 4096u64 + yy * 64u64 + (63u64 - xx)] = master[3u64 * 4096u64 + yy * 64u64 + xx]
+            master[5u64 * 4096u64 + yy * 64u64 + (63u64 - xx)] = master[2u64 * 4096u64 + yy * 64u64 + xx]
+        }
+    }
+
+    let m = Av1WedgeMasks {
+        data: Vec.with_capacity(140000u64),
+        wedge_off: Vec.filled(3u64 * 11u64 * 32u64, 0u32),
+        ii_off: Vec.filled(3u64 * 11u64 * 4u64, 0u32),
+    }
+
+    // BS_32x32=7, 32x16=8, 32x8=9, 16x64=10, 16x32=11, 16x16=12, 16x8=13, 16x4=14, 8x32=15, 8x16=16, 8x8=17
+    fill_wedge_bs(mut m, master, 32, 32, 0u64, 0, 0x7bfbu32)
+    fill_wedge_bs(mut m, master, 32, 16, 1u64, 1, 0x7bebu32)
+    fill_wedge_bs(mut m, master, 32,  8, 2u64, 1, 0x6bebu32)
+    fill_wedge_bs(mut m, master, 16, 32, 4u64, 2, 0x7bebu32)
+    fill_wedge_bs(mut m, master, 16, 16, 5u64, 0, 0x7bfbu32)
+    fill_wedge_bs(mut m, master, 16,  8, 6u64, 1, 0x7bebu32)
+    fill_wedge_bs(mut m, master,  8, 32, 8u64, 2, 0x7aebu32)
+    fill_wedge_bs(mut m, master,  8, 16, 9u64, 2, 0x7bebu32)
+    fill_wedge_bs(mut m, master,  8,  8, 10u64, 0, 0x7bfbu32)
+
+    let off_dc = wedge_alloc_append(mut m.data, 1024u64)
+    for i in 0u64..1024u64 { m.data[off_dc.to_u64() + i] = 32u8 }
+    let ii_bs: [u64; 7] = [0u64, 1u64, 4u64, 5u64, 6u64, 9u64, 10u64]
+    for c in 0u64..3u64 {
+        for k in 0u64..7u64 {
+            m.ii_off[(c * 11u64 + ii_bs[k]) * 4u64 + 0u64] = off_dc
+        }
+    }
+
+    let (v32x32, h32x32, s32x32) = build_nondc_ii(mut m.data, 32, 32, 1)
+    let (v16x32, h16x32, s16x32) = build_nondc_ii(mut m.data, 16, 32, 1)
+    let (v16x16, h16x16, s16x16) = build_nondc_ii(mut m.data, 16, 16, 2)
+    let (v8x32,  h8x32,  s8x32)  = build_nondc_ii(mut m.data,  8, 32, 1)
+    let (v8x16,  h8x16,  s8x16)  = build_nondc_ii(mut m.data,  8, 16, 2)
+    let (v8x8,   h8x8,   s8x8)   = build_nondc_ii(mut m.data,  8,  8, 4)
+    let (v4x16,  h4x16,  s4x16)  = build_nondc_ii(mut m.data,  4, 16, 2)
+    let (v4x8,   h4x8,   s4x8)   = build_nondc_ii(mut m.data,  4,  8, 4)
+    let (v4x4,   h4x4,   s4x4)   = build_nondc_ii(mut m.data,  4,  4, 8)
+
+    // Assign (444, 422, 420) for V(1), H(2), SMOOTH(3)
+    // BS_32x32 (0): 32x32, 16x32, 16x16
+    m.ii_off[(0u64 * 11u64 + 0u64) * 4u64 + 1u64] = v32x32
+    m.ii_off[(0u64 * 11u64 + 0u64) * 4u64 + 2u64] = h32x32
+    m.ii_off[(0u64 * 11u64 + 0u64) * 4u64 + 3u64] = s32x32
+    m.ii_off[(1u64 * 11u64 + 0u64) * 4u64 + 1u64] = v16x32
+    m.ii_off[(1u64 * 11u64 + 0u64) * 4u64 + 2u64] = h16x32
+    m.ii_off[(1u64 * 11u64 + 0u64) * 4u64 + 3u64] = s16x32
+    m.ii_off[(2u64 * 11u64 + 0u64) * 4u64 + 1u64] = v16x16
+    m.ii_off[(2u64 * 11u64 + 0u64) * 4u64 + 2u64] = h16x16
+    m.ii_off[(2u64 * 11u64 + 0u64) * 4u64 + 3u64] = s16x16
+    // BS_32x16 (1): 32x32, 16x16, 16x16
+    m.ii_off[(0u64 * 11u64 + 1u64) * 4u64 + 1u64] = v32x32
+    m.ii_off[(0u64 * 11u64 + 1u64) * 4u64 + 2u64] = h32x32
+    m.ii_off[(0u64 * 11u64 + 1u64) * 4u64 + 3u64] = s32x32
+    m.ii_off[(1u64 * 11u64 + 1u64) * 4u64 + 1u64] = v16x16
+    m.ii_off[(1u64 * 11u64 + 1u64) * 4u64 + 2u64] = h16x16
+    m.ii_off[(1u64 * 11u64 + 1u64) * 4u64 + 3u64] = s16x16
+    m.ii_off[(2u64 * 11u64 + 1u64) * 4u64 + 1u64] = v16x16
+    m.ii_off[(2u64 * 11u64 + 1u64) * 4u64 + 2u64] = h16x16
+    m.ii_off[(2u64 * 11u64 + 1u64) * 4u64 + 3u64] = s16x16
+    // BS_16x32 (4): 16x32, 8x32, 8x16
+    m.ii_off[(0u64 * 11u64 + 4u64) * 4u64 + 1u64] = v16x32
+    m.ii_off[(0u64 * 11u64 + 4u64) * 4u64 + 2u64] = h16x32
+    m.ii_off[(0u64 * 11u64 + 4u64) * 4u64 + 3u64] = s16x32
+    m.ii_off[(1u64 * 11u64 + 4u64) * 4u64 + 1u64] = v8x32
+    m.ii_off[(1u64 * 11u64 + 4u64) * 4u64 + 2u64] = h8x32
+    m.ii_off[(1u64 * 11u64 + 4u64) * 4u64 + 3u64] = s8x32
+    m.ii_off[(2u64 * 11u64 + 4u64) * 4u64 + 1u64] = v8x16
+    m.ii_off[(2u64 * 11u64 + 4u64) * 4u64 + 2u64] = h8x16
+    m.ii_off[(2u64 * 11u64 + 4u64) * 4u64 + 3u64] = s8x16
+    // BS_16x16 (5): 16x16, 8x16, 8x8
+    m.ii_off[(0u64 * 11u64 + 5u64) * 4u64 + 1u64] = v16x16
+    m.ii_off[(0u64 * 11u64 + 5u64) * 4u64 + 2u64] = h16x16
+    m.ii_off[(0u64 * 11u64 + 5u64) * 4u64 + 3u64] = s16x16
+    m.ii_off[(1u64 * 11u64 + 5u64) * 4u64 + 1u64] = v8x16
+    m.ii_off[(1u64 * 11u64 + 5u64) * 4u64 + 2u64] = h8x16
+    m.ii_off[(1u64 * 11u64 + 5u64) * 4u64 + 3u64] = s8x16
+    m.ii_off[(2u64 * 11u64 + 5u64) * 4u64 + 1u64] = v8x8
+    m.ii_off[(2u64 * 11u64 + 5u64) * 4u64 + 2u64] = h8x8
+    m.ii_off[(2u64 * 11u64 + 5u64) * 4u64 + 3u64] = s8x8
+    // BS_16x8 (6): 16x16, 8x8, 8x8
+    m.ii_off[(0u64 * 11u64 + 6u64) * 4u64 + 1u64] = v16x16
+    m.ii_off[(0u64 * 11u64 + 6u64) * 4u64 + 2u64] = h16x16
+    m.ii_off[(0u64 * 11u64 + 6u64) * 4u64 + 3u64] = s16x16
+    m.ii_off[(1u64 * 11u64 + 6u64) * 4u64 + 1u64] = v8x8
+    m.ii_off[(1u64 * 11u64 + 6u64) * 4u64 + 2u64] = h8x8
+    m.ii_off[(1u64 * 11u64 + 6u64) * 4u64 + 3u64] = s8x8
+    m.ii_off[(2u64 * 11u64 + 6u64) * 4u64 + 1u64] = v8x8
+    m.ii_off[(2u64 * 11u64 + 6u64) * 4u64 + 2u64] = h8x8
+    m.ii_off[(2u64 * 11u64 + 6u64) * 4u64 + 3u64] = s8x8
+    // BS_8x16 (9): 8x16, 4x16, 4x8
+    m.ii_off[(0u64 * 11u64 + 9u64) * 4u64 + 1u64] = v8x16
+    m.ii_off[(0u64 * 11u64 + 9u64) * 4u64 + 2u64] = h8x16
+    m.ii_off[(0u64 * 11u64 + 9u64) * 4u64 + 3u64] = s8x16
+    m.ii_off[(1u64 * 11u64 + 9u64) * 4u64 + 1u64] = v4x16
+    m.ii_off[(1u64 * 11u64 + 9u64) * 4u64 + 2u64] = h4x16
+    m.ii_off[(1u64 * 11u64 + 9u64) * 4u64 + 3u64] = s4x16
+    m.ii_off[(2u64 * 11u64 + 9u64) * 4u64 + 1u64] = v4x8
+    m.ii_off[(2u64 * 11u64 + 9u64) * 4u64 + 2u64] = h4x8
+    m.ii_off[(2u64 * 11u64 + 9u64) * 4u64 + 3u64] = s4x8
+    // BS_8x8 (10): 8x8, 4x8, 4x4
+    m.ii_off[(0u64 * 11u64 + 10u64) * 4u64 + 1u64] = v8x8
+    m.ii_off[(0u64 * 11u64 + 10u64) * 4u64 + 2u64] = h8x8
+    m.ii_off[(0u64 * 11u64 + 10u64) * 4u64 + 3u64] = s8x8
+    m.ii_off[(1u64 * 11u64 + 10u64) * 4u64 + 1u64] = v4x8
+    m.ii_off[(1u64 * 11u64 + 10u64) * 4u64 + 2u64] = h4x8
+    m.ii_off[(1u64 * 11u64 + 10u64) * 4u64 + 3u64] = s4x8
+    m.ii_off[(2u64 * 11u64 + 10u64) * 4u64 + 1u64] = v4x4
+    m.ii_off[(2u64 * 11u64 + 10u64) * 4u64 + 2u64] = h4x4
+    m.ii_off[(2u64 * 11u64 + 10u64) * 4u64 + 3u64] = s4x4
+
+    return m
+}
