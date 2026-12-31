@@ -365,6 +365,9 @@ priv fn from_zigzag(v: simd<i16, 16>) -> simd<i16, 16> {
     std.simd.i16x16.from_array([x[0], x[2], x[3], x[9], x[1], x[4], x[8], x[10], x[5], x[7], x[11], x[14], x[6], x[12], x[13], x[15]])
 }
 
+// Clears the first coefficient of each of the four blocks in a Quad's first row
+priv const AC_ONLY: simd<i16, 16> = std.simd.i16x16.from_array([0i16, -1i16, -1i16, -1i16, 0i16, -1i16, -1i16, -1i16, 0i16, -1i16, -1i16, -1i16, 0i16, -1i16, -1i16, -1i16])
+
 @inline(always)
 priv fn store16(v: simd<i16, 16>, mut dst: [i16], at: u64) { std.simd.i16x16.store_slice(v, mut dst, at) }
 
