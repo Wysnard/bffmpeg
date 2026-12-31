@@ -10,7 +10,7 @@ priv layer FixedWidth(threads: u64): std.tasks.Tasks needs { std.tasks.Tasks } {
 }
 
 // Encodes `n` frames of a moving test pattern with x264.
-priv fn x264(dir: str, size: str, n: u64, params: str) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.test.Asserts } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+priv fn x264(dir: str, size: str, n: u64, params: str) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
     let _ = bffmpeg.fate.harness.run_ffmpeg([
         "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=$size:rate=25", "-frames:v", "$n", "-pix_fmt", "yuv420p",
         "-c:v", "libx264", "-crf", "28", "-threads", "1", "-x264-params", "sliced-threads=0:slices=1:$params", "-f", "h264", "$dir/a.264",
@@ -18,7 +18,7 @@ priv fn x264(dir: str, size: str, n: u64, params: str) -> Vec<u8> needs { std.sy
     std.sys.Fs.read("$dir/a.264")?
 }
 
-priv fn testsrc_frames(dir: str, w: u32, h: u32, n: u64) -> Vec<bffmpeg.avutil.frame.VideoFrame> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.test.Asserts } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+priv fn testsrc_frames(dir: str, w: u32, h: u32, n: u64) -> Vec<bffmpeg.avutil.frame.VideoFrame> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
     let _ = bffmpeg.fate.harness.run_ffmpeg([
         "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=${w}x${h}:rate=25", "-frames:v", "$n", "-pix_fmt", "yuv420p", "-f", "rawvideo", "$dir/src.yuv",
     ])?
