@@ -21,16 +21,16 @@ priv fn load_fenc(mut e: Enc, mx: u64, my: u64) {
 }
 
 // Copy the reconstructed samples around the macroblock into the border of a buffer: the row above
-// (`w` samples, `extra` more to the right), the column to the left and the corner. Unavailable samples stay stale.
+// (`w` samples, `extra` more to the right, from `top`), the column to the left and the corner. Unavailable samples stay stale.
 @overflow(wrap)
-priv fn load_border(plane: [u8], stride: u64, x0: u64, y0: u64, w: u64, extra: u64, mut buf: [u8], bo: u64, bs: u64) {
+priv fn load_border(plane: [u8], top: [u8], stride: u64, x0: u64, y0: u64, w: u64, extra: u64, mut buf: [u8], bo: u64, bs: u64) {
     let o = y0 * stride + x0
     if y0 > 0u64 {
         let c = if x0 > 0u64 { 1u64 } else { 0u64 }
         let n = std.num.min(w + extra, stride - x0) + c
-        let s = o - stride - c
+        let s = x0 - c
         let d = bo - bs - c
-        let _ = std.slice.copy_bytes(mut buf[d..(d + n)], plane[s..(s + n)])
+        let _ = std.slice.copy_bytes(mut buf[d..(d + n)], top[s..(s + n)])
     }
     if x0 > 0u64 {
         for y in 0u64..w { buf[bo + y * bs - 1u64] = plane[o + y * stride - 1u64] }
@@ -38,9 +38,9 @@ priv fn load_border(plane: [u8], stride: u64, x0: u64, y0: u64, w: u64, extra: u
 }
 
 priv fn load_borders(e: Enc, mut b: MbBuf, mx: u64, my: u64) {
-    load_border(e.rec_y.view_of(), e.pw, mx * 16u64, my * 16u64, 16u64, 4u64, mut b.y.items.slice_mut(0u64, YS * 17u64), YO, YS)
-    load_border(e.rec_u.view_of(), e.cw, mx * 8u64, my * 8u64, 8u64, 0u64, mut b.u.items.slice_mut(0u64, CS * 9u64), CO, CS)
-    load_border(e.rec_v.view_of(), e.cw, mx * 8u64, my * 8u64, 8u64, 0u64, mut b.v.items.slice_mut(0u64, CS * 9u64), CO, CS)
+    load_border(e.rec_y.view_of(), e.top_y.view_of(), e.pw, mx * 16u64, my * 16u64, 16u64, 4u64, mut b.y.items.slice_mut(0u64, YS * 17u64), YO, YS)
+    load_border(e.rec_u.view_of(), e.top_u.view_of(), e.cw, mx * 8u64, my * 8u64, 8u64, 0u64, mut b.u.items.slice_mut(0u64, CS * 9u64), CO, CS)
+    load_border(e.rec_v.view_of(), e.top_v.view_of(), e.cw, mx * 8u64, my * 8u64, 8u64, 0u64, mut b.v.items.slice_mut(0u64, CS * 9u64), CO, CS)
 }
 
 // Put the macroblock in e.cur into the record, but for its motion and modes
@@ -685,7 +685,7 @@ priv fn set_part(mut f: FrameRec, mx: u64, my: u64, t: u8, i: u64, m: PartMotion
 }
 
 // Find the motion of every partition of type t, in decoding order
-priv fn search_parts(mut e: Enc, mx: u64, my: u64, t: u8, cands: [(i32, i32)], qp: i32) -> PartMotion {
+priv fn search_parts(mut e: Enc, feed: Feed, mx: u64, my: u64, t: u8, cands: [(i32, i32)], qp: i32) -> PartMotion {
     let (n, w, h) = part_shape(t)
     let r = PartMotion { cost: (LAMBDA16[qp.to_u64()] * part_type_bits(t)) >> 4i32, mv: [(0i32, 0i32); 4], mvd: [(0i32, 0i32); 4] }
     for i in 0u64..n {
@@ -693,7 +693,7 @@ priv fn search_parts(mut e: Enc, mx: u64, my: u64, t: u8, cands: [(i32, i32)], q
         let ox = (q & 1u64) * 8u64
         let oy = (q >> 1u64) * 8u64
         let pmv = pred_mv(e.f, mx * 4u64 + ox / 4u64, my * 4u64 + oy / 4u64, w / 4u64, h / 4u64)
-        let m = motion_search(e, mx, my, ox, oy, w, h, pmv, cands, qp)
+        let m = motion_search(mut e, feed, mx, my, ox, oy, w, h, pmv, cands, qp)
         r.cost += m.cost
         for y in 0u64..(h / 8u64) {
             for x in 0u64..(w / 8u64) {
@@ -728,7 +728,7 @@ priv fn code_inter(mut e: Enc, mx: u64, my: u64, t: u8, m: PartMotion, qp: i32) 
     mb_ssd(e.fenc.view_of(), e.cur) + rate_cost(bits, qp)
 }
 
-priv fn inter_mb(mut e: Enc, mx: u64, my: u64, qp: i32) {
+priv fn inter_mb(mut e: Enc, feed: Feed, mx: u64, my: u64, qp: i32) {
     let x0 = (mx * 16u64).to_i32()
     let y0 = (my * 16u64).to_i32()
     let pmv = pred_mv(e.f, mx * 4u64, my * 4u64, 4u64, 4u64)
@@ -737,6 +737,7 @@ priv fn inter_mb(mut e: Enc, mx: u64, my: u64, qp: i32) {
     e.best_j = std.i32.MAX
     e.best_type = MB_P_SKIP
     if mv_ok(e, x0, y0, 16u64, 16u64, smv) {
+        await_ref(mut e, feed, y0, 16u64, smv)
         predict_inter(mut e, mx, my, 0u64, 0u64, 16u64, 16u64, smv)
         e.best_j = mb_ssd(e.fenc.view_of(), e.cur) + rate_cost(skip_bits(rate_of(e), e.f, mx, my), qp)
         code_luma_inter(Rate { cabac: e.cfg.cabac, state: e.cabac.state, dc: e.sc.dc.view_of() }, e.f, mut e.cur, e.fenc.view_of(), mx, my, qp)
@@ -749,11 +750,11 @@ priv fn inter_mb(mut e: Enc, mx: u64, my: u64, qp: i32) {
 
     // Motion for each partitioning; the splits start from what the larger blocks found
     let near = search_candidates(e.f, e.prev_mv.view_of(), mx, my, smv)
-    let m16 = search_parts(mut e, mx, my, MB_P16, near, qp)
-    let m8 = search_parts(mut e, mx, my, MB_P8X8, [m16.mv[0], smv, near[1], near[2]], qp)
+    let m16 = search_parts(mut e, feed, mx, my, MB_P16, near, qp)
+    let m8 = search_parts(mut e, feed, mx, my, MB_P8X8, [m16.mv[0], smv, near[1], near[2]], qp)
     let split = [m16.mv[0], m8.mv[0], m8.mv[1], m8.mv[2], m8.mv[3]]
-    let m16x8 = search_parts(mut e, mx, my, MB_P16X8, split, qp)
-    let m8x16 = search_parts(mut e, mx, my, MB_P8X16, split, qp)
+    let m16x8 = search_parts(mut e, feed, mx, my, MB_P16X8, split, qp)
+    let m8x16 = search_parts(mut e, feed, mx, my, MB_P8X16, split, qp)
     let low = std.num.min(std.num.min(m16.cost, m8.cost), std.num.min(m16x8.cost, m8x16.cost))
     let trial = [(MB_P16, m16), (MB_P16X8, m16x8), (MB_P8X16, m8x16), (MB_P8X8, m8)]
     for (t, m) in trial {
@@ -784,12 +785,12 @@ priv fn inter_mb(mut e: Enc, mx: u64, my: u64, qp: i32) {
 
 // First pass over one macroblock row. Fills its part of e.f and e.rec_*, and with CABAC also codes its slice data.
 // `qps` holds the quantiser of each macroblock.
-priv fn analyse_row(mut e: Enc, my: u64, qps: [u8]) {
+priv fn analyse_row(mut e: Enc, feed: Feed, my: u64, qps: [u8]) {
     for mx in 0u64..e.f.mb_w {
         load_fenc(mut e, mx, my)
         if e.cfg.lossless { pcm_mb(mut e, mx, my) }
         else if e.f.is_idr { intra_mb(mut e, mx, my, qps[mx].to_i32()) }
-        else { inter_mb(mut e, mx, my, qps[mx].to_i32()) }
+        else { inter_mb(mut e, feed, mx, my, qps[mx].to_i32()) }
         finish_mb(mut e, mx, my)
     }
 }

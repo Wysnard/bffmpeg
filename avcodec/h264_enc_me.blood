@@ -293,8 +293,7 @@ priv fn mv_cost(mv: (i32, i32), pmv: (i32, i32), lam: i32) -> i32 {
 
 // ---- Search ----
 
-// May the w x h block at (x, y) use mv? Keeps every read inside the extended reference, the rows of it that are
-// certain to be there, and the level's range. The four lines are those of the 6-tap filter and its rounding.
+// May the w x h block at (x, y) use mv? Keeps every read inside the extended reference, and the level's range.
 @inline(always)
 priv fn mv_ok(e: Enc, x: i32, y: i32, w: u64, h: u64, mv: (i32, i32)) -> bool {
     let px = x + (mv.0 >> 2i32)
@@ -302,7 +301,6 @@ priv fn mv_ok(e: Enc, x: i32, y: i32, w: u64, h: u64, mv: (i32, i32)) -> bool {
     let v = e.cfg.vmv * 4i32
     mv.1 >= -v && mv.1 < v && px >= -REACH && py >= -REACH
         && px + w.to_i32() <= e.pw.to_i32() + REACH && py + h.to_i32() <= e.ph.to_i32() + REACH
-        && py + h.to_i32() + 4i32 <= e.ref_end
 }
 
 @inline(always)
@@ -314,23 +312,43 @@ pub struct Motion {
     pub cost: i32 // SATD plus lambda times the vector's bits
 }
 
+// Wait for the reference lines that a block of h lines at line y displaced by mv reads. The four beyond the block are
+// those of the 6-tap filter and its rounding.
+@inline(always)
+priv fn await_ref(mut e: Enc, feed: Feed, y: i32, h: u64, mv: (i32, i32)) {
+    let end = y + (mv.1 >> 2i32) + h.to_i32() + 4i32
+    if end > e.ref_end { fetch_ref(mut e, feed, end) }
+}
+
+// Cost of a whole-sample vector by SAD, and of any vector by SATD
+@inline(always)
+priv fn whole_cost(mut e: Enc, feed: Feed, fo: u64, x: i32, y: i32, w: u64, h: u64, mv: (i32, i32), pmv: (i32, i32), lam: i32) -> i32 {
+    await_ref(mut e, feed, y, h, mv)
+    sad_wh(e.fenc.view_of(), fo, 16u64, e.r.y.view_of(), qpel_at(e.r, x, y, mv).0, e.r.ys, w, h) + mv_cost(mv, pmv, lam)
+}
+
+@inline(always)
+priv fn sub_cost(mut e: Enc, feed: Feed, fo: u64, x: i32, y: i32, w: u64, h: u64, mv: (i32, i32), pmv: (i32, i32), lam: i32) -> i32 {
+    await_ref(mut e, feed, y, h, mv)
+    let (a, b) = qpel_at(e.r, x, y, mv)
+    satd_wh(e.fenc.view_of(), fo, 16u64, e.r.y.view_of(), a, b, e.r.ys, w, h) + mv_cost(mv, pmv, lam)
+}
+
 // Search the w x h block at offset (ox, oy) of the macroblock in e.fenc. `pmv` is the prediction the vector
 // is coded against, `cands` more starting points. Whole samples by hexagon on SAD, then half and quarter
 // samples by diamond on SATD.
-priv fn motion_search(e: Enc, mx: u64, my: u64, ox: u64, oy: u64, w: u64, h: u64, pmv: (i32, i32), cands: [(i32, i32)], qp: i32) -> Motion {
+priv fn motion_search(mut e: Enc, feed: Feed, mx: u64, my: u64, ox: u64, oy: u64, w: u64, h: u64, pmv: (i32, i32), cands: [(i32, i32)], qp: i32) -> Motion {
     let x = (mx * 16u64 + ox).to_i32()
     let y = (my * 16u64 + oy).to_i32()
     let fo = oy * 16u64 + ox
     let lam = LAMBDA16[qp.to_u64()]
-    let fenc = e.fenc.view_of()
-    let ref_y = e.r.y.view_of()
 
     let mv = (0i32, 0i32)
-    let best = sad_wh(fenc, fo, 16u64, ref_y, qpel_at(e.r, x, y, mv).0, e.r.ys, w, h) + mv_cost(mv, pmv, lam)
+    let best = whole_cost(mut e, feed, fo, x, y, w, h, mv, pmv, lam)
     for i in 0u64..=cands.len() {
         let c = to_whole(if i == 0u64 { pmv } else { cands[i - 1u64] })
         if (c.0 == mv.0 && c.1 == mv.1) || !mv_ok(e, x, y, w, h, c) { continue }
-        let s = sad_wh(fenc, fo, 16u64, ref_y, qpel_at(e.r, x, y, c).0, e.r.ys, w, h) + mv_cost(c, pmv, lam)
+        let s = whole_cost(mut e, feed, fo, x, y, w, h, c, pmv, lam)
         if s < best { best = s; mv = c }
     }
     // Hexagon steps of two samples, at most 16 of them
@@ -341,7 +359,7 @@ priv fn motion_search(e: Enc, mx: u64, my: u64, ox: u64, oy: u64, w: u64, h: u64
         for i in 0u64..6u64 {
             let c = (c0.0 + hx[i], c0.1 + hy[i])
             if !mv_ok(e, x, y, w, h, c) { continue }
-            let s = sad_wh(fenc, fo, 16u64, ref_y, qpel_at(e.r, x, y, c).0, e.r.ys, w, h) + mv_cost(c, pmv, lam)
+            let s = whole_cost(mut e, feed, fo, x, y, w, h, c, pmv, lam)
             if s < best { best = s; mv = c }
         }
         if c0.0 == mv.0 && c0.1 == mv.1 { break }
@@ -351,16 +369,14 @@ priv fn motion_search(e: Enc, mx: u64, my: u64, ox: u64, oy: u64, w: u64, h: u64
     for i in 0i32..9i32 {
         let c = (c0.0 + (i % 3i32 - 1i32) * 4i32, c0.1 + (i / 3i32 - 1i32) * 4i32)
         if i == 4i32 || !mv_ok(e, x, y, w, h, c) { continue }
-        let s = sad_wh(fenc, fo, 16u64, ref_y, qpel_at(e.r, x, y, c).0, e.r.ys, w, h) + mv_cost(c, pmv, lam)
+        let s = whole_cost(mut e, feed, fo, x, y, w, h, c, pmv, lam)
         if s < best { best = s; mv = c }
     }
 
     // Sub-sample refinement; the predicted vector itself competes, since it is the cheapest to code
-    let (a0, b0) = qpel_at(e.r, x, y, mv)
-    best = satd_wh(fenc, fo, 16u64, ref_y, a0, b0, e.r.ys, w, h) + mv_cost(mv, pmv, lam)
+    best = sub_cost(mut e, feed, fo, x, y, w, h, mv, pmv, lam)
     if mv_ok(e, x, y, w, h, pmv) {
-        let (a, b) = qpel_at(e.r, x, y, pmv)
-        let s = satd_wh(fenc, fo, 16u64, ref_y, a, b, e.r.ys, w, h) + mv_cost(pmv, pmv, lam)
+        let s = sub_cost(mut e, feed, fo, x, y, w, h, pmv, pmv, lam)
         if s < best { best = s; mv = pmv }
     }
     let dx: [i32; 4] = [-1i32, 1i32, 0i32, 0i32]
@@ -371,8 +387,7 @@ priv fn motion_search(e: Enc, mx: u64, my: u64, ox: u64, oy: u64, w: u64, h: u64
             for i in 0u64..4u64 {
                 let c = (c1.0 + dx[i] * step, c1.1 + dy[i] * step)
                 if !mv_ok(e, x, y, w, h, c) { continue }
-                let (a, b) = qpel_at(e.r, x, y, c)
-                let s = satd_wh(fenc, fo, 16u64, ref_y, a, b, e.r.ys, w, h) + mv_cost(c, pmv, lam)
+                let s = sub_cost(mut e, feed, fo, x, y, w, h, c, pmv, lam)
                 if s < best { best = s; mv = c }
             }
             if c1.0 == mv.0 && c1.1 == mv.1 { break }

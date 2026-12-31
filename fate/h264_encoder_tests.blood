@@ -117,7 +117,7 @@ priv fn nal_types(bytes: [u8]) -> str {
 }
 
 test "h264 encoder output does not depend on threads" {
-    // Tall enough for frames to overlap; the fast motion reaches down to the last rows awaited
+    // Tall enough for frames to overlap; the fast motion reaches down several rows of the reference
     for dy in [330i64, -290i64] {
         let frames = scene(48u32, 240u32, 8u64, 20i64, dy, 5u64)
         let one = bffmpeg.avcodec.h264.encode_annexb(frames, 16i32)?

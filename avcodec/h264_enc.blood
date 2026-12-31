@@ -160,7 +160,10 @@ pub struct Enc {
     pub intra: Vec<u8> // per macroblock, for the deblocking filter
     pub prev_mv: Vec<(i16, i16)> // per macroblock, motion of the previous frame
     pub ref_rows: u64 // macroblock rows of the reference in `r` so far
-    pub ref_end: i32 // no block may read luma lines of the reference from here on
+    pub ref_end: i32 // luma lines of the picture from here on are not in `r` yet
+    pub top_y: Vec<u8> // last lines of the macroblock row above, as they were before deblocking
+    pub top_u: Vec<u8>
+    pub top_v: Vec<u8>
     pub cabac: bffmpeg.avcodec.h264_enc_cabac.CabacEnc // the slice being written
     pub est: bffmpeg.avcodec.h264_enc_cabac.CabacEnc   // counts bits for count_mb
     pub sc: SliceCtx
@@ -203,7 +206,8 @@ priv fn enc_new(cfg: Cfg) -> Enc {
     let est = bffmpeg.avcodec.h264_enc_cabac.CabacEnc.new()
     est.counting = true
     Enc {
-        intra: Vec.filled<u8>(n, 0u8), prev_mv: Vec.filled<(i16, i16)>(n, (0i16, 0i16)), ref_rows: 0u64, ref_end: std.i32.MAX
+        intra: Vec.filled<u8>(n, 0u8), prev_mv: Vec.filled<(i16, i16)>(n, (0i16, 0i16)), ref_rows: 0u64, ref_end: 0i32
+        top_y: Vec.filled<u8>(pw, 0u8), top_u: Vec.filled<u8>(cw, 0u8), top_v: Vec.filled<u8>(cw, 0u8)
         cabac: bffmpeg.avcodec.h264_enc_cabac.CabacEnc.new(), est: est
         sc: SliceCtx { dc: Vec.filled<u8>(n, 0u8), prev_qp: 0i32, prev_dqp: false }
         cfg: cfg, pw: pw, ph: ph, cw: cw, ch: ch
@@ -356,9 +360,14 @@ priv fn load_source(mut e: Enc, yuv: [u8]) {
     pad_plane(yuv[(yn + cn)..(yn + 2u64 * cn)], ocw, och, mut e.src_v.items.slice_mut(0u64, e.cw * e.ch), e.cw, e.ch)
 }
 
-// In-loop deblocking of one finished macroblock row in e.rec_*, from the record. The row below must have been
-// predicted already (it needs these samples unfiltered) and is not touched.
+// In-loop deblocking of one coded macroblock row in e.rec_*, from the record. The row below is not touched; it is
+// predicted from the unfiltered last lines, which are kept in e.top_*.
 priv fn finish_row(mut e: Enc, my: u64) {
+    let l = (my * 16u64 + 15u64) * e.pw
+    let c = (my * 8u64 + 7u64) * e.cw
+    let _ = std.slice.copy_bytes(mut e.top_y.items.slice_mut(0u64, e.pw), e.rec_y.view_of()[l..(l + e.pw)])
+    let _ = std.slice.copy_bytes(mut e.top_u.items.slice_mut(0u64, e.cw), e.rec_u.view_of()[c..(c + e.cw)])
+    let _ = std.slice.copy_bytes(mut e.top_v.items.slice_mut(0u64, e.cw), e.rec_v.view_of()[c..(c + e.cw)])
     if e.cfg.lossless { return } // PCM is never filtered: its QP counts as 0
     let p = bffmpeg.avcodec.h264_enc_lf.LfParams {
         mb_w: e.f.mb_w, mb_h: e.f.mb_h, y_stride: e.pw, uv_stride: e.cw, alpha_off: 0i32, beta_off: 0i32, cb_qp_off: 0i32, cr_qp_off: 0i32

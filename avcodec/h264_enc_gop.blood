@@ -2,22 +2,18 @@ namespace bffmpeg.avcodec.h264_enc
 
 // H.264 encoder: frame plan and row-level threading.
 //
-// Every frame is one job. It works down the macroblock rows, and passes each row on as soon as deblocking can no
-// longer change it, so the frame that predicts from it runs a few rows behind. That is all the parallelism
-// there is: IDR distance is a rate decision only.
+// Every frame is one job. It works down the macroblock rows, and passes the lines on that deblocking a row made final
+// as soon as that row is coded, so the frame that predicts from it runs a few rows behind. That is all the
+// parallelism there is: IDR distance is a rate decision only.
 //
-//   row r of a frame is coded once its reference is final through macroblock row r + REF_ROWS;
-//   that takes row r + REF_ROWS + 1 of the reference to be coded, because deblocking it touches the row above.
-//
-// Motion vectors never point below the rows awaited, whatever the reference's real progress is (Enc.ref_end), so
-// the stream does not depend on the number of threads or their timing. Jobs are claimed in display order, thus a job
-// only ever waits for one that is already running, and one thread alone never waits at all.
+// A frame waits for reference lines just before it first reads them (await_ref). With little vertical motion row r
+// needs row r + 1 of the reference, so frames follow each other two rows apart; motion down the picture adds to that.
+// Which vectors are tried never depends on how far the reference has come, thus the stream does not depend on the number
+// of threads or their timing. Jobs are claimed in display order: a job only ever waits for one that is already
+// running, and one thread alone never waits at all.
 
 // Longest distance between IDR pictures. A scene cut starts a new one early.
 pub const MAX_GOP: u64 = 250u64
-
-// Reference rows awaited beyond the one being coded: motion reaches 40 samples down
-priv const REF_ROWS: u64 = 3u64
 
 // `novelty` from which a frame counts as the start of a new scene
 pub const CUT_LEVEL: u32 = 232u32
@@ -29,6 +25,13 @@ pub struct Band {
     pub u: Vec<u8>
     pub v: Vec<u8>
     pub mv: Vec<(i16, i16)>
+}
+
+// Where the reference of a frame comes in: a band and a latch per macroblock row
+@derive(Copy)
+pub struct Feed {
+    pub bands: [std.sync.Mutex<Band>]
+    pub ready: [std.sync.Latch]
 }
 
 @derive(Copy)
@@ -119,17 +122,22 @@ priv fn import_band(mut e: Enc, b: u64, cell: std.sync.Mutex<Band>, ready: std.s
     e.ref_end = if y1 == e.ph { std.i32.MAX } else { y1.to_i32() }
 }
 
+// Take bands until luma line `end` - 1 of the reference, or its last, is there
+@cold
+priv fn fetch_ref(mut e: Enc, feed: Feed, end: i32) {
+    while e.ref_end < end { let b = e.ref_rows; import_band(mut e, b, feed.bands[b], feed.ready[b]) }
+}
+
 priv fn mean_qp(qps: [u8]) -> i32 {
     let sum: u64 = qps.len() / 2u64
     for q in qps { sum += q.to_u64() }
     (sum / qps.len()).to_i32()
 }
 
-// Code one frame, macroblock i with quantiser qps[i]. `refs` and `ref_ready` belong to the frame before, `out` and `out_ready` to this one: a band and a
-// latch per macroblock row.
+// Code one frame, macroblock i with quantiser qps[i]. `feed` belongs to the frame before, `out` to this one.
 priv fn encode_frame(
     mut e: Enc, src: [u8], plan: FramePlan, qps: [u8], keep_recon: bool
-    refs: [std.sync.Mutex<Band>], ref_ready: [std.sync.Latch], out: [std.sync.Mutex<Band>], out_ready: [std.sync.Latch]
+    feed: Feed, out: Feed
 ) -> (Vec<u8>, Vec<u8>) {
     let cfg = e.cfg
     let mb_h = e.f.mb_h
@@ -137,19 +145,15 @@ priv fn encode_frame(
     e.f.is_idr = plan.idr
     e.f.qp = mean_qp(qps)
     e.ref_rows = 0u64
+    e.ref_end = 0i32
     start_slice(mut e)
     for my in 0u64..mb_h {
-        if !plan.idr {
-            let want = std.num.min(my + REF_ROWS + 1u64, mb_h)
-            while e.ref_rows < want { let b = e.ref_rows; import_band(mut e, b, refs[b], ref_ready[b]) }
-        }
-        analyse_row(mut e, my, qps[(my * e.f.mb_w)..(my * e.f.mb_w + e.f.mb_w)])
-        // Row my has been predicted from the unfiltered last line of the row above, which may now be filtered
-        if my > 0u64 { finish_row(mut e, my - 1u64) }
-        if my > 0u64 && plan.is_ref { export_band(e, my - 1u64, out[my - 1u64], out_ready[my - 1u64]) }
+        // Motion search starts from the reference's motion in the row below, too
+        if !plan.idr { fetch_ref(mut e, feed, (my * 16u64).to_i32() + 20i32) }
+        analyse_row(mut e, feed, my, qps[(my * e.f.mb_w)..(my * e.f.mb_w + e.f.mb_w)])
+        finish_row(mut e, my)
+        if plan.is_ref { export_band(e, my, out.bands[my], out.ready[my]) }
     }
-    finish_row(mut e, mb_h - 1u64)
-    if plan.is_ref { export_band(e, mb_h - 1u64, out[mb_h - 1u64], out_ready[mb_h - 1u64]) }
     let recon: Vec<u8> = []
     if keep_recon {
         let pic = std.bytes.Bytes.new()
@@ -218,7 +222,7 @@ priv fn work(jobs: Jobs, next: std.sync.Atomic<u64>, mut done: Vec<Coded>) {
         let from = if i > 0u64 { at - mb_h } else { 0u64 }
         let (bytes, recon) = encode_frame(
             mut e, jobs.yuv[i].data.view_of(), jobs.plan[i], jobs.qps[i].view_of(), jobs.keep_recon
-            jobs.bands[from..(from + mb_h)], jobs.ready[from..(from + mb_h)], jobs.bands[at..(at + mb_h)], jobs.ready[at..(at + mb_h)]
+            Feed { bands: jobs.bands[from..(from + mb_h)], ready: jobs.ready[from..(from + mb_h)] }, Feed { bands: jobs.bands[at..(at + mb_h)], ready: jobs.ready[at..(at + mb_h)] }
         )
         done.push(Coded { at: i, bytes: bytes, recon: recon })
     }
