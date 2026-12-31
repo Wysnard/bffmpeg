@@ -15,11 +15,17 @@ pub struct EncodedPacket {
 
 // `codec_config` is Annex-B SPS+PPS for video and the AudioSpecificConfig for audio.
 // `priming` and `total_samples` count samples per channel at `sample_rate`. A `total_samples`
-// of 0 means unknown, so everything after the priming is presented.
+// of 0 means unknown, so everything after the priming is presented. For video, `total_samples` is the
+// presentation time at which the picture ends, in track ticks: later pictures are kept but not shown.
 //
 // Video `pts` is presentation time. Pictures before 0 are kept for decoding but not shown.
 // Audio is presented from the first packet's `pts` with the priming hidden. A first `pts` of
 // `-priming` means the same as 0.
+//
+// `sample_entry` is empty for encoded tracks. For a copied track it holds the source's whole sample
+// entry box: packets are then stored as they are, `codec_config` is not used, and `priming` and
+// `total_samples` count at `sample_rate` as before. `matrix` is the 36-byte display matrix of the
+// track header, or empty for none.
 pub struct EncodedTrack {
     pub is_video: bool
     pub timescale: u32
@@ -30,6 +36,8 @@ pub struct EncodedTrack {
     pub codec_config: Vec<u8>
     pub priming: u32
     pub total_samples: u64
+    pub sample_entry: Vec<u8>
+    pub matrix: Vec<u8>
     pub packets: Vec<EncodedPacket>
 }
 
@@ -290,12 +298,14 @@ priv fn mp4a_entry(t: EncodedTrack, track_id: u64, sizes: [u32], media_duration:
 // Converts the packets to samples appended to `payload` and derives the timing tables.
 priv fn prepare(t: EncodedTrack, track_id: u64, mut payload: std.bytes.Bytes) -> Prepared fails { bffmpeg.avutil.error.AvError } {
     let n = t.packets.len()
+    let copied = t.sample_entry.len() > 0u64
+    if copied && t.sample_entry.len() < 16u64 { fail invalid("truncated sample entry") }
     if t.timescale == 0u32 { fail invalid("track timescale is zero") }
     if n == 0u64 { fail invalid("track has no packets") }
 
     let sps: Vec<Vec<u8>> = []
     let pps: Vec<Vec<u8>> = []
-    if t.is_video {
+    if t.is_video && !copied {
         for nal in bffmpeg.avcodec.h264.split_annexb_nalus(t.codec_config.view_of()) {
             let kind = nal[0] & 0x1fu8
             if kind == 7u8 && !contains_nal(sps.view_of(), nal.view_of()) { sps.push(nal.clone()) }
@@ -306,7 +316,7 @@ priv fn prepare(t: EncodedTrack, track_id: u64, mut payload: std.bytes.Bytes) ->
     let sizes: Vec<u32> = Vec.with_capacity<u32>(n)
     for p in t.packets {
         let at = payload.len()
-        if t.is_video { push_avc_sample(mut payload, p.data.view_of(), sps.view_of(), pps.view_of())? }
+        if t.is_video && !copied { push_avc_sample(mut payload, p.data.view_of(), sps.view_of(), pps.view_of())? }
         else { payload.push_bytes(p.data.view_of()) }
         let size = payload.len() - at
         if size == 0u64 { fail invalid("empty packet") }
@@ -342,9 +352,17 @@ priv fn prepare(t: EncodedTrack, track_id: u64, mut payload: std.bytes.Bytes) ->
     let media_end: u64 = 0u64
     if t.is_video {
         if max_end <= 0i64 || max_end <= min_pts { fail invalid("video track has nothing to present") }
-        let first = if min_pts > 0i64 { min_pts } else { 0i64 }
+        // Readers put the first shown picture at the start of its edit, so a gap before it needs its own.
+        let first = max_end
+        for p in t.packets { if p.pts >= 0i64 && p.pts < first { first = p.pts } }
+        if first == max_end { first = 0i64 }
         start = first.to_u64()
         media_time = (first - base).to_u64()
+        let limit = t.total_samples
+        if limit > 0u64 && limit < max_end.to_u64() {
+            if limit <= start { fail invalid("video track has nothing to present") }
+            max_end = limit.to_i64()
+        }
         media_end = (max_end - base).to_u64()
     } else {
         if t.sample_rate == 0u32 { fail invalid("AAC track needs a sample rate and channels") }
@@ -376,7 +394,8 @@ priv fn prepare(t: EncodedTrack, track_id: u64, mut payload: std.bytes.Bytes) ->
     let ctts: Vec<Run> = if offsets.len() == 1u64 && offsets[0].value == 0u32 { [] } else { offsets }
 
     let media_duration = elapsed + last.to_u64()
-    let entry = if t.is_video { avc1_entry(t, sps.view_of(), pps.view_of())? }
+    let entry = if copied { t.sample_entry.clone() }
+        else if t.is_video { avc1_entry(t, sps.view_of(), pps.view_of())? }
         else { mp4a_entry(t, track_id, sizes.view_of(), media_duration)? }
     Prepared { entry, sizes, stts, ctts, media_duration, start, media_time, shown: media_end - media_time }
 }
@@ -463,7 +482,7 @@ priv fn write_stbl(mut out: std.bytes.Bytes, t: EncodedTrack, p: Prepared, chunk
     for c in mine { push_time(mut out, wide_offsets, mdat_at + c.offset) }
     end_box(mut out, stco)
 
-    if !t.is_video {
+    if !t.is_video && bytes_equal(p.entry.view_of()[4u64..8u64], b"mp4a") {
         // AAC needs the previous frame to decode, so seeks must roll back by one.
         let sgpd = begin_full(mut out, b"sgpd", 0x01000000u32)
         out.push_bytes(b"roll")
@@ -507,7 +526,7 @@ priv fn write_trak(
     out.push_u16_be(if t.is_video { 0u16 } else { 1u16 }) // alternate group
     out.push_u16_be(if t.is_video { 0u16 } else { 0x0100u16 }) // volume
     push_zeros(mut out, 2u64)
-    for m in MATRIX { out.push_u32_be(m) }
+    if t.matrix.len() == 36u64 { out.push_bytes(t.matrix.view_of()) } else { for m in MATRIX { out.push_u32_be(m) } }
     out.push_u32_be(if t.is_video { t.width << 16u32 } else { 0u32 })
     out.push_u32_be(if t.is_video { t.height << 16u32 } else { 0u32 })
     end_box(mut out, tkhd)

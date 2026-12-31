@@ -55,7 +55,7 @@ priv fn x264_track(dir: str, name: str, source: str, options: [str], width: u32,
     }
     bffmpeg.avformat.mp4_write.EncodedTrack {
         is_video: true, timescale: parse_signed(timescale)?.to_u32(), width, height, sample_rate: 0u32, channels: 0u16
-        codec_config: parameter_sets(units[0].view_of()), priming: 0u32, total_samples: 0u64, packets
+        codec_config: parameter_sets(units[0].view_of()), priming: 0u32, total_samples: 0u64, sample_entry: [], matrix: [], packets
     }
 }
 
@@ -82,7 +82,7 @@ priv fn aac_track(pcm: [u8], rate: u32, channels: u16) -> bffmpeg.avformat.mp4_w
     }
     bffmpeg.avformat.mp4_write.EncodedTrack {
         is_video: false, timescale: rate, width: 0u32, height: 0u32, sample_rate: rate, channels
-        codec_config: s.config.clone(), priming: s.priming, total_samples: pcm.len() / (2u64 * channels.to_u64()), packets
+        codec_config: s.config.clone(), priming: s.priming, total_samples: pcm.len() / (2u64 * channels.to_u64()), sample_entry: [], matrix: [], packets
     }
 }
 
