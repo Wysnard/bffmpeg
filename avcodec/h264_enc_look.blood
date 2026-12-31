@@ -36,7 +36,7 @@ priv fn half_luma(f: bffmpeg.avutil.frame.VideoFrame) -> Vec<u8> {
     let hw = (w + 15u64) / 16u64 * 8u64
     let hh = (h + 15u64) / 16u64 * 8u64
     let src = f.data.view_of()
-    let out = Vec.filled<u8>(hw * hh, 0u8)
+    let out = Vec.filled<u8>(hw * hh + 8u64, 0u8) // see load8x2
     for y in 0u64..hh {
         let r0 = src[(std.num.min(2u64 * y, h - 1u64) * w)..(std.num.min(2u64 * y, h - 1u64) * w + w)]
         let r1 = src[(std.num.min(2u64 * y + 1u64, h - 1u64) * w)..(std.num.min(2u64 * y + 1u64, h - 1u64) * w + w)]
@@ -52,12 +52,12 @@ priv fn half_luma(f: bffmpeg.avutil.frame.VideoFrame) -> Vec<u8> {
 // Best of flat, vertical and horizontal prediction from the source's own neighbouring samples
 @overflow(wrap)
 priv fn look_intra(cur: [u8], o: u64, w: u64, left: bool, up: bool) -> i32 {
-    let p: [u8; 64] = [0u8; 64]
+    let p: [u8; 72] = [0u8; 72]
     let sum: u32 = 0u32
     if up { for i in 0u64..8u64 { sum += cur[o - w + i].to_u32() } }
     if left { for i in 0u64..8u64 { sum += cur[o + i * w - 1u64].to_u32() } }
     let dc = if up && left { ((sum + 8u32) >> 4u32).to_u8() } else if up || left { ((sum + 4u32) >> 3u32).to_u8() } else { 128u8 }
-    p = [dc; 64]
+    p = [dc; 72]
     let best = satd8x8(cur, o, w, p, 0u64, 0u64, 8u64)
     if up {
         for i in 0u64..64u64 { p[i] = cur[o - w + (i & 7u64)] }
@@ -194,25 +194,22 @@ priv fn log2_of(x: f64) -> f64 {
 
 priv const TREE_STRENGTH: f64 = 2.0f64
 
-// Quantiser change of every macroblock of every frame, in 1/256 steps, at most 0
-priv fn tree_offsets(look: [LookFrame], plan: [FramePlan], mb_w: u64, mb_h: u64) -> Vec<Vec<i32>> {
+// The detail passed to every macroblock of every frame by the one after it. Goes backwards from the last frame.
+priv fn tree_passed(look: [LookFrame], plan: [FramePlan], mb_w: u64, mb_h: u64) -> Vec<Vec<f64>> {
     let n = look.len()
     let nmb = mb_w * mb_h
-    let out: Vec<Vec<i32>> = []
+    let out: Vec<Vec<f64>> = []
     for _ in 0u64..n { out.push([]) }
     let passed = Vec.filled<f64>(nmb, 0.0f64) // to the frame at hand, by the one after it
     let t = n
     while t > 0u64 {
         t -= 1u64
-        let q = Vec.filled<i32>(nmb, 0i32)
         let back = Vec.filled<f64>(nmb, 0.0f64)
         for my in 0u64..mb_h {
             for mx in 0u64..mb_w {
                 let i = my * mb_w + mx
                 let m = look[t].mbs[i]
                 let own = m.intra.to_f64()
-                let fresh = if plan[t].idr { 1.0f64 } else { std.num.min(1.0f64, 2.0f64 * m.inter.to_f64() / own) }
-                q[i] = (0.0f64 - TREE_STRENGTH * 256.0f64 * fresh * log2_of((own + passed[i]) / own)).to_i32()
                 if plan[t].idr || m.inter >= m.intra { continue }
                 let share = (own + passed[i]) * (m.intra - m.inter).to_f64() / own
                 // Split over the up to four macroblocks the reference block covers
@@ -228,10 +225,16 @@ priv fn tree_offsets(look: [LookFrame], plan: [FramePlan], mb_w: u64, mb_h: u64)
                 }
             }
         }
-        out[t] = q
-        passed = back
+        out[t] = std.mem.replace<Vec<f64>>(mut passed, back)
     }
     out
+}
+
+// Quantiser change of a macroblock in 1/256 steps, at most 0, given the detail passed to it
+priv fn tree_offset(m: LookMb, idr: bool, passed: f64) -> i32 {
+    let own = m.intra.to_f64()
+    let fresh = if idr { 1.0f64 } else { std.num.min(1.0f64, 2.0f64 * m.inter.to_f64() / own) }
+    (0.0f64 - TREE_STRENGTH * 256.0f64 * fresh * log2_of((own + passed) / own)).to_i32()
 }
 
 // Errors show less where there is much detail, so its macroblocks get a higher quantiser and flat ones a lower:
@@ -244,11 +247,11 @@ priv fn aq_offset(energy: u32) -> i32 {
 }
 
 // The luma quantiser of every macroblock of a frame
-priv fn qp_map(cfg: Cfg, idr: bool, look: LookFrame, tree: [i32]) -> Vec<u8> {
+priv fn qp_map(cfg: Cfg, idr: bool, look: LookFrame, passed: [f64]) -> Vec<u8> {
     let base = if idr { cfg.qp_i } else { cfg.qp_p }
-    let out: Vec<u8> = Vec.with_capacity<u8>(tree.len())
-    for i in 0u64..tree.len() {
-        let q = base * 256i32 + tree[i] + aq_offset(look.mbs[i].energy)
+    let out: Vec<u8> = Vec.with_capacity<u8>(passed.len())
+    for i in 0u64..passed.len() {
+        let q = base * 256i32 + tree_offset(look.mbs[i], idr, passed[i]) + aq_offset(look.mbs[i].energy)
         out.push(std.num.clamp((q + 128i32) >> 8i32, 1i32, 51i32).to_u8())
     }
     out

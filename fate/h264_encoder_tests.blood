@@ -117,7 +117,7 @@ priv fn nal_types(bytes: [u8]) -> str {
 }
 
 test "h264 encoder output does not depend on threads" {
-    // Tall enough for frames to overlap; the fast motion reaches down to the last rows awaited
+    // Tall enough for frames to overlap; the fast motion reaches down several rows of the reference
     for dy in [330i64, -290i64] {
         let frames = scene(48u32, 240u32, 8u64, 20i64, dy, 5u64)
         let one = bffmpeg.avcodec.h264.encode_annexb(frames, 16i32)?
@@ -127,6 +127,46 @@ test "h264 encoder output does not depend on threads" {
             }
         }
         let _ = check_roundtrip("motion $dy", frames, 16i32)?
+    }
+}
+
+// One tall picture of smooth random texture, scrolled up by `step` lines a frame: its motion has only one good match
+@overflow(wrap)
+priv fn scroll(w: u64, h: u64, n: u64, step: u64) -> Vec<bffmpeg.avutil.frame.VideoFrame> {
+    let rows = h + n * step
+    let tex: Vec<u8> = []
+    for y in 0u64..rows {
+        for x in 0u64..w {
+            let sum: u32 = 0u32
+            for k in 0u64..4u64 { // corners of the 8x8 cell, blended
+                let cell = ((x >> 3u64) + (k & 1u64)) * 7919u64 + ((y >> 3u64) + (k >> 1u64)) * 104729u64
+                let v = ((cell.to_u32() * 2654435761u32) >> 24u32)
+                let fx = if (k & 1u64) != 0u64 { x & 7u64 } else { 8u64 - (x & 7u64) }
+                let fy = if k >= 2u64 { y & 7u64 } else { 8u64 - (y & 7u64) }
+                sum += v * (fx * fy).to_u32()
+            }
+            tex.push((sum >> 6u32).to_u8())
+        }
+    }
+    let frames: Vec<bffmpeg.avutil.frame.VideoFrame> = []
+    for t in 0u64..n {
+        let d = tex.view_of()[(t * step * w)..((t * step + h) * w)].to_vec()
+        for _ in 0u64..(w * h / 2u64) { d.push(128u8) }
+        frames.push(bffmpeg.avutil.frame.VideoFrame { width: w.to_u32(), height: h.to_u32(), fmt: bffmpeg.avutil.frame.PixFmt.Yuv420p, pts: t.to_i64(), data: d })
+    }
+    frames
+}
+
+test "h264 encoder never predicts from reference rows it has not waited for" {
+    for step in [38u64, 44u64, 60u64] {
+        let frames = scroll(96u64, 320u64, 8u64, step)
+        let one = bffmpeg.avcodec.h264.encode_annexb(frames, 20i32)?
+        provide { std.tasks.PoolTasks } {
+            for k in 0u64..3u64 {
+                std.test.assert_eq("scroll by $step, run $k", bffmpeg.avcodec.h264_enc.encode_annexb_par(frames, 20i32)? == one, true)
+            }
+        }
+        let _ = check_one("scroll by $step", frames, 20i32, true)?
     }
 }
 
@@ -211,8 +251,11 @@ test "h264 encoder level follows size, frame rate and bit rate" {
 test "h264 encoder CABAC block cost equals what the counting and the real encoder spend" {
     let seed: u32 = 777u32
     let real = bffmpeg.avcodec.h264_enc_cabac.CabacEnc.new()
+    let twin = bffmpeg.avcodec.h264_enc_cabac.CabacEnc.new() // codes the same with code_block
     real.init_contexts(false, 0, 30)
+    twin.init_contexts(false, 0, 30)
     let total: i64 = 0i64
+    let flags = bffmpeg.avcodec.h264_enc_cabac.FlagCosts.new()
     for n in 0u64..6000u64 {
         let c: [i16; 16] = [0i16; 16]
         let cat = n % 5u64
@@ -233,14 +276,26 @@ test "h264 encoder CABAC block cost equals what the counting and the real encode
         for i in 0u64..max { wide[i] = c[i].to_i32() }
         let a = (n & 1u64) != 0u64
         let b = (n & 2u64) != 0u64
-        let cost = bffmpeg.avcodec.h264_enc_cabac.block_cost(real.state, cat, c, 0u64, max, n & 3u64)
+        let map: u32 = 0u32
+        for i in 0u64..max { if c[i] != 0i16 { map = map | (1u32 << i.to_u32()) } }
+        flags.update(real.state)
+        let cost = bffmpeg.avcodec.h264_enc_cabac.block_cost(real.state, flags.t, cat, c, 0u64, map, n & 3u64)
+        let fast = bffmpeg.avcodec.h264_enc_cabac.CabacEnc.new()
+        fast.counting = true
+        fast.state = real.state
+        let _ = fast.count_block(cat, c, 0u64, map, n & 3u64)
         let _ = est.residual_block(cat, wide[0u64..max], a, b)
         let _ = real.residual_block(cat, wide[0u64..max], a, b)
+        let _ = twin.code_block(cat, c, 0u64, map, n & 3u64)
         std.test.assert_eq("block $n", cost, est.cost)
+        std.test.assert_eq("block $n, counted at once", fast.cost, est.cost)
+        std.test.assert_eq("contexts after block $n, counted at once", fast.state == est.state, true)
         std.test.assert_eq("contexts after block $n", est.state == real.state, true)
         total += cost.to_i64()
     }
     real.end_of_slice(true)
+    twin.end_of_slice(true)
+    std.test.assert_eq("code_block writes the same bytes", twin.out == real.out, true)
     // Within a percent of the bytes really written
     let bits = real.out.len().to_i64() * 8i64
     std.test.assert_eq("estimate ${total / 256i64} bits, written $bits", (total / 256i64 - bits).abs() * 100i64 < bits, true)

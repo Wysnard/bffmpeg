@@ -19,6 +19,7 @@ priv fn start_slice(mut e: Enc) {
     if !e.cfg.cabac { return }
     e.cabac = bffmpeg.avcodec.h264_enc_cabac.CabacEnc.new()
     e.cabac.init_contexts(e.f.is_idr, 0u32, e.f.qp)
+    e.flags.update(e.cabac.state)
 }
 
 priv fn put_mvd(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, f: FrameRec, bx: u64, by: u64) {
@@ -37,9 +38,7 @@ priv fn put_mvd(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, f: FrameRec, bx:
 priv fn coded_near(nz: [u8], inside: bool, i: u64, step: u64, edge: bool) -> bool { if inside { nz[i - step] != 0u8 } else { edge } }
 
 priv fn put_block(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, cat: u64, coef: [i16], at: u64, n: u64, a: bool, b: bool) -> bool {
-    let v: [i32; 16] = [0i32; 16]
-    for i in 0u64..n { v[i] = coef[at + i].to_i32() }
-    c.residual_block(cat, v[0u64..n], a, b)
+    c.code_block(cat, coef, at, level_map(coef, at, n), (if a { 1u64 } else { 0u64 }) + (if b { 2u64 } else { 0u64 }))
 }
 
 priv fn put_chroma_ac(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, nz: [u8], coef: [i16], at: u64, mx: u64, my: u64, stride: u64, intra: bool) {
@@ -52,7 +51,8 @@ priv fn put_chroma_ac(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, nz: [u8], 
     }
 }
 
-priv fn put_residual(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, mut sc: SliceCtx, f: FrameRec, mx: u64, my: u64, t: u8, cbp: u32) {
+// The levels of a macroblock. A counting encoder may stop once its limit is reached; returns whether all were coded.
+priv fn put_residual(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, mut sc: SliceCtx, f: FrameRec, mx: u64, my: u64, t: u8, cbp: u32) -> bool {
     let mbi = my * f.mb_w + mx
     let coef = f.coef.view_of()[(mbi * MB_COEFS)..(mbi * MB_COEFS + MB_COEFS)]
     let intra = t >= MB_I16
@@ -64,6 +64,7 @@ priv fn put_residual(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, mut sc: Sli
     let cat = if t == MB_I16 { bffmpeg.avcodec.h264_enc_cabac.CAT_I16_AC } else { bffmpeg.avcodec.h264_enc_cabac.CAT_LUMA }
     let s = f.mb_w * 4u64
     for k in 0u64..16u64 {
+        if c.counting && c.cost >= c.limit { return false }
         if (cbp >> (k >> 2u64).to_u32()) & 1u32 == 0u32 { continue }
         let x = mx * 4u64 + BLK4_X[k]
         let y = my * 4u64 + BLK4_Y[k]
@@ -82,10 +83,27 @@ priv fn put_residual(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, mut sc: Sli
         put_chroma_ac(mut c, f.nz_v.view_of(), coef, COEF_CAC + 64u64, mx, my, f.mb_w * 2u64, intra)
     }
     sc.dc[mbi] = dc
+    true
 }
 
 // macroblock_layer() of macroblock (mx, my), mb_skip_flag included and end_of_slice_flag not
 pub fn put_mb(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, mut sc: SliceCtx, f: FrameRec, mx: u64, my: u64) {
+    let had_dqp = sc.prev_dqp
+    if put_head(mut c, mut sc, f, mx, my) { let _ = put_levels(mut c, mut sc, f, mx, my, had_dqp) }
+}
+
+// Its part from mb_qp_delta on
+priv fn put_levels(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, mut sc: SliceCtx, f: FrameRec, mx: u64, my: u64, had_dqp: bool) -> bool {
+    let mbi = my * f.mb_w + mx
+    let qp = f.mb_qp[mbi].to_i32()
+    c.mb_qp_delta(qp - sc.prev_qp, had_dqp)
+    sc.prev_dqp = qp != sc.prev_qp
+    sc.prev_qp = qp
+    put_residual(mut c, mut sc, f, mx, my, f.mb_type[mbi], f.cbp[mbi].to_u32())
+}
+
+// Its part before mb_qp_delta; returns whether that and levels follow
+priv fn put_head(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, mut sc: SliceCtx, f: FrameRec, mx: u64, my: u64) -> bool {
     let mbi = my * f.mb_w + mx
     let t = f.mb_type[mbi]
     // Neighbouring macroblocks, skip where there is none (each use says what else that must mean)
@@ -93,12 +111,11 @@ pub fn put_mb(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, mut sc: SliceCtx, 
     let up = my > 0u64
     let tl = if left { f.mb_type[mbi - 1u64] } else { MB_P_SKIP }
     let tu = if up { f.mb_type[mbi - f.mb_w] } else { MB_P_SKIP }
-    let had_dqp = sc.prev_dqp
     sc.prev_dqp = false
     sc.dc[mbi] = 0u8
     if !f.is_idr {
         c.mb_skip_flag(t == MB_P_SKIP, tl != MB_P_SKIP, tu != MB_P_SKIP)
-        if t == MB_P_SKIP { return }
+        if t == MB_P_SKIP { return false }
     }
     let cbp = f.cbp[mbi].to_u32()
     if t >= MB_I16 {
@@ -110,7 +127,7 @@ pub fn put_mb(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, mut sc: SliceCtx, 
             for i in 0u64..384u64 { px[i] = f.coef[mbi * MB_COEFS + i].to_u8() }
             c.pcm_samples(px)
             sc.dc[mbi] = 7u8
-            return
+            return false
         }
         if t == MB_I4 {
             let s = f.mb_w * 4u64
@@ -135,13 +152,9 @@ pub fn put_mb(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, mut sc: SliceCtx, 
     }
     if t != MB_I16 {
         c.cbp(cbp, if left { f.cbp[mbi - 1u64].to_u32() } else { 0x0fu32 }, if up { f.cbp[mbi - f.mb_w].to_u32() } else { 0x0fu32 })
-        if cbp == 0u32 { return }
+        if cbp == 0u32 { return false }
     }
-    let qp = f.mb_qp[mbi].to_i32()
-    c.mb_qp_delta(qp - sc.prev_qp, had_dqp)
-    sc.prev_dqp = qp != sc.prev_qp
-    sc.prev_qp = qp
-    put_residual(mut c, mut sc, f, mx, my, t, cbp)
+    true
 }
 
 // Code the macroblock just recorded for good
@@ -156,17 +169,31 @@ priv fn finish_mb(mut e: Enc, mx: u64, my: u64) {
         return
     }
     put_mb(mut e.cabac, mut e.sc, e.f, mx, my)
+    if t == MB_I16 || (t != MB_PCM && e.f.cbp[mbi] != 0u8) { e.flags.update(e.cabac.state) } // residual was coded
     e.cabac.end_of_slice(mx + 1u64 == e.f.mb_w && my + 1u64 == e.f.mb_h)
 }
 
-// Bits, in 1/256, of the macroblock staged in the record, were it coded next. CABAC only.
-priv fn count_mb(mut e: Enc, mx: u64, my: u64) -> i32 {
+// Bits, in 1/256, of the macroblock staged in the record from e.cur, were it coded next. CABAC only. Once they reach `limit`
+// it may return less than all of them, though not less than `limit`.
+//
+// The levels have contexts of their own, so their bits do not depend on what is coded before them, and are counted once
+// for all the types tried with them.
+priv fn count_mb(mut e: Enc, mx: u64, my: u64, limit: i32) -> i32 {
     e.est.state = e.cabac.state
     e.est.cost = 0i32
     let qp = e.sc.prev_qp
     let dqp = e.sc.prev_dqp
-    put_mb(mut e.est, mut e.sc, e.f, mx, my)
+    let more = put_head(mut e.est, mut e.sc, e.f, mx, my)
+    let bits = e.est.cost
+    if more && bits < limit {
+        if e.cur.level_bits < 0i32 {
+            e.est.cost = 0i32
+            e.est.limit = limit - bits
+            if put_levels(mut e.est, mut e.sc, e.f, mx, my, dqp) { e.cur.level_bits = e.est.cost }
+            bits += e.est.cost
+        } else { bits += e.cur.level_bits }
+    }
     e.sc.prev_qp = qp
     e.sc.prev_dqp = dqp
-    e.est.cost
+    bits
 }

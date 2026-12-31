@@ -14,11 +14,12 @@ pub const RASTER_TO_BLK: [u64; 16] = [
 priv struct Rate {
     cabac: bool
     state: [u8] // contexts, as they are before this macroblock
+    flags: [i32] // FlagCosts that follow from them
     dc: [u8] // SliceCtx.dc
 }
 
 @inline(always)
-priv fn rate_of(e: Enc) -> Rate { Rate { cabac: e.cfg.cabac, state: e.cabac.state, dc: e.sc.dc.view_of() } }
+priv fn rate_of(e: Enc) -> Rate { Rate { cabac: e.cfg.cabac, state: e.cabac.state, flags: e.flags.t, dc: e.sc.dc.view_of() } }
 
 // lambda2 * bits / 256, lambda2 = 0.85 * 2^((qp - 12) / 3)
 @inline(always)
@@ -28,18 +29,13 @@ priv fn rate_cost(bits: i32, qp: i32) -> i32 {
     ((l * l * bits.to_i64() * 217i64 + 8388608i64) >> 24i64).to_i32()
 }
 
+// The fewest bits / 256 with which a distortion of `dist` gives a cost of `best` or more
 @overflow(wrap)
-priv fn ssd(a: [u8], ao: u64, ast: u64, b: [u8], bo: u64, bst: u64, w: u64, h: u64) -> i32 {
-    let sum: i32 = 0i32
-    for y in 0u64..h {
-        let p = a[(ao + y * ast)..(ao + y * ast + w)]
-        let q = b[(bo + y * bst)..(bo + y * bst + w)]
-        for i in 0u64..w {
-            let d = p[i].to_i32() - q[i].to_i32()
-            sum += d * d
-        }
-    }
-    sum
+priv fn bits_to_lose(best: i32, dist: i32, qp: i32) -> i32 {
+    if dist >= best { return 0i32 }
+    let l = LAMBDA16[qp.to_u64()].to_i64()
+    let need = ((best - dist).to_i64() << 24i64) - 8388608i64
+    std.num.min((need + l * l * 217i64 - 1i64) / (l * l * 217i64), 2147483647i64).to_i32()
 }
 
 priv fn mb_ssd(fenc: [u8], b: MbBuf) -> i32 {
@@ -58,14 +54,19 @@ priv fn nc_of(left: i32, top: i32) -> i32 {
     if left >= 0i32 && top >= 0i32 { (left + top + 1i32) >> 1i32 } else if left >= 0i32 { left } else if top >= 0i32 { top } else { 0i32 }
 }
 
-// Bits of the `n` levels at coef[at]. `nb` is the level count of the left and upper neighbour of the same kind, -1
+// Bits of the `n` levels at coef[at], bit i of `map` telling whether level i is not 0. `nb` is the level count of the left and upper neighbour of the same kind, -1
 // where there is none. `cat` as in h264_enc_cabac.blood.
 @inline(always)
-priv fn block_bits(r: Rate, cat: u64, nb: (i32, i32), intra: bool, coef: [i16], at: u64, n: u64) -> i32 {
+priv fn block_bits(r: Rate, cat: u64, nb: (i32, i32), intra: bool, coef: [i16], at: u64, n: u64, map: u32) -> i32 {
     if !r.cabac { return cavlc_block_bits(if n == 4u64 { -1i32 } else { nc_of(nb.0, nb.1) }, n, coef, at) << 8i32 }
     let a = if nb.0 < 0i32 { intra } else { nb.0 > 0i32 }
     let b = if nb.1 < 0i32 { intra } else { nb.1 > 0i32 }
-    bffmpeg.avcodec.h264_enc_cabac.block_cost(r.state, cat, coef, at, n, (if a { 1u64 } else { 0u64 }) + (if b { 2u64 } else { 0u64 }))
+    bffmpeg.avcodec.h264_enc_cabac.block_cost(r.state, r.flags, cat, coef, at, map, (if a { 1u64 } else { 0u64 }) + (if b { 2u64 } else { 0u64 }))
+}
+
+// The same for levels whose map is not at hand
+priv fn stored_bits(r: Rate, cat: u64, nb: (i32, i32), intra: bool, coef: [i16], at: u64, n: u64) -> i32 {
+    block_bits(r, cat, nb, intra, coef, at, n, level_map(coef, at, n))
 }
 
 priv fn luma_near(f: FrameRec, b: MbBuf, mx: u64, my: u64, k: u64) -> (i32, i32) {
@@ -87,7 +88,7 @@ priv fn chroma_ac_bits(r: Rate, grid: [u8], b: MbBuf, at: u64, stride: u64, mx: 
         let i = (my * 2u64 + y) * stride + mx * 2u64 + x
         let left = if x > 0u64 { b.nz[at + k - 1u64].to_i32() } else if mx > 0u64 { grid[i - 1u64].to_i32() } else { -1i32 }
         let top = if y > 0u64 { b.nz[at + k - 2u64].to_i32() } else if my > 0u64 { grid[i - stride].to_i32() } else { -1i32 }
-        bits += block_bits(r, bffmpeg.avcodec.h264_enc_cabac.CAT_CHROMA_AC, (left, top), intra, b.coef.view_of(), COEF_CAC + (at - 16u64 + k) * 16u64 + 1u64, 15u64)
+        bits += stored_bits(r, bffmpeg.avcodec.h264_enc_cabac.CAT_CHROMA_AC, (left, top), intra, b.coef.view_of(), COEF_CAC + (at - 16u64 + k) * 16u64 + 1u64, 15u64)
     }
     bits
 }
@@ -101,7 +102,7 @@ priv fn chroma_bits(r: Rate, f: FrameRec, b: MbBuf, mx: u64, my: u64, intra: boo
         let bit = 2u8 << p.to_u8()
         let left = if mx == 0u64 { -1i32 } else if (r.dc[mbi - 1u64] & bit) != 0u8 { 1i32 } else { 0i32 }
         let top = if my == 0u64 { -1i32 } else if (r.dc[mbi - f.mb_w] & bit) != 0u8 { 1i32 } else { 0i32 }
-        bits += block_bits(r, bffmpeg.avcodec.h264_enc_cabac.CAT_CHROMA_DC, (left, top), intra, b.coef.view_of(), COEF_CDC + p * 4u64, 4u64)
+        bits += stored_bits(r, bffmpeg.avcodec.h264_enc_cabac.CAT_CHROMA_DC, (left, top), intra, b.coef.view_of(), COEF_CDC + p * 4u64, 4u64)
     }
     if b.cbp >= 32u8 {
         bits += chroma_ac_bits(r, f.nz_u.view_of(), b, 16u64, f.mb_w * 2u64, mx, my, intra) + chroma_ac_bits(r, f.nz_v.view_of(), b, 20u64, f.mb_w * 2u64, mx, my, intra)
@@ -125,7 +126,7 @@ priv fn i4_mode_bits(r: Rate, m: u8, pm: u8) -> i32 {
 priv fn residual_bits(r: Rate, f: FrameRec, b: MbBuf, mx: u64, my: u64, mb_type: u8) -> i32 {
     let is_i16 = mb_type == MB_I16
     let bits = chroma_bits(r, f, b, mx, my, mb_type >= MB_I16)
-    if is_i16 { bits += 256i32 + block_bits(r, bffmpeg.avcodec.h264_enc_cabac.CAT_I16_DC, luma_near(f, b, mx, my, 0u64), true, b.coef.view_of(), COEF_LDC, 16u64) }
+    if is_i16 { bits += 256i32 + stored_bits(r, bffmpeg.avcodec.h264_enc_cabac.CAT_I16_DC, luma_near(f, b, mx, my, 0u64), true, b.coef.view_of(), COEF_LDC, 16u64) }
     else {
         let c = b.cbp.to_u64()
         bits += ue_bits((if mb_type == MB_I4 { INTRA_CBP_TO_GOLOMB[c] } else { INTER_CBP_TO_GOLOMB[c] }).to_u32()) << 8i32
@@ -134,7 +135,7 @@ priv fn residual_bits(r: Rate, f: FrameRec, b: MbBuf, mx: u64, my: u64, mb_type:
     let first = if is_i16 { 1u64 } else { 0u64 }
     for k in 0u64..16u64 {
         if (b.cbp >> (k >> 2u64).to_u8()) & 1u8 == 0u8 { continue }
-        bits += block_bits(r, bffmpeg.avcodec.h264_enc_cabac.CAT_LUMA, luma_near(f, b, mx, my, k), mb_type >= MB_I16, b.coef.view_of(), k * 16u64 + first, 16u64 - first)
+        bits += stored_bits(r, bffmpeg.avcodec.h264_enc_cabac.CAT_LUMA, luma_near(f, b, mx, my, k), mb_type >= MB_I16, b.coef.view_of(), k * 16u64 + first, 16u64 - first)
     }
     bits
 }

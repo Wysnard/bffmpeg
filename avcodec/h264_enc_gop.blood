@@ -2,33 +2,47 @@ namespace bffmpeg.avcodec.h264_enc
 
 // H.264 encoder: frame plan and row-level threading.
 //
-// Every frame is one job. It works down the macroblock rows, and passes each row on as soon as deblocking can no
-// longer change it, so the frame that predicts from it runs a few rows behind. That is all the parallelism
-// there is: IDR distance is a rate decision only.
+// Every frame is one job. It works down the macroblock rows, deblocks each macroblock right behind the coding, and
+// passes on what that made final in bands: pieces of a row, BAND_MBS macroblocks wide. The frame that predicts from it
+// thus runs a little behind. That is all the parallelism there is: IDR distance is a rate decision only.
 //
-//   row r of a frame is coded once its reference is final through macroblock row r + REF_ROWS;
-//   that takes row r + REF_ROWS + 1 of the reference to be coded, because deblocking it touches the row above.
-//
-// Motion vectors never point below the rows awaited, whatever the reference's real progress is (Enc.ref_end), so
-// the stream does not depend on the number of threads or their timing. Jobs are claimed in display order, thus a job
-// only ever waits for one that is already running, and one thread alone never waits at all.
+// A frame waits for a band just before it first reads it (await_ref). With little motion a macroblock needs the
+// reference as far as the one below and right of it, so frames follow each other a row and a band apart; motion down the
+// picture adds to that.
+// Which vectors are tried never depends on how far the reference has come, thus the stream does not depend on the number
+// of threads or their timing. Jobs are claimed in display order: a job only ever waits for one that is already
+// running, and one thread alone never waits at all.
 
 // Longest distance between IDR pictures. A scene cut starts a new one early.
 pub const MAX_GOP: u64 = 250u64
 
-// Reference rows awaited beyond the one being coded: motion reaches 40 samples down
-priv const REF_ROWS: u64 = 3u64
-
 // `novelty` from which a frame counts as the start of a new scene
 pub const CUT_LEVEL: u32 = 232u32
 
-// The lines of a frame that became final with one macroblock row, and that row's motion: the vector of the first
-// block of each macroblock
+// Macroblocks in a band. Shorter ones let frames follow each other closer, but cost more waiting and waking.
+priv const BAND_MBS: u64 = 8u64
+
+@inline(always)
+priv fn bands_per_row(mb_w: u64) -> u64 { std.num.max(mb_w / BAND_MBS, 1u64) }
+
+// The first macroblock of band s of a row; the last band takes what is left over
+@inline(always)
+priv fn band_start(s: u64, mb_w: u64) -> u64 { if s >= bands_per_row(mb_w) { mb_w } else { s * BAND_MBS } }
+
+// The samples of a frame that became final with one piece of a macroblock row, and the motion of that piece: the vector of
+// the first block of each macroblock
 pub struct Band {
     pub y: Vec<u8>
     pub u: Vec<u8>
     pub v: Vec<u8>
     pub mv: Vec<(i16, i16)>
+}
+
+// Where the reference of a frame comes in: the bands row by row, and a latch for each
+@derive(Copy)
+pub struct Feed {
+    pub bands: [std.sync.Mutex<Band>]
+    pub ready: [std.sync.Latch]
 }
 
 @derive(Copy)
@@ -47,6 +61,7 @@ pub struct Coded {
 
 // Lines made final by filtering macroblock row b: luma from .0 to .1, chroma from .2 to .3. Filtering the next row
 // still changes the last 3 luma and 1 chroma lines; the band stops at an even distance above them.
+// Columns are final likewise, up to an even distance left of the next macroblock (band_columns).
 @inline(always)
 priv fn band_lines(b: u64, mb_h: u64) -> (u64, u64, u64, u64) {
     let last = b + 1u64 == mb_h
@@ -58,65 +73,110 @@ priv fn band_lines(b: u64, mb_h: u64) -> (u64, u64, u64, u64) {
     )
 }
 
-priv fn export_band(e: Enc, b: u64, cell: std.sync.Mutex<Band>, ready: std.sync.Latch) {
-    let (y0, y1, c0, c1) = band_lines(b, e.f.mb_h)
-    let yb = e.rec_y.view_of()[(y0 * e.pw)..(y1 * e.pw)].to_vec()
-    let ub = e.rec_u.view_of()[(c0 * e.cw)..(c1 * e.cw)].to_vec()
-    let vb = e.rec_v.view_of()[(c0 * e.cw)..(c1 * e.cw)].to_vec()
-    let mvs: Vec<(i16, i16)> = Vec.with_capacity<(i16, i16)>(e.f.mb_w)
-    let s = e.f.mb_w * 4u64
-    for mx in 0u64..e.f.mb_w {
-        let i = b * 4u64 * s + mx * 4u64
+// Luma columns .0 to .1 of a band of macroblocks x0 .. x1; chroma has half of that
+@inline(always)
+priv fn band_columns(x0: u64, x1: u64, mb_w: u64) -> (u64, u64) {
+    (if x0 == 0u64 { 0u64 } else { x0 * 16u64 - 4u64 }, if x1 == mb_w { mb_w * 16u64 } else { x1 * 16u64 - 4u64 })
+}
+
+// Columns x0 .. x1 of lines y0 .. y1
+priv fn cut_out(src: [u8], w: u64, y0: u64, y1: u64, x0: u64, x1: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity((y1 - y0) * (x1 - x0))
+    for y in y0..y1 { out.push_bytes(src[(y * w + x0)..(y * w + x1)]) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// Macroblock (mx, my) needs no unfiltered neighbour any more: deblock it, and pass its band on if it is the last of it
+priv fn pass_on(mut e: Enc, out: Feed, is_ref: bool, mx: u64, my: u64) {
+    filter_mb(mut e, mx, my)
+    if !is_ref { return }
+    let mb_w = e.f.mb_w
+    let s = std.num.min(mx / BAND_MBS, bands_per_row(mb_w) - 1u64)
+    if mx + 1u64 != band_start(s + 1u64, mb_w) { return }
+    let from = band_start(s, mb_w)
+    let (y0, y1, c0, c1) = band_lines(my, e.f.mb_h)
+    let (x0, x1) = band_columns(from, mx + 1u64, mb_w)
+    let yb = cut_out(e.rec_y.view_of(), e.pw, y0, y1, x0, x1)
+    let ub = cut_out(e.rec_u.view_of(), e.cw, c0, c1, x0 / 2u64, x1 / 2u64)
+    let vb = cut_out(e.rec_v.view_of(), e.cw, c0, c1, x0 / 2u64, x1 / 2u64)
+    let mvs: Vec<(i16, i16)> = Vec.with_capacity<(i16, i16)>(mx + 1u64 - from)
+    for x in from..(mx + 1u64) {
+        let i = my * 16u64 * mb_w + x * 4u64
         mvs.push((e.f.mvx[i], e.f.mvy[i]))
     }
-    std.sync.Mutex.with<Band, ()>(cell, { mut c =>
+    let at = my * bands_per_row(mb_w) + s
+    std.sync.Mutex.with<Band, ()>(out.bands[at], { mut c =>
         c.y = yb
         c.u = ub
         c.v = vb
         c.mv = mvs
     })
-    std.sync.Latch.count_down(ready)
+    std.sync.Latch.count_down(out.ready[at])
 }
 
-// Copy picture lines y0 .. of a plane into an extended one, repeating the samples at every picture edge reached
+// Copy a block of a w x h plane, lines y0 .. and columns x0 .. x1, into an extended one, repeating the samples at every
+// picture edge reached
 @overflow(wrap)
-priv fn extend_rows(src: [u8], w: u64, y0: u64, h: u64, mut dst: [u8], stride: u64, pad: u64) {
-    let n = src.len() / w
+priv fn extend_block(src: [u8], w: u64, h: u64, y0: u64, x0: u64, x1: u64, mut dst: [u8], pad: u64) {
+    let stride = w + 2u64 * pad
+    let sw = x1 - x0
+    let n = src.len() / sw
     for i in 0u64..n {
-        let y = y0 + i
-        let s = src[(i * w)..(i * w + w)]
-        let d = (y + pad) * stride
-        std.slice.fill<u8>(mut dst[d..(d + pad)], s[0])
-        let _ = std.slice.copy_bytes(mut dst[(d + pad)..(d + pad + w)], s)
-        std.slice.fill<u8>(mut dst[(d + pad + w)..(d + stride)], s[w - 1u64])
+        let s = src[(i * sw)..(i * sw + sw)]
+        let d = (y0 + i + pad) * stride
+        if x0 == 0u64 { std.slice.fill<u8>(mut dst[d..(d + pad)], s[0]) }
+        let _ = std.slice.copy_bytes(mut dst[(d + pad + x0)..(d + pad + x1)], s)
+        if x1 == w { std.slice.fill<u8>(mut dst[(d + pad + w)..(d + stride)], s[sw - 1u64]) }
     }
-    let line = (if y0 == 0u64 { pad } else { y0 + n - 1u64 + pad }) * stride
-    let copy = dst[line..(line + stride)].to_vec()
+    let from = if x0 == 0u64 { 0u64 } else { x0 + pad }
+    let to = if x1 == w { stride } else { x1 + pad }
     if y0 == 0u64 {
-        for k in 0u64..pad { let _ = std.slice.copy_bytes(mut dst[(k * stride)..(k * stride + stride)], copy.view_of()) }
+        let top = dst[(pad * stride + from)..(pad * stride + to)].to_vec()
+        for k in 0u64..pad { let _ = std.slice.copy_bytes(mut dst[(k * stride + from)..(k * stride + to)], top.view_of()) }
     }
     if y0 + n == h {
-        let foot = dst[((h - 1u64 + pad) * stride)..((h + pad) * stride)].to_vec()
-        for k in (h + pad)..(h + 2u64 * pad) { let _ = std.slice.copy_bytes(mut dst[(k * stride)..(k * stride + stride)], foot.view_of()) }
+        let line = (h + pad - 1u64) * stride
+        let foot = dst[(line + from)..(line + to)].to_vec()
+        for k in (h + pad)..(h + 2u64 * pad) { let _ = std.slice.copy_bytes(mut dst[(k * stride + from)..(k * stride + to)], foot.view_of()) }
     }
 }
 
-// Take band b of the reference and extend the reference picture by it: samples, half samples and motion.
-priv fn import_band(mut e: Enc, b: u64, cell: std.sync.Mutex<Band>, ready: std.sync.Latch) {
-    std.sync.Latch.wait(ready)
+// Take the next band of the reference and extend the reference picture by it: samples, half samples and motion.
+priv fn import_band(mut e: Enc, feed: Feed) {
+    let mb_w = e.f.mb_w
+    let per_row = bands_per_row(mb_w)
+    let b = e.ref_bands / per_row
+    let s = e.ref_bands % per_row
+    std.sync.Latch.wait(feed.ready[e.ref_bands])
     let empty = Band { y: [], u: [], v: [], mv: [] }
-    let band = std.sync.Mutex.with<Band, Band>(cell, { mut c => std.mem.replace<Band>(mut c, move empty) })
+    let band = std.sync.Mutex.with<Band, Band>(feed.bands[e.ref_bands], { mut c => std.mem.replace<Band>(mut c, move empty) })
     let (y0, y1, c0, _) = band_lines(b, e.f.mb_h)
-    extend_rows(band.y.view_of(), e.pw, y0, e.ph, mut e.r.y.items.slice_mut(0u64, e.r.yp), e.r.ys, PAD)
-    extend_rows(band.u.view_of(), e.cw, c0, e.ch, mut e.r.u.items.slice_mut(0u64, e.r.cs * (e.ch + PAD)), e.r.cs, PAD / 2u64)
-    extend_rows(band.v.view_of(), e.cw, c0, e.ch, mut e.r.v.items.slice_mut(0u64, e.r.cs * (e.ch + PAD)), e.r.cs, PAD / 2u64)
-    for mx in 0u64..e.f.mb_w { e.prev_mv[b * e.f.mb_w + mx] = band.mv[mx] }
-    // A half sample needs three lines below it
+    let first = band_start(s, mb_w)
+    let (x0, x1) = band_columns(first, band_start(s + 1u64, mb_w), mb_w)
+    extend_block(band.y.view_of(), e.pw, e.ph, y0, x0, x1, mut e.r.y.items.slice_mut(0u64, e.r.yp), PAD)
+    extend_block(band.u.view_of(), e.cw, e.ch, c0, x0 / 2u64, x1 / 2u64, mut e.r.u.items.slice_mut(0u64, e.r.cs * (e.ch + PAD)), PAD / 2u64)
+    extend_block(band.v.view_of(), e.cw, e.ch, c0, x0 / 2u64, x1 / 2u64, mut e.r.v.items.slice_mut(0u64, e.r.cs * (e.ch + PAD)), PAD / 2u64)
+    for i in 0u64..band.mv.len() { e.prev_mv[b * mb_w + first + i] = band.mv[i] }
+    // A half sample needs three lines below it, and three columns to the right
     let from = if b == 0u64 { 2u64 } else { y0 + PAD - 3u64 }
     let to = if y1 == e.ph { e.ph + 2u64 * PAD - 3u64 } else { y1 + PAD - 3u64 }
-    build_hpel_rows(mut e.r, from, to)
-    e.ref_rows = b + 1u64
-    e.ref_end = if y1 == e.ph { std.i32.MAX } else { y1.to_i32() }
+    let left = if x0 == 0u64 { 2u64 } else { x0 + PAD - 3u64 }
+    let right = if x1 == e.pw { e.r.ys - 3u64 } else { x1 + PAD - 3u64 }
+    build_hpel(mut e.r, from, to, left, right)
+    e.ref_bands += 1u64
+    let end = if y1 == e.ph { std.i32.MAX } else { y1.to_i32() }
+    e.part_end = end
+    e.part_x = x1.to_i32()
+    if x1 == e.pw {
+        e.ref_end = end
+        e.part_x = std.i32.MAX
+    }
+}
+
+// Take bands until the reference is there above luma line y1 as far as column x1, or as far as it goes
+@cold
+priv fn fetch_ref(mut e: Enc, feed: Feed, x1: i32, y1: i32) {
+    while e.ref_end < y1 && (e.part_end < y1 || e.part_x < x1) { import_band(mut e, feed) }
 }
 
 priv fn mean_qp(qps: [u8]) -> i32 {
@@ -125,31 +185,24 @@ priv fn mean_qp(qps: [u8]) -> i32 {
     (sum / qps.len()).to_i32()
 }
 
-// Code one frame, macroblock i with quantiser qps[i]. `refs` and `ref_ready` belong to the frame before, `out` and `out_ready` to this one: a band and a
-// latch per macroblock row.
+// Code one frame, macroblock i with quantiser qps[i]. `feed` belongs to the frame before, `out` to this one.
 priv fn encode_frame(
     mut e: Enc, src: [u8], plan: FramePlan, qps: [u8], keep_recon: bool
-    refs: [std.sync.Mutex<Band>], ref_ready: [std.sync.Latch], out: [std.sync.Mutex<Band>], out_ready: [std.sync.Latch]
+    feed: Feed, out: Feed
 ) -> (Vec<u8>, Vec<u8>) {
     let cfg = e.cfg
     let mb_h = e.f.mb_h
     load_source(mut e, src)
     e.f.is_idr = plan.idr
     e.f.qp = mean_qp(qps)
-    e.ref_rows = 0u64
+    e.ref_bands = 0u64
+    e.ref_end = 0i32
+    e.part_end = 0i32
+    e.part_x = 0i32
     start_slice(mut e)
     for my in 0u64..mb_h {
-        if !plan.idr {
-            let want = std.num.min(my + REF_ROWS + 1u64, mb_h)
-            while e.ref_rows < want { let b = e.ref_rows; import_band(mut e, b, refs[b], ref_ready[b]) }
-        }
-        analyse_row(mut e, my, qps[(my * e.f.mb_w)..(my * e.f.mb_w + e.f.mb_w)])
-        // Row my has been predicted from the unfiltered last line of the row above, which may now be filtered
-        if my > 0u64 { finish_row(mut e, my - 1u64) }
-        if my > 0u64 && plan.is_ref { export_band(e, my - 1u64, out[my - 1u64], out_ready[my - 1u64]) }
+        analyse_row(mut e, feed, out, plan.is_ref, my, qps[(my * e.f.mb_w)..(my * e.f.mb_w + e.f.mb_w)])
     }
-    finish_row(mut e, mb_h - 1u64)
-    if plan.is_ref { export_band(e, mb_h - 1u64, out[mb_h - 1u64], out_ready[mb_h - 1u64]) }
     let recon: Vec<u8> = []
     if keep_recon {
         let pic = std.bytes.Bytes.new()
@@ -182,16 +235,8 @@ priv fn make_plan(look: [LookFrame], n: u64, cfg: Cfg) -> Vec<FramePlan> {
     plan
 }
 
-priv fn plan_qps(look: [LookFrame], plan: [FramePlan], cfg: Cfg) -> Vec<Vec<u8>> {
-    let out: Vec<Vec<u8>> = []
-    if cfg.lossless {
-        for _ in plan { out.push(Vec.filled<u8>(mb_cols(cfg) * mb_rows(cfg), 26u8)) } // unused by PCM, but in the slice header
-        return out
-    }
-    let tree = tree_offsets(look, plan, mb_cols(cfg), mb_rows(cfg))
-    for i in 0u64..look.len() { out.push(qp_map(cfg, plan[i].idr, look[i], tree[i].view_of())) }
-    out
-}
+// Quantisers of a frame of lossless coding: unused by PCM, but in the slice header
+priv fn no_qps(cfg: Cfg) -> Vec<u8> { Vec.filled<u8>(mb_cols(cfg) * mb_rows(cfg), 26u8) }
 
 // ---- Driver ----
 
@@ -203,22 +248,22 @@ priv struct Jobs {
     keep_recon: bool
     plan: [FramePlan]
     qps: [Vec<u8>] // per frame and macroblock
-    bands: [std.sync.Mutex<Band>] // per frame and macroblock row
+    bands: [std.sync.Mutex<Band>] // per frame, macroblock row and piece of it
     ready: [std.sync.Latch]       // likewise
 }
 
 // Take frames in display order until none is left
 priv fn work(jobs: Jobs, next: std.sync.Atomic<u64>, mut done: Vec<Coded>) {
     let e = enc_new(jobs.cfg)
-    let mb_h = e.f.mb_h
+    let each = bands_per_frame(jobs.cfg)
     loop {
         let i = next.fetch_add(1u64, std.sync.Ordering.AcqRel)
         if i >= jobs.yuv.len() { break }
-        let at = i * mb_h
-        let from = if i > 0u64 { at - mb_h } else { 0u64 }
+        let at = i * each
+        let from = if i > 0u64 { at - each } else { 0u64 }
         let (bytes, recon) = encode_frame(
             mut e, jobs.yuv[i].data.view_of(), jobs.plan[i], jobs.qps[i].view_of(), jobs.keep_recon
-            jobs.bands[from..(from + mb_h)], jobs.ready[from..(from + mb_h)], jobs.bands[at..(at + mb_h)], jobs.ready[at..(at + mb_h)]
+            Feed { bands: jobs.bands[from..(from + each)], ready: jobs.ready[from..(from + each)] }, Feed { bands: jobs.bands[at..(at + each)], ready: jobs.ready[at..(at + each)] }
         )
         done.push(Coded { at: i, bytes: bytes, recon: recon })
     }
@@ -229,6 +274,8 @@ priv fn look_of(yuv: [bffmpeg.avutil.frame.VideoFrame], half: [Vec<u8>], i: u64,
 }
 
 priv fn mb_cols(cfg: Cfg) -> u64 { ((cfg.w + 15u32) / 16u32).to_u64() }
+
+priv fn bands_per_frame(cfg: Cfg) -> u64 { mb_rows(cfg) * bands_per_row(mb_cols(cfg)) }
 
 priv fn mb_rows(cfg: Cfg) -> u64 { ((cfg.h + 15u32) / 16u32).to_u64() }
 
@@ -241,11 +288,16 @@ priv fn encode_all(yuv: [bffmpeg.avutil.frame.VideoFrame], cfg: Cfg, keep_recon:
         for i in 0u64..n { look.push(look_of(yuv, half.view_of(), i, cfg)) }
     }
     let plan = make_plan(look.view_of(), n, cfg)
-    let qps = plan_qps(look.view_of(), plan.view_of(), cfg)
+    let qps: Vec<Vec<u8>> = []
+    if cfg.lossless { for _ in 0u64..n { qps.push(no_qps(cfg)) } }
+    else {
+        let passed = tree_passed(look.view_of(), plan.view_of(), mb_cols(cfg), mb_rows(cfg))
+        for i in 0u64..n { qps.push(qp_map(cfg, plan[i].idr, look[i], passed[i].view_of())) }
+    }
     let bands = Vec.new_linear<std.sync.Mutex<Band>>()
     defer bands.drain_with({ move m => let _ = std.sync.Mutex.into_inner(move m) })
-    let ready: Vec<std.sync.Latch> = Vec.with_capacity<std.sync.Latch>(n * mb_rows(cfg))
-    for _ in 0u64..(n * mb_rows(cfg)) {
+    let ready: Vec<std.sync.Latch> = Vec.with_capacity<std.sync.Latch>(n * bands_per_frame(cfg))
+    for _ in 0u64..(n * bands_per_frame(cfg)) {
         bands.push_linear(std.sync.Mutex.new<Band>(Band { y: [], u: [], v: [], mv: [] }))
         ready.push(std.sync.Latch.new(1u64))
     }
@@ -267,11 +319,17 @@ priv fn encode_all_par(yuv: [bffmpeg.avutil.frame.VideoFrame], cfg: Cfg) -> Vec<
         std.tasks.par_for_chunks_mut<LookFrame>(mut look.items.slice_mut(0u64, n), 1u64, { i, mut slot => slot[0] = look_of(yuv, halves, i, cfg) })
     }
     let plan = make_plan(look.view_of(), n, cfg)
-    let qps = plan_qps(look.view_of(), plan.view_of(), cfg)
+    let qps: Vec<Vec<u8>> = []
+    for _ in 0u64..n { qps.push([]) }
+    if cfg.lossless { for i in 0u64..n { qps[i] = no_qps(cfg) } }
+    else {
+        let passed = tree_passed(look.view_of(), plan.view_of(), mb_cols(cfg), mb_rows(cfg))
+        std.tasks.par_for_chunks_mut<Vec<u8>>(mut qps.items.slice_mut(0u64, n), 1u64, { i, mut slot => slot[0] = qp_map(cfg, plan[i].idr, look[i], passed[i].view_of()) })
+    }
     let bands = Vec.new_linear<std.sync.Mutex<Band>>()
     defer bands.drain_with({ move m => let _ = std.sync.Mutex.into_inner(move m) })
-    let ready: Vec<std.sync.Latch> = Vec.with_capacity<std.sync.Latch>(n * mb_rows(cfg))
-    for _ in 0u64..(n * mb_rows(cfg)) {
+    let ready: Vec<std.sync.Latch> = Vec.with_capacity<std.sync.Latch>(n * bands_per_frame(cfg))
+    for _ in 0u64..(n * bands_per_frame(cfg)) {
         bands.push_linear(std.sync.Mutex.new<Band>(Band { y: [], u: [], v: [], mv: [] }))
         ready.push(std.sync.Latch.new(1u64))
     }

@@ -123,45 +123,210 @@ pub fn motion_differs(
     !crossed
 }
 
-// One line across a luma edge. `q0` is the first sample on the q side and `s` the step from p to q.
+// ---- Luma edges, all 16 lines at once ----
+
+// The six samples nearest an edge that the filter changes or not, and the two beyond, a vector for each distance
+@derive(Copy)
+priv struct Sides {
+    p3: simd<u8, 16>
+    p2: simd<u8, 16>
+    p1: simd<u8, 16>
+    p0: simd<u8, 16>
+    q0: simd<u8, 16>
+    q1: simd<u8, 16>
+    q2: simd<u8, 16>
+    q3: simd<u8, 16>
+}
+
 @inline(always)
-priv fn luma_line(mut pl: [u8], q0_at: u64, s: u64, bs: i32, alpha: i32, beta: i32, tc0: i32) {
-    let p0 = pl[q0_at - s].to_i32()
-    let q0 = pl[q0_at].to_i32()
-    if iabs(p0 - q0) >= alpha { return }
-    let p1 = pl[q0_at - 2 * s].to_i32()
-    let q1 = pl[q0_at + s].to_i32()
-    if iabs(p1 - p0) >= beta || iabs(q1 - q0) >= beta { return }
-    let p2 = pl[q0_at - 3 * s].to_i32()
-    let q2 = pl[q0_at + 2 * s].to_i32()
-    let ap = iabs(p2 - p0) < beta
-    let aq = iabs(q2 - q0) < beta
-    if bs < 4 {
-        let tc = tc0 + (if ap { 1 } else { 0 }) + (if aq { 1 } else { 0 })
-        let d = clip3(-tc, tc, ((q0 - p0) * 4 + (p1 - q1) + 4) >> 3)
-        pl[q0_at - s] = clip3(0, 255, p0 + d).to_u8()
-        pl[q0_at] = clip3(0, 255, q0 - d).to_u8()
-        let avg = (p0 + q0 + 1) >> 1
-        if ap { pl[q0_at - 2 * s] = (p1 + clip3(-tc0, tc0, (p2 + avg - 2 * p1) >> 1)).to_u8() }
-        if aq { pl[q0_at + s] = (q1 + clip3(-tc0, tc0, (q2 + avg - 2 * q1) >> 1)).to_u8() }
+priv fn wide(v: simd<u8, 16>) -> simd<i16, 16> { std.simd.i16x16.widen_u8(v) }
+
+@inline(always)
+priv fn all16(x: i16) -> simd<i16, 16> { std.simd.i16x16.splat(x) }
+
+// Is |a - b| < limit?
+@inline(always)
+@overflow(wrap)
+priv fn near(a: simd<u8, 16>, b: simd<u8, 16>, limit: i32) -> simd<bool, 16> { std.simd.u8x16.splat(limit.to_u8()) > std.simd.u8x16.max(a, b) - std.simd.u8x16.min(a, b) }
+
+@inline(always)
+priv fn narrow(v: simd<i16, 16>) -> simd<u8, 16> {
+    let x = std.simd.i16x16.to_array(std.simd.i16x16.max(all16(0i16), std.simd.i16x16.min(v, all16(255i16))))
+    std.simd.u8x16.from_array([
+        x[0].to_u8(), x[1].to_u8(), x[2].to_u8(), x[3].to_u8(), x[4].to_u8(), x[5].to_u8(), x[6].to_u8(), x[7].to_u8(),
+        x[8].to_u8(), x[9].to_u8(), x[10].to_u8(), x[11].to_u8(), x[12].to_u8(), x[13].to_u8(), x[14].to_u8(), x[15].to_u8(),
+    ])
+}
+
+@inline(always)
+priv fn pick(m: simd<bool, 16>, t: simd<i16, 16>, f: simd<u8, 16>) -> simd<u8, 16> { std.simd.u8x16.select(m, narrow(t), f) }
+
+@inline(always)
+@overflow(wrap)
+priv fn bound(v: simd<i16, 16>, by: simd<i16, 16>) -> simd<i16, 16> { std.simd.i16x16.max(all16(0i16) - by, std.simd.i16x16.min(v, by)) }
+
+// Filter the lines marked in `on`; `strong` is bS 4, else tc0 holds t'C0 of each line (8.7.2.3, 8.7.2.4)
+@inline(always)
+@overflow(wrap)
+priv fn luma_lanes(s: Sides, on: simd<bool, 16>, strong: bool, alpha: i32, beta: i32, tc0: simd<i16, 16>) -> Sides {
+    let ap = near(s.p2, s.p0, beta)
+    let aq = near(s.q2, s.q0, beta)
+    let p2 = wide(s.p2)
+    let p1 = wide(s.p1)
+    let p0 = wide(s.p0)
+    let q0 = wide(s.q0)
+    let q1 = wide(s.q1)
+    let q2 = wide(s.q2)
+    let r = s
+    if !strong {
+        let one = all16(1i16)
+        let none = all16(0i16)
+        let tc = tc0 + std.simd.i16x16.select(ap, one, none) + std.simd.i16x16.select(aq, one, none)
+        let d = bound((((q0 - p0) << all16(2i16)) + (p1 - q1) + all16(4i16)) >> all16(3i16), tc)
+        let avg = (p0 + q0 + one) >> one
+        r.p0 = pick(on, p0 + d, s.p0)
+        r.q0 = pick(on, q0 - d, s.q0)
+        r.p1 = pick(on & ap, p1 + bound((p2 + avg - p1 - p1) >> one, tc0), s.p1)
+        r.q1 = pick(on & aq, q1 + bound((q2 + avg - q1 - q1) >> one, tc0), s.q1)
+        return r
+    }
+    let small = near(s.p0, s.q0, (alpha >> 2) + 2)
+    let deep_p = on & ap & small
+    let deep_q = on & aq & small
+    let two = all16(2i16)
+    let four = all16(4i16)
+    let three = all16(3i16)
+    let mid = p0 + q0
+    r.p0 = pick(deep_p, (p2 + p1 + p1 + mid + mid + q1 + four) >> three, pick(on, (p1 + p1 + p0 + q1 + two) >> two, s.p0))
+    r.p1 = pick(deep_p, (p2 + p1 + mid + two) >> two, s.p1)
+    r.p2 = pick(deep_p, (wide(s.p3) + wide(s.p3) + p2 + p2 + p2 + p1 + mid + four) >> three, s.p2)
+    r.q0 = pick(deep_q, (q2 + q1 + q1 + mid + mid + p1 + four) >> three, pick(on, (q1 + q1 + q0 + p1 + two) >> two, s.q0))
+    r.q1 = pick(deep_q, (q2 + q1 + mid + two) >> two, s.q1)
+    r.q2 = pick(deep_q, (wide(s.q3) + wide(s.q3) + q2 + q2 + q2 + q1 + mid + four) >> three, s.q2)
+    r
+}
+
+@inline(always)
+priv fn zip_low(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    let x = std.simd.u8x16.to_array(a)
+    let y = std.simd.u8x16.to_array(b)
+    std.simd.u8x16.from_array([x[0], y[0], x[1], y[1], x[2], y[2], x[3], y[3], x[4], y[4], x[5], y[5], x[6], y[6], x[7], y[7]])
+}
+
+@inline(always)
+priv fn zip_high(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    let x = std.simd.u8x16.to_array(a)
+    let y = std.simd.u8x16.to_array(b)
+    std.simd.u8x16.from_array([x[8], y[8], x[9], y[9], x[10], y[10], x[11], y[11], x[12], y[12], x[13], y[13], x[14], y[14], x[15], y[15]])
+}
+
+// Eight samples of line i and of line i + 8
+@inline(always)
+@overflow(wrap)
+priv fn two_lines(pl: [u8], at: u64, stride: u64) -> simd<u8, 16> {
+    let x = pl[at..(at + 8)]
+    let y = pl[(at + 8 * stride)..(at + 8 * stride + 8)]
+    std.simd.u8x16.from_array([x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7]])
+}
+
+// A luma macroblock edge: the lanes are the lines across it
+@overflow(wrap)
+priv fn luma_edge(mut pl: [u8], at: u64, s: u64, along: u64, bs: [i32; 4], alpha: i32, beta: i32, tc0: [i32; 4]) {
+    let b = std.simd.i16x16.from_array([
+        bs[0].to_i16(), bs[0].to_i16(), bs[0].to_i16(), bs[0].to_i16(), bs[1].to_i16(), bs[1].to_i16(), bs[1].to_i16(), bs[1].to_i16(),
+        bs[2].to_i16(), bs[2].to_i16(), bs[2].to_i16(), bs[2].to_i16(), bs[3].to_i16(), bs[3].to_i16(), bs[3].to_i16(), bs[3].to_i16(),
+    ])
+    let t = std.simd.i16x16.from_array([
+        tc0[0].to_i16(), tc0[0].to_i16(), tc0[0].to_i16(), tc0[0].to_i16(), tc0[1].to_i16(), tc0[1].to_i16(), tc0[1].to_i16(), tc0[1].to_i16(),
+        tc0[2].to_i16(), tc0[2].to_i16(), tc0[2].to_i16(), tc0[2].to_i16(), tc0[3].to_i16(), tc0[3].to_i16(), tc0[3].to_i16(), tc0[3].to_i16(),
+    ])
+    let marked = b > all16(0i16)
+    let strong = bs[0] == 4
+    if along == 1 {
+        let x = Sides {
+            p3: std.simd.u8x16.load_slice(pl, at - 4 * s), p2: std.simd.u8x16.load_slice(pl, at - 3 * s), p1: std.simd.u8x16.load_slice(pl, at - 2 * s), p0: std.simd.u8x16.load_slice(pl, at - s)
+            q0: std.simd.u8x16.load_slice(pl, at), q1: std.simd.u8x16.load_slice(pl, at + s), q2: std.simd.u8x16.load_slice(pl, at + 2 * s), q3: std.simd.u8x16.load_slice(pl, at + 3 * s)
+        }
+        let on = marked & near(x.p0, x.q0, alpha) & near(x.p1, x.p0, beta) & near(x.q1, x.q0, beta)
+        if !std.simd.boolx16.any(on) { return }
+        let r = luma_lanes(x, on, strong, alpha, beta, t)
+        if strong { std.simd.u8x16.store_slice(r.p2, mut pl, at - 3 * s) }
+        std.simd.u8x16.store_slice(r.p1, mut pl, at - 2 * s)
+        std.simd.u8x16.store_slice(r.p0, mut pl, at - s)
+        std.simd.u8x16.store_slice(r.q0, mut pl, at)
+        std.simd.u8x16.store_slice(r.q1, mut pl, at + s)
+        if strong { std.simd.u8x16.store_slice(r.q2, mut pl, at + 2 * s) }
         return
     }
-    let small = iabs(p0 - q0) < (alpha >> 2) + 2
-    if ap && small {
-        let p3 = pl[q0_at - 4 * s].to_i32()
-        pl[q0_at - s] = ((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3).to_u8()
-        pl[q0_at - 2 * s] = ((p2 + p1 + p0 + q0 + 2) >> 2).to_u8()
-        pl[q0_at - 3 * s] = ((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3).to_u8()
-    } else {
-        pl[q0_at - s] = ((2 * p1 + p0 + q1 + 2) >> 2).to_u8()
-    }
-    if aq && small {
-        let q3 = pl[q0_at + 3 * s].to_i32()
-        pl[q0_at] = ((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3).to_u8()
-        pl[q0_at + s] = ((p0 + q0 + q1 + q2 + 2) >> 2).to_u8()
-        pl[q0_at + 2 * s] = ((2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3).to_u8()
-    } else {
-        pl[q0_at] = ((2 * q1 + q0 + p1 + 2) >> 2).to_u8()
+    // Lines i and i + 8 in one vector each; three rounds of interleaving turn the eight into columns
+    let o = at - 4
+    let l0 = two_lines(pl, o, along)
+    let l1 = two_lines(pl, o + along, along)
+    let l2 = two_lines(pl, o + 2 * along, along)
+    let l3 = two_lines(pl, o + 3 * along, along)
+    let l4 = two_lines(pl, o + 4 * along, along)
+    let l5 = two_lines(pl, o + 5 * along, along)
+    let l6 = two_lines(pl, o + 6 * along, along)
+    let l7 = two_lines(pl, o + 7 * along, along)
+    let c = columns([l0, l1, l2, l3, l4, l5, l6, l7])
+    let x = Sides { p3: c[0], p2: c[1], p1: c[2], p0: c[3], q0: c[4], q1: c[5], q2: c[6], q3: c[7] }
+    let on = marked & near(x.p0, x.q0, alpha) & near(x.p1, x.p0, beta) & near(x.q1, x.q0, beta)
+    if !std.simd.boolx16.any(on) { return }
+    let r = luma_lanes(x, on, strong, alpha, beta, t)
+    // Back to lines: columns by pairs, then pairs of those, then halves
+    let a0 = zip_low(r.p3, r.p2)
+    let a1 = zip_low(r.p1, r.p0)
+    let a2 = zip_low(r.q0, r.q1)
+    let a3 = zip_low(r.q2, r.q3)
+    let b0 = zip_high(r.p3, r.p2)
+    let b1 = zip_high(r.p1, r.p0)
+    let b2 = zip_high(r.q0, r.q1)
+    let b3 = zip_high(r.q2, r.q3)
+    store_lines(mut pl, o, along, a0, a1, a2, a3)
+    store_lines(mut pl, o + 8 * along, along, b0, b1, b2, b3)
+}
+
+// Lines 0..7 (low halves) and 8..15 (high halves) of eight samples, to eight columns of 16
+@inline(always)
+priv fn columns(l: [simd<u8, 16>; 8]) -> [simd<u8, 16>; 8] {
+    // Interleaving i with i + 4, three times over, sorts the samples of each half by column
+    let a = [zip_low(l[0], l[4]), zip_low(l[1], l[5]), zip_low(l[2], l[6]), zip_low(l[3], l[7])]
+    let b = [zip_high(l[0], l[4]), zip_high(l[1], l[5]), zip_high(l[2], l[6]), zip_high(l[3], l[7])]
+    let c = [zip_low(a[0], a[2]), zip_high(a[0], a[2]), zip_low(a[1], a[3]), zip_high(a[1], a[3])]
+    let d = [zip_low(b[0], b[2]), zip_high(b[0], b[2]), zip_low(b[1], b[3]), zip_high(b[1], b[3])]
+    let e = [zip_low(c[0], c[2]), zip_high(c[0], c[2]), zip_low(c[1], c[3]), zip_high(c[1], c[3])]
+    let f = [zip_low(d[0], d[2]), zip_high(d[0], d[2]), zip_low(d[1], d[3]), zip_high(d[1], d[3])]
+    [low_halves(e[0], f[0]), high_halves(e[0], f[0]), low_halves(e[1], f[1]), high_halves(e[1], f[1])
+        low_halves(e[2], f[2]), high_halves(e[2], f[2]), low_halves(e[3], f[3]), high_halves(e[3], f[3])]
+}
+
+@inline(always)
+priv fn low_halves(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    let x = std.simd.u8x16.to_array(a)
+    let y = std.simd.u8x16.to_array(b)
+    std.simd.u8x16.from_array([x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7]])
+}
+
+@inline(always)
+priv fn high_halves(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    let x = std.simd.u8x16.to_array(a)
+    let y = std.simd.u8x16.to_array(b)
+    std.simd.u8x16.from_array([x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], y[8], y[9], y[10], y[11], y[12], y[13], y[14], y[15]])
+}
+
+// Eight lines of eight samples from their columns interleaved by pairs: a holds columns 0 1, b 2 3, c 4 5 and d 6 7
+@inline(always)
+@overflow(wrap)
+priv fn store_lines(mut pl: [u8], at: u64, stride: u64, a: simd<u8, 16>, b: simd<u8, 16>, c: simd<u8, 16>, d: simd<u8, 16>) {
+    let w = std.simd.u8x16.to_array(a)
+    let x = std.simd.u8x16.to_array(b)
+    let y = std.simd.u8x16.to_array(c)
+    let z = std.simd.u8x16.to_array(d)
+    for i in 0u64..8u64 {
+        let k = 2 * i
+        let line: [u8; 8] = [w[k], w[k + 1], x[k], x[k + 1], y[k], y[k + 1], z[k], z[k + 1]]
+        let o = at + i * stride
+        let _ = std.slice.copy_bytes(mut pl[o..(o + 8)], line)
     }
 }
 
@@ -193,13 +358,19 @@ priv fn filter_edge(
     let alpha = ALPHA[ia]
     let beta = BETA[ib]
     if alpha == 0 || beta == 0 { return }
+    if luma {
+        let tc0: [i32; 4] = [0; 4]
+        for k in 0u64..4u64 { tc0[k] = if bs[k] == 1 { TC0_BS1[ia] } else if bs[k] == 2 { TC0_BS2[ia] } else if bs[k] == 3 { TC0_BS3[ia] } else { 0 } }
+        luma_edge(mut pl, at, s, along, bs, alpha, beta, tc0)
+        return
+    }
     for k in 0u64..4u64 {
         let b = bs[k]
         if b == 0 { continue }
         let tc0 = if b == 1 { TC0_BS1[ia] } else if b == 2 { TC0_BS2[ia] } else if b == 3 { TC0_BS3[ia] } else { 0 }
         for i in 0u64..run {
             let q0 = at + (k * run + i) * along
-            if luma { luma_line(mut pl, q0, s, b, alpha, beta, tc0) } else { chroma_line(mut pl, q0, s, b, alpha, beta, tc0) }
+            chroma_line(mut pl, q0, s, b, alpha, beta, tc0)
         }
     }
 }
