@@ -1,0 +1,160 @@
+namespace bffmpeg.fate.mp4_transcode_tests
+
+// Decoding and re-encoding from MP4: seeks, edit lists, priming, frame rates, images and audio encoders,
+// all compared with FFmpeg on the same arguments.
+
+// "pts hash" for each framemd5 line.
+priv fn times_and_hashes(text: str) -> str {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        if line.starts_with("#") { continue }
+        let c = line.split(",")
+        if c.len() >= 6u64 { out.push("${c[2].trim()} ${c[5].trim()}") }
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn argv(line: str) -> Vec<str> {
+    let v: Vec<str> = []
+    for w in line.split(" ") { if !w.is_empty() { v.push(w.clone()) } }
+    v
+}
+
+// Largest sample difference; -1 when the lengths differ.
+priv fn max_pcm_diff(a: [u8], b: [u8]) -> i64 {
+    if a.len() != b.len() { return -1i64 }
+    let worst: i64 = 0i64
+    let i: u64 = 0u64
+    while i + 2u64 <= a.len() {
+        let d = bffmpeg.fate.harness.s16le_at(a, i) - bffmpeg.fate.harness.s16le_at(b, i)
+        if d < 0i64 { d = 0i64 - d }
+        if d > worst { worst = d }
+        i += 2u64
+    }
+    worst
+}
+
+priv fn check_video(label: str, before: str, input: str, after: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let want = bffmpeg.fate.harness.run_ffmpeg(argv("-v error ${before} -i ${input} ${after} -an -f framemd5 -"))?.stdout
+    let got = bffmpeg.fate.harness.run_bffmpeg(argv("-v error ${before} -i ${input} ${after} -an -f framemd5 -"))?.stdout
+    std.test.assert_eq_str("$label [$before] [$after]", times_and_hashes(got), times_and_hashes(want))
+}
+
+priv fn check_audio(label: str, dir: str, before: str, input: str, after: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let want = bffmpeg.fate.harness.run_ffmpeg(argv("-v error ${before} -i ${input} ${after} -vn -f s16le -"))?.stdout_bytes
+    let _ = bffmpeg.fate.harness.run_bffmpeg(argv("-v error -y ${before} -i ${input} ${after} $dir/got.s16le"))?
+    let got = bffmpeg.fate.harness.read_file_bytes("$dir/got.s16le")?
+    let d = max_pcm_diff(got.view_of(), want.view_of())
+    if d < 0i64 || d > 1i64 {
+        std.test.assert_eq_str("$label [$before] [$after] (samples, max error)", "${got.len() / 4u64} $d", "${want.len() / 4u64} <=1")
+    }
+}
+
+priv fn make_sources(dir: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let v = "-f lavfi -i testsrc2=duration=3:size=160x120:rate=25"
+    let a = "-f lavfi -i sine=frequency=440:duration=3:sample_rate=48000"
+    let av = "-pix_fmt yuv420p -c:v libx264 -c:a aac -ac 2 -t 3"
+    let _ = bffmpeg.fate.harness.run_ffmpeg(argv("-v error -y ${v} ${a} ${av} -bf 3 -g 12 $dir/bf3.mp4"))?
+    let _ = bffmpeg.fate.harness.run_ffmpeg(argv("-v error -y ${v} ${a} ${av} -bf 0 -g 25 $dir/bf0.mp4"))?
+    let _ = bffmpeg.fate.harness.run_ffmpeg(argv("-v error -y ${v} ${a} ${av} -vf select=mod(n\\,7)*mod(n\\,5)+eq(n\\,0) -vsync vfr -g 20 $dir/vfr.mp4"))?
+    let _ = bffmpeg.fate.harness.run_ffmpeg(argv("-v error -y ${v} -itsoffset 0.5 ${a} -map 0:v -map 1:a ${av} -g 25 $dir/late.mp4"))?
+    let _ = bffmpeg.fate.harness.run_ffmpeg(argv("-v error -y -ss 1.3 -i $dir/bf3.mp4 -c copy $dir/cut.mp4"))?
+}
+
+test "fate-mp4-decode video seeks match ffmpeg on B-frame, VFR, offset and cut files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fate_mp4_vseek_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+        make_sources(dir)?
+        let major = bffmpeg.fate.harness.ffmpeg_major()?
+        for name in ["bf3", "bf0", "vfr", "late", "cut"] {
+            let f = "$dir/$name.mp4"
+            check_video(name, "", f, "")?
+            check_video(name, "-ss 0.5", f, "")?
+            check_video(name, "-ss 1.03 -t 1", f, "")?
+            check_video(name, "", f, "-ss 1.03 -t 0.5")?
+            check_video(name, "-ss 0.3", f, "-ss 0.61 -t 0.7")?
+            check_video(name, "", f, "-ss 1 -frames:v 3")?
+            check_video(name, "-ss 9", f, "")?
+            // FFmpeg 5 picked other frames when lowering the rate.
+            if major >= 6u64 { check_video(name, "", f, "-r 10")? }
+        }
+        // Constant-rate outputs repeat frames to fill the gaps.
+        for name in ["bf3", "vfr"] {
+            let _ = bffmpeg.fate.harness.run_ffmpeg(argv("-v error -y -ss 0.5 -i $dir/$name.mp4 -an $dir/want.y4m"))?
+            let _ = bffmpeg.fate.harness.run_bffmpeg(argv("-v error -y -ss 0.5 -i $dir/$name.mp4 $dir/got.y4m"))?
+            std.test.assert_eq_str(
+                "$name y4m frames"
+                times_and_hashes(bffmpeg.fate.harness.run_ffmpeg(argv("-v error -i $dir/got.y4m -f framemd5 -"))?.stdout)
+                times_and_hashes(bffmpeg.fate.harness.run_ffmpeg(argv("-v error -i $dir/want.y4m -f framemd5 -"))?.stdout)
+            )
+        }
+    }
+}
+
+test "fate-mp4-decode audio drops AAC priming and honours seeks to the sample" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fate_mp4_aseek_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+        make_sources(dir)?
+        for name in ["bf3", "late", "cut"] {
+            let f = "$dir/$name.mp4"
+            check_audio(name, dir, "", f, "")?
+            check_audio(name, dir, "-ss 1.03", f, "")?
+            check_audio(name, dir, "-ss 0.5 -t 1", f, "")?
+            check_audio(name, dir, "", f, "-ss 1.03 -t 0.0123")?
+            check_audio(name, dir, "-ss 0.3", f, "-ss 0.61 -t 0.7")?
+            check_audio(name, dir, "-ss 9", f, "")?
+        }
+    }
+}
+
+test "fate-mp4-encode h264, image and audio outputs decode in ffmpeg" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fate_mp4_enc_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+        make_sources(dir)?
+        let f = "$dir/bf3.mp4"
+        let _ = bffmpeg.fate.harness.run_bffmpeg(argv("-v error -y -ss 1 -t 1 -i $f -vf scale=80:60 -c:v h264 -crf 23 $dir/o.h264"))?
+        let info = bffmpeg.fate.harness.run_ffprobe(argv("-v error -count_frames -show_entries stream=codec_name,width,height,nb_read_frames -of csv=p=0 $dir/o.h264"))?.stdout
+        std.test.assert_eq_str("h264 from mp4", info, "h264,80,60,25")
+        let _ = bffmpeg.fate.harness.run_ffmpeg(argv("-v error -xerror -i $dir/o.h264 -f null -"))?
+
+        // A PNG of the first frame at 1.03 s is the same picture as the frame `-f framemd5` selects.
+        let _ = bffmpeg.fate.harness.run_bffmpeg(argv("-v error -y -i $f -ss 1.03 -frames:v 1 $dir/a.png"))?
+        let _ = bffmpeg.fate.harness.run_bffmpeg(argv("-v error -y -ss 1.03 -i $f -frames:v 1 $dir/b.png"))?
+        assert bffmpeg.fate.harness.bytes_eq(
+            bffmpeg.fate.harness.read_file_bytes("$dir/a.png")?.view_of(), bffmpeg.fate.harness.read_file_bytes("$dir/b.png")?.view_of()
+        )
+        let _ = bffmpeg.fate.harness.run_ffmpeg(argv("-v error -xerror -i $dir/a.png -f null -"))?
+
+        for spec in ["-c:a aac -b:a 128k o.aac", "-c:a mp3 -b:a 192k o.mp3", "-c:a opus -b:a 96k o.opus", "-c:a flac o.flac"] {
+            let at = spec.find("o.") catch { NotFound => 0u64 }
+            let head = spec[0u64..at]
+            let file = spec[at..spec.len()]
+            let _ = bffmpeg.fate.harness.run_bffmpeg(argv("-v error -y -t 1 -i $f ${head} $dir/$file"))?
+            let _ = bffmpeg.fate.harness.run_ffmpeg(argv("-v error -xerror -i $dir/$file -f null -"))?
+        }
+    }
+}
+
+test "fate-mp4-decode options that cannot be honoured are refused" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fate_mp4_refuse_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+        make_sources(dir)?
+        for args in [
+            "-c copy o.y4m", "-c copy o.h264", "-c:v vp9 o.h264", "-b:v 1M o.h264", "-g 12 o.h264", "-crf 20 o.y4m",
+            "-ar 8000 o.wav", "-r 10 o.wav", "-c:a aac o.wav", "-b:a 64k o.wav", "o.png", "-c copy -vf hflip o.mp4",
+        ] {
+            let at = args.find("o.") catch { NotFound => 0u64 }
+            let head = args[0u64..at]
+            let file = args[at..args.len()]
+            bffmpeg.fate.harness.assert_nonzero_exit(args, bffmpeg.fate.harness.run_bffmpeg_allow_fail(argv("-y -i $dir/bf3.mp4 ${head} $dir/$file"))?)
+        }
+    }
+}
