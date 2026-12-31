@@ -158,3 +158,22 @@ test "mp3 decoder matches ffmpeg on MPEG-2 and MPEG-2.5 rates" {
         }
     }
 }
+
+test "mp3 encoder keeps the sample rate of low-rate input and resamples unsupported rates" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for sr in [8000u32, 11025u32, 12000u32, 16000u32, 22050u32, 24000u32] {
+            for ch in 1u64..3u64 {
+                let src = test_pcm(sr.to_u64(), ch, sr)
+                let mp3 = bffmpeg.avcodec.mp3.encode_mp3_file(src.view_of(), sr, ch.to_u16(), 64000u32)?
+                let (pcm, got_sr, got_ch) = bffmpeg.avcodec.mp3.decode_mp3_file(mp3.view_of())?
+                assert got_sr == sr && got_ch.to_u64() == ch
+                assert pcm.len() == src.len()
+                assert snr_db(src.view_of(), pcm.view_of(), ch, 0u64) > 25.0f64
+            }
+        }
+        let src = test_pcm(96000u64, 1u64, 96000u32)
+        let mp3 = bffmpeg.avcodec.mp3.encode_mp3_file(src.view_of(), 96000u32, 1u16, 128000u32)?
+        let (pcm, got_sr, _) = bffmpeg.avcodec.mp3.decode_mp3_file(mp3.view_of())?
+        assert got_sr == 48000u32 && pcm.len() == 48000u64 * 2u64
+    }
+}
