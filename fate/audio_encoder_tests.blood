@@ -1,0 +1,58 @@
+namespace bffmpeg.fate.audio_encoder_tests
+
+// Round-trip regression tests for the MP3 and Opus encoders (our encoder -> our decoder).
+
+// Deterministic speech-band test signal: decaying harmonics with a moving pitch plus a little noise.
+@overflow(wrap)
+priv fn test_pcm(samples: u64, channels: u64, sample_rate: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(samples * channels * 2u64)
+    let seed: u32 = 12345u32
+    let phase = 0.0f64
+    for i in 0u64..samples {
+        let t = i.to_f64() / sample_rate.to_f64()
+        phase += std.f64.TAU * (140.0f64 + 40.0f64 * std.f64.sin(9.0f64 * t)) / sample_rate.to_f64()
+        seed = seed * 1664525u32 + 1013904223u32
+        let v = ((seed >> 16u32).to_f64() - 32768.0f64) * 0.002f64
+        for h in 1u64..24u64 {
+            v += 5000.0f64 / h.to_f64() * std.f64.sin(phase * h.to_f64())
+        }
+        v = v * (0.55f64 + 0.45f64 * std.f64.sin(17.0f64 * t))
+        for _ in 0u64..channels {
+            let s = std.f64.clamp(std.f64.round(v), -32768.0f64, 32767.0f64).to_i32()
+            out.push_u16_le((if s < 0i32 { s + 65536i32 } else { s }).to_u16())
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn s16_at(b: [u8], i: u64) -> f64 {
+    let r = b[2u64 * i].to_i32() | (b[2u64 * i + 1u64].to_i32() << 8i32)
+    (if r >= 32768i32 { r - 65536i32 } else { r }).to_f64()
+}
+
+// SNR in dB of channel 0, `got` starting `delay` samples late.
+priv fn snr_db(src: [u8], got: [u8], channels: u64, delay: u64) -> f64 {
+    let n = src.len() / (2u64 * channels)
+    let sig = 0.0f64
+    let err = 1e-9f64
+    for i in 0u64..n {
+        let j = (i + delay) * channels
+        if 2u64 * j + 2u64 > got.len() { break }
+        let a = s16_at(src, i * channels)
+        let d = a - s16_at(got, j)
+        sig += a * a
+        err += d * d
+    }
+    10.0f64 * std.f64.log10(sig / err)
+}
+
+test "mp3 encoder applies alias reduction: round-trip SNR above 30 dB" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let src = test_pcm(48000u64, 1u64, 48000u32)
+        let mp3 = bffmpeg.avcodec.mp3.encode_mp3_file(src.view_of(), 48000u32, 1u16, 128000u32)?
+        let (pcm, sr, ch) = bffmpeg.avcodec.mp3.decode_mp3_file(mp3.view_of())?
+        assert sr == 48000u32 && ch == 1u16
+        let snr = snr_db(src.view_of(), pcm.view_of(), 1u64, 1057u64)
+        assert snr > 30.0f64
+    }
+}

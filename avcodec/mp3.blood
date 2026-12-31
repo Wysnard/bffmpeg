@@ -1340,6 +1340,16 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
                                 all_mdct[g_idx][sbo + k] = sum
                             }
                         }
+                        for sb in 0u64..31u64 {
+                            for i in 0u64..8u64 {
+                                let i1 = sb * 18u64 + 17u64 - i
+                                let i2 = (sb + 1u64) * 18u64 + i
+                                let o1 = all_mdct[g_idx][i1]
+                                let o2 = all_mdct[g_idx][i2]
+                                all_mdct[g_idx][i1] = o1 * ALIAS_CS[i] + o2 * ALIAS_CA[i]
+                                all_mdct[g_idx][i2] = o2 * ALIAS_CS[i] - o1 * ALIAS_CA[i]
+                            }
+                        }
                     }
                 }
 
