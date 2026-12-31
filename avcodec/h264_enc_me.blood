@@ -307,6 +307,7 @@ priv fn mv_ok(e: Enc, x: i32, y: i32, w: u64, h: u64, mv: (i32, i32)) -> bool {
 @inline(always)
 priv fn to_whole(mv: (i32, i32)) -> (i32, i32) { ((mv.0 + 2i32) & -4i32, (mv.1 + 2i32) & -4i32) }
 
+@derive(Copy)
 pub struct Motion {
     pub mv: (i32, i32)
     pub cost: i32 // SATD plus lambda times the vector's bits

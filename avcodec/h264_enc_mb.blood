@@ -528,6 +528,16 @@ priv fn pcm_mb(mut e: Enc, mx: u64, my: u64) {
     for i in 0u64..384u64 { e.f.coef[mbi * MB_COEFS + i] = e.fenc[i].to_i16() }
     e.f.mb_type[mbi] = MB_PCM
     e.f.mb_qp[mbi] = 0u8
+    e.f.cbp[mbi] = 0x2fu8
+    set_motion(mut e.f, mx * 4u64, my * 4u64, 4u64, 4u64, (0i32, 0i32), (0i32, 0i32), -1i8)
+    for y in 0u64..4u64 {
+        for x in 0u64..4u64 { e.f.nz_y[(my * 4u64 + y) * e.f.mb_w * 4u64 + mx * 4u64 + x] = 16u8 }
+    }
+    for k in 0u64..4u64 {
+        let i = (my * 2u64 + (k >> 1u64)) * e.f.mb_w * 2u64 + mx * 2u64 + (k & 1u64)
+        e.f.nz_u[i] = 16u8
+        e.f.nz_v[i] = 16u8
+    }
 }
 
 // ---- Inter ----

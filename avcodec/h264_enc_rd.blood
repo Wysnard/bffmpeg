@@ -39,8 +39,8 @@ priv fn chroma_ssd(fenc: [u8], b: MbBuf) -> i32 {
         + ssd(fenc, SRC_V, 8u64, b.v.view_of(), CO, CS, 8u64, 8u64)
 }
 
-// Mean of the left and upper neighbours' counts, as block_nc, with neighbours inside the macroblock taken from `nz`
-// (n x n blocks from nz[at], index through `map` for luma) and the others from the picture grid.
+// nC from the left and upper neighbours' level counts, -1 where there is none. Unlike block_nc, the callers
+// take neighbours inside the macroblock from the candidate and the others from the picture grid.
 @inline(always)
 priv fn nc_of(left: i32, top: i32) -> i32 {
     if left >= 0i32 && top >= 0i32 { (left + top + 1i32) >> 1i32 } else if left >= 0i32 { left } else if top >= 0i32 { top } else { 0i32 }
