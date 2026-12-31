@@ -4985,6 +4985,30 @@ priv fn mp4_decode_audio(
     bffmpeg.cli.pipeline_m2.emit_hash_or_wav(pcm.view_of(), st.rate, st.channels, 16u16, out_fmt, opts.output_path, opts)?
 }
 
+// Writes the first frame of the requested range as a still image.
+priv fn mp4_write_image(
+    fd: std.os.Fd
+    mp4: bffmpeg.avformat.mp4.Mp4File
+    track: u64
+    img_fmt: str
+    opts: bffmpeg.cli.args.CliOptions
+    sig_w: std.sys.SignalWatcher
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    let tr = mp4.tracks[track]
+    let vs = mp4_video_stream_new(mp4, track, "image2", opts)?
+    let .Some(frame) = mp4_stream_next(mut vs, fd, tr)? else {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "nothing to write: no video frame lies inside the requested -ss/-t range" }
+    }
+    check_signal_interrupted(sig_w)?
+    if opts.max_frames != 1i64 && mp4_stream_next(mut vs, fd, tr)?.is_some() {
+        fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "several video frames to the single image '${opts.output_path}' requires -frames:v 1" }
+    }
+    let want = if img_fmt == "pgm" { bffmpeg.avutil.frame.PixFmt.Gray8 } else { bffmpeg.avutil.frame.PixFmt.Rgb24 }
+    let img = bffmpeg.swscale.scale.convert_pix_fmt(frame, want)?
+    let encoded = bffmpeg.avcodec.image_codec.encode_by_ext(img, img_fmt)?
+    write_text_output(opts.output_path, encoded.view_of())?
+}
+
 // Decodes a whole MP4 video track range and hands the finished frames to the shared encoders.
 priv fn mp4_encode_video(
     fd: std.os.Fd
@@ -5264,6 +5288,18 @@ priv fn run_mp4_source(
             write_text_output(opts.output_path, line.view_of())?
         }
         return
+    }
+
+    let img_fmt = if out_fmt_str == "image2" { ext_lower(opts.output_path) } else { out_fmt_str }
+    if is_image_ext(img_fmt) {
+        for ti in selected {
+            if mp4.tracks[ti].handler_type != "vide" || !mp4_can_decode(mp4.tracks[ti]) { continue }
+            let codecs: Vec<str> = if vcodec.is_empty() || image_ext_matches_codec(img_fmt, vcodec) { [vcodec.clone()] } else { [img_fmt.clone()] }
+            mp4_check_output_options(opts, img_fmt, true, codecs)?
+            mp4_write_image(fd, mp4, ti, img_fmt, opts, sig_w)?
+            return
+        }
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "'$img_fmt' output from MP4 needs an H.264 video track; none is selected" }
     }
 
     let vcodecs = mp4_video_codecs_for(out_fmt_str)
