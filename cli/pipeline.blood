@@ -4998,10 +4998,15 @@ priv fn mp4_decode_video_to_sink(
     sink.allow_empty = true
     let fd_opt = bffmpeg.cli.pipeline_m2.video_sink_open_fd(sink)?
     defer bffmpeg.cli.pipeline_m2.video_sink_close_fd(move fd_opt)
+    let some: Vec<bffmpeg.avutil.frame.VideoFrame> = []
     while mp4_stream_next(mut vs, fd, tr)? is .Some(f) {
         check_signal_interrupted(sig_w)?
-        bffmpeg.cli.pipeline_m2.video_sink_push(mut sink, fd_opt, f)?
+        some.push(f)
+        if some.len() < 16u64 && vs.ready_at < vs.ready.len() { continue }
+        bffmpeg.cli.pipeline_m2.video_sink_push_all(mut sink, fd_opt, some)?
+        some.clear()
     }
+    bffmpeg.cli.pipeline_m2.video_sink_push_all(mut sink, fd_opt, some)?
     if sink.emitted == 0u64 {
         if vs.shape_w == 0u32 { fail bffmpeg.avutil.error.AvError.BadHeader { msg: "no video frame could be decoded from '${opts.input_path}'" } }
         mp4_warn_empty(opts)
@@ -5406,6 +5411,31 @@ priv fn mp4_can_decode(tr: bffmpeg.avformat.mp4.Mp4Track) -> bool {
 
 // ---------- MP4 -> MP4 WITH ENCODED TRACKS ----------
 
+// Raw frames of the next batch that may be decoded while a batch is being encoded.
+priv const AHEAD_BYTES: u64 = 90000000u64
+
+priv enum Mp4GatherError {
+    Io(std.sys.IoError)
+    Av(bffmpeg.avutil.error.AvError)
+}
+
+// Appends the next frame to `batch`. Returns false at the end.
+priv fn mp4_gather_frame(
+    mut vs: Mp4VideoStream
+    fd: std.os.Fd
+    tr: bffmpeg.avformat.mp4.Mp4Track
+    mut enc: bffmpeg.cli.encode_tracks.H264Track
+    step: i64
+    mut batch: Vec<bffmpeg.avutil.frame.VideoFrame>
+    sig_w: std.sys.SignalWatcher
+) -> bool needs { std.sys.Fs, std.sys.Signals, std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    let .Some(f) = mp4_stream_next(mut vs, fd, tr)? else { return false }
+    check_signal_interrupted(sig_w)?
+    let pts = f.pts * step
+    batch.push(bffmpeg.cli.encode_tracks.h264_track_admit(mut enc, move f, pts)?)
+    true
+}
+
 // Decodes and encodes one video track. Without `-r`, tracks with an irregular frame rate keep their own
 // timestamps when the output can hold them. Also returns the duration of the last frame.
 priv fn mp4_encode_h264(
@@ -5430,10 +5460,37 @@ priv fn mp4_encode_h264(
         step = st
     }
     let enc = bffmpeg.cli.encode_tracks.h264_track_new(opts.crf, timescale, if source_times { 0i64 } else { vs.sync.fps_num }, vs.sync.fps_den)
-    while mp4_stream_next(mut vs, fd, tr)? is .Some(f) {
-        check_signal_interrupted(sig_w)?
-        let pts = f.pts * step
-        bffmpeg.cli.encode_tracks.h264_track_push(mut enc, move f, pts)?
+    let batch: Vec<bffmpeg.avutil.frame.VideoFrame> = []
+    let more = true
+    loop {
+        while more && (batch.len() == 0u64 || batch.len() < bffmpeg.cli.encode_tracks.h264_batch_len(batch[0])) {
+            more = mp4_gather_frame(mut vs, fd, tr, mut enc, step, mut batch, sig_w)?
+        }
+        if batch.len() == 0u64 { break }
+        // Nothing is left to decode, so its buffers can go before the encoder needs memory.
+        if vs.eof { vs.pipe = bffmpeg.avcodec.h264_dec.h264_pipe_new(0i32, 0i32) }
+        // The next batch is started while this one is encoded.
+        let ahead: Vec<bffmpeg.avutil.frame.VideoFrame> = []
+        let ahead_max = std.num.min(AHEAD_BYTES / batch[0].data.len(), bffmpeg.cli.encode_tracks.h264_batch_len(batch[0]))
+        let (crf, fps_num, fps_den) = (enc.crf, enc.fps_num, enc.fps_den)
+        let failure: Option<Mp4GatherError> = .None
+        let encoded = scope {
+            let job = fork { bffmpeg.cli.encode_tracks.h264_encode_frames(batch, crf, fps_num, fps_den)? }
+            while more && failure.is_none() && ahead.len() < ahead_max && !std.tasks.Task.is_finished(job) {
+                more = mp4_gather_frame(mut vs, fd, tr, mut enc, step, mut ahead, sig_w) catch {
+                    std.sys.IoError { path, kind } => { failure = .Some(Mp4GatherError.Io(std.sys.IoError { path, kind })); false }
+                    e => { failure = .Some(Mp4GatherError.Av(e)); false }
+                }
+            }
+            std.tasks.Task.join(move job)
+        }
+        match move failure {
+            .Some(Mp4GatherError.Io(e)) => fail e
+            .Some(Mp4GatherError.Av(e)) => fail e
+            .None => {}
+        }
+        bffmpeg.cli.encode_tracks.h264_track_accept(mut enc, encoded?.view_of(), batch.len())?
+        batch = ahead
     }
     bffmpeg.cli.encode_tracks.h264_track_finish(mut enc)?
     (enc, if source_times { vs.cur_dur } else { step })

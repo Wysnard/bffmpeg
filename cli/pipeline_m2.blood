@@ -1135,6 +1135,34 @@ pub fn video_sink_start(
     }
 }
 
+// Pushes several frames. The hashes of framemd5 are computed on several cores.
+pub fn video_sink_push_all(
+    mut s: VideoSinkState
+    fd_opt: Option<std.os.Fd>
+    frames: Vec<bffmpeg.avutil.frame.VideoFrame>
+) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    let plain = s.out_fmt == "framemd5" && frames.len() > 1u64
+    for f in frames {
+        let (w, h) = if s.started { (s.stream_w, s.stream_h) } else { (frames[0].width, frames[0].height) }
+        if f.width != w || f.height != h || f.fmt != (s.target_pix ?? f.fmt) { plain = false }
+    }
+    if !plain {
+        for f in frames { video_sink_push(mut s, fd_opt, f)? }
+        return
+    }
+    let digests = std.tasks.par_map(frames, { f =>
+        let st = bffmpeg.avutil.md5.new()
+        bffmpeg.avutil.md5.update(mut st, f.data.view_of())
+        bffmpeg.avutil.md5.finish(mut st)
+    })
+    if !s.started { video_sink_start(mut s, fd_opt, frames[0].width, frames[0].height, frames[0].fmt)? }
+    for i in 0u64..frames.len() {
+        let pts = if s.use_frame_pts { frames[i].pts } else { s.emitted.to_i64() }
+        bffmpeg.avformat.hash_muxer.write_framemd5_digest(mut s.text_out, 0u64, pts, pts, 1i64, frames[i].data.len(), digests[i])
+        s.emitted += 1u64
+    }
+}
+
 pub fn video_sink_push(
     mut s: VideoSinkState
     fd_opt: Option<std.os.Fd>
@@ -1233,7 +1261,8 @@ pub fn run_h264_source(opts: bffmpeg.cli.args.CliOptions, out_fmt: str) needs { 
             if left == 0u64 { break }
             let batch = bffmpeg.avcodec.h264_dec.h264_reader_next(mut reader, left)
             if batch.len() == 0u64 { break }
-            for bi in 0u64..std.num.min(batch.len(), left) { video_sink_push(mut sink, fd_opt, batch[bi])? }
+            if batch.len() > left { batch.truncate(left) }
+            video_sink_push_all(mut sink, fd_opt, batch)?
         }
         video_sink_finish(mut sink)?
         return

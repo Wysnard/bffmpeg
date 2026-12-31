@@ -33,6 +33,19 @@ pub fn h264_track_new(crf: i32, timescale: u32, fps_num: i64, fps_den: i64) -> H
 }
 
 pub fn h264_track_push(mut t: H264Track, move frame: bffmpeg.avutil.frame.VideoFrame, pts: i64) needs { std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError } {
+    let f = h264_track_admit(mut t, move frame, pts)?
+    t.batch.push(f)
+    if t.batch.len() >= h264_batch_len(t.batch[0]) { encode_batch(mut t)? }
+}
+
+// How many frames like this one are encoded together.
+pub fn h264_batch_len(frame: bffmpeg.avutil.frame.VideoFrame) -> u64 {
+    std.num.clamp(BATCH_BYTES / std.num.max(frame.data.len(), 1u64), MIN_BATCH, bffmpeg.avcodec.h264_enc.MAX_GOP)
+}
+
+// Registers the next frame of the track and returns it in the track's size. Callers that keep batches of
+// their own pass them to `h264_encode_frames` and the result to `h264_track_accept`, in order.
+pub fn h264_track_admit(mut t: H264Track, move frame: bffmpeg.avutil.frame.VideoFrame, pts: i64) -> bffmpeg.avutil.frame.VideoFrame fails { bffmpeg.avutil.error.AvError } {
     if t.width == 0u32 {
         if frame.width % 2u32 != 0u32 || frame.height % 2u32 != 0u32 {
             fail bffmpeg.avutil.error.AvError.Unsupported { msg: "H.264 output needs an even width and height, not ${frame.width}x${frame.height}; add -vf scale or crop" }
@@ -42,20 +55,29 @@ pub fn h264_track_push(mut t: H264Track, move frame: bffmpeg.avutil.frame.VideoF
     }
     t.pts.push(pts)
     if frame.width != t.width || frame.height != t.height {
-        t.batch.push(bffmpeg.swscale.scale.scale_frame_sws_bicubic(frame, t.width, t.height)?)
+        bffmpeg.swscale.scale.scale_frame_sws_bicubic(frame, t.width, t.height)?
     } else {
-        t.batch.push(frame)
+        frame
     }
-    let limit = std.num.clamp(BATCH_BYTES / std.num.max(t.batch[0].data.len(), 1u64), MIN_BATCH, bffmpeg.avcodec.h264_enc.MAX_GOP)
-    if t.batch.len() >= limit { encode_batch(mut t)? }
+}
+
+// Encodes one batch as an Annex-B stream.
+pub fn h264_encode_frames(frames: Vec<bffmpeg.avutil.frame.VideoFrame>, crf: i32, fps_num: u32, fps_den: u32) -> Vec<u8> needs { std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError } {
+    bffmpeg.avcodec.h264_enc.encode_annexb_par_fps(frames, crf, fps_num, fps_den)?
 }
 
 priv fn encode_batch(mut t: H264Track) needs { std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError } {
     if t.batch.len() == 0u64 { return }
-    let stream = bffmpeg.avcodec.h264_enc.encode_annexb_par_fps(t.batch, t.crf, t.fps_num, t.fps_den)?
-    let expected = t.units.len() + t.batch.len()
+    let stream = h264_encode_frames(t.batch, t.crf, t.fps_num, t.fps_den)?
+    let count = t.batch.len()
     t.batch.clear()
-    for nal in bffmpeg.avcodec.h264.split_annexb_nalus(stream.view_of()) {
+    h264_track_accept(mut t, stream.view_of(), count)?
+}
+
+// Takes the encoded pictures of a batch of `count` frames.
+pub fn h264_track_accept(mut t: H264Track, stream: [u8], count: u64) fails { bffmpeg.avutil.error.AvError } {
+    let expected = t.units.len() + count
+    for nal in bffmpeg.avcodec.h264.split_annexb_nalus(stream) {
         let kind = nal[0] & 0x1fu8
         if kind == 7u8 { keep_sps(mut t, nal)?; continue }
         if kind == 8u8 {
@@ -246,8 +268,8 @@ priv fn is_special(path: str) -> bool needs { std.sys.Fs } {
     st.kind != std.sys.FileKind.File
 }
 
-// Writes the parts to `path` in order. A regular file appears only once it is complete.
-pub fn write_parts(path: str, parts: Vec<Vec<u8>>) needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+// Writes `parts` and then `units` to `path`. A regular file appears only once it is complete.
+pub fn write_parts(path: str, parts: Vec<Vec<u8>>, units: Vec<Vec<u8>>) needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
     if path == "-" || path == "pipe:" || path == "pipe:1" || path == "/dev/stdout" {
         fail bffmpeg.avutil.error.AvError.Unsupported { msg: "this output requires a file path (not stdout)" }
     }
@@ -263,6 +285,7 @@ pub fn write_parts(path: str, parts: Vec<Vec<u8>>) needs { std.sys.Fs } fails { 
         }
         defer std.sys.Fs.close_quiet(move fd)
         for p in parts { std.sys.Fs.write_all(fd, p.view_of())? }
+        for u in units { std.sys.Fs.write_all(fd, u.view_of())? }
     }
     if !special {
         std.sys.Fs.rename(target, path)?
@@ -272,11 +295,9 @@ pub fn write_parts(path: str, parts: Vec<Vec<u8>>) needs { std.sys.Fs } fails { 
 
 pub fn write_mp4(path: str, move tracks: Vec<bffmpeg.avformat.mp4_write.EncodedTrack>, faststart: bool) needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
     let file = bffmpeg.avformat.mp4_write.mux_mp4(tracks, faststart)?
-    write_parts(path, [file])?
+    write_parts(path, [file], [])?
 }
 
 pub fn write_h264(path: str, t: H264Track) needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
-    let parts: Vec<Vec<u8>> = [h264_track_config(t)]
-    for u in t.units { parts.push(u.clone()) }
-    write_parts(path, parts)?
+    write_parts(path, [h264_track_config(t)], t.units)?
 }
