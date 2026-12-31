@@ -266,3 +266,613 @@ test "h264_enc_lf in the decoding loop reproduces FFmpeg's frames on x264 stream
         }
     }
 }
+
+// ============================================================
+// 2. CABAC writer: primitives against the decoder's
+// ============================================================
+
+// One coded syntax element: kind, its values, and the coefficients if it is a residual block.
+priv struct Elem {
+    kind: u64
+    a: i32
+    b: i32
+    v: i32
+    flag_a: bool
+    flag_b: bool
+    coeffs: Vec<i32>
+}
+
+priv fn random_level(mut rng: std.rand.Rng) -> i32 {
+    let top = [1i32, 2, 5, 16, 40, 2064, 70000][rng.below(7)]
+    let m = rng.range_i32(1, top + 1)
+    if rng.below(2) == 0 { -m } else { m }
+}
+
+priv fn random_elem(mut rng: std.rand.Rng, bias: u64) -> Elem {
+    let e = Elem {
+        kind: rng.below(16), a: 0, b: 0, v: 0,
+        flag_a: rng.below(2) == 0, flag_b: rng.below(2) == 0, coeffs: [],
+    }
+    match e.kind {
+        0 => { e.a = rng.below(1024).to_i32(); e.v = if rng.below(100) < bias { 1 } else { 0 } }
+        1 => { e.v = if rng.below(100) < bias { 1 } else { 0 } }
+        3 => { e.v = rng.below(25).to_i32() }
+        4 => { e.v = rng.below(25).to_i32() }
+        5 => { e.v = rng.below(4).to_i32() }
+        6 => { e.v = rng.below(4).to_i32() }
+        7 => { e.v = rng.below(32).to_i32() }
+        8 => {
+            e.a = rng.below(2).to_i32()
+            e.b = rng.below(50).to_i32()
+            let top = [2i32, 12, 80, 8192][rng.below(4)]
+            e.v = rng.range_i32(-top, top + 1)
+        }
+        9 => { e.a = rng.below(9).to_i32(); e.v = rng.below(9).to_i32() }
+        10 => { e.v = rng.below(4).to_i32() }
+        11 => {
+            // A chroma value of 3 does not exist.
+            e.a = (rng.below(16) | (rng.below(3) << 4)).to_i32()
+            e.b = (rng.below(16) | (rng.below(3) << 4)).to_i32()
+            e.v = (rng.below(16) | (rng.below(3) << 4)).to_i32()
+        }
+        12 => { e.v = rng.range_i32(-26, 26) }
+        13 | 14 | 15 => {
+            e.a = rng.below(5).to_i32()
+            let n = [16u64, 15, 16, 4, 15][e.a.to_u64()]
+            let density = [0u64, 5, 30, 100][rng.below(4)]
+            for _ in 0u64..n { e.coeffs.push(if rng.below(100) < density { random_level(mut rng) } else { 0 }) }
+        }
+        _ => {}
+    }
+    e
+}
+
+priv fn write_elem(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, e: Elem) {
+    match e.kind {
+        0 => { c.decision(e.a.to_u64(), e.v != 0) }
+        1 => { c.bypass(e.v != 0) }
+        2 => { c.mb_skip_flag(e.flag_a, e.flag_a, e.flag_b) }
+        3 => { c.mb_type_i(e.v.to_u32(), e.flag_a, e.flag_b) }
+        4 => { c.mb_type_i_in_p(e.v.to_u32()) }
+        5 => { c.mb_type_p(e.v.to_u32()) }
+        6 => { c.sub_mb_type_p(e.v.to_u32()) }
+        7 => { c.ref_idx(e.v.to_u32(), e.flag_a, e.flag_b) }
+        8 => { c.mvd(e.a.to_u64(), e.v, e.b.to_u32()) }
+        9 => { c.intra4x4_pred_mode(e.v.to_u32(), e.a.to_u32()) }
+        10 => { c.intra_chroma_pred_mode(e.v.to_u32(), e.flag_a, e.flag_b) }
+        11 => { c.cbp(e.v.to_u32(), e.a.to_u32(), e.b.to_u32()) }
+        12 => { c.mb_qp_delta(e.v, e.flag_a) }
+        _ => { let _ = c.residual_block(e.a.to_u64(), e.coeffs, e.flag_a, e.flag_b) }
+    }
+}
+
+// Reads the element with the decoder's functions and tells whether it came back unchanged.
+priv fn read_elem(mut d: bffmpeg.avcodec.h264_dec.H264Cabac, data: [u8], e: Elem) -> bool {
+    let i16 = bffmpeg.avcodec.h264_dec.MB_TYPE_INTRA16x16
+    let ta = if e.flag_a { i16 } else { 1u32 }
+    let tb = if e.flag_b { i16 } else { 0u32 }
+    match e.kind {
+        0 => { return bffmpeg.avcodec.h264_dec.h264_cabac_bit(mut d, data, e.a.to_u64()) == e.v }
+        1 => { return bffmpeg.avcodec.h264_dec.h264_cabac_bypass(mut d, data) == e.v }
+        2 => {
+            let ctx = 11u64 + (if e.flag_a { 1u64 } else { 0u64 }) + (if e.flag_b { 1u64 } else { 0u64 })
+            return (bffmpeg.avcodec.h264_dec.h264_cabac_bit(mut d, data, ctx) != 0) == e.flag_a
+        }
+        3 => { return bffmpeg.avcodec.h264_dec.cabac_decode_intra_mb_type(mut d, data, 3, true, ta, tb) == e.v }
+        4 => {
+            let (intra, idx) = bffmpeg.avcodec.h264_dec.cabac_decode_p_mb_type(mut d, data)
+            return intra && idx == e.v
+        }
+        5 => {
+            let (intra, idx) = bffmpeg.avcodec.h264_dec.cabac_decode_p_mb_type(mut d, data)
+            return !intra && idx == e.v
+        }
+        6 => { return bffmpeg.avcodec.h264_dec.cabac_decode_p_sub_mb_type(mut d, data) == e.v }
+        7 => {
+            let ra = if e.flag_a { 2i8 } else { 0i8 }
+            let rb = if e.flag_b { 1i8 } else { -1i8 }
+            // The decoder rejects values from 32 up, so 31 is the largest one sent.
+            return bffmpeg.avcodec.h264_dec.cabac_decode_ref_idx(mut d, data, false, ra, rb, false, false) == e.v
+        }
+        8 => {
+            let (mvd, _) = bffmpeg.avcodec.h264_dec.cabac_decode_mvd(mut d, data, if e.a == 0 { 40u64 } else { 47u64 }, e.b)
+            return mvd == e.v
+        }
+        9 => { return bffmpeg.avcodec.h264_dec.cabac_decode_intra4x4_pred_mode(mut d, data, e.a) == e.v }
+        10 => { return bffmpeg.avcodec.h264_dec.cabac_decode_chroma_pred_mode(mut d, data, e.flag_a, e.flag_b) == e.v }
+        11 => {
+            let luma = bffmpeg.avcodec.h264_dec.cabac_decode_cbp_luma(mut d, data, e.a, e.b)
+            let chroma = bffmpeg.avcodec.h264_dec.cabac_decode_cbp_chroma(mut d, data, e.a, e.b)
+            return luma + (chroma << 4) == e.v
+        }
+        12 => { return bffmpeg.avcodec.h264_dec.cabac_decode_qp_delta(mut d, data, e.flag_a, 51) == e.v }
+        _ => {
+            let scan: [u8; 16] = [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+            let unit: [i32; 16] = [64i32; 16]
+            let out: [i32; 16] = [0i32; 16]
+            let is_dc = e.a == 0 || e.a == 3
+            let n = bffmpeg.avcodec.h264_dec.cabac_decode_residual_block(
+                mut d, data, e.a, false, is_dc, false, true, if e.flag_a { 1 } else { 0 }, if e.flag_b { 1 } else { 0 },
+                e.coeffs.len().to_i32(), scan, 0, unit, 0, mut out,
+            )
+            let nonzero: i32 = 0
+            for i in 0u64..e.coeffs.len() {
+                if out[i] != e.coeffs[i] { return false }
+                if out[i] != 0 { nonzero += 1 }
+            }
+            return n == nonzero
+        }
+    }
+}
+
+test "h264_enc_cabac round-trips random syntax through the decoder's CABAC functions" {
+    let rng = std.rand.seeded(2005)
+    let longest_ff: u64 = 0
+    for round in 0u64..240u64 {
+        let is_i = round % 4 == 3
+        let idc = round % 4 % 3
+        let qp = (round % 52).to_i32()
+        // Some rounds are almost only MPS or only one bypass value, which makes for long carry chains.
+        let bias = [50u64, 3, 97, 100, 0][rng.below(5)]
+        let elems: Vec<Elem> = []
+        for _ in 0u64..1 + rng.below(1500) { elems.push(random_elem(mut rng, bias)) }
+        let c = bffmpeg.avcodec.h264_enc_cabac.CabacEnc.new()
+        c.init_contexts(is_i, idc.to_u32(), qp)
+        let d = bffmpeg.avcodec.h264_dec.h264_cabac_empty()
+        bffmpeg.avcodec.h264_dec.h264_cabac_init_states(mut d, if is_i { bffmpeg.avcodec.h264_dec.SLICE_I } else { bffmpeg.avcodec.h264_dec.SLICE_P }, idc.to_i32(), qp, 8)
+
+        // Two codewords, split by a PCM macroblock.
+        let pcm: Vec<u8> = []
+        for _ in 0u64..384u64 { pcm.push(rng.below(256).to_u8()) }
+        for e in elems { write_elem(mut c, e); c.end_of_slice(false) }
+        c.mb_type_i(bffmpeg.avcodec.h264_enc_cabac.I_PCM, false, false)
+        let at = c.out.len()
+        c.pcm_samples(pcm)
+        for e in elems { write_elem(mut c, e) }
+        c.end_of_slice(true)
+        let data = c.out.clone()
+        assert data[data.len() - 1] != 0u8
+
+        assert bffmpeg.avcodec.h264_dec.h264_cabac_init_stream(mut d, data, 0)
+        for e in elems {
+            assert read_elem(mut d, data, e)
+            assert bffmpeg.avcodec.h264_dec.h264_cabac_terminate(mut d, data) == 0
+        }
+        assert bffmpeg.avcodec.h264_dec.cabac_decode_intra_mb_type(mut d, data, 3, true, 0, 0) == 25
+        assert bffmpeg.avcodec.h264_dec.h264_cabac_pcm_byte_pos(d) == at
+        assert data.view_of()[at..at + 384].eq(pcm)
+        assert bffmpeg.avcodec.h264_dec.h264_cabac_init_stream(mut d, data, at + 384)
+        for e in elems { assert read_elem(mut d, data, e) }
+        assert bffmpeg.avcodec.h264_dec.h264_cabac_terminate(mut d, data) == 1
+
+        let ff: u64 = 0
+        for b in data {
+            ff = if b == 0xffu8 { ff + 1 } else { 0 }
+            if ff > longest_ff { longest_ff = ff }
+        }
+    }
+    assert longest_ff >= 3
+}
+
+test "h264_enc_cabac resolves carries through long runs of 0xff bytes" {
+    // Decoding a made-up codeword that ends in zeros gives bins whose interval keeps straddling that value: low
+    // stays just below it, so the encoder holds back a run of 0xff bytes. The random bins that follow then settle
+    // on one side, which either sends the run as it is or turns it into zeros with a carry.
+    let zeros: u64 = 0
+    let ffs: u64 = 0
+    let ctxs = [60u64, 61, 62, 63]
+    for seed in 0u64..400u64 {
+        let rng = std.rand.seeded(seed)
+        let target: Vec<u8> = [rng.below(127).to_u8(), rng.below(256).to_u8(), 1u8 + rng.below(255).to_u8()]
+        for _ in 0u64..16u64 { target.push(0u8) }
+        let d = bffmpeg.avcodec.h264_dec.h264_cabac_empty()
+        bffmpeg.avcodec.h264_dec.h264_cabac_init_states(mut d, bffmpeg.avcodec.h264_dec.SLICE_I, 0, 30, 8)
+        let _ = bffmpeg.avcodec.h264_dec.h264_cabac_init_stream(mut d, target, 0)
+        let bins: Vec<(u64, bool)> = [] // context, or 0 for bypass
+        for i in 0u64..100u64 {
+            if d.pos > 11 { break }
+            let ctx = if i % 3 == 0 { ctxs[rng.below(4)] } else { 0u64 }
+            let bin = if ctx == 0 { bffmpeg.avcodec.h264_dec.h264_cabac_bypass(mut d, target) }
+                else { bffmpeg.avcodec.h264_dec.h264_cabac_bit(mut d, target, ctx) }
+            bins.push((ctx, bin != 0))
+        }
+        for _ in 0u64..60u64 { bins.push((if rng.below(2) == 0 { ctxs[rng.below(4)] } else { 0u64 }, rng.below(2) == 0)) }
+
+        let c = bffmpeg.avcodec.h264_enc_cabac.CabacEnc.new()
+        c.init_contexts(true, 0, 30)
+        for b in bins { if b.0 == 0 { c.bypass(b.1) } else { c.decision(b.0, b.1) } }
+        c.end_of_slice(true)
+        let run_ff: u64 = 0
+        let run_00: u64 = 0
+        for b in c.out {
+            run_ff = if b == 0xffu8 { run_ff + 1 } else { 0 }
+            run_00 = if b == 0u8 { run_00 + 1 } else { 0 }
+            if run_ff == 4 { ffs += 1 }
+            if run_00 == 4 { zeros += 1 }
+        }
+        bffmpeg.avcodec.h264_dec.h264_cabac_init_states(mut d, bffmpeg.avcodec.h264_dec.SLICE_I, 0, 30, 8)
+        assert bffmpeg.avcodec.h264_dec.h264_cabac_init_stream(mut d, c.out, 0)
+        for b in bins {
+            let got = if b.0 == 0 { bffmpeg.avcodec.h264_dec.h264_cabac_bypass(mut d, c.out) }
+                else { bffmpeg.avcodec.h264_dec.h264_cabac_bit(mut d, c.out, b.0) }
+            assert (got != 0) == b.1
+        }
+        assert bffmpeg.avcodec.h264_dec.h264_cabac_terminate(mut d, c.out) == 1
+    }
+    assert zeros > 50
+    assert ffs > 20
+}
+
+// ============================================================
+// 3. CABAC writer: complete Main profile streams
+// ============================================================
+
+// A stream of random but valid syntax, not a picture encoder: it uses every macroblock type, partition, prediction
+// mode and residual category, tracks the neighbour data CABAC needs, and lets two decoders reconstruct it.
+
+const KIND_NXN: u8 = 1
+const KIND_I16: u8 = 2
+const KIND_PCM: u8 = 3
+const KIND_SKIP: u8 = 4
+const KIND_INTER: u8 = 5
+
+// Per-picture neighbour state. The *4 tables have one entry per 4x4 block; chroma ones per 4x4 chroma block.
+priv struct SynState {
+    mb_w: u64
+    mb_h: u64
+    kind: Vec<u8> // 0 until coded
+    cbp: Vec<u32>
+    chroma_nz: Vec<bool>
+    dc: Vec<bool> // per MB: Y, Cb, Cr
+    qp: Vec<u8>
+    nz4: Vec<bool>
+    cnz4: Vec<bool> // Cb plane, then Cr plane
+    mode4: Vec<u32>
+    ref_gt0: Vec<bool>
+    mvd_x: Vec<u32>
+    mvd_y: Vec<u32>
+}
+
+priv fn syn_state(mb_w: u64, mb_h: u64) -> SynState {
+    let n = mb_w * mb_h
+    SynState {
+        mb_w, mb_h, kind: Vec.filled(n, 0u8), cbp: Vec.filled(n, 0u32), chroma_nz: Vec.filled(n, false),
+        dc: Vec.filled(n * 3, false), qp: Vec.filled(n, 0u8), nz4: Vec.filled(n * 16, false),
+        cnz4: Vec.filled(n * 8, false), mode4: Vec.filled(n * 16, 2u32), ref_gt0: Vec.filled(n * 16, false),
+        mvd_x: Vec.filled(n * 16, 0u32), mvd_y: Vec.filled(n * 16, 0u32),
+    }
+}
+
+// Flag of the block left of / above cell (x, y) in a table of width w, or `edge` outside the picture.
+priv fn left_of(t: Vec<bool>, base: u64, w: u64, x: u64, y: u64, edge: bool) -> bool { if x == 0 { edge } else { t[base + y * w + x - 1] } }
+priv fn above_of(t: Vec<bool>, base: u64, w: u64, x: u64, y: u64, edge: bool) -> bool { if y == 0 { edge } else { t[base + (y - 1) * w + x] } }
+
+// Random levels small enough at this QP to stay far from 16-bit overflow after dequantisation.
+priv fn syn_levels(mut rng: std.rand.Rng, n: u64, qp: i32) -> Vec<i32> {
+    let top = 1000 / (29 << (qp / 6))
+    if top < 1 { top = 1 }
+    let left: u64 = if qp > 30 { 3 } else { 16 }
+    let pct = [0u64, 10, 40, 95][rng.below(4)]
+    let out: Vec<i32> = []
+    for _ in 0u64..n {
+        if left > 0 && rng.below(100) < pct {
+            let m = if rng.below(3) == 0 { rng.range_i32(1, top + 1) } else { 1 }
+            out.push(if rng.below(2) == 0 { -m } else { m })
+            left -= 1
+        } else { out.push(0) }
+    }
+    out
+}
+
+priv fn put_ue(mut bw: bffmpeg.avcodec.audio_dsp.BitWriterMsb, v: u32) {
+    let n = 32 - std.u32.leading_zeros(v + 1)
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0, n - 1)
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, v + 1, n)
+}
+
+priv fn put_se(mut bw: bffmpeg.avcodec.audio_dsp.BitWriterMsb, v: i32) {
+    put_ue(mut bw, (if v > 0 { 2 * v - 1 } else { -2 * v }).to_u32())
+}
+
+priv fn push_nal(mut out: Vec<u8>, rbsp: [u8]) {
+    for b in [0u8, 0, 0, 1] { out.push(b) }
+    out.append_copy(bffmpeg.avcodec.h264.rbsp_escape(rbsp))
+}
+
+priv fn syn_sps(mb_w: u64, mb_h: u64) -> Vec<u8> {
+    let bw = bffmpeg.avcodec.audio_dsp.bw_msb_new(32)
+    for b in [0x67u32, 77, 0, 30] { bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, b, 8) } // Main, level 3
+    for v in [0u32, 0, 2, 2] { put_ue(mut bw, v) } // sps_id, log2_max_frame_num - 4, poc type 2, 2 reference frames
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0, 1)
+    put_ue(mut bw, mb_w.to_u32() - 1)
+    put_ue(mut bw, mb_h.to_u32() - 1)
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0b110001, 6) // frame_mbs_only, direct_8x8, no crop, no VUI, stop bit
+    bffmpeg.avcodec.audio_dsp.bw_msb_finish(mut bw)
+}
+
+priv fn syn_pps(chroma_off: i32) -> Vec<u8> {
+    let bw = bffmpeg.avcodec.audio_dsp.bw_msb_new(16)
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0x68, 8)
+    put_ue(mut bw, 0)
+    put_ue(mut bw, 0)
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0b10, 2) // entropy_coding_mode_flag = 1
+    for _ in 0u64..3u64 { put_ue(mut bw, 0) } // one slice group, one active reference per list
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0, 3)
+    put_se(mut bw, 0)
+    put_se(mut bw, 0)
+    put_se(mut bw, chroma_off)
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0b1001, 4) // deblocking control present, stop bit
+    bffmpeg.avcodec.audio_dsp.bw_msb_finish(mut bw)
+}
+
+// Codes the residual of one MB and updates the coded_block_flag tables.
+priv fn syn_residual(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, mut rng: std.rand.Rng, mut s: SynState, mx: u64, my: u64, i16: bool, intra: bool, cbp: u32, qp: i32) {
+    let mb = my * s.mb_w + mx
+    if i16 {
+        let a = left_of(s.dc, 0, s.mb_w * 3, if mx == 0 { 0 } else { mx * 3 - 2 }, my, true)
+        let b = above_of(s.dc, 0, s.mb_w * 3, mx * 3, my, true)
+        s.dc[mb * 3] = c.residual_block(bffmpeg.avcodec.h264_enc_cabac.CAT_I16_DC, syn_levels(mut rng, 16, qp), a, b)
+    }
+    let w4 = s.mb_w * 4
+    for blk in 0u64..16u64 {
+        if ((cbp >> (blk / 4).to_u32()) & 1) == 0 { continue }
+        let x = mx * 4 + bffmpeg.avcodec.h264_dec.H264_BLK4_X[blk].to_u64()
+        let y = my * 4 + bffmpeg.avcodec.h264_dec.H264_BLK4_Y[blk].to_u64()
+        let a = left_of(s.nz4, 0, w4, x, y, intra)
+        let b = above_of(s.nz4, 0, w4, x, y, intra)
+        let cat = if i16 { bffmpeg.avcodec.h264_enc_cabac.CAT_I16_AC } else { bffmpeg.avcodec.h264_enc_cabac.CAT_LUMA }
+        s.nz4[y * w4 + x] = c.residual_block(cat, syn_levels(mut rng, if i16 { 15 } else { 16 }, qp), a, b)
+    }
+    if (cbp >> 4) == 0 { return }
+    for pl in 1u64..3u64 {
+        let a = left_of(s.dc, 0, s.mb_w * 3, if mx == 0 { 0 } else { mx * 3 - 2 + pl }, my, intra)
+        let b = above_of(s.dc, 0, s.mb_w * 3, mx * 3 + pl, my, intra)
+        s.dc[mb * 3 + pl] = c.residual_block(bffmpeg.avcodec.h264_enc_cabac.CAT_CHROMA_DC, syn_levels(mut rng, 4, qp), a, b)
+    }
+    if (cbp >> 4) != 2 { return }
+    let w2 = s.mb_w * 2
+    for pl in 0u64..2u64 {
+        let base = pl * s.mb_w * s.mb_h * 4
+        for blk in 0u64..4u64 {
+            let x = mx * 2 + blk % 2
+            let y = my * 2 + blk / 2
+            let a = left_of(s.cnz4, base, w2, x, y, intra)
+            let b = above_of(s.cnz4, base, w2, x, y, intra)
+            s.cnz4[base + y * w2 + x] = c.residual_block(bffmpeg.avcodec.h264_enc_cabac.CAT_CHROMA_AC, syn_levels(mut rng, 15, qp), a, b)
+        }
+    }
+}
+
+// Codes the mvds of one partition (4x4 units, picture coordinates).
+priv fn syn_mvd(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, mut rng: std.rand.Rng, mut s: SynState, x: u64, y: u64, w: u64, h: u64) {
+    let w4 = s.mb_w * 4
+    let at = y * w4 + x
+    let top = [1i32, 6, 14, 60][rng.below(4)]
+    let vx = rng.range_i32(-top, top + 1)
+    let vy = rng.range_i32(-top, top + 1)
+    let ax = (if x > 0 { s.mvd_x[at - 1] } else { 0 }) + (if y > 0 { s.mvd_x[at - w4] } else { 0 })
+    let ay = (if x > 0 { s.mvd_y[at - 1] } else { 0 }) + (if y > 0 { s.mvd_y[at - w4] } else { 0 })
+    c.mvd(bffmpeg.avcodec.h264_enc_cabac.MVD_X, vx, ax)
+    c.mvd(bffmpeg.avcodec.h264_enc_cabac.MVD_Y, vy, ay)
+    for r in 0u64..h {
+        for k in 0u64..w {
+            s.mvd_x[at + r * w4 + k] = (if vx < 0 { -vx } else { vx }).to_u32()
+            s.mvd_y[at + r * w4 + k] = (if vy < 0 { -vy } else { vy }).to_u32()
+        }
+    }
+}
+
+// Codes one picture as a single slice. Returns its RBSP and leaves what a decoder should find in `s`.
+priv fn syn_picture(mut rng: std.rand.Rng, mut s: SynState, frame: u64, simple: bool) -> Vec<u8> {
+    let is_p = frame > 0
+    let refs = std.num.min(frame, 2u64)
+    let idc = rng.below(3).to_u32()
+    let slice_qp = rng.range_i32(4, 46)
+    let bw = bffmpeg.avcodec.audio_dsp.bw_msb_new(64)
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, if is_p { 0x41 } else { 0x65 }, 8)
+    put_ue(mut bw, 0)
+    put_ue(mut bw, if is_p { 5 } else { 7 })
+    put_ue(mut bw, 0)
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, (frame % 16).to_u32(), 4)
+    if is_p {
+        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 1, 1) // num_ref_idx_active_override_flag
+        put_ue(mut bw, refs.to_u32() - 1)
+        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0, 2) // no reordering, sliding window marking
+        put_ue(mut bw, idc)
+    } else {
+        put_ue(mut bw, 0) // idr_pic_id
+        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0, 2)
+    }
+    put_se(mut bw, slice_qp - 26)
+    put_ue(mut bw, 0) // deblocking on
+    put_se(mut bw, rng.range_i32(-6, 7))
+    put_se(mut bw, rng.range_i32(-6, 7))
+    while bffmpeg.avcodec.audio_dsp.bw_msb_bit_len(bw) % 8 != 0 { bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 1, 1) }
+
+    let c = bffmpeg.avcodec.h264_enc_cabac.CabacEnc.new()
+    c.init_contexts(!is_p, idc, slice_qp)
+    let qp = slice_qp
+    let prev_dqp = false
+    let n = s.mb_w * s.mb_h
+    let w4 = s.mb_w * 4
+    for mb in 0u64..n {
+        let mx = mb % s.mb_w
+        let my = mb / s.mb_w
+        let a_kind = if mx > 0 { s.kind[mb - 1] } else { 0u8 }
+        let b_kind = if my > 0 { s.kind[mb - s.mb_w] } else { 0u8 }
+        let kind = if is_p && rng.below(4) == 0 { KIND_SKIP }
+            else if is_p && rng.below(5) != 0 { KIND_INTER }
+            else if simple { KIND_I16 }
+            else if rng.below(12) == 0 { KIND_PCM }
+            else if rng.below(2) == 0 { KIND_I16 }
+            else { KIND_NXN }
+        let intra = kind != KIND_SKIP && kind != KIND_INTER
+        s.kind[mb] = kind
+        if is_p {
+            c.mb_skip_flag(kind == KIND_SKIP, a_kind != 0 && a_kind != KIND_SKIP, b_kind != 0 && b_kind != KIND_SKIP)
+        }
+        s.qp[mb] = if kind == KIND_PCM { 0u8 } else { qp.to_u8() }
+        if kind == KIND_SKIP {
+            prev_dqp = false
+            c.end_of_slice(mb + 1 == n)
+            continue
+        }
+
+        let cbp = (rng.below(16) | (rng.below(3) << 4)).to_u32()
+        if rng.below(4) == 0 { cbp = 0 }
+        let left = mx > 0
+        let above = my > 0
+        if intra {
+            let mb_type: u32 = 0
+            if kind == KIND_I16 {
+                if (cbp & 15) != 0 { cbp = cbp | 15 }
+                let pred = rng.below(4).to_u32()
+                if (pred == 0 && !above) || (pred == 1 && !left) || (pred == 3 && !(left && above)) { pred = 2 }
+                mb_type = bffmpeg.avcodec.h264_enc_cabac.i16_mb_type(pred, cbp >> 4, (cbp & 15) != 0)
+            }
+            if kind == KIND_PCM { mb_type = bffmpeg.avcodec.h264_enc_cabac.I_PCM }
+            if is_p { c.mb_type_i_in_p(mb_type) } else {
+                c.mb_type_i(mb_type, a_kind == KIND_I16 || a_kind == KIND_PCM, b_kind == KIND_I16 || b_kind == KIND_PCM)
+            }
+        }
+        if kind == KIND_PCM {
+            let samples: Vec<u8> = []
+            for _ in 0u64..384u64 { samples.push([0u8, 0, 3, 255, rng.below(256).to_u8()][rng.below(5)]) }
+            c.pcm_samples(samples)
+            s.cbp[mb] = 0x2f
+            for k in 0u64..3u64 { s.dc[mb * 3 + k] = true }
+            for k in 0u64..16u64 { s.nz4[(my * 4 + k / 4) * w4 + mx * 4 + k % 4] = true }
+            for k in 0u64..8u64 { s.cnz4[(k / 4) * n * 4 + (my * 2 + (k % 4) / 2) * s.mb_w * 2 + mx * 2 + k % 2] = true }
+            prev_dqp = false
+            c.end_of_slice(mb + 1 == n)
+            continue
+        }
+
+        if kind == KIND_INTER {
+            let mt = if simple { 0u32 } else { rng.below(4).to_u32() }
+            c.mb_type_p(mt)
+            let sub: [u32; 4] = [0u32; 4]
+            if mt == bffmpeg.avcodec.h264_enc_cabac.P_8x8 {
+                for k in 0u64..4u64 {
+                    sub[k] = rng.below(4).to_u32()
+                    c.sub_mb_type_p(sub[k])
+                }
+            }
+            let pw: u64 = if mt == 0 || mt == 1 { 4 } else { 2 }
+            let ph: u64 = if mt == 0 || mt == 2 { 4 } else { 2 }
+            if refs > 1 {
+                for py in 0u64..4 / ph {
+                    for px in 0u64..4 / pw {
+                        let x = mx * 4 + px * pw
+                        let y = my * 4 + py * ph
+                        let r = rng.below(refs).to_u32()
+                        c.ref_idx(r, left_of(s.ref_gt0, 0, w4, x, y, false), above_of(s.ref_gt0, 0, w4, x, y, false))
+                        for k in 0u64..pw * ph { s.ref_gt0[(y + k / pw) * w4 + x + k % pw] = r > 0 }
+                    }
+                }
+            }
+            for py in 0u64..4 / ph {
+                for px in 0u64..4 / pw {
+                    let x = mx * 4 + px * pw
+                    let y = my * 4 + py * ph
+                    if mt != bffmpeg.avcodec.h264_enc_cabac.P_8x8 {
+                        syn_mvd(mut c, mut rng, mut s, x, y, pw, ph)
+                        continue
+                    }
+                    let st = sub[py * 2 + px]
+                    let sw: u64 = if st < 2 { 2 } else { 1 }
+                    let sh: u64 = if st == 0 || st == 2 { 2 } else { 1 }
+                    for k in 0u64..4 / (sw * sh) {
+                        syn_mvd(mut c, mut rng, mut s, x + (k % (2 / sw)) * sw, y + (k / (2 / sw)) * sh, sw, sh)
+                    }
+                }
+            }
+        } else {
+            if kind == KIND_NXN {
+                for blk in 0u64..16u64 {
+                    let x = mx * 4 + bffmpeg.avcodec.h264_dec.H264_BLK4_X[blk].to_u64()
+                    let y = my * 4 + bffmpeg.avcodec.h264_dec.H264_BLK4_Y[blk].to_u64()
+                    let mode = rng.below(9).to_u32()
+                    let need_above = mode == 0 || (mode >= 3 && mode <= 7)
+                    let need_left = mode == 1 || (mode >= 4 && mode <= 6) || mode == 8
+                    if (need_above && y == 0) || (need_left && x == 0) { mode = 2 }
+                    let pred = if x == 0 || y == 0 { 2u32 } else { std.num.min(s.mode4[y * w4 + x - 1], s.mode4[(y - 1) * w4 + x]) }
+                    c.intra4x4_pred_mode(mode, pred)
+                    s.mode4[y * w4 + x] = mode
+                }
+            }
+            let cm = rng.below(4).to_u32()
+            if (cm == 1 && !left) || (cm == 2 && !above) || (cm == 3 && !(left && above)) { cm = 0 }
+            c.intra_chroma_pred_mode(cm, left && s.chroma_nz[mb - 1], above && s.chroma_nz[mb - s.mb_w])
+            s.chroma_nz[mb] = cm != 0
+        }
+        if kind != KIND_I16 {
+            c.cbp(cbp, if left { s.cbp[mb - 1] } else { 0x0f }, if above { s.cbp[mb - s.mb_w] } else { 0x0f })
+        }
+        s.cbp[mb] = cbp
+        if cbp != 0 || kind == KIND_I16 {
+            let next = if rng.below(2) == 0 { qp } else { std.num.clamp(qp + rng.range_i32(-12, 13), 0, 51) }
+            if rng.below(12) == 0 { next = std.num.clamp(qp + rng.range_i32(-26, 26), 0, 51) }
+            c.mb_qp_delta(next - qp, prev_dqp)
+            prev_dqp = next != qp
+            qp = next
+            s.qp[mb] = qp.to_u8()
+            syn_residual(mut c, mut rng, mut s, mx, my, kind == KIND_I16, intra, cbp, qp)
+        } else { prev_dqp = false }
+        c.end_of_slice(mb + 1 == n)
+    }
+    let out = bw.bytes.clone()
+    out.append_copy(c.out)
+    out
+}
+
+test "h264_enc_cabac streams decode identically in FFmpeg and our decoder" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("h264_enc_cabac_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+        // Seeds 0 and 1 are the plain cases: I_16x16 only, then with P_16x16 and P_Skip.
+        for seed in 0u64..16u64 {
+            let rng = std.rand.seeded(seed)
+            let mb_w = 3 + rng.below(9)
+            let mb_h = 2 + rng.below(8)
+            let frames: u64 = if seed == 0 { 1 } else { 8 }
+            let stream: Vec<u8> = []
+            push_nal(mut stream, syn_sps(mb_w, mb_h))
+            push_nal(mut stream, syn_pps(rng.range_i32(-12, 13)))
+            let dec = bffmpeg.avcodec.h264_dec.h264_decoder_new()
+            for n in bffmpeg.avcodec.h264.split_annexb_nalus(stream) { bffmpeg.avcodec.h264_dec.h264_feed_nalu(mut dec, n) }
+            for f in 0u64..frames {
+                let s = syn_state(mb_w, mb_h)
+                let rbsp = syn_picture(mut rng, mut s, f, seed < 2)
+                push_nal(mut stream, rbsp)
+                bffmpeg.avcodec.h264_dec.h264_feed_nalu(mut dec, bffmpeg.avcodec.h264.rbsp_escape(rbsp))
+                // The decoder must have understood exactly the syntax that was written.
+                let slot = dec.cur_slot.to_u64()
+                for mb in 0u64..mb_w * mb_h {
+                    let mt = dec.dpb.pool[slot].mb_type[mb]
+                    let kind = if bffmpeg.avcodec.h264_dec.h264_is_intra_pcm(mt) { KIND_PCM }
+                        else if bffmpeg.avcodec.h264_dec.h264_is_intra16x16(mt) { KIND_I16 }
+                        else if bffmpeg.avcodec.h264_dec.h264_is_intra(mt) { KIND_NXN }
+                        else if bffmpeg.avcodec.h264_dec.h264_is_skip(mt) { KIND_SKIP }
+                        else { KIND_INTER }
+                    std.test.assert_eq("MB kind, seed $seed frame $f mb $mb", kind, s.kind[mb])
+                    std.test.assert_eq("QP, seed $seed frame $f mb $mb", dec.pw.qscale_table[mb], s.qp[mb])
+                    std.test.assert_eq("cbp, seed $seed frame $f mb $mb", (dec.pw.cbp_table[mb] & 0x2fu16).to_u32(), s.cbp[mb] & 0x2f)
+                    for k in 0u64..16u64 {
+                        let i = ((mb / mb_w) * 4 + k / 4) * mb_w * 4 + (mb % mb_w) * 4 + k % 4
+                        assert (dec.pw.non_zero_count[mb * 48 + k] != 0) == s.nz4[i]
+                    }
+                }
+            }
+            std.sys.Fs.write("$dir/c.264", stream)?
+            let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-xerror", "-err_detect", "explode", "-y", "-i", "$dir/c.264", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-vsync", "0", "$dir/c.yuv"])?
+            let want = std.sys.Fs.read("$dir/c.yuv")?
+            std.test.assert_eq("size, seed $seed", want.len(), frames * mb_w * mb_h * 384)
+            assert frame_bytes(bffmpeg.avcodec.h264_dec.h264_decoder_flush(mut dec)).view_of().eq(want)
+            // The same streams put the deblocking module through intra, PCM, sub-partition and QP mixes.
+            let hist: [u64; 5] = [0u64; 5]
+            assert frame_bytes(decode_with_enc_lf(stream, mut hist)).view_of().eq(want)
+        }
+    }
+}
