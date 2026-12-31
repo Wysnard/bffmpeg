@@ -251,7 +251,9 @@ test "h264 encoder level follows size, frame rate and bit rate" {
 test "h264 encoder CABAC block cost equals what the counting and the real encoder spend" {
     let seed: u32 = 777u32
     let real = bffmpeg.avcodec.h264_enc_cabac.CabacEnc.new()
+    let twin = bffmpeg.avcodec.h264_enc_cabac.CabacEnc.new() // codes the same with code_block
     real.init_contexts(false, 0, 30)
+    twin.init_contexts(false, 0, 30)
     let total: i64 = 0i64
     let flags = bffmpeg.avcodec.h264_enc_cabac.FlagCosts.new()
     for n in 0u64..6000u64 {
@@ -284,6 +286,7 @@ test "h264 encoder CABAC block cost equals what the counting and the real encode
         let _ = fast.count_block(cat, c, 0u64, map, n & 3u64)
         let _ = est.residual_block(cat, wide[0u64..max], a, b)
         let _ = real.residual_block(cat, wide[0u64..max], a, b)
+        let _ = twin.code_block(cat, c, 0u64, map, n & 3u64)
         std.test.assert_eq("block $n", cost, est.cost)
         std.test.assert_eq("block $n, counted at once", fast.cost, est.cost)
         std.test.assert_eq("contexts after block $n, counted at once", fast.state == est.state, true)
@@ -291,6 +294,8 @@ test "h264 encoder CABAC block cost equals what the counting and the real encode
         total += cost.to_i64()
     }
     real.end_of_slice(true)
+    twin.end_of_slice(true)
+    std.test.assert_eq("code_block writes the same bytes", twin.out == real.out, true)
     // Within a percent of the bytes really written
     let bits = real.out.len().to_i64() * 8i64
     std.test.assert_eq("estimate ${total / 256i64} bits, written $bits", (total / 256i64 - bits).abs() * 100i64 < bits, true)

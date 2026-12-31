@@ -452,6 +452,99 @@ pub fn CabacEnc.residual_block(mut c: CabacEnc, cat: u64, coeffs: [i32], a_coded
     true
 }
 
+// The registers of the arithmetic encoder, held apart from it while a block is coded
+@derive(Copy)
+priv struct Arith {
+    low: u32
+    range: u32
+    queued: i32
+}
+
+// CabacEnc.decision on them, `bin` being 0 or 1
+@inline(always)
+@overflow(wrap)
+priv fn code_bin(mut c: CabacEnc, mut a: Arith, ctx: u64, bin: u64) {
+    let s = (c.state[ctx] & 127).to_u64()
+    let lps = bffmpeg.avcodec.h264_dec.H264_CABAC_LPS_RANGE[(2 * (a.range & 0xc0)).to_u64() + s].to_u32()
+    let mps = a.range - lps
+    let hit = bin == (s & 1)
+    a.low = if hit { a.low } else { a.low + mps }
+    a.range = if hit { mps } else { lps }
+    c.state[ctx] = (BIN_STEP[2 * s + bin] & 0xff).to_u8()
+    let n = std.u32.leading_zeros(a.range) - 23
+    a.range = a.range << n
+    a.low = a.low << n
+    a.queued += n.to_i32()
+    if a.queued >= 8 { pass_byte(mut c, mut a) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn code_equal(mut c: CabacEnc, mut a: Arith, bin: bool) {
+    a.low = (a.low << 1) + (if bin { a.range } else { 0u32 })
+    a.queued += 1
+    if a.queued >= 8 { pass_byte(mut c, mut a) }
+}
+
+@inline(never)
+priv fn pass_byte(mut c: CabacEnc, mut a: Arith) {
+    c.low = a.low
+    c.queued = a.queued
+    emit_byte(mut c)
+    a.low = c.low
+    a.queued = c.queued
+}
+
+/// As `residual_block`, for the levels from coeffs[at] with the given map: bit i says whether coeffs[at + i] is not 0.
+@overflow(wrap)
+pub fn CabacEnc.code_block(mut c: CabacEnc, cat: u64, coeffs: [i16], at: u64, map: u32, cbf_inc: u64) -> bool {
+    if c.counting { return c.count_block(cat, coeffs, at, map, cbf_inc) }
+    c.decision(85 + cat * 4 + cbf_inc, map != 0)
+    if map == 0 { return false }
+    let a = Arith { low: c.low, range: c.range, queued: c.queued }
+    let last = (31 - std.u32.leading_zeros(map)).to_u64()
+    let sig = bffmpeg.avcodec.h264_dec.H264_SIG_COEFF_OFFSET[cat].to_u64()
+    let lst = bffmpeg.avcodec.h264_dec.H264_LAST_COEFF_OFFSET[cat].to_u64()
+    for i in 0u64..(if last < CAT_COEFFS[cat] - 1 { last + 1 } else { last }) {
+        let bit = ((map >> i.to_u32()) & 1).to_u64()
+        code_bin(mut c, mut a, sig + i, bit)
+        if bit != 0 { code_bin(mut c, mut a, lst + i, if i == last { 1u64 } else { 0u64 }) }
+    }
+    let base = bffmpeg.avcodec.h264_dec.H264_COEFF_ABS_M1_OFFSET[cat].to_u64()
+    let gt1_cap: u64 = if cat == CAT_CHROMA_DC { 3 } else { 4 }
+    let first: u64 = 1
+    let above: u64 = 0
+    let m = map
+    while m != 0 {
+        let i = 31 - std.u32.leading_zeros(m)
+        m = m ^ (1u32 << i)
+        let level = coeffs[at + i.to_u64()].to_i32()
+        let mag = (if level < 0 { -level } else { level }).to_u32()
+        code_bin(mut c, mut a, base + first, if mag > 1 { 1u64 } else { 0u64 })
+        if mag > 1 {
+            let ctx = base + 5 + (if above < gt1_cap { above } else { gt1_cap })
+            for k in 2u32..15u32 {
+                code_bin(mut c, mut a, ctx, if mag > k { 1u64 } else { 0u64 })
+                if mag <= k { break }
+            }
+            if mag >= 15 { // Exp-Golomb of order 0
+                let v = mag - 14
+                let n = 31 - std.u32.leading_zeros(v)
+                for _ in 0u32..n { code_equal(mut c, mut a, true) }
+                code_equal(mut c, mut a, false)
+                for k in 0u32..n { code_equal(mut c, mut a, ((v >> (n - 1 - k)) & 1) != 0) }
+            }
+            above += 1
+            first = 0
+        } else if first != 0 && first < 4 { first += 1 }
+        code_equal(mut c, mut a, level < 0)
+    }
+    c.low = a.low
+    c.range = a.range
+    c.queued = a.queued
+    true
+}
+
 /// Costs of the significance map of a block under fixed contexts, for all categories: see FlagCosts.update.
 pub struct FlagCosts {
     pub t: [i32; 256]

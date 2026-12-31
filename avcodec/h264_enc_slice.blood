@@ -38,10 +38,7 @@ priv fn put_mvd(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, f: FrameRec, bx:
 priv fn coded_near(nz: [u8], inside: bool, i: u64, step: u64, edge: bool) -> bool { if inside { nz[i - step] != 0u8 } else { edge } }
 
 priv fn put_block(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, cat: u64, coef: [i16], at: u64, n: u64, a: bool, b: bool) -> bool {
-    if c.counting { return c.count_block(cat, coef, at, level_map(coef, at, n), (if a { 1u64 } else { 0u64 }) + (if b { 2u64 } else { 0u64 })) }
-    let v: [i32; 16] = [0i32; 16]
-    for i in 0u64..n { v[i] = coef[at + i].to_i32() }
-    c.residual_block(cat, v[0u64..n], a, b)
+    c.code_block(cat, coef, at, level_map(coef, at, n), (if a { 1u64 } else { 0u64 }) + (if b { 2u64 } else { 0u64 }))
 }
 
 priv fn put_chroma_ac(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, nz: [u8], coef: [i16], at: u64, mx: u64, my: u64, stride: u64, intra: bool) {
