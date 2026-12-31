@@ -162,9 +162,12 @@ pub fn h264_idct8_add(
     }
 }
 
+// Residuals wrap: a damaged stream can hold levels far outside the range a valid one may reach.
+
 // 4x4 Hadamard inverse transform + dequant for I_16x16 luma DC (and 4:4:4 chroma DC).
 // Input dc_in[r*4+c] is raw decoded DC coeffs; qmul = pps.dequant4[i][qp][0] (has << (q/6 + 2)).
 // Returns raster-ordered DC values [r*4+c] scaled ready for h264_idct4_add (same scale as AC coeffs).
+@overflow(wrap)
 pub fn h264_luma_dc_dequant_idct(dc_in: [i32; 16], qmul: i32, bypass: bool) -> [i32; 16] {
     if bypass { return dc_in }
     let tmp: [i32; 16] = [0; 16]
@@ -195,6 +198,7 @@ pub fn h264_luma_dc_dequant_idct(dc_in: [i32; 16], qmul: i32, bypass: bool) -> [
 
 // 2x2 Hadamard inverse transform + dequant for 4:2:0 chroma DC.
 // Input dc_in[0..3] = [0,0], [0,1], [1,0], [1,1]. qmul = pps.dequant4[i][qp][0].
+@overflow(wrap)
 pub fn h264_chroma_dc_dequant_idct(dc_in: [i32; 4], qmul: i32, bypass: bool) -> [i32; 4] {
     if bypass { return dc_in }
     let a = dc_in[0] + dc_in[1]
@@ -213,6 +217,7 @@ pub fn h264_chroma_dc_dequant_idct(dc_in: [i32; 4], qmul: i32, bypass: bool) -> 
 // Input dc_in[r*2 + c] for r=0..3, c=0..1. qmul = pps.dequant4[i][qp_eff][0] (where qp_eff = qp + 3!).
 // Wait: ITU-T 8.5.12.1.2 for 4:2:2 chroma DC uses qp_dc = qp + 3 and ((f * LevelScale + 128) >> 8)
 // Notice FFmpeg h264_cavlc/cabac passes dequant4[i][qp + 3][0] to chroma422_dc_dequant_idct!
+@overflow(wrap)
 pub fn h264_chroma422_dc_dequant_idct(dc_in: [i32; 8], qmul: i32, bypass: bool) -> [i32; 8] {
     if bypass { return dc_in }
     let tmp: [i32; 8] = [0; 8]
@@ -235,6 +240,7 @@ pub fn h264_chroma422_dc_dequant_idct(dc_in: [i32; 8], qmul: i32, bypass: bool) 
 }
 
 // Lossless bypass direct add (modulo 2^bitdepth, matching FFmpeg h264addpx_template.c)
+@overflow(wrap)
 pub fn h264_add_pixels4(mut dst: Vec<u16>, dst_off: u64, stride: u64, blk: [i32; 16], bd_max: i32) {
     for y in 0u64..4u64 {
         let row = dst_off + y * stride
@@ -244,6 +250,7 @@ pub fn h264_add_pixels4(mut dst: Vec<u16>, dst_off: u64, stride: u64, blk: [i32;
     }
 }
 
+@overflow(wrap)
 pub fn h264_add_pixels8(mut dst: Vec<u16>, dst_off: u64, stride: u64, blk: [i32; 64], bd_max: i32) {
     for y in 0u64..8u64 {
         let row = dst_off + y * stride
@@ -254,6 +261,7 @@ pub fn h264_add_pixels8(mut dst: Vec<u16>, dst_off: u64, stride: u64, blk: [i32;
 }
 
 // Lossless DPCM vertical/horizontal intra add for 4x4 and 8x8
+@overflow(wrap)
 pub fn h264_pred4x4_v_add(mut dst: Vec<u16>, dst_off: u64, stride: u64, blk: [i32; 16], bd_max: i32) {
     for x in 0u64..4u64 {
         let v = dst[dst_off - stride + x].to_i32()
@@ -264,6 +272,7 @@ pub fn h264_pred4x4_v_add(mut dst: Vec<u16>, dst_off: u64, stride: u64, blk: [i3
     }
 }
 
+@overflow(wrap)
 pub fn h264_pred4x4_h_add(mut dst: Vec<u16>, dst_off: u64, stride: u64, blk: [i32; 16], bd_max: i32) {
     for y in 0u64..4u64 {
         let row = dst_off + y * stride
@@ -275,6 +284,7 @@ pub fn h264_pred4x4_h_add(mut dst: Vec<u16>, dst_off: u64, stride: u64, blk: [i3
     }
 }
 
+@overflow(wrap)
 pub fn h264_pred8x8l_v_add(mut dst: Vec<u16>, dst_off: u64, stride: u64, blk: [i32; 64], has_tl: bool, has_tr: bool, filtered: bool, bd_max: i32) {
     let t: [i32; 8] = [0; 8]
     if filtered {
@@ -297,6 +307,7 @@ pub fn h264_pred8x8l_v_add(mut dst: Vec<u16>, dst_off: u64, stride: u64, blk: [i
     }
 }
 
+@overflow(wrap)
 pub fn h264_pred8x8l_h_add(mut dst: Vec<u16>, dst_off: u64, stride: u64, blk: [i32; 64], has_tl: bool, filtered: bool, bd_max: i32) {
     let l: [i32; 8] = [0; 8]
     if filtered {

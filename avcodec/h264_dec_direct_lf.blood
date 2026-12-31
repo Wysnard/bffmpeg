@@ -969,6 +969,38 @@ pub fn h264_pred_intra_mode(c: H264MbCache, n: i32) -> i32 {
     return if m < 0 { 2 } else { m }
 }
 
+// False if an intra mode reads samples that are not available, which only a damaged stream asks for.
+// Call it once all prediction modes of the macroblock are parsed. `intra16_mode` counts V, H, DC, plane and
+// `chroma_mode` DC, H, V, plane. DC adapts to what is available, so it is always allowed.
+pub fn h264_intra_modes_valid(c: H264MbCache, mb_type: u32, intra16_mode: i32, chroma_mode: i32) -> bool {
+    if chroma_mode < 0 || chroma_mode > 3 { return false }
+    let has_top = (c.top_avail & 0x8000u32) != 0u32
+    let has_left = (c.left_avail & 0x8080u32) == 0x8080u32
+    if !has_top && chroma_mode >= 2 { return false }
+    if !has_left && (chroma_mode == 1 || chroma_mode == 3) { return false }
+    if !h264_is_intra4x4(mb_type) {
+        if !has_top && (intra16_mode == 0 || intra16_mode == 3) { return false }
+        return has_left || (intra16_mode != 1 && intra16_mode != 3)
+    }
+    // Blocks inside the macroblock always have both neighbours, so only its edges matter.
+    let first = H264_SCAN8[0].to_u64()
+    if !has_top {
+        for i in 0u64..4u64 {
+            let m = c.i4x4_mode[first + i]
+            if m != 1i8 && m != 2i8 && m != 8i8 { return false }
+        }
+    }
+    if !has_left {
+        let row_bit: [u32; 4] = [0x8000u32, 0x2000u32, 0x0080u32, 0x0020u32]
+        for i in 0u64..4u64 {
+            if (c.left_avail & row_bit[i]) != 0u32 { continue }
+            let m = c.i4x4_mode[first + 8u64 * i]
+            if m != 0i8 && m != 2i8 && m != 3i8 && m != 7i8 { return false }
+        }
+    }
+    true
+}
+
 pub fn h264_get_dct8x8_allowed(c: H264MbCache, direct_8x8_inference: bool) -> bool {
     let mask = if direct_8x8_inference {
         MB_TYPE_16x8 | MB_TYPE_8x16 | MB_TYPE_8x8
@@ -1258,11 +1290,11 @@ priv fn get_scale_factor(dpb: H264Dpb, ref_list0: Vec<H264RefEntry>, poc: i32, p
     let e = ref_list0[i.to_u64()]
     if e.slot < 0 { return 256 }
     let poc0 = e.poc
-    let td = h264_iclip((poc1.to_i64() - poc0.to_i64()).to_i32(), -128, 127)
+    let td = h264_poc_diff(poc1, poc0)
     if td == 0 || dpb.pool[e.slot.to_u64()].long_ref {
         return 256
     }
-    let tb = h264_iclip((poc.to_i64() - poc0.to_i64()).to_i32(), -128, 127)
+    let tb = h264_poc_diff(poc, poc0)
     let tx = (16384 + (h264_iabs(td) >> 1)) / td
     return h264_iclip((tb * tx + 32) >> 6, -1024, 1023)
 }

@@ -1,0 +1,182 @@
+namespace bffmpeg.fate.h264_decoder_tests
+
+// H.264 decoder: the frame-parallel path must finish and match FFmpeg on every GOP structure, and damaged
+// streams must neither trap nor hang.
+
+// The real thread pool, reporting a chosen number of threads.
+priv layer FixedWidth(threads: u64): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { threads }
+    ..
+}
+
+// Encodes `n` frames of a moving test pattern with x264.
+priv fn x264(dir: str, size: str, n: u64, params: str) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let _ = bffmpeg.fate.harness.run_ffmpeg([
+        "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=$size:rate=25", "-frames:v", "$n", "-pix_fmt", "yuv420p",
+        "-c:v", "libx264", "-crf", "28", "-threads", "1", "-x264-params", "sliced-threads=0:slices=1:$params", "-f", "h264", "$dir/a.264",
+    ])?
+    std.sys.Fs.read("$dir/a.264")?
+}
+
+priv fn testsrc_frames(dir: str, w: u32, h: u32, n: u64) -> Vec<bffmpeg.avutil.frame.VideoFrame> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let _ = bffmpeg.fate.harness.run_ffmpeg([
+        "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=${w}x${h}:rate=25", "-frames:v", "$n", "-pix_fmt", "yuv420p", "-f", "rawvideo", "$dir/src.yuv",
+    ])?
+    let raw = std.sys.Fs.read("$dir/src.yuv")?
+    let size = w.to_u64() * h.to_u64() * 3u64 / 2u64
+    let frames: Vec<bffmpeg.avutil.frame.VideoFrame> = []
+    for i in 0u64..n {
+        frames.push(bffmpeg.avutil.frame.VideoFrame {
+            width: w, height: h, fmt: bffmpeg.avutil.frame.PixFmt.Yuv420p, pts: i.to_i64(), data: raw[(i * size)..((i + 1u64) * size)].to_vec(),
+        })
+    }
+    frames
+}
+
+// The pictures of a 4:2:0 Y4M file whose frame headers have no parameters.
+priv fn y4m_pictures(file: [u8], frame_size: u64) -> Vec<u8> {
+    let pos: u64 = 0u64
+    while file[pos] != '\n' { pos += 1u64 }
+    pos += 1u64
+    let out = Vec.with_capacity<u8>(file.len())
+    while pos + 6u64 + frame_size <= file.len() {
+        out.append_copy(file[(pos + 6u64)..(pos + 6u64 + frame_size)].to_vec())
+        pos += 6u64 + frame_size
+    }
+    out
+}
+
+@timeout(ms: 240000)
+test "h264 parallel decode finishes and matches FFmpeg on closed and open GOPs at 1, 2 and 14 threads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("h264_gops_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+        let frame_size = 176u64 * 144u64 * 3u64 / 2u64
+        let n: u64 = 50u64
+        for (name, params) in [
+            ("our encoder", ""),
+            ("closed GOPs, P only", "keyint=12:open-gop=0:bframes=0:ref=3"),
+            ("closed GOPs, B pyramid", "keyint=9:min-keyint=1:open-gop=0:bframes=3:b-pyramid=2:b-adapt=0:ref=4"),
+            ("closed GOPs, CAVLC and temporal direct", "keyint=7:open-gop=0:bframes=2:b-adapt=0:ref=2:cabac=0:direct=temporal"),
+            ("open GOPs", "keyint=10:min-keyint=1:open-gop=1:bframes=3:b-adapt=0:ref=4"),
+            ("intra only", "keyint=1"),
+        ] {
+            let data = if params.is_empty() {
+                bffmpeg.avcodec.h264.encode_annexb(testsrc_frames(dir, 176u32, 144u32, n)?, 28)?
+            } else { x264(dir, "176x144", n, params)? }
+            std.sys.Fs.write("$dir/a.264", data)?
+            let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-xerror", "-y", "-i", "$dir/a.264", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-vsync", "0", "$dir/a.yuv"])?
+            let want = std.sys.Fs.read("$dir/a.yuv")?
+            std.test.assert_eq("$name: frames", want.len() / frame_size, n)
+            let nalus = bffmpeg.avcodec.h264.split_annexb_nalus(data.view_of())
+            for threads in [1u64, 2u64, 14u64] {
+                for run in 0u64..(if threads == 1u64 { 1u64 } else { 12u64 }) {
+                    let used = provide { FixedWidth(threads) } {
+                        bffmpeg.avcodec.h264_dec.h264_try_decode_rowpipe_y4m(nalus, 0, 0, 25i64, 1i64, "$dir/o.y4m", "")?
+                    }
+                    // One thread is left to the sequential decoder.
+                    std.test.assert_eq("$name, $threads threads: parallel path used", used, threads > 1u64)
+                    let got: Vec<u8> = if used {
+                        y4m_pictures(std.sys.Fs.read("$dir/o.y4m")?, frame_size)
+                    } else {
+                        let all: Vec<u8> = []
+                        for f in bffmpeg.avcodec.h264_dec.h264_decode_nalus(nalus)? { all.append_copy(f.data) }
+                        all
+                    }
+                    std.test.assert_eq("$name, $threads threads, run $run: same pictures as FFmpeg", got == want, true)
+                }
+            }
+        }
+    }
+}
+
+// Changes 1 to 64 bytes, half the time only next to NAL unit starts, where the headers are. Sometimes it
+// also cuts the end off.
+priv fn damage(src: [u8], mut rng: std.rand.Rng) -> Vec<u8> {
+    let out = src.to_vec()
+    let starts: Vec<u64> = []
+    for i in 3u64..src.len() {
+        if src[i - 3u64] == 0u8 && src[i - 2u64] == 0u8 && src[i - 1u64] == 1u8 { starts.push(i) }
+    }
+    let headers = rng.below(2) == 0
+    let count = if headers { 1u64 + rng.below(3) } else { [1u64, 2u64, 4u64, 16u64, 64u64][rng.below(5)] }
+    for _ in 0u64..count {
+        let at = if headers { starts[rng.below(starts.len())] + rng.below(12) } else { rng.below(out.len()) }
+        if at >= out.len() { continue }
+        out[at] = if rng.below(2) == 0 { rng.below(256).to_u8() } else { out[at] ^ (1u8 << rng.below(8).to_u8()) }
+    }
+    if rng.below(10) == 0 { return out.view_of()[0u64..rng.below(out.len())].to_vec() }
+    out
+}
+
+@timeout(ms: 240000)
+test "h264 decoder survives several hundred damaged streams" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("h264_damage_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+        let sources: Vec<Vec<u8>> = []
+        sources.push(bffmpeg.avcodec.h264.encode_annexb(testsrc_frames(dir, 96u32, 80u32, 8u64)?, 30)?)
+        for params in [
+            "keyint=5:min-keyint=1:bframes=2:b-adapt=0:ref=3:weightp=2",
+            "keyint=5:min-keyint=1:bframes=2:b-adapt=0:ref=3:cabac=0:direct=temporal",
+            "keyint=5:min-keyint=1:bframes=2:b-adapt=0:ref=3:interlaced=1:direct=auto",
+        ] { sources.push(x264(dir, "96x80", 8u64, params)?) }
+
+        let decoded: u64 = 0u64
+        let parallel: u64 = 0u64
+        for k in 0u64..sources.len() {
+            for seed in 0u64..120u64 {
+                let rng = std.rand.seeded(k * 1000u64 + seed)
+                let bad = damage(sources[k].view_of(), mut rng)
+                let nalus = bffmpeg.avcodec.h264.split_annexb_nalus(bad.view_of())
+                if bffmpeg.avcodec.h264_dec.h264_decode_nalus(nalus)?.len() > 0u64 { decoded += 1u64 }
+                let used = provide { FixedWidth(6u64) } {
+                    bffmpeg.avcodec.h264_dec.h264_try_decode_rowpipe_y4m(nalus, 0, 0, 25i64, 1i64, "$dir/o.y4m", "")?
+                }
+                if used { parallel += 1u64 }
+            }
+        }
+        // Most streams must still decode, or the damage would not reach the macroblock layer.
+        assert decoded > 400u64
+        assert parallel > 150u64
+    }
+}
+
+test "h264 intra modes are rejected exactly when they read missing samples" {
+    let i16 = bffmpeg.avcodec.h264_dec.MB_TYPE_INTRA16x16
+    let i4 = bffmpeg.avcodec.h264_dec.MB_TYPE_INTRA4x4
+    // For each I4x4/I8x8 mode 0..8: does it need the row above, does it need the left column?
+    let needs_top = [true, false, false, true, true, true, true, true, false]
+    let needs_left = [false, true, false, false, true, true, true, false, true]
+    for has_top in [false, true] {
+        for has_left in [false, true] {
+            let c = bffmpeg.avcodec.h264_dec.h264_mb_cache_new()
+            c.top_avail = if has_top { 0xFFFFu32 } else { 0x33FFu32 }
+            c.left_avail = if has_left { 0xFFFFu32 } else { 0x5F5Fu32 }
+            let first = bffmpeg.avcodec.h264_dec.H264_SCAN8[0].to_u64()
+            for mode in 0u64..9u64 {
+                // Only a top-left block touches both edges; the others keep DC, which is always allowed.
+                for i in 0u64..4u64 {
+                    for j in 0u64..4u64 { c.i4x4_mode[first + i * 8u64 + j] = 2i8 }
+                }
+                c.i4x4_mode[first] = mode.to_i8()
+                let ok = (has_top || !needs_top[mode]) && (has_left || !needs_left[mode])
+                std.test.assert_eq("4x4 mode $mode top $has_top left $has_left", bffmpeg.avcodec.h264_dec.h264_intra_modes_valid(c, i4, 0, 0), ok)
+                // The same mode in the bottom-right block has both neighbours.
+                c.i4x4_mode[first] = 2i8
+                c.i4x4_mode[first + 27u64] = mode.to_i8()
+                assert bffmpeg.avcodec.h264_dec.h264_intra_modes_valid(c, i4, 0, 0)
+            }
+            // I16x16 counts V, H, DC, plane; chroma DC, H, V, plane.
+            for (v, h, dc, plane, luma) in [(0i32, 1i32, 2i32, 3i32, true), (2i32, 1i32, 0i32, 3i32, false)] {
+                for (mode, ok) in [(v, has_top), (h, has_left), (dc, true), (plane, has_top && has_left)] {
+                    let got = if luma { bffmpeg.avcodec.h264_dec.h264_intra_modes_valid(c, i16, mode, 0) } else { bffmpeg.avcodec.h264_dec.h264_intra_modes_valid(c, i16, 2, mode) }
+                    std.test.assert_eq("16x16 $luma mode $mode top $has_top left $has_left", got, ok)
+                }
+            }
+            assert !bffmpeg.avcodec.h264_dec.h264_intra_modes_valid(c, i16, 2, 4)
+        }
+    }
+}

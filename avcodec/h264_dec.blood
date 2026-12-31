@@ -576,6 +576,7 @@ priv fn decode_mb_cabac(
         } else {
             dec.sl_chroma_pred_mode = 0
         }
+        if !h264_intra_modes_valid(dec.cache, mb_type, dec.sl_intra16x16_mode, dec.sl_chroma_pred_mode) { return false }
     } else if part_count == 4 {
         let sub_pc: [i32; 4] = [0; 4]
         let has_dir = false
@@ -1201,6 +1202,7 @@ priv fn decode_mb_cavlc(
         } else {
             dec.sl_chroma_pred_mode = 0
         }
+        if !h264_intra_modes_valid(dec.cache, mb_type, dec.sl_intra16x16_mode, dec.sl_chroma_pred_mode) { return false }
     } else if part_count == 4 {
         let sub_pc: [i32; 4] = [0; 4]
         let has_dir = false
@@ -1488,6 +1490,7 @@ priv fn extract_blk64(coeffs: Vec<i32>, off: u64) -> [i32; 64] {
 }
 
 // Lossless DPCM vertical/horizontal add for 16x16 or chroma 8x8 / 8x16 (profile 244)
+@overflow(wrap)
 priv fn pred_rect_dpcm_add(
     mut plane: Vec<u16>,
     dst_off: u64,
@@ -1637,7 +1640,7 @@ priv fn reconstruct_luma_plane_intra(
     } else {
         // Intra 16x16
         let has_top = (c.top_avail & 0x8000u32) != 0u32
-        let has_left = (c.left_avail & 0x8000u32) != 0u32
+        let has_left = (c.left_avail & 0x8080u32) == 0x8080u32
         // Prepare DC values into mb_coeffs[p*256 + block*16 + 0]
         if c.nnz[H264_SCAN8[(48 + plane_idx).to_u64()].to_u64()] != 0u8 {
             let dc_in: [i32; 16] = [0; 16]
@@ -2575,6 +2578,11 @@ priv fn finish_current_field_or_frame(mut dec: H264Decoder, force_complete_frame
     }
 }
 
+priv fn same_format(a: H264Sps, b: H264Sps) -> bool {
+    a.mb_width == b.mb_width && a.mb_height == b.mb_height
+        && a.chroma_format_idc == b.chroma_format_idc && a.bit_depth_luma == b.bit_depth_luma
+}
+
 priv fn is_new_picture(dec: H264Decoder, sps: H264Sps, sh: H264SliceHdr) -> bool {
     if !dec.has_cur_pic { return true }
     if sh.frame_num != dec.cur_frame_num { return true }
@@ -2590,6 +2598,11 @@ priv fn is_new_picture(dec: H264Decoder, sps: H264Sps, sh: H264SliceHdr) -> bool
         if sh.delta_poc0 != dec.cur_delta_poc0 || sh.delta_poc1 != dec.cur_delta_poc1 { return true }
     }
     return false
+}
+
+// The POC of a concealed field two after `poc`. An unpaired field has no POC for its other parity.
+priv fn next_field_poc(poc: i32) -> i32 {
+    if poc > 0x7FFFFFFD { poc } else { poc + 2 }
 }
 
 priv fn handle_gaps_in_frame_num(mut dec: H264Decoder, sps: H264Sps, sh: H264SliceHdr) {
@@ -2626,9 +2639,9 @@ priv fn handle_gaps_in_frame_num(mut dec: H264Decoder, sps: H264Sps, sh: H264Sli
                 dec.dpb.pool[gu].y = dec.dpb.pool[pu].y.clone()
                 dec.dpb.pool[gu].u = dec.dpb.pool[pu].u.clone()
                 dec.dpb.pool[gu].v = dec.dpb.pool[pu].v.clone()
-                dec.dpb.pool[gu].poc = dec.dpb.pool[pu].poc + 2
-                dec.dpb.pool[gu].field_poc0 = dec.dpb.pool[pu].field_poc0 + 2
-                dec.dpb.pool[gu].field_poc1 = dec.dpb.pool[pu].field_poc1 + 2
+                dec.dpb.pool[gu].poc = next_field_poc(dec.dpb.pool[pu].poc)
+                dec.dpb.pool[gu].field_poc0 = next_field_poc(dec.dpb.pool[pu].field_poc0)
+                dec.dpb.pool[gu].field_poc1 = next_field_poc(dec.dpb.pool[pu].field_poc1)
             }
         }
         let gap_sh = H264SliceHdr {
@@ -2735,6 +2748,7 @@ pub fn h264_feed_nalu(mut dec: H264Decoder, raw_nal: [u8]) {
                 && sh.pic_structure != dec.cur_pic_structure
                 && sh.frame_num == dec.cur_frame_num
                 && pps.sps_id.to_i32() == dec.active_sps_id
+                && same_format(dec.cur_sps, sps)
             finish_current_field_or_frame(mut dec, !is_comp_field)
         }
 
@@ -2745,6 +2759,7 @@ pub fn h264_feed_nalu(mut dec: H264Decoder, raw_nal: [u8]) {
             && sh.pic_structure != dec.cur_pic_structure
             && sh.frame_num == dec.cur_frame_num
             && pps.sps_id.to_i32() == dec.active_sps_id
+            && same_format(dec.cur_sps, sps)
 
         if !resume_pair && dec.first_field && dec.cur_slot >= 0 {
             // Unpaired first field: flush it into DPB before allocating new slot
@@ -2759,10 +2774,8 @@ pub fn h264_feed_nalu(mut dec: H264Decoder, raw_nal: [u8]) {
 
         // If SPS dimensions/format changed, flush DPB cleanly
         if dec.active_sps_id >= 0 && !resume_pair {
-            let old_sps = dec.sps_list[dec.active_sps_id.to_u64()]
-            if old_sps.mb_width != sps.mb_width || old_sps.mb_height != sps.mb_height
-                || old_sps.chroma_format_idc != sps.chroma_format_idc || old_sps.bit_depth_luma != sps.bit_depth_luma
-            {
+            // `cur_sps` and not the list, whose entry may have been replaced since.
+            if !same_format(dec.cur_sps, sps) {
                 h264_dpb_flush(mut dec.dpb, mut dec.out_frames)
                 dec.prev_frame_num_valid = false
             }
@@ -2871,6 +2884,9 @@ pub fn h264_feed_nalu(mut dec: H264Decoder, raw_nal: [u8]) {
         }
 
         h264_init_poc(mut dec.dpb, sps, sh, dec.cur_slot)
+    } else if !same_format(dec.cur_sps, sps) {
+        // A parameter set sent inside a picture cannot change the size the picture was started with.
+        return
     }
 
     // Build reference lists & prediction weights for this slice
@@ -3208,6 +3224,47 @@ priv fn h264_await_ref_mv_band(
         }
     })
     slot_mv_band[local_slot] = avail
+}
+
+// Ends one use of reference job `p`. The last one recycles everything the job published.
+priv fn drop_ref_use(
+    p: u64,
+    mb_h: u64,
+    uses: [std.sync.Atomic<i32>],
+    pub_frames: [std.sync.Mutex<H264PubFrame>],
+    px_bands: [std.sync.Mutex<H264PxBand>],
+    pub_done: [std.sync.Mutex<Option<std.sync.Shared<H264Pic>>>],
+    bands: std.sync.Mutex<bffmpeg.avutil.pool.State>,
+    free_pool: std.sync.Mutex<Vec<H264Pic>>,
+) {
+    if std.sync.Atomic.fetch_sub<i32>(uses[p], 1i32, std.sync.Ordering.AcqRel) != 1i32 { return }
+    std.sync.Mutex.with<H264PubFrame, ()>(pub_frames[p], { mut pf => pf = empty_h264_pub_frame() })
+    for b in 0u64..mb_h {
+        let old = std.sync.Mutex.with<H264PxBand, H264PxBand>(px_bands[p * mb_h + b], { mut pf =>
+            std.mem.replace<H264PxBand>(mut pf, H264PxBand { y: [], u: [], v: [] })
+        })
+        bffmpeg.avutil.pool.give(bands, [std.mem.take(mut old.y), std.mem.take(mut old.u), std.mem.take(mut old.v)])
+    }
+    let taken = std.sync.Mutex.with<Option<std.sync.Shared<H264Pic>>, Option<std.sync.Shared<H264Pic>>>(pub_done[p], { mut slot =>
+        std.mem.replace<Option<std.sync.Shared<H264Pic>>>(mut slot, .None)
+    })
+    match taken {
+        .Some(sh) => {
+            match std.sync.Shared.try_unwrap<H264Pic>(move sh) {
+                .Ok(pic) => {
+                    std.sync.Mutex.with<Vec<H264Pic>, ()>(free_pool, { mut pool => pool.push(move pic) })
+                }
+                .Err(sh2) => std.sync.Shared.release<H264Pic>(move sh2)
+            }
+        }
+        .None => ()
+    }
+}
+
+// Tells workers waiting for a leaf that no more will come.
+priv fn finish_leaf_queue(leaf_q: std.sync.Mutex<H264LeafQueue>, leaf_sem: std.sync.Semaphore, n_workers: u64) {
+    std.sync.Mutex.with<H264LeafQueue, ()>(leaf_q, { mut q => q.done = true })
+    std.sync.Semaphore.release(leaf_sem, n_workers)
 }
 
 priv fn add_unique_parent(mut parents: Vec<u64>, p: u64) {
@@ -3593,6 +3650,11 @@ pub fn h264_try_decode_rowpipe_y4m(
             jobs[jobs[fi].col_prod.to_u64()].need_pub_mv = true
         }
     }
+    // A reference also counts as a user of itself. A frame that reads little of its reference can finish
+    // before the reference does, and must not free what the reference is still publishing.
+    for fi in 0u64..n_jobs {
+        if jobs[fi].need_pub_px { uses_counts[fi] += 1i32 }
+    }
 
     // Compute cropped 8-bit 4:2:0 Y4M dimensions
     let fw = base_mb_w * 16
@@ -3695,7 +3757,12 @@ pub fn h264_try_decode_rowpipe_y4m(
         pub_frames.push_linear(std.sync.Mutex.new<H264PubFrame>(move pf))
     }
 
-    // Build IDR-GOP-interleaved job schedule (strict coded order within every GOP -> deadlock-free!)
+    let n_workers = if n_cpus > 14u64 { 14u64 } else { n_cpus }
+    if n_workers > n_jobs { n_workers = n_jobs }
+
+    // Closed GOPs do not depend on each other, so jobs are taken from several of them in turn. Each GOP
+    // keeps its coded order, so a reference always comes before the frames that use it. At most one GOP
+    // per worker is open at a time, because each open GOP keeps its reference frames in memory.
     let gop_starts: Vec<u64> = []
     for i in 0u64..n_jobs {
         if i == 0u64 || (jobs[i].is_idr && jobs[i].parents.len() == 0u64) {
@@ -3719,43 +3786,43 @@ pub fn h264_try_decode_rowpipe_y4m(
     }
     let job_order: Vec<u64> = Vec.with_capacity<u64>(n_jobs)
     if gop_clean {
-        let gop_cur: Vec<u64> = Vec.with_capacity<u64>(n_gops)
-        let gop_end: Vec<u64> = Vec.with_capacity<u64>(n_gops)
-        for g in 0u64..n_gops {
-            gop_cur.push(gop_starts[g])
-            gop_end.push(if g + 1u64 < n_gops { gop_starts[g + 1u64] } else { n_jobs })
-        }
+        let open: Vec<(u64, u64)> = []       // next job and end of each open GOP
+        let next_gop: u64 = 0u64
         while job_order.len() < n_jobs {
-            for g in 0u64..n_gops {
-                if gop_cur[g] < gop_end[g] {
-                    job_order.push(gop_cur[g])
-                    gop_cur[g] += 1u64
-                }
+            while open.len() < n_workers && next_gop < n_gops {
+                let end = if next_gop + 1u64 < n_gops { gop_starts[next_gop + 1u64] } else { n_jobs }
+                open.push((gop_starts[next_gop], end))
+                next_gop += 1u64
             }
+            let still_open: Vec<(u64, u64)> = []
+            for (job, end) in open {
+                job_order.push(job)
+                if job + 1u64 < end { still_open.push((job + 1u64, end)) }
+            }
+            open = still_open
         }
     } else {
         for i in 0u64..n_jobs { job_order.push(i) }
     }
 
-    // 2-lane scheduler: ref frames pipeline in strict coded order while leaf B-frames run off the critical path
-    // as soon as all their ref parents finish (100% deadlock-free + immediate parent reclamation)!
+    // Two lanes: reference frames are claimed in job order, and leaf frames (which nothing references) run
+    // once all their parents are finished. A claimed job therefore only ever waits for jobs claimed before
+    // it, so the earliest unfinished one can always proceed.
     let ref_order: Vec<u64> = Vec.with_capacity<u64>(n_jobs)
     let leaf_children: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(n_jobs)
     for _ in 0u64..n_jobs { leaf_children.push([]) }
     let leaf_deps_left: Vec<std.sync.Atomic<i32>> = Vec.with_capacity<std.sync.Atomic<i32>>(n_jobs)
     let init_leaves: Vec<u64> = []
     let n_leaves: u64 = 0u64
+    // Indexed by job, unlike `job_order`.
+    for fi in 0u64..n_jobs { leaf_deps_left.push(std.sync.Atomic.new<i32>(jobs[fi].parents.len().to_i32())) }
     for qi in 0u64..n_jobs {
         let fi = job_order[qi]
-        let is_ref_job = jobs[fi].need_pub_px || jobs[fi].need_pub_mv
-        if is_ref_job {
+        if jobs[fi].need_pub_px {
             ref_order.push(fi)
-            leaf_deps_left.push(std.sync.Atomic.new<i32>(0i32))
         } else {
             n_leaves += 1u64
-            let nd = jobs[fi].parents.len().to_i32()
-            leaf_deps_left.push(std.sync.Atomic.new<i32>(nd))
-            if nd == 0i32 {
+            if jobs[fi].parents.len() == 0u64 {
                 init_leaves.push(fi)
             } else {
                 for p in jobs[fi].parents { leaf_children[p].push(fi) }
@@ -3767,8 +3834,6 @@ pub fn h264_try_decode_rowpipe_y4m(
     let active_refs = std.sync.Atomic.new<i32>(0i32)
     let rem_jobs = std.sync.Atomic.new<i64>(n_jobs.to_i64())
     let any_err = std.sync.Atomic.new<u32>(0u32)
-    let n_workers = if n_cpus > 14u64 { 14u64 } else { n_cpus }
-    if n_workers > n_jobs { n_workers = n_jobs }
     let target_ref_workers: i32 = if n_workers > 8u64 { 8i32 } else { (n_workers / 2u64 + 1u64).to_i32() }
 
     let leaf_q = std.sync.Mutex.new<H264LeafQueue>(H264LeafQueue { leaves: init_leaves, done: false })
@@ -3838,7 +3903,11 @@ pub fn h264_try_decode_rowpipe_y4m(
         pkt_buf[0] = 'F'; pkt_buf[1] = 'R'; pkt_buf[2] = 'A'; pkt_buf[3] = 'M'; pkt_buf[4] = 'E'; pkt_buf[5] = '\n'
 
         loop {
-            if std.sync.Atomic.load<u32>(any_err, std.sync.Ordering.Acquire) != 0u32 { break }
+            if std.sync.Atomic.load<u32>(any_err, std.sync.Ordering.Acquire) != 0u32 {
+                // The remaining jobs will not run, so nothing else would wake workers waiting for a leaf.
+                finish_leaf_queue(leaf_q, leaf_sem, n_workers)
+                break
+            }
             let fi_i64: i64 = -1i64
             let claimed_ref = false
 
@@ -4215,38 +4284,12 @@ pub fn h264_try_decode_rowpipe_y4m(
                 slot_lru[s] = 0u64
             }
 
-            // Reclaim parent frames whose last consumer just finished (recycle H264Pic into free_pool!)
-            for p in job.parents {
-                let prev_u = std.sync.Atomic.fetch_sub<i32>(uses_sl[p], 1i32, std.sync.Ordering.AcqRel)
-                if prev_u == 1i32 {
-                    std.sync.Mutex.with<H264PubFrame, ()>(pub_sl[p], { mut pf => pf = empty_h264_pub_frame() })
-                    for b in 0u64..mb_h_u {
-                        let old = std.sync.Mutex.with<H264PxBand, H264PxBand>(px_bands_sl[p * mb_h_u + b], { mut pf =>
-                            std.mem.replace<H264PxBand>(mut pf, H264PxBand { y: [], u: [], v: [] })
-                        })
-                        bffmpeg.avutil.pool.give(bands, [std.mem.take(mut old.y), std.mem.take(mut old.u), std.mem.take(mut old.v)])
-                    }
-                    let taken = std.sync.Mutex.with<Option<std.sync.Shared<H264Pic>>, Option<std.sync.Shared<H264Pic>>>(pub_done_sl[p], { mut slot =>
-                        std.mem.replace<Option<std.sync.Shared<H264Pic>>>(mut slot, .None)
-                    })
-                    match taken {
-                        .Some(sh) => {
-                            match std.sync.Shared.try_unwrap<H264Pic>(move sh) {
-                                .Ok(pic) => {
-                                    std.sync.Mutex.with<Vec<H264Pic>, ()>(free_pool, { mut pool => pool.push(move pic) })
-                                }
-                                .Err(sh2) => std.sync.Shared.release<H264Pic>(move sh2)
-                            }
-                        }
-                        .None => ()
-                    }
-                }
-            }
+            for p in job.parents { drop_ref_use(p, mb_h_u, uses_sl, pub_sl, px_bands_sl, pub_done_sl, bands, free_pool) }
+            if job.need_pub_px { drop_ref_use(fi, mb_h_u, uses_sl, pub_sl, px_bands_sl, pub_done_sl, bands, free_pool) }
 
             let prev_rem = std.sync.Atomic.fetch_sub<i64>(rem_jobs, 1i64, std.sync.Ordering.AcqRel)
             if prev_rem == 1i64 && n_leaves > 0u64 {
-                std.sync.Mutex.with<H264LeafQueue, ()>(leaf_q, { mut q => q.done = true })
-                std.sync.Semaphore.release(leaf_sem, n_workers)
+                finish_leaf_queue(leaf_q, leaf_sem, n_workers)
             }
         }
     })
