@@ -4803,6 +4803,188 @@ priv fn mp4_warn_empty(opts: bffmpeg.cli.args.CliOptions) needs { std.sys.Stdio 
     if opts.log_level >= 24i32 { std.sys.Stdio.eprintln("bffmpeg: warning: output is empty: nothing lies inside the requested -ss/-t range") }
 }
 
+// ---------- MP4 DECODE: AUDIO ----------
+
+// Keeps [start, start + dur) of a sample sequence, like FFmpeg's `atrim` filter. With a start given,
+// the duration counts from it; otherwise from the first sample.
+priv struct AudioTrim {
+    pub has_start: bool
+    pub start: i64
+    pub dur: i64 // 0 = no limit
+    pub first: i64
+    pub has_first: bool
+    pub ended: bool
+}
+
+priv fn audio_trim_new(has_start: bool, start_us: i64, dur_us: i64, rate: i64) -> AudioTrim {
+    AudioTrim {
+        has_start
+        start: mp4_rescale(start_us, rate, 1000000i64)
+        dur: if dur_us > 0i64 { mp4_rescale(dur_us, rate, 1000000i64) } else { 0i64 }
+        first: 0i64
+        has_first: false
+        ended: dur_us == 0i64
+    }
+}
+
+// The part [from, to) of a block of `n` samples starting at `pos` that survives the trim.
+priv fn audio_trim_range(mut t: AudioTrim, pos: i64, n: i64) -> (i64, i64) {
+    if t.ended || (t.has_start && pos + n <= t.start) { return (0i64, 0i64) }
+    let from = if t.has_start && t.start > pos { t.start - pos } else { 0i64 }
+    if !t.has_first {
+        t.has_first = true
+        t.first = if t.has_start { t.start } else { pos }
+    }
+    let to = n
+    if t.dur > 0i64 {
+        let room = t.first + t.dur - pos
+        if room <= 0i64 { t.ended = true; return (0i64, 0i64) }
+        if room < to { to = room }
+    }
+    if from >= to { (0i64, 0i64) } else { (from, to) }
+}
+
+// Decodes an AAC track block by block with priming removed and -ss/-t applied.
+priv struct Mp4AudioStream {
+    pub dec: bffmpeg.avcodec.aac.AacDecoder
+    pub entries: Vec<Mp4Entry>
+    pub next: u64
+    pub skip: i64
+    pub offset: i64
+    pub pos: i64 // sample position expected next
+    pub has_pos: bool
+    pub in_trim: AudioTrim
+    pub out_trim: AudioTrim
+    pub trims_ready: bool // they need the decoder's real sample rate
+    pub sbuf: std.bytes.Bytes
+    pub block: std.bytes.Bytes
+    pub decoded: u64
+    pub rate: u32
+    pub channels: u16
+}
+
+priv fn mp4_audio_stream_new(
+    mp4: bffmpeg.avformat.mp4.Mp4File
+    track: u64
+    opts: bffmpeg.cli.args.CliOptions
+) -> Mp4AudioStream fails { bffmpeg.avutil.error.AvError } {
+    let tr = mp4.tracks[track]
+    if tr.timescale == 0u32 { fail bffmpeg.avutil.error.AvError.BadHeader { msg: "MP4 audio track has a zero timescale" } }
+    let asc = bffmpeg.avformat.mp4.extract_esds_asc(tr.stsd_payload.view_of())
+    let dec = if asc.len() > 0u64 {
+        bffmpeg.avcodec.aac.make_decoder_from_asc(asc.view_of())?
+    } else {
+        bffmpeg.avcodec.aac.make_decoder(bffmpeg.avcodec.aac.find_sr_idx(tr.sample_rate), tr.channels)
+    }
+    let tl = mp4_build_timeline(tr, mp4.timescale, 0i64)
+    let start_us = mp4_file_start_us(mp4)
+    let first: u64 = 0u64
+    let skip = tl.skip
+    if opts.in_ss_set && tl.entries.len() > 0u64 {
+        first = mp4_seek_entry(mp4, track, tl, start_us + opts.in_ss_us)
+        skip -= tl.entries[first].dts - tl.entries[0].dts
+        if skip < 0i64 { skip = 0i64 }
+    }
+    Mp4AudioStream {
+        dec
+        entries: tl.entries.clone()
+        next: first
+        skip
+        offset: mp4_rescale(0i64 - start_us - opts.in_ss_us, tr.timescale.to_i64(), 1000000i64)
+        pos: 0i64
+        has_pos: false
+        in_trim: audio_trim_new(false, 0i64, -1i64, 1i64)
+        out_trim: audio_trim_new(false, 0i64, -1i64, 1i64)
+        trims_ready: false
+        sbuf: std.bytes.Bytes.with_capacity(8192u64)
+        block: std.bytes.Bytes.with_capacity(16384u64)
+        decoded: 0u64
+        rate: tr.sample_rate
+        channels: tr.channels
+    }
+}
+
+// Appends the next block's surviving samples to `out`; false at the end of the track or the range.
+priv fn mp4_audio_next(
+    mut st: Mp4AudioStream
+    fd: std.os.Fd
+    tr: bffmpeg.avformat.mp4.Mp4Track
+    opts: bffmpeg.cli.args.CliOptions
+    mut out: std.bytes.Bytes
+) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if st.next >= st.entries.len() || (st.trims_ready && (st.in_trim.ended || st.out_trim.ended)) { return false }
+    let e = st.entries[st.next]
+    st.next += 1u64
+    let smp = tr.samples[e.sample]
+    if smp.size == 0u32 { return true }
+    st.sbuf.clear()
+    let _ = std.sys.Fs.read_at(fd, smp.offset, smp.size.to_u64(), mut st.sbuf)?
+    st.block.clear()
+    bffmpeg.avcodec.aac.decode_raw_frame(mut st.dec, st.sbuf.view_of(), mut st.block)
+    let stride = st.dec.channels.to_u64() * 2u64
+    if stride == 0u64 || st.block.len() < stride { return true }
+    let n = (st.block.len() / stride).to_i64()
+    st.decoded += 1u64
+    if !st.trims_ready {
+        st.trims_ready = true
+        st.rate = st.dec.sample_rate
+        st.channels = st.dec.channels
+        let r = st.rate.to_i64()
+        st.in_trim = audio_trim_new(opts.in_ss_set, 0i64, opts.in_dur_us, r)
+        st.out_trim = audio_trim_new(opts.out_ss_set, opts.out_ss_us, opts.out_dur_us, r)
+    }
+    if e.discard {
+        st.skip = if st.skip > n { st.skip - n } else { 0i64 }
+        return true
+    }
+    let rate = st.rate.to_i64()
+    let ts = tr.timescale.to_i64()
+    let head: i64 = 0i64
+    if st.skip > 0i64 {
+        if st.skip >= n { st.skip -= n; return true }
+        head = st.skip
+        st.skip = 0i64
+    }
+    // Follow the packet timestamps, but ignore jitter smaller than one tick of a coarse timescale.
+    let pos = mp4_rescale(e.pts + st.offset, rate, ts) + head
+    if st.has_pos && ts != rate {
+        let drift = bffmpeg.avutil.rational.abs_i64(pos - st.pos)
+        if drift <= rate / ts + 1i64 { pos = st.pos }
+    }
+    st.has_pos = true
+    st.pos = pos + n - head
+    let (a0, a1) = audio_trim_range(mut st.in_trim, pos, n - head)
+    if a0 >= a1 { return true }
+    let (b0, b1) = audio_trim_range(mut st.out_trim, pos + a0, a1 - a0)
+    if b0 >= b1 { return true }
+    let from = head + a0 + b0
+    // `-t` after `-i` also limits the time stamped on the output blocks.
+    if opts.out_dur_us >= 0i64 && pos + a0 + b0 - mp4_rescale(opts.out_ss_us, rate, 1000000i64) >= mp4_rescale(opts.out_dur_us, rate, 1000000i64) {
+        st.out_trim.ended = true
+        return true
+    }
+    out.push_bytes(st.block.view_of()[(from.to_u64() * stride)..((from + b1 - b0).to_u64() * stride)])
+    true
+}
+
+priv fn mp4_decode_audio(
+    fd: std.os.Fd
+    mp4: bffmpeg.avformat.mp4.Mp4File
+    track: u64
+    out_fmt: str
+    opts: bffmpeg.cli.args.CliOptions
+    sig_w: std.sys.SignalWatcher
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    let st = mp4_audio_stream_new(mp4, track, opts)?
+    let pcm = std.bytes.Bytes.new()
+    while mp4_audio_next(mut st, fd, mp4.tracks[track], opts, mut pcm)? { check_signal_interrupted(sig_w)? }
+    if st.decoded == 0u64 && mp4.tracks[track].samples.len() > 0u64 {
+        fail bffmpeg.avutil.error.AvError.BadHeader { msg: "no audio frame could be decoded from '${opts.input_path}'" }
+    }
+    if pcm.len() == 0u64 { mp4_warn_empty(opts) }
+    bffmpeg.cli.pipeline_m2.emit_hash_or_wav(pcm.view_of(), st.rate, st.channels, 16u16, out_fmt, opts.output_path, opts)?
+}
+
 // Decodes a whole MP4 video track range and hands the finished frames to the shared encoders.
 priv fn mp4_encode_video(
     fd: std.os.Fd
@@ -5002,23 +5184,7 @@ priv fn run_mp4_source(
         for ti in selected {
             let tr = mp4.tracks[ti]
             if tr.handler_type == "soun" && tr.codec_tag == "mp4a" {
-                let asc = bffmpeg.avformat.mp4.extract_esds_asc(tr.stsd_payload.view_of())
-                let dec = if asc.len() > 0u64 {
-                    bffmpeg.avcodec.aac.make_decoder_from_asc(asc.view_of())?
-                } else {
-                    bffmpeg.avcodec.aac.make_decoder(bffmpeg.avcodec.aac.find_sr_idx(tr.sample_rate), tr.channels)
-                }
-                let pcm = std.bytes.Bytes.new()
-                let sbuf = std.bytes.Bytes.with_capacity(8192u64)
-                for si in 0u64..tr.samples.len() {
-                    let smp = tr.samples[si]
-                    if smp.size == 0u32 { continue }
-                    sbuf.clear()
-                    let _ = std.sys.Fs.read_at(fd, smp.offset, smp.size.to_u64(), mut sbuf)?
-                    bffmpeg.avcodec.aac.decode_raw_frame(mut dec, sbuf.view_of(), mut pcm)
-                }
-                let pcm_vec = std.bytes.Bytes.into_vec(move pcm)
-                bffmpeg.cli.pipeline_m2.emit_hash_or_wav(pcm_vec.view_of(), dec.sample_rate, dec.channels, 16u16, out_fmt_str, opts.output_path, opts)?
+                mp4_decode_audio(fd, mp4, ti, out_fmt_str, opts, sig_w)?
                 return
             }
         }
