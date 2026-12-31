@@ -5204,6 +5204,9 @@ priv fn run_mp4_source(
     let is_mp4_out = out_fmt_str == "mp4" || out_fmt_str == "mov" || out_fmt_str == "m4a" || out_fmt_str == "m4v"
     let changes_data = !opts.video_filter.is_empty() || !opts.audio_filter.is_empty() || !opts.pix_fmt.is_empty() || opts.sample_rate > 0u32 || opts.channels > 0u16
 
+    if is_mp4_out && any_copy && all_copy_or_unset && changes_data {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "-vf/-af/-pix_fmt/-ar/-ac cannot be combined with stream copy (-c copy): copied packets are not decoded" }
+    }
     if is_mp4_out && (!all_copy_or_unset || changes_data || (!any_copy && (!opts.out_fps_spec.is_empty() || !opts.in_fps_spec.is_empty()))) {
         run_mp4_transcode(fd, mp4, selected, out_fmt_str, opts, sig_w)?
         return
