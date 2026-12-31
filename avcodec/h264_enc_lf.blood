@@ -18,7 +18,7 @@ namespace bffmpeg.avcodec.h264_enc_lf
 //
 // Slices share one alpha/beta offset and are filtered across (disable_deblocking_filter_idc = 0).
 //
-// Combining with row-level (wavefront) threading, in place of GOP threading
+// Combining with row-level (wavefront) threading, in place of GOP threading (h264_enc_gop.blood does this)
 // ------------------------------------------------------------------------
 // Each frame is one task that owns its reconstruction planes and works down the MB rows; the next frame
 // starts as soon as the rows it may reference are final. That gives parallelism without restarting the GOP,

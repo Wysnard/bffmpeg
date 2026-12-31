@@ -1,0 +1,253 @@
+namespace bffmpeg.avcodec.h264_enc
+
+// H.264 encoder lookahead: what each frame takes from the one before, found on half-size source pictures before
+// anything is coded. It decides where IDR pictures go and how the quantiser varies over a frame.
+//
+// A macroblock that later frames copy is worth more bits than one that is soon covered: its error would
+// return in every copy. So the detail of each macroblock is followed back through the frames along the motion found
+// here: the part of a block (its own detail plus what was passed to it) that inter prediction explains is
+// passed on to the blocks it came from. The quantiser of a macroblock is then lowered by
+//   TREE_STRENGTH * log2((own + passed) / own),
+// but only as far as the macroblock brings something new. One that is mostly predicted itself has nothing better
+// to pass on than it was given: a low quantiser would merely code its noise again in every frame.
+
+// Cost of an 8x8 block of the half-size picture (a macroblock of the real one), as SATD
+@derive(Copy)
+pub struct LookMb {
+    pub intra: i32
+    pub inter: i32 // never above intra
+    pub mv: (i16, i16) // whole samples of the half-size picture
+    pub energy: u32 // squared deviation from the mean over the real macroblock, all three planes
+}
+
+pub struct LookFrame {
+    pub mbs: Vec<LookMb>
+    pub novelty: u32 // share of the detail not explained by the frame before, of 256
+}
+
+// Added to both costs: what coding a block takes even when it is predicted well. Keeps flat areas in proportion.
+priv const LOOK_FLOOR: i32 = 5i32
+
+// Half-size luma, padded to whole macroblocks by repeating the last column and row
+@overflow(wrap)
+priv fn half_luma(f: bffmpeg.avutil.frame.VideoFrame) -> Vec<u8> {
+    let w = f.width.to_u64()
+    let h = f.height.to_u64()
+    let hw = (w + 15u64) / 16u64 * 8u64
+    let hh = (h + 15u64) / 16u64 * 8u64
+    let src = f.data.view_of()
+    let out = Vec.filled<u8>(hw * hh, 0u8)
+    for y in 0u64..hh {
+        let r0 = src[(std.num.min(2u64 * y, h - 1u64) * w)..(std.num.min(2u64 * y, h - 1u64) * w + w)]
+        let r1 = src[(std.num.min(2u64 * y + 1u64, h - 1u64) * w)..(std.num.min(2u64 * y + 1u64, h - 1u64) * w + w)]
+        for x in 0u64..hw {
+            let a = std.num.min(2u64 * x, w - 1u64)
+            let b = std.num.min(2u64 * x + 1u64, w - 1u64)
+            out[y * hw + x] = ((r0[a].to_u32() + r0[b].to_u32() + r1[a].to_u32() + r1[b].to_u32() + 2u32) >> 2u32).to_u8()
+        }
+    }
+    out
+}
+
+// Best of flat, vertical and horizontal prediction from the source's own neighbouring samples
+@overflow(wrap)
+priv fn look_intra(cur: [u8], o: u64, w: u64, left: bool, up: bool) -> i32 {
+    let p: [u8; 64] = [0u8; 64]
+    let sum: u32 = 0u32
+    if up { for i in 0u64..8u64 { sum += cur[o - w + i].to_u32() } }
+    if left { for i in 0u64..8u64 { sum += cur[o + i * w - 1u64].to_u32() } }
+    let dc = if up && left { ((sum + 8u32) >> 4u32).to_u8() } else if up || left { ((sum + 4u32) >> 3u32).to_u8() } else { 128u8 }
+    p = [dc; 64]
+    let best = satd8x8(cur, o, w, p, 0u64, 0u64, 8u64)
+    if up {
+        for i in 0u64..64u64 { p[i] = cur[o - w + (i & 7u64)] }
+        best = std.num.min(best, satd8x8(cur, o, w, p, 0u64, 0u64, 8u64))
+    }
+    if left {
+        for i in 0u64..64u64 { p[i] = cur[o + (i >> 3u64) * w - 1u64] }
+        best = std.num.min(best, satd8x8(cur, o, w, p, 0u64, 0u64, 8u64))
+    }
+    best
+}
+
+// Best block of `prev` for the one at (x, y): hexagon search from the vectors of the neighbours, then half samples
+@overflow(wrap)
+priv fn look_inter(cur: [u8], prev: [u8], w: u64, h: u64, x: u64, y: u64, cands: [(i16, i16)]) -> (i32, (i16, i16)) {
+    let o = y * w + x
+    let xm = (w - 8u64).to_i32()
+    let ym = (h - 8u64).to_i32()
+    let x0 = x.to_i32()
+    let y0 = y.to_i32()
+    let px = x0
+    let py = y0
+    let best = sad8(cur, o, w, prev, o, w, 8u64)
+    for c in cands {
+        let cx = x0 + c.0.to_i32()
+        let cy = y0 + c.1.to_i32()
+        if cx < 0i32 || cy < 0i32 || cx > xm || cy > ym { continue }
+        let s = sad8(cur, o, w, prev, cy.to_u64() * w + cx.to_u64(), w, 8u64)
+        if s < best { best = s; px = cx; py = cy }
+    }
+    let hx: [i32; 6] = [-2i32, -1i32, 1i32, 2i32, 1i32, -1i32]
+    let hy: [i32; 6] = [0i32, -2i32, -2i32, 0i32, 2i32, 2i32]
+    for _ in 0u64..16u64 {
+        let bx = px
+        let by = py
+        for i in 0u64..6u64 {
+            let cx = bx + hx[i]
+            let cy = by + hy[i]
+            if cx < 0i32 || cy < 0i32 || cx > xm || cy > ym { continue }
+            let s = sad8(cur, o, w, prev, cy.to_u64() * w + cx.to_u64(), w, 8u64)
+            if s < best { best = s; px = cx; py = cy }
+        }
+        if bx == px && by == py { break }
+    }
+    let bx = px
+    let by = py
+    for i in 0i32..9i32 {
+        let cx = bx + i % 3i32 - 1i32
+        let cy = by + i / 3i32 - 1i32
+        if i == 4i32 || cx < 0i32 || cy < 0i32 || cx > xm || cy > ym { continue }
+        let s = sad8(cur, o, w, prev, cy.to_u64() * w + cx.to_u64(), w, 8u64)
+        if s < best { best = s; px = cx; py = cy }
+    }
+    let r = py.to_u64() * w + px.to_u64()
+    let cost = satd8x8(cur, o, w, prev, r, r, w)
+    if px < xm { cost = std.num.min(cost, satd8x8(cur, o, w, prev, r, r + 1u64, w)) }
+    if py < ym { cost = std.num.min(cost, satd8x8(cur, o, w, prev, r, r + w, w)) }
+    if px > 0i32 { cost = std.num.min(cost, satd8x8(cur, o, w, prev, r - 1u64, r, w)) }
+    if py > 0i32 { cost = std.num.min(cost, satd8x8(cur, o, w, prev, r - w, r, w)) }
+    (cost, ((px - x0).to_i16(), (py - y0).to_i16()))
+}
+
+// Sum of squared deviations from the mean of the n x n block at (x, y), what lies outside the plane left out
+@overflow(wrap)
+priv fn deviation(plane: [u8], w: u64, h: u64, x: u64, y: u64, n: u64) -> u32 {
+    let x1 = std.num.min(x + n, w)
+    let y1 = std.num.min(y + n, h)
+    let sum: u32 = 0u32
+    let sq: u32 = 0u32
+    if x >= x1 || y >= y1 { return 0u32 }
+    for j in y..y1 {
+        for v in plane[(j * w + x)..(j * w + x1)] { sum += v.to_u32(); sq += v.to_u32() * v.to_u32() }
+    }
+    sq - (sum.to_u64() * sum.to_u64() / ((x1 - x) * (y1 - y))).to_u32()
+}
+
+priv fn mb_energy(f: bffmpeg.avutil.frame.VideoFrame, mx: u64, my: u64) -> u32 {
+    let w = f.width.to_u64()
+    let h = f.height.to_u64()
+    let cw = (w + 1u64) / 2u64
+    let ch = (h + 1u64) / 2u64
+    let d = f.data.view_of()
+    deviation(d[0u64..(w * h)], w, h, mx * 16u64, my * 16u64, 16u64)
+        + deviation(d[(w * h)..(w * h + cw * ch)], cw, ch, mx * 8u64, my * 8u64, 8u64)
+        + deviation(d[(w * h + cw * ch)..(w * h + 2u64 * cw * ch)], cw, ch, mx * 8u64, my * 8u64, 8u64)
+}
+
+// `alone` says that there is no frame before
+@overflow(wrap)
+priv fn look_at(f: bffmpeg.avutil.frame.VideoFrame, cur: [u8], prev: [u8], alone: bool, mb_w: u64, mb_h: u64) -> LookFrame {
+    let w = mb_w * 8u64
+    let h = mb_h * 8u64
+    let mbs: Vec<LookMb> = Vec.with_capacity<LookMb>(mb_w * mb_h)
+    let own: u64 = 0u64
+    let left: u64 = 0u64
+    for my in 0u64..mb_h {
+        for mx in 0u64..mb_w {
+            let i = my * mb_w + mx
+            let intra = look_intra(cur, my * 8u64 * w + mx * 8u64, w, mx > 0u64, my > 0u64) + LOOK_FLOOR
+            let m = LookMb { intra: intra, inter: intra, mv: (0i16, 0i16), energy: mb_energy(f, mx, my) }
+            if !alone {
+                let c: [(i16, i16); 5] = [(0i16, 0i16); 5]
+                if mx > 0u64 { c[0] = mbs[i - 1u64].mv }
+                if my > 0u64 { c[1] = mbs[i - mb_w].mv }
+                if my > 0u64 && mx + 1u64 < mb_w { c[2] = mbs[i - mb_w + 1u64].mv }
+                c[3] = (median3(c[0].0.to_i32(), c[1].0.to_i32(), c[2].0.to_i32()).to_i16(), median3(c[0].1.to_i32(), c[1].1.to_i32(), c[2].1.to_i32()).to_i16())
+                let (cost, mv) = look_inter(cur, prev, w, h, mx * 8u64, my * 8u64, c)
+                m.mv = mv
+                m.inter = std.num.min(cost + LOOK_FLOOR, intra)
+            }
+            own += m.intra.to_u64()
+            left += m.inter.to_u64()
+            mbs.push(m)
+        }
+    }
+    LookFrame { mbs: mbs, novelty: if alone { 0u32 } else { (left * 256u64 / own).to_u32() } }
+}
+
+// log2 of x >= 1, by arithmetic alone so that every machine gets the same bits
+priv fn log2_of(x: f64) -> f64 {
+    let v = x
+    let e: f64 = 0.0f64
+    while v >= 2.0f64 { v = v / 2.0f64; e = e + 1.0f64 }
+    let bit: f64 = 0.5f64
+    for _ in 0u64..8u64 {
+        v = v * v
+        if v >= 2.0f64 { v = v / 2.0f64; e = e + bit }
+        bit = bit / 2.0f64
+    }
+    e
+}
+
+priv const TREE_STRENGTH: f64 = 2.0f64
+
+// Quantiser change of every macroblock of every frame, in 1/256 steps, at most 0
+priv fn tree_offsets(look: [LookFrame], plan: [FramePlan], mb_w: u64, mb_h: u64) -> Vec<Vec<i32>> {
+    let n = look.len()
+    let nmb = mb_w * mb_h
+    let out: Vec<Vec<i32>> = []
+    for _ in 0u64..n { out.push([]) }
+    let passed = Vec.filled<f64>(nmb, 0.0f64) // to the frame at hand, by the one after it
+    let t = n
+    while t > 0u64 {
+        t -= 1u64
+        let q = Vec.filled<i32>(nmb, 0i32)
+        let back = Vec.filled<f64>(nmb, 0.0f64)
+        for my in 0u64..mb_h {
+            for mx in 0u64..mb_w {
+                let i = my * mb_w + mx
+                let m = look[t].mbs[i]
+                let own = m.intra.to_f64()
+                let fresh = if plan[t].idr { 1.0f64 } else { std.num.min(1.0f64, 2.0f64 * m.inter.to_f64() / own) }
+                q[i] = (0.0f64 - TREE_STRENGTH * 256.0f64 * fresh * log2_of((own + passed[i]) / own)).to_i32()
+                if plan[t].idr || m.inter >= m.intra { continue }
+                let share = (own + passed[i]) * (m.intra - m.inter).to_f64() / own
+                // Split over the up to four macroblocks the reference block covers
+                let x = (mx * 8u64).to_i32() + m.mv.0.to_i32()
+                let y = (my * 8u64).to_i32() + m.mv.1.to_i32()
+                let fx = x & 7i32
+                let fy = y & 7i32
+                for k in 0i32..4i32 {
+                    let bx = ((x >> 3i32) + (k & 1i32)).to_u64()
+                    let by = ((y >> 3i32) + (k >> 1i32)).to_u64()
+                    let area = (if (k & 1i32) != 0i32 { fx } else { 8i32 - fx }) * (if k >= 2i32 { fy } else { 8i32 - fy })
+                    if area > 0i32 && bx < mb_w && by < mb_h { back[by * mb_w + bx] += share * area.to_f64() / 64.0f64 }
+                }
+            }
+        }
+        out[t] = q
+        passed = back
+    }
+    out
+}
+
+// Errors show less where there is much detail, so its macroblocks get a higher quantiser and flat ones a lower:
+// AQ_STRENGTH for every doubling of the energy, none at AQ_LEVEL (the log2 of it).
+priv const AQ_STRENGTH: f64 = 0.5f64
+priv const AQ_LEVEL: f64 = 14.5f64
+
+priv fn aq_offset(energy: u32) -> i32 {
+    (AQ_STRENGTH * 256.0f64 * (log2_of(std.num.max(energy, 1u32).to_f64()) - AQ_LEVEL)).to_i32()
+}
+
+// The luma quantiser of every macroblock of a frame
+priv fn qp_map(cfg: Cfg, idr: bool, look: LookFrame, tree: [i32]) -> Vec<u8> {
+    let base = if idr { cfg.qp_i } else { cfg.qp_p }
+    let out: Vec<u8> = Vec.with_capacity<u8>(tree.len())
+    for i in 0u64..tree.len() {
+        let q = base * 256i32 + tree[i] + aq_offset(look.mbs[i].energy)
+        out.push(std.num.clamp((q + 128i32) >> 8i32, 1i32, 51i32).to_u8())
+    }
+    out
+}

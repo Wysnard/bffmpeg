@@ -78,6 +78,18 @@ pub const MVD_Y: u64 = 1
 // Number of coefficients per block category.
 priv const CAT_COEFFS: [u64; 5] = [16, 15, 16, 4, 15]
 
+/// Cost of a bin in 1/256 bit, by (pStateIdx << 1) | (bin is the less probable symbol).
+pub const BIN_COST: [i32; 128] = [
+    256, 256, 238, 275, 221, 294, 206, 314, 192, 333, 180, 352, 168, 371, 157, 391,
+    148, 410, 139, 429, 130, 448, 122, 468, 115, 487, 108, 506, 102, 525, 96, 545,
+    90, 564, 85, 583, 80, 602, 76, 622, 72, 641, 68, 660, 64, 679, 60, 699,
+    57, 718, 54, 737, 51, 756, 48, 776, 46, 795, 43, 814, 41, 833, 39, 853,
+    37, 872, 35, 891, 33, 910, 31, 930, 29, 949, 28, 968, 26, 987, 25, 1007,
+    24, 1026, 22, 1045, 21, 1064, 20, 1084, 19, 1103, 18, 1122, 17, 1141, 16, 1161,
+    15, 1180, 15, 1199, 14, 1218, 13, 1238, 12, 1257, 12, 1276, 11, 1295, 11, 1315,
+    10, 1334, 10, 1353, 9, 1372, 9, 1392, 8, 1411, 8, 1430, 7, 1449, 7, 1469,
+]
+
 /// The I_16x16 mb_type for a prediction mode (0 vertical, 1 horizontal, 2 DC, 3 plane), chroma cbp 0..2, and
 /// whether AC coefficients are sent (cbp luma 15) or not (0).
 pub fn i16_mb_type(pred_mode: u32, cbp_chroma: u32, luma_ac: bool) -> u32 {
@@ -85,8 +97,12 @@ pub fn i16_mb_type(pred_mode: u32, cbp_chroma: u32, luma_ac: bool) -> u32 {
 }
 
 /// Encoder state. `out` holds the finished bytes of the slice data.
+/// With `counting` set nothing is written: contexts adapt as usual and `cost` grows by the length of every bin in
+/// 1/256 bit (terminating bins excepted). For rate estimates; start from a copy of the real encoder's `state`.
 pub struct CabacEnc {
     pub out: Vec<u8>
+    pub counting: bool
+    pub cost: i32
     // codILow with its 10-bit window at the bottom, `queued` finished bits above it, and a possible carry
     // above those. -1 stands for the first bit, which is always 0 and never sent (firstBitFlag).
     priv low: u32
@@ -95,12 +111,12 @@ pub struct CabacEnc {
     // 0xff bytes held back because a carry could still turn them into 0x00.
     priv held_ff: u64
     // (pStateIdx << 1) | valMPS, one per ctxIdx.
-    priv state: [u8; 1024]
+    pub state: [u8; 1024]
 }
 
 /// An encoder with an empty output. Call `init_contexts` before coding.
 pub fn CabacEnc.new() -> CabacEnc {
-    CabacEnc { out: [], low: 0, range: 510, queued: -1, held_ff: 0, state: [0u8; 1024] }
+    CabacEnc { out: [], counting: false, cost: 0, low: 0, range: 510, queued: -1, held_ff: 0, state: [0u8; 1024] }
 }
 
 /// Sets all contexts for the start of a slice (9.3.1.1). `slice_qp` is SliceQPY, i.e. 26 + pic_init_qp_minus26 +
@@ -151,6 +167,12 @@ priv fn emit_byte(mut c: CabacEnc) {
 /// Codes one bin with context `ctx`.
 pub fn CabacEnc.decision(mut c: CabacEnc, ctx: u64, bin: bool) {
     let s = c.state[ctx].to_u64()
+    if c.counting {
+        let mps = bin == ((s & 1) != 0)
+        c.cost += BIN_COST[(s & 126) + (if mps { 0u64 } else { 1u64 })]
+        c.state[ctx] = bffmpeg.avcodec.h264_dec.H264_CABAC_MLPS_STATE[if mps { 128 + s } else { 127 - s }]
+        return
+    }
     let lps = bffmpeg.avcodec.h264_dec.H264_CABAC_LPS_RANGE[(2 * (c.range & 0xc0)).to_u64() + s].to_u32()
     c.range -= lps
     if bin == ((s & 1) != 0) {
@@ -169,6 +191,10 @@ pub fn CabacEnc.decision(mut c: CabacEnc, ctx: u64, bin: bool) {
 
 /// Codes one equiprobable bin.
 pub fn CabacEnc.bypass(mut c: CabacEnc, bin: bool) {
+    if c.counting {
+        c.cost += 256
+        return
+    }
     c.low = c.low << 1
     if bin { c.low += c.range }
     c.queued += 1
@@ -178,6 +204,7 @@ pub fn CabacEnc.bypass(mut c: CabacEnc, bin: bool) {
 /// Codes the terminating bin (ctxIdx 276). `bin` true ends the arithmetic codeword and flushes: the output is
 /// then byte aligned, and its last 1 bit serves as rbsp_stop_one_bit.
 pub fn CabacEnc.terminate(mut c: CabacEnc, bin: bool) {
+    if c.counting { return }
     c.range -= 2
     if !bin {
         if c.range < 256 {
@@ -388,6 +415,67 @@ pub fn CabacEnc.residual_block(mut c: CabacEnc, cat: u64, coeffs: [i32], a_coded
         c.bypass(level < 0)
     }
     true
+}
+
+/// Cost in 1/256 bit of what `residual_block` would code for the `n` levels from coeffs[at], given the contexts in
+/// `state`, without changing them. `cbf_inc` is a_coded + 2 * b_coded.
+@overflow(wrap)
+pub fn block_cost(state: [u8], cat: u64, coeffs: [i16], at: u64, n: u64, cbf_inc: u64) -> i32 {
+    let v = coeffs[at..(at + n)]
+    let last: u64 = n
+    for i in 0u64..n { if v[i] != 0i16 { last = i } }
+    let cbf = state[85 + cat * 4 + cbf_inc].to_u64()
+    if last == n { return bin_cost(cbf, 0) }
+    let cost = bin_cost(cbf, 1)
+    let sig = bffmpeg.avcodec.h264_dec.H264_SIG_COEFF_OFFSET[cat].to_u64()
+    let lst = bffmpeg.avcodec.h264_dec.H264_LAST_COEFF_OFFSET[cat].to_u64()
+    for i in 0u64..n - 1 {
+        if i > last { break }
+        if v[i] != 0i16 {
+            cost += bin_cost(state[sig + i].to_u64(), 1) + bin_cost(state[lst + i].to_u64(), if i == last { 1u64 } else { 0u64 })
+        } else {
+            cost += bin_cost(state[sig + i].to_u64(), 0)
+        }
+    }
+    let base = bffmpeg.avcodec.h264_dec.H264_COEFF_ABS_M1_OFFSET[cat].to_u64()
+    let ctx: [u8; 10] = [0u8; 10] // the level contexts recur within a block, so follow their adaptation
+    for i in 0u64..10u64 { ctx[i] = state[base + i] }
+    let gt1_cap: u64 = if cat == CAT_CHROMA_DC { 3 } else { 4 }
+    let ones: u64 = 0
+    let above: u64 = 0
+    for r in 0u64..=last {
+        let level = v[last - r].to_i32()
+        if level == 0 { continue }
+        let mag = if level < 0 { -level } else { level }
+        let first = if above > 0 { 0u64 } else if ones < 3 { ones + 1 } else { 4u64 }
+        cost += 256 + count_bin(mut ctx, first, mag > 1)
+        if mag > 1 {
+            let c = 5 + (if above < gt1_cap { above } else { gt1_cap })
+            for i in 2i32..15i32 {
+                cost += count_bin(mut ctx, c, mag > i)
+                if mag <= i { break }
+            }
+            if mag >= 15 { cost += 256 * (63 - 2 * std.u32.leading_zeros((mag - 14).to_u32()).to_i32()) }
+            above += 1
+        } else {
+            ones += 1
+        }
+    }
+    cost
+}
+
+/// Cost of `bin` (0 or 1) in context state `s`.
+@inline(always)
+@overflow(wrap)
+pub fn bin_cost(s: u64, bin: u64) -> i32 { BIN_COST[s ^ bin] }
+
+@inline(always)
+@overflow(wrap)
+priv fn count_bin(mut ctx: [u8; 10], i: u64, bin: bool) -> i32 {
+    let s = ctx[i].to_u64()
+    let mps = bin == ((s & 1) != 0)
+    ctx[i] = bffmpeg.avcodec.h264_dec.H264_CABAC_MLPS_STATE[if mps { 128 + s } else { 127 - s }]
+    BIN_COST[(s & 126) + (if mps { 0u64 } else { 1u64 })]
 }
 
 /// The 384 samples of an I_PCM macroblock (16x16 Y, 8x8 Cb, 8x8 Cr), straight after its mb_type. The arithmetic

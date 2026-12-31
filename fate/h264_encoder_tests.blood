@@ -42,11 +42,18 @@ priv fn scene(w: u32, h: u32, n: u64, dx: i64, dy: i64, cut: u64) -> Vec<bffmpeg
     frames
 }
 
-// Returns the mean squared luma error against the source, times 100
+// Both entropy coders. Returns the mean squared luma error against the source, times 100, of the default one
 priv fn check_roundtrip(label: str, frames: Vec<bffmpeg.avutil.frame.VideoFrame>, crf: i32) -> u64 needs { std.test.Asserts } fails { bffmpeg.avutil.error.AvError } {
-    let (bytes, recon) = bffmpeg.avcodec.h264_enc.encode_with_recon(frames, crf)
-    let public = bffmpeg.avcodec.h264.encode_annexb(frames, crf)?
-    std.test.assert_eq("$label: public API gives the same bytes", public == bytes, true)
+    let _ = check_one("$label cavlc", frames, crf, false)?
+    check_one("$label cabac", frames, crf, true)?
+}
+
+priv fn check_one(label: str, frames: Vec<bffmpeg.avutil.frame.VideoFrame>, crf: i32, cabac: bool) -> u64 needs { std.test.Asserts } fails { bffmpeg.avutil.error.AvError } {
+    let (bytes, recon) = bffmpeg.avcodec.h264_enc.encode_with_recon(frames, crf, cabac, bffmpeg.avcodec.h264_enc.MAX_GOP)
+    if cabac {
+        let public = bffmpeg.avcodec.h264.encode_annexb(frames, crf)?
+        std.test.assert_eq("$label: public API gives the same bytes", public == bytes, true)
+    }
     let dec = bffmpeg.avcodec.h264.decode_annexb(bytes.view_of())?
     std.test.assert_eq("$label: frame count", dec.len(), frames.len())
     let w = frames[0].width.to_u64()
@@ -102,6 +109,65 @@ test "h264 encoder survives a scene cut inside a GOP" {
     std.test.assert_eq("quality held (mse x 100 = $mse)", mse < 2000u64, true)
 }
 
+// nal_unit_type of every NAL unit
+priv fn nal_types(bytes: [u8]) -> str {
+    let s = ""
+    for nal in bffmpeg.avcodec.h264.split_annexb_nalus(bytes) { s.push("${nal[0] & 31u8} ") }
+    s
+}
+
+test "h264 encoder output does not depend on threads" {
+    // Tall enough for frames to overlap; the fast motion reaches down to the last rows awaited
+    for dy in [330i64, -290i64] {
+        let frames = scene(48u32, 240u32, 8u64, 20i64, dy, 5u64)
+        let one = bffmpeg.avcodec.h264.encode_annexb(frames, 16i32)?
+        provide { std.tasks.PoolTasks } {
+            for k in 0u64..3u64 {
+                std.test.assert_eq("motion $dy, run $k", bffmpeg.avcodec.h264_enc.encode_annexb_par(frames, 16i32)? == one, true)
+            }
+        }
+        let _ = check_roundtrip("motion $dy", frames, 16i32)?
+    }
+}
+
+test "h264 encoder starts a scene, and a GOP that got too long, with an IDR picture" {
+    let frames = scene(160u32, 240u32, 14u64, 20i64, -30i64, 99u64)
+    for t in 9u64..14u64 { // another picture altogether: a patchwork of 12x12 squares
+        for y in 0u32..240u32 {
+            for x in 0u32..160u32 {
+                frames[t].data[(y * 160u32 + x).to_u64()] = 40u8 + ((((x + t.to_u32() * 3u32) / 12u32 * 7919u32 + y / 12u32 * 104729u32).wrapping_mul(2654435761u32)) >> 25u32).to_u8()
+            }
+        }
+    }
+    let one = bffmpeg.avcodec.h264.encode_annexb(frames, 16i32)?
+    std.test.assert_eq("NAL units", nal_types(one.view_of()), "7 8 5 1 1 1 1 1 1 1 1 5 1 1 1 1 ")
+    let (short, _) = bffmpeg.avcodec.h264_enc.encode_with_recon(frames, 16i32, true, 4u64)
+    std.test.assert_eq("NAL units, short GOPs", nal_types(short.view_of()), "7 8 5 1 1 1 5 1 1 1 5 5 1 1 1 5 ")
+}
+
+test "h264 encoder calls join into one stream with the same parameter sets" {
+    // Very different content, so that nothing measured on the frames can leak into the parameter sets
+    let a = scene(64u32, 48u32, 15u64, 3i64, 2i64, 99u64)
+    let b = scene(64u32, 48u32, 15u64, 90i64, 77i64, 5u64)
+    let ea = bffmpeg.avcodec.h264.encode_annexb(a, 5i32)?
+    let eb = bffmpeg.avcodec.h264.encode_annexb(b, 5i32)?
+    let na = bffmpeg.avcodec.h264.split_annexb_nalus(ea.view_of())
+    let nb = bffmpeg.avcodec.h264.split_annexb_nalus(eb.view_of())
+    std.test.assert_eq("SPS", na[0] == nb[0], true)
+    std.test.assert_eq("PPS", na[1] == nb[1], true)
+    let joined = std.bytes.Bytes.new()
+    joined.push_bytes(ea.view_of())
+    joined.push_bytes(eb.view_of())
+    let whole = bffmpeg.avcodec.h264.decode_annexb(joined.view_of())?
+    let da = bffmpeg.avcodec.h264.decode_annexb(ea.view_of())?
+    let db = bffmpeg.avcodec.h264.decode_annexb(eb.view_of())?
+    std.test.assert_eq("frames", whole.len(), 30u64)
+    for i in 0u64..15u64 {
+        std.test.assert_eq("frame $i", whole[i].data == da[i].data, true)
+        std.test.assert_eq("frame ${i + 15u64}", whole[i + 15u64].data == db[i].data, true)
+    }
+}
+
 test "h264 encoder counts CAVLC block bits exactly as it writes them" {
     let seed: u32 = 12345u32
     for n in 0u64..4000u64 {
@@ -124,7 +190,7 @@ test "h264 encoder counts CAVLC block bits exactly as it writes them" {
 }
 
 priv fn level_of(w: u32, h: u32, num: u32, den: u32, kbps: u64) -> u64 {
-    bffmpeg.avcodec.h264_enc.build_sps(w, h, num, den, kbps)[3].to_u64()
+    bffmpeg.avcodec.h264_enc.build_sps(w, h, num, den, kbps, true)[3].to_u64()
 }
 
 test "h264 encoder level follows size, frame rate and bit rate" {
@@ -138,6 +204,44 @@ test "h264 encoder level follows size, frame rate and bit rate" {
     std.test.assert_eq("2160p60", level_of(3840u32, 2160u32, 60u32, 1u32, 90000u64), 52u64)
     // Very wide pictures need a level for their width alone
     std.test.assert_eq("4096x16", level_of(4096u32, 16u32, 1u32, 1u32, 0u64), 40u64)
-    let sps = bffmpeg.avcodec.h264.parse_sps(bffmpeg.avcodec.h264_enc.build_sps(1280u32, 720u32, 30000u32, 1001u32, 0u64).view_of())?
+    let sps = bffmpeg.avcodec.h264.parse_sps(bffmpeg.avcodec.h264_enc.build_sps(1280u32, 720u32, 30000u32, 1001u32, 0u64, true).view_of())?
     std.test.assert_eq("width with VUI", sps.width, 1280u32)
+}
+
+test "h264 encoder CABAC block cost equals what the counting and the real encoder spend" {
+    let seed: u32 = 777u32
+    let real = bffmpeg.avcodec.h264_enc_cabac.CabacEnc.new()
+    real.init_contexts(false, 0, 30)
+    let total: i64 = 0i64
+    for n in 0u64..6000u64 {
+        let c: [i16; 16] = [0i16; 16]
+        let cat = n % 5u64
+        let max = [16u64, 15u64, 16u64, 4u64, 15u64][cat]
+        let density = (n / 7u64 % 9u64).to_u32()
+        let amp: u32 = [2u32, 4u32, 40u32, 4000u32][n / 63u64 % 4u64]
+        for i in 0u64..max {
+            seed = seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+            if (seed >> 24u32) % 9u32 < density {
+                seed = seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+                c[i] = ((seed >> 8u32) % (amp + 1u32)).to_i16() - (amp / 2u32).to_i16()
+            }
+        }
+        let est = bffmpeg.avcodec.h264_enc_cabac.CabacEnc.new()
+        est.counting = true
+        est.state = real.state
+        let wide: [i32; 16] = [0i32; 16]
+        for i in 0u64..max { wide[i] = c[i].to_i32() }
+        let a = (n & 1u64) != 0u64
+        let b = (n & 2u64) != 0u64
+        let cost = bffmpeg.avcodec.h264_enc_cabac.block_cost(real.state, cat, c, 0u64, max, n & 3u64)
+        let _ = est.residual_block(cat, wide[0u64..max], a, b)
+        let _ = real.residual_block(cat, wide[0u64..max], a, b)
+        std.test.assert_eq("block $n", cost, est.cost)
+        std.test.assert_eq("contexts after block $n", est.state == real.state, true)
+        total += cost.to_i64()
+    }
+    real.end_of_slice(true)
+    // Within a percent of the bytes really written
+    let bits = real.out.len().to_i64() * 8i64
+    std.test.assert_eq("estimate ${total / 256i64} bits, written $bits", (total / 256i64 - bits).abs() * 100i64 < bits, true)
 }
