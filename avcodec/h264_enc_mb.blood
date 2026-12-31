@@ -783,12 +783,13 @@ priv fn inter_mb(mut e: Enc, mx: u64, my: u64, qp: i32) {
 }
 
 // First pass over one macroblock row. Fills its part of e.f and e.rec_*, and with CABAC also codes its slice data.
-pub fn analyse_row(mut e: Enc, my: u64) {
+// `qps` holds the quantiser of each macroblock.
+priv fn analyse_row(mut e: Enc, my: u64, qps: [u8]) {
     for mx in 0u64..e.f.mb_w {
         load_fenc(mut e, mx, my)
         if e.cfg.lossless { pcm_mb(mut e, mx, my) }
-        else if e.f.is_idr { intra_mb(mut e, mx, my, e.f.qp) }
-        else { inter_mb(mut e, mx, my, e.f.qp) }
+        else if e.f.is_idr { intra_mb(mut e, mx, my, qps[mx].to_i32()) }
+        else { inter_mb(mut e, mx, my, qps[mx].to_i32()) }
         finish_mb(mut e, mx, my)
     }
 }

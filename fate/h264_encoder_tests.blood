@@ -116,9 +116,22 @@ priv fn nal_types(bytes: [u8]) -> str {
     s
 }
 
-test "h264 encoder output does not depend on threads, and one IDR picture starts each scene" {
-    // Tall enough for frames to overlap; fast downward motion meets the limit on what a block may reference
-    let frames = scene(160u32, 240u32, 14u64, 20i64, -290i64, 99u64)
+test "h264 encoder output does not depend on threads" {
+    // Tall enough for frames to overlap; the fast motion reaches down to the last rows awaited
+    for dy in [330i64, -290i64] {
+        let frames = scene(48u32, 240u32, 8u64, 20i64, dy, 5u64)
+        let one = bffmpeg.avcodec.h264.encode_annexb(frames, 16i32)?
+        provide { std.tasks.PoolTasks } {
+            for k in 0u64..3u64 {
+                std.test.assert_eq("motion $dy, run $k", bffmpeg.avcodec.h264_enc.encode_annexb_par(frames, 16i32)? == one, true)
+            }
+        }
+        let _ = check_roundtrip("motion $dy", frames, 16i32)?
+    }
+}
+
+test "h264 encoder starts a scene, and a GOP that got too long, with an IDR picture" {
+    let frames = scene(160u32, 240u32, 14u64, 20i64, -30i64, 99u64)
     for t in 9u64..14u64 { // another picture altogether: a patchwork of 12x12 squares
         for y in 0u32..240u32 {
             for x in 0u32..160u32 {
@@ -127,11 +140,6 @@ test "h264 encoder output does not depend on threads, and one IDR picture starts
         }
     }
     let one = bffmpeg.avcodec.h264.encode_annexb(frames, 16i32)?
-    provide { std.tasks.PoolTasks } {
-        for k in 0u64..4u64 {
-            std.test.assert_eq("threads, run $k", bffmpeg.avcodec.h264_enc.encode_annexb_par(frames, 16i32)? == one, true)
-        }
-    }
     std.test.assert_eq("NAL units", nal_types(one.view_of()), "7 8 5 1 1 1 1 1 1 1 1 5 1 1 1 1 ")
     let (short, _) = bffmpeg.avcodec.h264_enc.encode_with_recon(frames, 16i32, true, 4u64)
     std.test.assert_eq("NAL units, short GOPs", nal_types(short.view_of()), "7 8 5 1 1 1 5 1 1 1 5 5 1 1 1 5 ")

@@ -412,8 +412,8 @@ priv fn make_cfg(w: u32, h: u32, crf: i32, fps_num: u32, fps_den: u32, cabac: bo
     // The final level is never below the one the size and frame rate alone ask for
     let vmv = LEVELS[level_index(w, h, fps_num, fps_den, 0u64)][4].to_i32()
     let lossless = crf <= 0i32
-    let qi = if lossless { 0i32 } else { std.num.min(crf + 10i32, 51i32) }
-    let qp = if lossless { 0i32 } else { std.num.min(qi + 3i32, 51i32) }
+    let qi = if lossless { 0i32 } else { std.num.min(crf + 8i32, 51i32) }
+    let qp = if lossless { 0i32 } else { std.num.min(qi + 5i32, 51i32) }
     Cfg { w: w, h: h, qp_i: qi, qp_p: qp, lossless: lossless, cabac: cabac, fps_num: fps_num, fps_den: fps_den, vmv: vmv, max_gop: std.num.max(max_gop, 1u64) }
 }
 

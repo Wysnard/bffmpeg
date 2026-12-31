@@ -148,7 +148,13 @@ pub fn put_mb(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, mut sc: SliceCtx, 
 priv fn finish_mb(mut e: Enc, mx: u64, my: u64) {
     let mbi = my * e.f.mb_w + mx
     e.intra[mbi] = if e.f.mb_type[mbi] >= MB_I16 { 1u8 } else { 0u8 }
-    if !e.cfg.cabac { return }
+    // The QP of a macroblock without mb_qp_delta is the one before it, whatever it was meant to be
+    let t = e.f.mb_type[mbi]
+    if t != MB_I16 && t != MB_PCM && e.f.cbp[mbi] == 0u8 { e.f.mb_qp[mbi] = e.sc.prev_qp.to_u8() }
+    if !e.cfg.cabac {
+        if t != MB_PCM { e.sc.prev_qp = e.f.mb_qp[mbi].to_i32() }
+        return
+    }
     put_mb(mut e.cabac, mut e.sc, e.f, mx, my)
     e.cabac.end_of_slice(mx + 1u64 == e.f.mb_w && my + 1u64 == e.f.mb_h)
 }

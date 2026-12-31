@@ -20,7 +20,7 @@ pub const MAX_GOP: u64 = 250u64
 priv const REF_ROWS: u64 = 3u64
 
 // `novelty` from which a frame counts as the start of a new scene
-priv const CUT_LEVEL: u32 = 232u32
+pub const CUT_LEVEL: u32 = 232u32
 
 // The lines of a frame that became final with one macroblock row, and that row's motion: the vector of the first
 // block of each macroblock
@@ -119,17 +119,23 @@ priv fn import_band(mut e: Enc, b: u64, cell: std.sync.Mutex<Band>, ready: std.s
     e.ref_end = if y1 == e.ph { std.i32.MAX } else { y1.to_i32() }
 }
 
-// Code one frame. `refs` and `ref_ready` belong to the frame before, `out` and `out_ready` to this one: a band and a
+priv fn mean_qp(qps: [u8]) -> i32 {
+    let sum: u64 = qps.len() / 2u64
+    for q in qps { sum += q.to_u64() }
+    (sum / qps.len()).to_i32()
+}
+
+// Code one frame, macroblock i with quantiser qps[i]. `refs` and `ref_ready` belong to the frame before, `out` and `out_ready` to this one: a band and a
 // latch per macroblock row.
 priv fn encode_frame(
-    mut e: Enc, src: [u8], plan: FramePlan, keep_recon: bool
+    mut e: Enc, src: [u8], plan: FramePlan, qps: [u8], keep_recon: bool
     refs: [std.sync.Mutex<Band>], ref_ready: [std.sync.Latch], out: [std.sync.Mutex<Band>], out_ready: [std.sync.Latch]
 ) -> (Vec<u8>, Vec<u8>) {
     let cfg = e.cfg
     let mb_h = e.f.mb_h
     load_source(mut e, src)
     e.f.is_idr = plan.idr
-    e.f.qp = if cfg.lossless { 26i32 } else if plan.idr { cfg.qp_i } else { cfg.qp_p }
+    e.f.qp = mean_qp(qps)
     e.ref_rows = 0u64
     start_slice(mut e)
     for my in 0u64..mb_h {
@@ -137,7 +143,7 @@ priv fn encode_frame(
             let want = std.num.min(my + REF_ROWS + 1u64, mb_h)
             while e.ref_rows < want { let b = e.ref_rows; import_band(mut e, b, refs[b], ref_ready[b]) }
         }
-        analyse_row(mut e, my)
+        analyse_row(mut e, my, qps[(my * e.f.mb_w)..(my * e.f.mb_w + e.f.mb_w)])
         // Row my has been predicted from the unfiltered last line of the row above, which may now be filtered
         if my > 0u64 { finish_row(mut e, my - 1u64) }
         if my > 0u64 && plan.is_ref { export_band(e, my - 1u64, out[my - 1u64], out_ready[my - 1u64]) }
@@ -157,68 +163,13 @@ priv fn encode_frame(
 
 // ---- Frame plan ----
 
-// A quarter-size luma picture, each sample the mean of 4x4
-@overflow(wrap)
-priv fn quarter_luma(src: [u8], w: u64, h: u64) -> Vec<u8> {
-    let qw = w / 4u64
-    let qh = h / 4u64
-    let out: Vec<u8> = Vec.with_capacity<u8>(qw * qh)
-    for y in 0u64..qh {
-        for x in 0u64..qw {
-            let sum: u32 = 8u32
-            for j in 0u64..4u64 {
-                let o = (y * 4u64 + j) * w + x * 4u64
-                sum += src[o].to_u32() + src[o + 1u64].to_u32() + src[o + 2u64].to_u32() + src[o + 3u64].to_u32()
-            }
-            out.push((sum >> 4u32).to_u8())
-        }
-    }
-    out
-}
-
-// How much of a frame's detail the frame before explains, from 0 (all) to 256 (none), on quarter-size pictures.
-// Per 8x8 block: the best match within SPAN samples each way, against the deviation from the block's own mean.
-@overflow(wrap)
-priv fn novelty(cur: [u8], prev: [u8], w: u64, h: u64) -> u32 {
-    let span: i64 = 6i64
-    let inter: u64 = 0u64
-    let intra: u64 = 0u64
-    for by in 0u64..(h / 8u64) {
-        for bx in 0u64..(w / 8u64) {
-            let o = by * 8u64 * w + bx * 8u64
-            let sum: u32 = 32u32
-            for y in 0u64..8u64 { for x in 0u64..8u64 { sum += cur[o + y * w + x].to_u32() } }
-            let mean = (sum >> 6u32).to_i32()
-            let own: i32 = 64i32 // a block without detail says nothing
-            for y in 0u64..8u64 {
-                for x in 0u64..8u64 { own += std.num.max(cur[o + y * w + x].to_i32() - mean, mean - cur[o + y * w + x].to_i32()) }
-            }
-            let best = own
-            for dy in (-span)..=span {
-                let py = (by * 8u64).to_i64() + dy
-                if py < 0i64 || py + 8i64 > h.to_i64() { continue }
-                for dx in (-span)..=span {
-                    let px = (bx * 8u64).to_i64() + dx
-                    if px < 0i64 || px + 8i64 > w.to_i64() { continue }
-                    let s = sad8(cur, o, w, prev, py.to_u64() * w + px.to_u64(), w, 8u64)
-                    if s < best { best = s }
-                }
-            }
-            inter += best.to_u64()
-            intra += own.to_u64()
-        }
-    }
-    if intra == 0u64 { 0u32 } else { (inter * 256u64 / intra).to_u32() }
-}
-
-// Which frames start afresh, given the novelty of each. The first always does; so do all when the coding is lossless.
-priv fn make_plan(fresh: [u32], cfg: Cfg) -> Vec<FramePlan> {
-    let n = fresh.len()
+// Which of the n frames start afresh. The first always does; so do all when the coding is lossless.
+priv fn make_plan(look: [LookFrame], n: u64, cfg: Cfg) -> Vec<FramePlan> {
     let plan: Vec<FramePlan> = Vec.with_capacity<FramePlan>(n)
     let since: u64 = 0u64
     let idrs: u32 = 0u32
     for i in 0u64..n {
-        let idr = i == 0u64 || cfg.lossless || since >= cfg.max_gop || fresh[i] >= CUT_LEVEL
+        let idr = i == 0u64 || cfg.lossless || since >= cfg.max_gop || look[i].novelty >= CUT_LEVEL
         if idr {
             since = 0u64
             if i > 0u64 { plan[i - 1u64].is_ref = false }
@@ -231,6 +182,17 @@ priv fn make_plan(fresh: [u32], cfg: Cfg) -> Vec<FramePlan> {
     plan
 }
 
+priv fn plan_qps(look: [LookFrame], plan: [FramePlan], cfg: Cfg) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    if cfg.lossless {
+        for _ in plan { out.push(Vec.filled<u8>(mb_cols(cfg) * mb_rows(cfg), 26u8)) } // unused by PCM, but in the slice header
+        return out
+    }
+    let tree = tree_offsets(look, plan, mb_cols(cfg), mb_rows(cfg))
+    for i in 0u64..look.len() { out.push(qp_map(cfg, plan[i].idr, look[i], tree[i].view_of())) }
+    out
+}
+
 // ---- Driver ----
 
 // What all workers share
@@ -240,6 +202,7 @@ priv struct Jobs {
     cfg: Cfg
     keep_recon: bool
     plan: [FramePlan]
+    qps: [Vec<u8>] // per frame and macroblock
     bands: [std.sync.Mutex<Band>] // per frame and macroblock row
     ready: [std.sync.Latch]       // likewise
 }
@@ -254,30 +217,31 @@ priv fn work(jobs: Jobs, next: std.sync.Atomic<u64>, mut done: Vec<Coded>) {
         let at = i * mb_h
         let from = if i > 0u64 { at - mb_h } else { 0u64 }
         let (bytes, recon) = encode_frame(
-            mut e, jobs.yuv[i].data.view_of(), jobs.plan[i], jobs.keep_recon
+            mut e, jobs.yuv[i].data.view_of(), jobs.plan[i], jobs.qps[i].view_of(), jobs.keep_recon
             jobs.bands[from..(from + mb_h)], jobs.ready[from..(from + mb_h)], jobs.bands[at..(at + mb_h)], jobs.ready[at..(at + mb_h)]
         )
         done.push(Coded { at: i, bytes: bytes, recon: recon })
     }
 }
 
-priv fn small_luma(f: bffmpeg.avutil.frame.VideoFrame) -> Vec<u8> { quarter_luma(f.data.view_of(), f.width.to_u64(), f.height.to_u64()) }
-
-priv fn novelty_at(small: [Vec<u8>], i: u64, cfg: Cfg) -> u32 {
-    if i == 0u64 { 256u32 } else { novelty(small[i].view_of(), small[i - 1u64].view_of(), cfg.w.to_u64() / 4u64, cfg.h.to_u64() / 4u64) }
+priv fn look_of(yuv: [bffmpeg.avutil.frame.VideoFrame], half: [Vec<u8>], i: u64, cfg: Cfg) -> LookFrame {
+    look_at(yuv[i], half[i].view_of(), half[if i > 0u64 { i - 1u64 } else { 0u64 }].view_of(), i == 0u64, mb_cols(cfg), mb_rows(cfg))
 }
+
+priv fn mb_cols(cfg: Cfg) -> u64 { ((cfg.w + 15u32) / 16u32).to_u64() }
 
 priv fn mb_rows(cfg: Cfg) -> u64 { ((cfg.h + 15u32) / 16u32).to_u64() }
 
 priv fn encode_all(yuv: [bffmpeg.avutil.frame.VideoFrame], cfg: Cfg, keep_recon: bool) -> Vec<Coded> {
     let n = yuv.len()
-    let fresh = Vec.filled<u32>(n, 0u32)
+    let look: Vec<LookFrame> = []
     if !cfg.lossless {
-        let small: Vec<Vec<u8>> = []
-        for i in 0u64..n { small.push(small_luma(yuv[i])) }
-        for i in 0u64..n { fresh[i] = novelty_at(small.view_of(), i, cfg) }
+        let half: Vec<Vec<u8>> = []
+        for i in 0u64..n { half.push(half_luma(yuv[i])) }
+        for i in 0u64..n { look.push(look_of(yuv, half.view_of(), i, cfg)) }
     }
-    let plan = make_plan(fresh.view_of(), cfg)
+    let plan = make_plan(look.view_of(), n, cfg)
+    let qps = plan_qps(look.view_of(), plan.view_of(), cfg)
     let bands = Vec.new_linear<std.sync.Mutex<Band>>()
     defer bands.drain_with({ move m => let _ = std.sync.Mutex.into_inner(move m) })
     let ready: Vec<std.sync.Latch> = Vec.with_capacity<std.sync.Latch>(n * mb_rows(cfg))
@@ -286,7 +250,7 @@ priv fn encode_all(yuv: [bffmpeg.avutil.frame.VideoFrame], cfg: Cfg, keep_recon:
         ready.push(std.sync.Latch.new(1u64))
     }
     let done: Vec<Coded> = []
-    work(Jobs { yuv: yuv, cfg: cfg, keep_recon: keep_recon, plan: plan.view_of(), bands: bands.view_linear(), ready: ready.view_of() }, std.sync.Atomic.new<u64>(0u64), mut done)
+    work(Jobs { yuv: yuv, cfg: cfg, keep_recon: keep_recon, plan: plan.view_of(), qps: qps.view_of(), bands: bands.view_linear(), ready: ready.view_of() }, std.sync.Atomic.new<u64>(0u64), mut done)
     done
 }
 
@@ -295,13 +259,15 @@ priv fn encode_all_par(yuv: [bffmpeg.avutil.frame.VideoFrame], cfg: Cfg) -> Vec<
     let n = yuv.len()
     let workers = std.num.min(std.tasks.Tasks.width(), n)
     if workers <= 1u64 { return encode_all(yuv, cfg, false) }
-    let fresh = Vec.filled<u32>(n, 0u32)
+    let look: Vec<LookFrame> = []
     if !cfg.lossless {
-        let small = std.tasks.par_map<bffmpeg.avutil.frame.VideoFrame, Vec<u8>>(yuv, { f => small_luma(f) })
-        let views = small.view_of()
-        std.tasks.par_for_chunks_mut<u32>(mut fresh.items.slice_mut(0u64, n), 1u64, { i, mut slot => slot[0] = novelty_at(views, i, cfg) })
+        let half = std.tasks.par_map<bffmpeg.avutil.frame.VideoFrame, Vec<u8>>(yuv, { f => half_luma(f) })
+        for _ in 0u64..n { look.push(LookFrame { mbs: [], novelty: 0u32 }) }
+        let halves = half.view_of()
+        std.tasks.par_for_chunks_mut<LookFrame>(mut look.items.slice_mut(0u64, n), 1u64, { i, mut slot => slot[0] = look_of(yuv, halves, i, cfg) })
     }
-    let plan = make_plan(fresh.view_of(), cfg)
+    let plan = make_plan(look.view_of(), n, cfg)
+    let qps = plan_qps(look.view_of(), plan.view_of(), cfg)
     let bands = Vec.new_linear<std.sync.Mutex<Band>>()
     defer bands.drain_with({ move m => let _ = std.sync.Mutex.into_inner(move m) })
     let ready: Vec<std.sync.Latch> = Vec.with_capacity<std.sync.Latch>(n * mb_rows(cfg))
@@ -312,7 +278,7 @@ priv fn encode_all_par(yuv: [bffmpeg.avutil.frame.VideoFrame], cfg: Cfg) -> Vec<
     let parts: Vec<Vec<Coded>> = []
     for _ in 0u64..workers { parts.push([]) }
     let next = std.sync.Atomic.new<u64>(0u64)
-    let jobs = Jobs { yuv: yuv, cfg: cfg, keep_recon: false, plan: plan.view_of(), bands: bands.view_linear(), ready: ready.view_of() }
+    let jobs = Jobs { yuv: yuv, cfg: cfg, keep_recon: false, plan: plan.view_of(), qps: qps.view_of(), bands: bands.view_linear(), ready: ready.view_of() }
     std.tasks.par_for_chunks_mut<Vec<Coded>>(mut parts.items.slice_mut(0u64, workers), 1u64, { _, mut slot => work(jobs, next, mut slot[0]) })
     let all: Vec<Coded> = Vec.with_capacity<Coded>(n)
     for _ in 0u64..n { all.push(Coded { at: 0u64, bytes: [], recon: [] }) }
