@@ -4977,6 +4977,42 @@ priv fn mp4_decode_audio(
 ) needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
     let st = mp4_audio_stream_new(mp4, track, opts)?
     let pcm = std.bytes.Bytes.new()
+    let is_wav = out_fmt == "wav"
+    if (is_wav || out_fmt == "s16le") && !is_stdout_path(opts.output_path) && should_use_atomic_tmp(opts.output_path) {
+        // Uncompressed output is written as it is decoded; the header gets its sizes at the end.
+        let out_fd = std.sys.Fs.open(opts.output_path, std.sys.OpenHow.Truncate) catch {
+            std.sys.IoError { kind: io_kind, .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "cannot write output '${opts.output_path}': $io_kind" }
+        }
+        defer std.sys.Fs.close_quiet(move out_fd)
+        let hdr = std.bytes.Bytes.with_capacity(64u64)
+        if is_wav {
+            bffmpeg.avformat.wav.write_header(mut hdr, 1u16, st.channels, st.rate, 16u16, 0u32, 0u32)
+            std.sys.Fs.write_all(out_fd, hdr.view_of())?
+        }
+        let total: u64 = 0u64
+        loop {
+            check_signal_interrupted(sig_w)?
+            let more = mp4_audio_next(mut st, fd, mp4.tracks[track], opts, mut pcm)?
+            if pcm.len() >= CHUNK_BYTES || (!more && pcm.len() > 0u64) {
+                std.sys.Fs.write_all(out_fd, pcm.view_of())?
+                total += pcm.len()
+                pcm.clear()
+            }
+            if !more { break }
+        }
+        if st.decoded == 0u64 && mp4.tracks[track].samples.len() > 0u64 {
+            fail bffmpeg.avutil.error.AvError.BadHeader { msg: "no audio frame could be decoded from '${opts.input_path}'" }
+        }
+        if total == 0u64 { mp4_warn_empty(opts) }
+        if is_wav {
+            hdr.clear()
+            // RIFF sizes are 32-bit; readers take the maximum as "until the end of the file".
+            let size = if total > 4294967200u64 { 4294967200u32 } else { total.to_u32() }
+            bffmpeg.avformat.wav.write_header(mut hdr, 1u16, st.channels, st.rate, 16u16, size, 0u32)
+            let _ = std.sys.Fs.write_at(out_fd, 0u64, hdr.view_of())?
+        }
+        return
+    }
     while mp4_audio_next(mut st, fd, mp4.tracks[track], opts, mut pcm)? { check_signal_interrupted(sig_w)? }
     if st.decoded == 0u64 && mp4.tracks[track].samples.len() > 0u64 {
         fail bffmpeg.avutil.error.AvError.BadHeader { msg: "no audio frame could be decoded from '${opts.input_path}'" }
