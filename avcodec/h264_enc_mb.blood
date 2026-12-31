@@ -384,13 +384,15 @@ priv fn code_i16(mut e: Enc, mx: u64, my: u64, qp: i32) -> i32 {
     choose_chroma(mut e, mx, my, qp)
     code_luma_i16(mut e.cur, e.fenc.view_of(), qp)
     code_chroma(Rate { cabac: e.cfg.cabac, state: e.cabac.state, flags: e.flags.t, dc: e.sc.dc.view_of() }, e.f, mut e.cur, e.fenc.view_of(), mx, my, qp, true)
+    let dist = mb_ssd(e.fenc.view_of(), e.cur)
     let bits = if e.cfg.cabac {
         record_intra(mut e, mx, my, MB_I16, qp)
-        count_mb(mut e, mx, my)
+        e.cur.level_bits = -1i32
+        count_mb(mut e, mx, my, bits_to_lose(e.best_j, dist, qp))
     } else {
         ((i16_type_bits(e.f.is_idr, e.cur.i16_mode, e.cur.cbp) + ue_bits(e.cur.chroma_mode.to_u32())) << 8i32) + residual_bits(rate_of(e), e.f, e.cur, mx, my, MB_I16)
     }
-    mb_ssd(e.fenc.view_of(), e.cur) + rate_cost(bits, qp)
+    dist + rate_cost(bits, qp)
 }
 
 // Has Intra4x4 mode m the neighbours it reads?
@@ -540,7 +542,9 @@ priv fn consider_intra(mut e: Enc, mx: u64, my: u64, qp: i32) {
     let j = j4 + fixed
     if e.cfg.cabac {
         record_intra(mut e, mx, my, MB_I4, qp)
-        j = mb_ssd(e.fenc.view_of(), e.cur) + rate_cost(count_mb(mut e, mx, my), qp)
+        let dist = mb_ssd(e.fenc.view_of(), e.cur)
+        e.cur.level_bits = -1i32
+        j = dist + rate_cost(count_mb(mut e, mx, my, bits_to_lose(e.best_j, dist, qp)), qp)
     }
     let _ = consider(mut e, MB_I4, j)
 }
@@ -719,6 +723,7 @@ priv fn same_motion(a: [(i32, i32); 4], b: [(i32, i32); 4]) -> bool {
 
 // Code the residual of the inter prediction in e.cur
 priv fn code_residual(mut e: Enc, mx: u64, my: u64, qp: i32) {
+    e.cur.level_bits = -1i32
     code_luma_inter(Rate { cabac: e.cfg.cabac, state: e.cabac.state, flags: e.flags.t, dc: e.sc.dc.view_of() }, e.f, mut e.cur, e.fenc.view_of(), mx, my, qp)
     code_chroma(Rate { cabac: e.cfg.cabac, state: e.cabac.state, flags: e.flags.t, dc: e.sc.dc.view_of() }, e.f, mut e.cur, e.fenc.view_of(), mx, my, qp, false)
 }
@@ -750,7 +755,8 @@ priv fn try_inter(mut e: Enc, mx: u64, my: u64, t: u8, m: PartMotion, qp: i32) {
     let _ = consider(mut e, t, j)
 }
 
-// Cost J of the macroblock coded in e.cur, split as t says with the vector differences of m
+// Cost J of the macroblock coded in e.cur, split as t says with the vector differences of m, or some cost not below e.best_j when
+// it is no better than that
 priv fn inter_cost(mut e: Enc, mx: u64, my: u64, t: u8, m: PartMotion, qp: i32) -> i32 {
     e.cur.mvd = m.mvd
     let bits = 1i32 + part_type_bits(t) // skip run and type
@@ -759,13 +765,16 @@ priv fn inter_cost(mut e: Enc, mx: u64, my: u64, t: u8, m: PartMotion, qp: i32) 
         let q = part_quad(t, i)
         bits += se_bits(m.mvd[q].0) + se_bits(m.mvd[q].1)
     }
+    let dist = mb_ssd(e.fenc.view_of(), e.cur)
     if e.cfg.cabac {
+        let limit = bits_to_lose(e.best_j, dist, qp)
+        if limit == 0i32 { return std.i32.MAX }
         record_inter(mut e, mx, my, t, qp)
-        bits = count_mb(mut e, mx, my)
+        bits = count_mb(mut e, mx, my, limit)
     } else {
         bits = (bits << 8i32) + residual_bits(rate_of(e), e.f, e.cur, mx, my, t)
     }
-    mb_ssd(e.fenc.view_of(), e.cur) + rate_cost(bits, qp)
+    dist + rate_cost(bits, qp)
 }
 
 priv fn inter_mb(mut e: Enc, feed: Feed, mx: u64, my: u64, qp: i32) {

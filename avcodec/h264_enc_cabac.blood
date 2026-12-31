@@ -138,6 +138,7 @@ pub struct CabacEnc {
     pub out: Vec<u8>
     pub counting: bool
     pub cost: i32
+    pub limit: i32 // the caller loses interest when `cost` gets here; for its own use
     // codILow with its 10-bit window at the bottom, `queued` finished bits above it, and a possible carry
     // above those. -1 stands for the first bit, which is always 0 and never sent (firstBitFlag).
     priv low: u32
@@ -151,7 +152,7 @@ pub struct CabacEnc {
 
 /// An encoder with an empty output. Call `init_contexts` before coding.
 pub fn CabacEnc.new() -> CabacEnc {
-    CabacEnc { out: [], counting: false, cost: 0, low: 0, range: 510, queued: -1, held_ff: 0, state: [0u8; 1024] }
+    CabacEnc { out: [], counting: false, cost: 0, limit: 0x7fffffff, low: 0, range: 510, queued: -1, held_ff: 0, state: [0u8; 1024] }
 }
 
 /// Sets all contexts for the start of a slice (9.3.1.1). `slice_qp` is SliceQPY, i.e. 26 + pic_init_qp_minus26 +

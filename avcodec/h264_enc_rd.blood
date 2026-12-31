@@ -29,6 +29,15 @@ priv fn rate_cost(bits: i32, qp: i32) -> i32 {
     ((l * l * bits.to_i64() * 217i64 + 8388608i64) >> 24i64).to_i32()
 }
 
+// The fewest bits / 256 with which a distortion of `dist` gives a cost of `best` or more
+@overflow(wrap)
+priv fn bits_to_lose(best: i32, dist: i32, qp: i32) -> i32 {
+    if dist >= best { return 0i32 }
+    let l = LAMBDA16[qp.to_u64()].to_i64()
+    let need = ((best - dist).to_i64() << 24i64) - 8388608i64
+    std.num.min((need + l * l * 217i64 - 1i64) / (l * l * 217i64), 2147483647i64).to_i32()
+}
+
 priv fn mb_ssd(fenc: [u8], b: MbBuf) -> i32 {
     ssd(fenc, 0u64, 16u64, b.y.view_of(), YO, YS, 16u64, 16u64) + chroma_ssd(fenc, b)
 }

@@ -113,6 +113,7 @@ pub struct MbBuf {
     pub i4_mode: [u8; 16] // blkIdx order
     pub mv: [(i32, i32); 4] // per 8x8 quadrant
     pub mvd: [(i32, i32); 4]
+    pub level_bits: i32 // what mb_qp_delta and the levels take by count_mb, -1 before it is known
 }
 
 pub const YO: u64 = 36u64
@@ -180,7 +181,7 @@ priv fn mbbuf_new() -> MbBuf {
     MbBuf {
         y: Vec.filled<u8>(YS * 17u64, 128u8), u: Vec.filled<u8>(CHROMA_BUF, 128u8), v: Vec.filled<u8>(CHROMA_BUF, 128u8)
         coef: Vec.filled<i16>(MB_COEFS, 0i16), nz: [0u8; 24], cbp: 0u8, i16_mode: 0u8, chroma_mode: 0u8, i4_mode: [2u8; 16]
-        mv: [(0i32, 0i32); 4], mvd: [(0i32, 0i32); 4]
+        mv: [(0i32, 0i32); 4], mvd: [(0i32, 0i32); 4], level_bits: -1i32
     }
 }
 
