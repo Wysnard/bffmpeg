@@ -1224,32 +1224,27 @@ pub fn run_h264_source(opts: bffmpeg.cli.args.CliOptions, out_fmt: str) needs { 
                 return
             }
         }
-        let dec = bffmpeg.avcodec.h264_dec.h264_decoder_new()
+        let reader = bffmpeg.avcodec.h264_dec.h264_reader_new(nalus)
         let sink = video_sink_new(out_fmt, 25i64, 1i64, opts)?
         let fd_opt = video_sink_open_fd(sink)?
         defer video_sink_close_fd(move fd_opt)
-        let batch: Vec<bffmpeg.avutil.frame.VideoFrame> = []
-        for k in 0u64..nalus.len() {
-            bffmpeg.avcodec.h264_dec.h264_feed_nalu(mut dec, nalus[k])
-            bffmpeg.avcodec.h264_dec.h264_take_frames(mut dec, mut batch)
-            for bi in 0u64..batch.len() {
-                if opts.max_frames >= 0i64 && sink.emitted.to_i64() >= opts.max_frames { break }
-                video_sink_push(mut sink, fd_opt, batch[bi])?
-            }
-            batch.clear()
-            if opts.max_frames >= 0i64 && sink.emitted.to_i64() >= opts.max_frames { break }
-        }
-        if opts.max_frames < 0i64 || sink.emitted.to_i64() < opts.max_frames {
-            let tail = bffmpeg.avcodec.h264_dec.h264_decoder_flush(mut dec)
-            for bi in 0u64..tail.len() {
-                if opts.max_frames >= 0i64 && sink.emitted.to_i64() >= opts.max_frames { break }
-                video_sink_push(mut sink, fd_opt, tail[bi])?
-            }
+        loop {
+            let left = if opts.max_frames < 0i64 { std.u64.MAX } else { std.num.max(opts.max_frames - sink.emitted.to_i64(), 0i64).to_u64() }
+            if left == 0u64 { break }
+            let batch = bffmpeg.avcodec.h264_dec.h264_reader_next(mut reader, left)
+            if batch.len() == 0u64 { break }
+            for bi in 0u64..std.num.min(batch.len(), left) { video_sink_push(mut sink, fd_opt, batch[bi])? }
         }
         video_sink_finish(mut sink)?
         return
     }
-    let frames = bffmpeg.avcodec.h264.decode_annexb(raw.view_of())?
+    let reader = bffmpeg.avcodec.h264_dec.h264_reader_new(bffmpeg.avcodec.h264.split_annexb_nalus(raw.view_of()))
+    let frames: Vec<bffmpeg.avutil.frame.VideoFrame> = []
+    loop {
+        let batch = bffmpeg.avcodec.h264_dec.h264_reader_next(mut reader, std.u64.MAX)
+        if batch.len() == 0u64 { break }
+        for f in move batch { frames.push(f) }
+    }
     emit_video_frames(frames, 25i64, 1i64, out_fmt, opts)?
 }
 
