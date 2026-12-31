@@ -1047,6 +1047,8 @@ pub struct VideoSinkState {
     pub stream_w: u32
     pub stream_h: u32
     pub emitted: u64
+    pub use_frame_pts: bool // hash lines carry frame.pts instead of the running frame count
+    pub allow_empty: bool   // zero frames is a valid (header-only) output
     pub crc: u32
     pub md5_st: bffmpeg.avutil.md5.Md5
     pub text_out: std.bytes.Bytes
@@ -1079,6 +1081,8 @@ pub fn video_sink_new(
         stream_w: 0u32
         stream_h: 0u32
         emitted: 0u64
+        use_frame_pts: false
+        allow_empty: false
         crc: 1u32
         md5_st: bffmpeg.avutil.md5.new()
         text_out: std.bytes.Bytes.with_capacity(2048u64)
@@ -1100,6 +1104,37 @@ pub fn video_sink_close_fd(move fd_opt: Option<std.os.Fd>) needs { std.sys.Fs } 
     }
 }
 
+// Writes the stream header. Normally the first pushed frame does this.
+pub fn video_sink_start(
+    mut s: VideoSinkState
+    fd_opt: Option<std.os.Fd>
+    width: u32
+    height: u32
+    fmt: bffmpeg.avutil.frame.PixFmt
+) needs { std.sys.Fs, std.sys.Stdio } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    s.started = true
+    s.stream_w = width
+    s.stream_h = height
+    if s.out_fmt == "y4m" || s.out_fmt == "yuv4mpegpipe" {
+        let hdr = std.bytes.Bytes.with_capacity(64u64)
+        bffmpeg.avformat.y4m.write_header(mut hdr, width, height, s.fps_num, s.fps_den, 1i64, 1i64, 'p', fmt)?
+        if fd_opt is .Some(fd) {
+            std.sys.Fs.write_all(fd, hdr.view_of())?
+        } else {
+            std.sys.Stdio.write_out(hdr.view_of())?
+        }
+    } else if s.out_fmt == "framemd5" || s.out_fmt == "framecrc" {
+        let hk = if s.out_fmt == "framemd5" {
+            bffmpeg.avformat.hash_muxer.FrameHashKind.FrameMd5
+        } else {
+            bffmpeg.avformat.hash_muxer.FrameHashKind.FrameCrc
+        }
+        bffmpeg.avformat.hash_muxer.write_framehash_video_header(
+            mut s.text_out, hk, s.bitexact, s.fps_den, s.fps_num, "rawvideo", width, height, 1i64, 1i64
+        )
+    }
+}
+
 pub fn video_sink_push(
     mut s: VideoSinkState
     fd_opt: Option<std.os.Fd>
@@ -1114,29 +1149,7 @@ pub fn video_sink_push(
     } else {
         frame_in
     }
-    if !s.started {
-        s.started = true
-        s.stream_w = f.width
-        s.stream_h = f.height
-        if s.out_fmt == "y4m" || s.out_fmt == "yuv4mpegpipe" {
-            let hdr = std.bytes.Bytes.with_capacity(64u64)
-            bffmpeg.avformat.y4m.write_header(mut hdr, f.width, f.height, s.fps_num, s.fps_den, 1i64, 1i64, 'p', f.fmt)?
-            if fd_opt is .Some(fd) {
-                std.sys.Fs.write_all(fd, hdr.view_of())?
-            } else {
-                std.sys.Stdio.write_out(hdr.view_of())?
-            }
-        } else if s.out_fmt == "framemd5" || s.out_fmt == "framecrc" {
-            let hk = if s.out_fmt == "framemd5" {
-                bffmpeg.avformat.hash_muxer.FrameHashKind.FrameMd5
-            } else {
-                bffmpeg.avformat.hash_muxer.FrameHashKind.FrameCrc
-            }
-            bffmpeg.avformat.hash_muxer.write_framehash_video_header(
-                mut s.text_out, hk, s.bitexact, s.fps_den, s.fps_num, "rawvideo", f.width, f.height, 1i64, 1i64
-            )
-        }
-    }
+    if !s.started { video_sink_start(mut s, fd_opt, f.width, f.height, f.fmt)? }
     let final_f = if f.width != s.stream_w || f.height != s.stream_h {
         bffmpeg.swscale.scale.scale_frame_sws_bicubic(f, s.stream_w, s.stream_h)?
     } else {
@@ -1146,6 +1159,7 @@ pub fn video_sink_push(
         s.emitted += 1u64
         return
     }
+    let pts = if s.use_frame_pts { frame_in.pts } else { s.emitted.to_i64() }
     if s.out_fmt == "y4m" || s.out_fmt == "yuv4mpegpipe" {
         if fd_opt is .Some(fd) {
             std.sys.Fs.write_all(fd, b"FRAME\n")?
@@ -1165,15 +1179,15 @@ pub fn video_sink_push(
     } else if s.out_fmt == "md5" {
         bffmpeg.avutil.md5.update(mut s.md5_st, final_f.data.view_of())
     } else if s.out_fmt == "framemd5" {
-        bffmpeg.avformat.hash_muxer.write_framemd5_packet(mut s.text_out, 0u64, s.emitted.to_i64(), s.emitted.to_i64(), 1i64, final_f.data.view_of())
+        bffmpeg.avformat.hash_muxer.write_framemd5_packet(mut s.text_out, 0u64, pts, pts, 1i64, final_f.data.view_of())
     } else if s.out_fmt == "framecrc" {
-        bffmpeg.avformat.hash_muxer.write_framecrc_packet(mut s.text_out, 0u64, s.emitted.to_i64(), s.emitted.to_i64(), 1i64, final_f.data.view_of())
+        bffmpeg.avformat.hash_muxer.write_framecrc_packet(mut s.text_out, 0u64, pts, pts, 1i64, final_f.data.view_of())
     }
     s.emitted += 1u64
 }
 
 pub fn video_sink_finish(mut s: VideoSinkState) needs { std.sys.Fs, std.sys.Stdio } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
-    if s.emitted == 0u64 {
+    if s.emitted == 0u64 && !s.allow_empty {
         fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "no video frames to output" }
     }
     if s.out_fmt == "framemd5" || s.out_fmt == "framecrc" {
@@ -1187,13 +1201,13 @@ pub fn video_sink_finish(mut s: VideoSinkState) needs { std.sys.Fs, std.sys.Stdi
         b.push_str("CRC=0x")
         bffmpeg.avutil.adler32.push_hex8(mut b, s.crc)
         b.push_byte('\n')
-        std.sys.Stdio.write_out(b.view_of())?
+        if s.to_stdout { std.sys.Stdio.write_out(b.view_of())? } else { write_all_file(s.out_path, b.view_of())? }
     } else if s.out_fmt == "md5" {
         let b = std.bytes.Bytes.with_capacity(48u64)
         b.push_str("MD5=")
         bffmpeg.avutil.md5.push_hex(mut b, bffmpeg.avutil.md5.finish(mut s.md5_st))
         b.push_byte('\n')
-        std.sys.Stdio.write_out(b.view_of())?
+        if s.to_stdout { std.sys.Stdio.write_out(b.view_of())? } else { write_all_file(s.out_path, b.view_of())? }
     }
 }
 
@@ -1489,6 +1503,19 @@ pub fn emit_video_frames(
     out_fmt: str
     opts: bffmpeg.cli.args.CliOptions
 ) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    emit_video_frames_at(frames, in_fps_num, in_fps_den, out_fmt, opts, false)?
+}
+
+// Same as `emit_video_frames`. With `use_pts`, Matroska packets are timed by each frame's pts (counted in
+// frame intervals, so gaps survive) instead of by its position.
+pub fn emit_video_frames_at(
+    frames: Vec<bffmpeg.avutil.frame.VideoFrame>
+    in_fps_num: i64
+    in_fps_den: i64
+    out_fmt: str
+    opts: bffmpeg.cli.args.CliOptions
+    use_pts: bool
+) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
     if frames.len() == 0u64 {
         fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "no video frames to output" }
     }
@@ -1544,7 +1571,8 @@ pub fn emit_video_frames(
                     let mpkts: Vec<bffmpeg.avformat.mkv.MkvPacket> = []
                     let kf_step: u64 = if !is_av1 && opts.crf <= 0i32 { 1u64 } else { 15u64 }
                     for i in 0u64..pkts.len() {
-                        let pts_ns = ((i * out_fps.den.to_u64() * 1000000000u64) / out_fps.num.to_u64()).to_i64()
+                        let at = if use_pts { frames[i].pts.to_u64() } else { i }
+                        let pts_ns = ((at * out_fps.den.to_u64() * 1000000000u64) / out_fps.num.to_u64()).to_i64()
                         mpkts.push(bffmpeg.avformat.mkv.MkvPacket { track_number: 1u64, pts_ns, duration_ns: 0u64, is_keyframe: (i % kf_step) == 0u64, data: pkts[i].clone() })
                     }
                     let webm_bytes = bffmpeg.avformat.mkv.mux_mkv("webm", [t], mpkts)
@@ -1574,7 +1602,7 @@ pub fn emit_video_frames(
             width: frames[i].width
             height: frames[i].height
             fmt: frames[i].fmt
-            pts: emitted.to_i64()
+            pts: frames[i].pts
             data: frames[i].data.clone()
         }
         let filtered = if filters.len() > 0u64 { bffmpeg.avfilter.video.apply_chain(filters, move base)? } else { base }
@@ -1594,7 +1622,7 @@ pub fn emit_video_frames(
                 width: final_f.width
                 height: final_f.height
                 fmt: final_f.fmt
-                pts: emitted.to_i64()
+                pts: if use_pts { frames[i].pts } else { emitted.to_i64() }
                 data: final_f.data.clone()
             })
             emitted += 1u64
@@ -1675,7 +1703,8 @@ pub fn emit_video_frames(
             let mpkts: Vec<bffmpeg.avformat.mkv.MkvPacket> = []
             let kf_step: u64 = if !is_av1 && opts.crf <= 0i32 { 1u64 } else { 15u64 }
             for i in 0u64..pkts.len() {
-                let pts_ns = ((i * out_fps.den.to_u64() * 1000000000u64) / out_fps.num.to_u64()).to_i64()
+                let at = if use_pts { out_frames[i].pts.to_u64() } else { i }
+                let pts_ns = ((at * out_fps.den.to_u64() * 1000000000u64) / out_fps.num.to_u64()).to_i64()
                 mpkts.push(bffmpeg.avformat.mkv.MkvPacket { track_number: 1u64, pts_ns, duration_ns: 0u64, is_keyframe: (i % kf_step) == 0u64, data: pkts[i].clone() })
             }
             let webm_bytes = bffmpeg.avformat.mkv.mux_mkv("webm", [t], mpkts)
@@ -1772,7 +1801,8 @@ pub fn emit_video_frames(
             let enc = bffmpeg.avcodec.ffv1_v1.make_v1_encoder(opts.ffv1_level.to_u32(), f0_w, f0_h, f0_fmt)?
             for i in 0u64..out_frames.len() {
                 let p = bffmpeg.avcodec.ffv1_v1.encode_v1_frame(enc, out_frames[i].data.view_of())?
-                let pts_ns = ((i * out_fps.den.to_u64() * 1000000000u64) / out_fps.num.to_u64()).to_i64()
+                let at = if use_pts { out_frames[i].pts.to_u64() } else { i }
+                let pts_ns = ((at * out_fps.den.to_u64() * 1000000000u64) / out_fps.num.to_u64()).to_i64()
                 pkts.push(bffmpeg.avformat.mkv.MkvPacket { track_number: 1u64, pts_ns, duration_ns: 0u64, is_keyframe: true, data: p })
             }
         } else {
@@ -1782,7 +1812,8 @@ pub fn emit_video_frames(
                 let p = enc.encode(out_frames[i].data.view_of()) catch {
                     e => fail bffmpeg.avutil.error.AvError.BadHeader { msg: "MKV FFV1 encode: $e" }
                 }
-                let pts_ns = ((i * out_fps.den.to_u64() * 1000000000u64) / out_fps.num.to_u64()).to_i64()
+                let at = if use_pts { out_frames[i].pts.to_u64() } else { i }
+                let pts_ns = ((at * out_fps.den.to_u64() * 1000000000u64) / out_fps.num.to_u64()).to_i64()
                 pkts.push(bffmpeg.avformat.mkv.MkvPacket { track_number: 1u64, pts_ns, duration_ns: 0u64, is_keyframe: true, data: p })
             }
         }
