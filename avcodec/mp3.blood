@@ -2340,6 +2340,9 @@ priv fn mp3_refine(spec: [f64], thr: [f64], shaped: [f64], shape: Mp3Shape, gain
 priv const MP3_REFINE_PULL: f64 = 0.6f64
 priv const MP3_REFINE_ROUNDS: u64 = 4u64
 
+// Noise this many steps (1.13 dB each) under the thresholds is as good as none: save the bits for later frames.
+priv const MP3_LEVEL_FLOOR: f64 = -32.0f64
+// How far a frame moves from the level it could afford alone towards the usual level.
 priv const MP3_RESERVOIR_PULL: f64 = 0.5f64
 
 // Choose the scalefactors of a frame's granules and apply them to `p75`. With `share`, both granules of a
@@ -2586,10 +2589,11 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
                 let loudest = 0.0f64
                 for g in 0u64..gr_count { loudest = std.f64.max(loudest, max_abs[g]) }
                 if loudest > 1e-6f64 {
-                    if !have_noise { usual_noise = common }
+                    let noise = std.f64.max(common, MP3_LEVEL_FLOOR)
+                    if !have_noise { usual_noise = noise }
                     have_noise = true
-                    let goal = common - MP3_RESERVOIR_PULL * (common - usual_noise)
-                    usual_noise += 0.05f64 * (common - usual_noise)
+                    let goal = noise - MP3_RESERVOIR_PULL * (noise - usual_noise)
+                    usual_noise += 0.05f64 * (noise - usual_noise)
                     let wish: u64 = 0u64
                     for g in 0u64..gr_count {
                         wish += mp3_shaped_bits(shaped[g].view_of(), max_abs[g], shapes[g], goal, kind[g], rate, huff, mut q_buf.items.slice_mut(0u64, 576u64))
