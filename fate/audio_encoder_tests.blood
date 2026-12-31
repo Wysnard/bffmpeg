@@ -238,3 +238,26 @@ test "opus feeds tones that stand out of their band neighbourhood" {
         assert opus_snr(out.view_of(), 1u64, 96000u32)? > 34.0f64
     }
 }
+
+test "mp3 bit reservoir stays decodable across chunks, rates and loud noise" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 200 frames span two independently coded chunks; bursts make the reservoir fill and drain
+        for sr in [44100u32, 16000u32] {
+            let spf: u64 = if sr == 44100u32 { 1152u64 } else { 576u64 }
+            let src = std.bytes.Bytes.with_capacity(spf * 400u64)
+            let seed: u64 = 7u64
+            for i in 0u64..(spf * 200u64) {
+                seed = (seed * 1103515245u64 + 12345u64) & 0x7fffffffu64
+                let noise = (seed >> 15u64).to_i32() - 32768i32
+                let v = if i % 9000u64 < 3000u64 { noise } else { noise / 64i32 }
+                src.push_u16_le((if v < 0i32 { v + 65536i32 } else { v }).to_u16())
+            }
+            for kbps in [32u32, 128u32, 320u32] {
+                let mp3 = bffmpeg.avcodec.mp3.encode_mp3_file(src.view_of(), sr, 1u16, kbps * 1000u32)?
+                let (pcm, _, _) = bffmpeg.avcodec.mp3.decode_mp3_file(mp3.view_of())?
+                assert pcm.len() == src.len()
+                assert snr_db(src.view_of(), pcm.view_of(), 1u64, 0u64) > (if kbps == 32u32 { 1.0f64 } else { 6.0f64 })
+            }
+        }
+    }
+}

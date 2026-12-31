@@ -1834,11 +1834,22 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
                 }
             }
 
+            // Bit reservoir, private to this chunk so chunks stay independent: `stream` is the chunk's main
+            // data back to back, frame lf owns the bytes from `own` on but may start up to `max_back` earlier.
+            let stream = Vec.filled<u8>(f_cnt * slot_bytes, 0u8)
+            let own: u64 = 0u64
+            let written: u64 = 0u64
+            let usual_noise = 0.0f64
+            let have_noise = false
+
             for lf in 0u64..f_cnt {
                 let pos = (f_start + lf) * spf
                 let cur_bytes = mp3_frame_offset(f_start + lf + 1u64, rate.bit_rate, rate) - mp3_frame_offset(f_start + lf, rate.bit_rate, rate)
                 let main_bytes = cur_bytes - 4u64 - side_bytes
                 let bits_per_gr = (main_bytes * 8u64) / gr_count
+                // Decoders need to buffer at most 960 bytes, reservoir included
+                let max_back = std.num.min(if rate.ver == 1u8 { 511u64 } else { 255u64 }, 960u64 - std.num.min(main_bytes, 960u64))
+                let begin = if own > written + max_back { own - max_back } else { written }
                 for gr in 0u64..ngr {
                     for ch in 0u64..nch {
                         let g_idx = gr * nch + ch
@@ -1950,6 +1961,35 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
                     }
                 }
 
+                // Spend more on frames that would come out noisier than usual, less on cleaner ones. Part of a
+                // frame's level is taken off its noise, since loud sound hides more of it. Limits: what the reservoir holds, and what it could not hold afterwards.
+                let level = 0.0f64
+                for g in 0u64..gr_count {
+                    for k in 0u64..576u64 { level += all_mdct[g][k] * all_mdct[g][k] }
+                }
+                if level > 1e-12f64 {
+                    let noise = common.to_f64() - 0.6f64 * std.f64.log2(level)
+                    if !have_noise { usual_noise = noise }
+                    have_noise = true
+                    let goal = std.f64.clamp(common.to_f64() - 0.5f64 * (noise - usual_noise), 1.0f64, 255.0f64)
+                    usual_noise += 0.05f64 * (noise - usual_noise)
+                    let gain = std.f64.round(goal).to_u32()
+                    for g in 0u64..gr_count { gain = std.num.max(gain, mp3_min_gain(max_abs[g])) }
+                    let wish: u64 = 0u64
+                    for g in 0u64..gr_count {
+                        wish += mp3_bits_at(p75[g].view_of(), gain, rate, huff, mut q_buf.items.slice_mut(0u64, 576u64))
+                    }
+                    let held = own - begin
+                    let most = main_bytes + (if lf + 1u64 == f_cnt { held } else { held * 3u64 / 4u64 })
+                    let least = if lf + 1u64 == f_cnt { most } else if held + main_bytes > max_back { held + main_bytes - max_back } else { 0u64 }
+                    least = std.num.max(least, main_bytes / 2u64)
+                    pool = std.num.min(std.num.clamp(wish, least * 8u64, most * 8u64), 4095u64 * gr_count)
+                    let (new_common, new_need) = mp3_common_gain(p75.view_of(), max_abs.view_of(), pool, rate, huff, mut q_buf.items.slice_mut(0u64, 576u64))
+                    common = new_common
+                    need = new_need
+                    bits_per_gr = pool / gr_count
+                }
+
                 // Share the frame's bits by need, then fit every granule/channel to its own budget.
                 let need_sum: u64 = 0u64
                 for g in 0u64..gr_count { need_sum += need[g] }
@@ -1987,9 +2027,10 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
                 slice[dst_off + 3u64] = mode_bits | (if use_ms { 0x20u8 } else { 0u8 })
 
                 let sbw = bffmpeg.avcodec.audio_dsp.bw_msb_new(32u64)
-                // main_data_begin, private bits and (MPEG-1 only) scfsi are all zero
-                let lead: u32 = if rate.ver == 1u8 { if nch == 1u64 { 18u32 } else { 20u32 } } else { if nch == 1u64 { 9u32 } else { 10u32 } }
-                bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 0u32, lead)
+                bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, (own - begin).to_u32(), if rate.ver == 1u8 { 9u32 } else { 8u32 })
+                // Private bits and (MPEG-1 only) scfsi are zero
+                let zeros: u32 = if rate.ver == 1u8 { if nch == 1u64 { 9u32 } else { 11u32 } } else { if nch == 1u64 { 1u32 } else { 2u32 } }
+                bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, 0u32, zeros)
                 for g in 0u64..gr_count {
                     bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, gr_bit_lens[g], 12u32)
                     bffmpeg.avcodec.audio_dsp.bw_msb_put(mut sbw, gr_split[g].big.to_u32(), 9u32)
@@ -2013,9 +2054,19 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
                     mp3_write_spectrum(mut mbw, gr_q[g].view_of(), gr_split[g], rate, huff)
                 }
                 let mbytes = bffmpeg.avcodec.audio_dsp.bw_msb_finish(mut mbw)
-                for bi in 0u64..main_bytes {
-                    slice[dst_off + 4u64 + side_bytes + bi] = if bi < mbytes.len() { mbytes[bi] } else { 0u8 }
-                }
+                for bi in 0u64..mbytes.len() { stream[begin + bi] = mbytes[bi] }
+                written = begin + mbytes.len()
+                own += main_bytes
+            }
+
+            // Cut the chunk's main data into the frames that carry it
+            let at: u64 = 0u64
+            for lf in 0u64..f_cnt {
+                let f = f_start + lf
+                let main_bytes = mp3_frame_offset(f + 1u64, rate.bit_rate, rate) - mp3_frame_offset(f, rate.bit_rate, rate) - 4u64 - side_bytes
+                let dst = lf * slot_bytes + 4u64 + side_bytes
+                for bi in 0u64..main_bytes { slice[dst + bi] = stream[at + bi] }
+                at += main_bytes
             }
         }
     )
