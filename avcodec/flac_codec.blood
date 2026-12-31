@@ -130,6 +130,26 @@ priv const CRC16_TABLE: [u16; 256] = [
     0x8213u16, 0x0216u16, 0x021cu16, 0x8219u16, 0x0208u16, 0x820du16, 0x8207u16, 0x0202u16,
 ]
 
+// Slice-by-4 CRC-16 tables (polynomial 0x8005, init 0) built at compile time for ~4x faster CRC-16.
+priv fn build_crc16_slice4() -> [u16; 1024] {
+    let t: [u16; 1024] = [0u16; 1024]
+    for i in 0u64..256u64 {
+        t[i] = CRC16_TABLE[i]
+    }
+    for i in 0u64..256u64 {
+        let c = t[i]
+        let c1 = (c << 8u16) ^ CRC16_TABLE[(c >> 8u16).to_u64()]
+        t[256u64 + i] = c1
+        let c2 = (c1 << 8u16) ^ CRC16_TABLE[(c1 >> 8u16).to_u64()]
+        t[512u64 + i] = c2
+        let c3 = (c2 << 8u16) ^ CRC16_TABLE[(c2 >> 8u16).to_u64()]
+        t[768u64 + i] = c3
+    }
+    t
+}
+
+priv const CRC16_T4: [u16; 1024] = build_crc16_slice4()
+
 @inline(always)
 @overflow(wrap)
 priv fn crc16_step(crc: u16, byte: u8) -> u16 {
@@ -138,12 +158,92 @@ priv fn crc16_step(crc: u16, byte: u8) -> u16 {
 }
 
 @overflow(wrap)
-priv fn crc16_slice(data: [u8]) -> u16 {
-    let c: u16 = 0u16
-    for i in 0u64..data.len() {
+priv fn crc16_update(crc_in: u16, data: [u8], from: u64, to: u64) -> u16 {
+    let c = crc_in
+    let i = from
+    while i + 4u64 <= to {
+        let b0 = ((c >> 8u16) ^ data[i].to_u16()).to_u64()
+        let b1 = ((c & 0xffu16) ^ data[i + 1u64].to_u16()).to_u64()
+        let b2 = data[i + 2u64].to_u64()
+        let b3 = data[i + 3u64].to_u64()
+        c = CRC16_T4[768u64 + b0] ^ CRC16_T4[512u64 + b1] ^ CRC16_T4[256u64 + b2] ^ CRC16_T4[b3]
+        i += 4u64
+    }
+    while i < to {
         c = crc16_step(c, data[i])
+        i += 1u64
     }
     c
+}
+
+@overflow(wrap)
+priv fn crc16_slice(data: [u8]) -> u16 {
+    crc16_update(0u16, data, 0u64, data.len())
+}
+
+// Fast candidate FLAC frame boundary scanner using SIMD `find_byte(0xff)` + slice-by-4 CRC-16.
+// Populates `starts`/`ends` with up to `max_frames` frame byte ranges inside `win`, returning total bytes consumed.
+@overflow(wrap)
+pub fn scan_frame_boundaries(
+    win: [u8]
+    at_eof: bool
+    min_frame: u64
+    max_frames: u64
+    mut starts: Vec<u64>
+    mut ends: Vec<u64>
+) -> u64 {
+    starts.clear()
+    ends.clear()
+    let n = win.len()
+    let base: u64 = 0u64
+    let min_step: u64 = if min_frame > 10u64 { min_frame } else { 10u64 }
+
+    while starts.len() < max_frames && base + 6u64 <= n {
+        if win[base] != 0xffu8 || (win[base + 1u64] & 0xfeu8) != 0xf8u8 {
+            break
+        }
+        let pos = base + min_step
+        let crc: u16 = 0u16
+        let crc_upto = base
+        let found = false
+        let scan_end = if n > 1u64 { n - 1u64 } else { 0u64 }
+        while pos < scan_end {
+            let ff = std.bytes.find_byte(win, pos, scan_end, 0xffu8)
+            if ff >= scan_end { break }
+            if (win[ff + 1u64] & 0xfeu8) == 0xf8u8 {
+                let target = ff - 2u64
+                if target > crc_upto {
+                    crc = crc16_update(crc, win, crc_upto, target)
+                    crc_upto = target
+                }
+                let stored = (win[target].to_u16() << 8u16) | win[target + 1u64].to_u16()
+                if crc == stored {
+                    starts.push(base)
+                    ends.push(ff)
+                    base = ff
+                    found = true
+                    break
+                }
+            }
+            pos = ff + 1u64
+        }
+        if !found {
+            if at_eof && base + 6u64 <= n {
+                let target = n - 2u64
+                if target > crc_upto {
+                    crc = crc16_update(crc, win, crc_upto, target)
+                }
+                let stored = (win[target].to_u16() << 8u16) | win[target + 1u64].to_u16()
+                if crc == stored {
+                    starts.push(base)
+                    ends.push(n)
+                    base = n
+                }
+            }
+            break
+        }
+    }
+    base
 }
 
 pub fn probe_header(data: [u8]) -> flac.Info fails { bffmpeg.avutil.error.AvError } {
@@ -321,23 +421,26 @@ pub fn decode_next_frame_from_window(
     let crc_upto: u64 = 0u64
 
     let pos = start_scan
-    while pos + 1u64 < n {
-        if win[pos] == 0xffu8 && (win[pos + 1u64] & 0xfeu8) == 0xf8u8 {
-            // Advance incremental CRC-16 up to pos - 2
-            let target = pos - 2u64
-            while crc_upto < target {
-                crc = crc16_step(crc, win[crc_upto])
-                crc_upto += 1u64
+    let scan_end = if n > 1u64 { n - 1u64 } else { 0u64 }
+    while pos < scan_end {
+        let ff = std.bytes.find_byte(win, pos, scan_end, 0xffu8)
+        if ff >= scan_end { break }
+        if (win[ff + 1u64] & 0xfeu8) == 0xf8u8 {
+            // Advance incremental CRC-16 up to ff - 2
+            let target = ff - 2u64
+            if target > crc_upto {
+                crc = crc16_update(crc, win, crc_upto, target)
+                crc_upto = target
             }
             let stored = (win[target].to_u16() << 8u16) | win[target + 1u64].to_u16()
             if crc == stored {
-                let res = try dec.decode_frame_into(win[0u64..pos], mut pcm_out)
+                let res = try dec.decode_frame_into(win[0u64..ff], mut pcm_out)
                 if res is .Ok(fi) {
-                    return (pos, fi.samples_per_channel)
+                    return (ff, fi.samples_per_channel)
                 }
             }
         }
-        pos += 1u64
+        pos = ff + 1u64
     }
 
     if at_eof {

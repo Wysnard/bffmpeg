@@ -261,18 +261,49 @@ pub fn parse_chain(spec: str) -> Vec<VideoFilter> fails { bffmpeg.avutil.error.A
 @overflow(wrap)
 priv fn flip_plane_h_inplace(mut data: [u8], off: u64, w: u64, h: u64, bpp: u64) {
     if bpp == 1u64 {
+        assert off + h * w <= data.len()
         let half = w >> 1u64
+        let rev16 = std.simd.u8x16.from_array([
+            15u8, 14u8, 13u8, 12u8, 11u8, 10u8, 9u8, 8u8,
+            7u8, 6u8, 5u8, 4u8, 3u8, 2u8, 1u8, 0u8,
+        ])
         for y in 0u64..h {
             let row = off + y * w
             let l = row
-            let r = row + w - 1u64
+            let r = row + w
             let k: u64 = 0u64
+            while k + 32u64 <= half {
+                let r16 = r - 16u64
+                let r32 = r - 32u64
+                let vl0 = std.simd.u8x16.load(data, l)
+                let vl1 = std.simd.u8x16.load(data, l + 16u64)
+                let vr0 = std.simd.u8x16.load(data, r16)
+                let vr1 = std.simd.u8x16.load(data, r32)
+                std.simd.u8x16.store(std.simd.u8x16.swizzle(vr0, rev16), mut data, l)
+                std.simd.u8x16.store(std.simd.u8x16.swizzle(vr1, rev16), mut data, l + 16u64)
+                std.simd.u8x16.store(std.simd.u8x16.swizzle(vl0, rev16), mut data, r16)
+                std.simd.u8x16.store(std.simd.u8x16.swizzle(vl1, rev16), mut data, r32)
+                l += 32u64
+                r = r32
+                k += 32u64
+            }
+            while k + 16u64 <= half {
+                let r16 = r - 16u64
+                let vl = std.simd.u8x16.load(data, l)
+                let vr = std.simd.u8x16.load(data, r16)
+                std.simd.u8x16.store(std.simd.u8x16.swizzle(vr, rev16), mut data, l)
+                std.simd.u8x16.store(std.simd.u8x16.swizzle(vl, rev16), mut data, r16)
+                l += 16u64
+                r = r16
+                k += 16u64
+            }
+            let r1 = r - 1u64
             while k < half {
                 let tmp = data[l]
-                data[l] = data[r]
-                data[r] = tmp
+                data[l] = data[r1]
+                data[r1] = tmp
                 l += 1u64
-                r -= 1u64
+                r1 -= 1u64
                 k += 1u64
             }
         }
@@ -294,6 +325,81 @@ priv fn flip_plane_h_inplace(mut data: [u8], off: u64, w: u64, h: u64, bpp: u64)
             k += 1u64
         }
     }
+}
+
+pub fn hflip_raw_inplace(mut data: [u8], width: u32, height: u32, fmt: bffmpeg.avutil.frame.PixFmt) {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    match fmt {
+        bffmpeg.avutil.frame.PixFmt.Gray8 => flip_plane_h_inplace(mut data, 0u64, w, h, 1u64)
+        bffmpeg.avutil.frame.PixFmt.Rgb24 | bffmpeg.avutil.frame.PixFmt.Bgr24 => flip_plane_h_inplace(mut data, 0u64, w, h, 3u64)
+        bffmpeg.avutil.frame.PixFmt.Rgba => flip_plane_h_inplace(mut data, 0u64, w, h, 4u64)
+        bffmpeg.avutil.frame.PixFmt.Yuv420p => {
+            let cw = (w + 1u64) / 2u64
+            let ch = (h + 1u64) / 2u64
+            flip_plane_h_inplace(mut data, 0u64, w, h, 1u64)
+            flip_plane_h_inplace(mut data, w * h, cw, ch, 1u64)
+            flip_plane_h_inplace(mut data, w * h + cw * ch, cw, ch, 1u64)
+        }
+        bffmpeg.avutil.frame.PixFmt.Yuv422p => {
+            let cw = (w + 1u64) / 2u64
+            flip_plane_h_inplace(mut data, 0u64, w, h, 1u64)
+            flip_plane_h_inplace(mut data, w * h, cw, h, 1u64)
+            flip_plane_h_inplace(mut data, w * h + cw * h, cw, h, 1u64)
+        }
+        bffmpeg.avutil.frame.PixFmt.Yuv444p => {
+            flip_plane_h_inplace(mut data, 0u64, w, h, 1u64)
+            flip_plane_h_inplace(mut data, w * h, w, h, 1u64)
+            flip_plane_h_inplace(mut data, w * h * 2u64, w, h, 1u64)
+        }
+    }
+}
+
+pub fn is_hflip_only(filters: Vec<VideoFilter>) -> bool {
+    let saw_hflip = false
+    for f in filters {
+        match f {
+            VideoFilter.Null => {}
+            VideoFilter.Hflip => { saw_hflip = !saw_hflip }
+            _ => return false
+        }
+    }
+    saw_hflip
+}
+
+pub fn is_noop_chain(filters: Vec<VideoFilter>) -> bool {
+    let hflip_parity = false
+    for f in filters {
+        match f {
+            VideoFilter.Null => {}
+            VideoFilter.Hflip => { hflip_parity = !hflip_parity }
+            _ => return false
+        }
+    }
+    !hflip_parity
+}
+
+// If the filter chain consists solely of one Scale (plus optional Null), return resolved (out_w, out_h, algo).
+pub fn try_single_scale(filters: Vec<VideoFilter>, in_w: u32, in_h: u32) -> Option<(u32, u32, bffmpeg.swscale.scale.ScaleAlgo)> {
+    let found = false
+    let tw = in_w
+    let th = in_h
+    let algo = bffmpeg.swscale.scale.ScaleAlgo.Auto
+    for f in filters {
+        match f {
+            VideoFilter.Null => {}
+            VideoFilter.Scale { w, h, algo: a } => {
+                if found { return .None }
+                let (rw, rh) = resolve_scale_dims(w, h, in_w, in_h)
+                tw = rw
+                th = rh
+                algo = a
+                found = true
+            }
+            _ => return .None
+        }
+    }
+    if found { .Some((tw, th, algo)) } else { .None }
 }
 
 priv fn flip_plane_v(src: [u8], off: u64, w: u64, h: u64, bpp: u64, mut dst: Vec<u8>) {

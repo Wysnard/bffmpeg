@@ -906,32 +906,102 @@ pub fn convert_direct(
     false
 }
 
-// Fast-path s16le volume scaling matching FFmpeg's default `volume` precision=float:
+// Fast SIMD s16le stereo -> mono downmix with exact round-to-nearest-even of (L + R) / 2.
+// Matches f64 `(L + R) * 0.5` + `round_ties_even` bit-for-bit using i16x16.madd (8 stereo frames/iter).
+@inline(never)
+@overflow(wrap)
+pub fn downmix_stereo_to_mono_s16le(src: [u8], mut out: std.bytes.Bytes) {
+    out.clear()
+    let frames = src.len() >> 2u64
+    if frames == 0u64 { return }
+    let out_bytes = frames << 1u64
+    out.resize(out_bytes, 0u8)
+    let dst = out.slice_mut(0u64, out_bytes)
+    let ones16 = std.simd.i16x16.splat(1i16)
+
+    let f: u64 = 0u64
+    let frames8 = frames & 0xfffffffffffffff8u64
+    while f < frames8 {
+        let v = std.simd.i16x16.load(src, f << 2u64)
+        let sums = std.simd.i16x16.madd(v, ones16)
+        let s0 = std.simd.i32x8.lane(sums, 0u64)
+        let s1 = std.simd.i32x8.lane(sums, 1u64)
+        let s2 = std.simd.i32x8.lane(sums, 2u64)
+        let s3 = std.simd.i32x8.lane(sums, 3u64)
+        let s4 = std.simd.i32x8.lane(sums, 4u64)
+        let s5 = std.simd.i32x8.lane(sums, 5u64)
+        let s6 = std.simd.i32x8.lane(sums, 6u64)
+        let s7 = std.simd.i32x8.lane(sums, 7u64)
+        let q0 = s0 >> 1i32; let r0 = (q0 + (s0 & q0 & 1i32)).to_i16()
+        let q1 = s1 >> 1i32; let r1 = (q1 + (s1 & q1 & 1i32)).to_i16()
+        let q2 = s2 >> 1i32; let r2 = (q2 + (s2 & q2 & 1i32)).to_i16()
+        let q3 = s3 >> 1i32; let r3 = (q3 + (s3 & q3 & 1i32)).to_i16()
+        let q4 = s4 >> 1i32; let r4 = (q4 + (s4 & q4 & 1i32)).to_i16()
+        let q5 = s5 >> 1i32; let r5 = (q5 + (s5 & q5 & 1i32)).to_i16()
+        let q6 = s6 >> 1i32; let r6 = (q6 + (s6 & q6 & 1i32)).to_i16()
+        let q7 = s7 >> 1i32; let r7 = (q7 + (s7 & q7 & 1i32)).to_i16()
+        std.simd.i16x8.store(std.simd.i16x8.from_array([r0, r1, r2, r3, r4, r5, r6, r7]), mut dst, f << 1u64)
+        f += 8u64
+    }
+    while f < frames {
+        let si = f << 2u64
+        let l = std.bytes.load_u16_le(src, si).to_i16().to_i32()
+        let r = std.bytes.load_u16_le(src, si + 2u64).to_i16().to_i32()
+        let s = l + r
+        let q = s >> 1i32
+        let res = (q + (s & q & 1i32)).to_u16()
+        std.bytes.store_u16_le_slice(mut dst, f << 1u64, res)
+        f += 1u64
+    }
+}
+
+// Fast-path SIMD s16le volume scaling matching FFmpeg's default `volume` precision=float:
 // FFmpeg converts s16 -> float (f32), multiplies by (float)gain, and rounds ties to even (lrintf).
-// Note: (s / 32768.0f32) * g32 * 32768.0f32 == s * g32 bit-for-bit for normal IEEE-754 floats,
-// avoiding two divisions/multiplies per sample. Clamped before integer conversion to avoid overflow traps.
+// Uses IEEE-754 round-to-nearest-even `(x + 12582912.0f32) - 12582912.0f32` in f32x8 (8 samples/iter).
+@inline(never)
 @overflow(wrap)
 pub fn volume_s16le(src: [u8], gain: f64, mut out: std.bytes.Bytes) {
     out.clear()
     let n = src.len() & 0xfffffffffffffffeu64
+    if n == 0u64 { return }
     if gain == 1.0 {
         out.push_bytes(src[0u64..n])
         return
     }
+    out.resize(n, 0u8)
     if gain == 0.0 {
-        let i: u64 = 0u64
-        while i < n {
-            out.push_byte(0u8)
-            i += 1u64
-        }
         return
     }
+    let dst = out.slice_mut(0u64, n)
     let g32: f32 = gain.to_f32()
+    let g8 = std.simd.f32x8.splat(g32)
+    let magic8 = std.simd.f32x8.splat(12582912.0f32)
+
     let i: u64 = 0u64
+    let n16 = n & 0xfffffffffffffff0u64
+    while i < n16 {
+        let v16 = std.simd.i16x8.load(src, i)
+        let vf = std.simd.i32x8.to_f32(std.simd.i32x8.widen_i16(v16))
+        let prod = std.simd.f32x8.mul(vf, g8)
+        let clamped = std.simd.f32x8.clamp(prod, -32768.0f32, 32767.0f32)
+        let rounded_f = std.simd.f32x8.sub(std.simd.f32x8.add(clamped, magic8), magic8)
+        let ri = std.simd.f32x8.to_i32(rounded_f)
+        let res = std.simd.i16x8.from_array([
+            std.simd.i32x8.lane(ri, 0u64).to_i16()
+            std.simd.i32x8.lane(ri, 1u64).to_i16()
+            std.simd.i32x8.lane(ri, 2u64).to_i16()
+            std.simd.i32x8.lane(ri, 3u64).to_i16()
+            std.simd.i32x8.lane(ri, 4u64).to_i16()
+            std.simd.i32x8.lane(ri, 5u64).to_i16()
+            std.simd.i32x8.lane(ri, 6u64).to_i16()
+            std.simd.i32x8.lane(ri, 7u64).to_i16()
+        ])
+        std.simd.i16x8.store(res, mut dst, i)
+        i += 16u64
+    }
     while i < n {
-        let u = src[i].to_u32() | (src[i + 1u64].to_u32() << 8u32)
-        let s = if u >= 32768u32 { u.to_i64() - 65536i64 } else { u.to_i64() }
-        let prod: f32 = s.to_f32() * g32
+        let s = std.bytes.load_u16_le(src, i).to_i16().to_f32()
+        let prod: f32 = s * g32
         let clamped_f: f64 = if prod >= 32767.0f32 {
             32767.0
         } else if prod <= -32768.0f32 {
@@ -941,7 +1011,7 @@ pub fn volume_s16le(src: [u8], gain: f64, mut out: std.bytes.Bytes) {
         }
         let rounded = round_ties_even(clamped_f)
         let clamped = clamp_i32(rounded, -32768i64, 32767i64)
-        out.push_u16_le((clamped & 0xffffi64).to_u16())
+        std.bytes.store_u16_le_slice(mut dst, i, (clamped & 0xffffi64).to_u16())
         i += 2u64
     }
 }

@@ -4,52 +4,100 @@ namespace bffmpeg.avutil.adler32
 // Used by `-f crc` (initial seed 1) and `-f framecrc` (initial seed 0).
 
 priv const BASE: u32 = 65521u32
-priv const NMAX: u64 = 5552u64
+priv const BASE64: u64 = 65521u64
+// 86 * 64 = 5504 <= 5552 (NMAX): zero u32 lane overflow in udot accumulators.
+priv const NMAX_BLOCKS64: u64 = 86u64
 
 @overflow(wrap)
 pub fn update(adler: u32, data: [u8]) -> u32 {
-    let s1: u32 = adler & 0xffffu32
-    let s2: u32 = adler >> 16u32
+    let s1: u64 = (adler & 0xffffu32).to_u64()
+    let s2: u64 = (adler >> 16u32).to_u64()
     let len: u64 = data.len()
     let i: u64 = 0u64
 
-    while i < len {
-        let remaining: u64 = len - i
-        let chunk: u64 = if remaining > NMAX { NMAX } else { remaining }
-        let end: u64 = i + chunk
-        let end8: u64 = i + (chunk & 0xfffffffffffffff8u64)
+    let ones = std.simd.u8x16.splat(1u8)
+    let w0 = std.simd.u8x16.from_array([
+        64u8, 63u8, 62u8, 61u8, 60u8, 59u8, 58u8, 57u8,
+        56u8, 55u8, 54u8, 53u8, 52u8, 51u8, 50u8, 49u8,
+    ])
+    let w1 = std.simd.u8x16.from_array([
+        48u8, 47u8, 46u8, 45u8, 44u8, 43u8, 42u8, 41u8,
+        40u8, 39u8, 38u8, 37u8, 36u8, 35u8, 34u8, 33u8,
+    ])
+    let w2 = std.simd.u8x16.from_array([
+        32u8, 31u8, 30u8, 29u8, 28u8, 27u8, 26u8, 25u8,
+        24u8, 23u8, 22u8, 21u8, 20u8, 19u8, 18u8, 17u8,
+    ])
+    let w3 = std.simd.u8x16.from_array([
+        16u8, 15u8, 14u8, 13u8, 12u8, 11u8, 10u8, 9u8,
+        8u8, 7u8, 6u8, 5u8, 4u8, 3u8, 2u8, 1u8,
+    ])
 
-        while i < end8 {
-            s1 += data[i].to_u32()
-            s2 += s1
-            s1 += data[i + 1u64].to_u32()
-            s2 += s1
-            s1 += data[i + 2u64].to_u32()
-            s2 += s1
-            s1 += data[i + 3u64].to_u32()
-            s2 += s1
-            s1 += data[i + 4u64].to_u32()
-            s2 += s1
-            s1 += data[i + 5u64].to_u32()
-            s2 += s1
-            s1 += data[i + 6u64].to_u32()
-            s2 += s1
-            s1 += data[i + 7u64].to_u32()
-            s2 += s1
-            i += 8u64
-        }
+    while i + 64u64 <= len {
+        let remaining: u64 = len - i
+        let blocks: u64 = remaining >> 6u64
+        let n_blk: u64 = if blocks > NMAX_BLOCKS64 { NMAX_BLOCKS64 } else { blocks }
+        let chunk_bytes: u64 = n_blk << 6u64
+        let end: u64 = i + chunk_bytes
+        assert end <= data.len()
+
+        let vs1 = std.simd.u32x4.splat(0u32)
+        let vs2_pre = std.simd.u32x4.splat(0u32)
+        let vs2_w = std.simd.u32x4.splat(0u32)
 
         while i < end {
-            s1 += data[i].to_u32()
-            s2 += s1
-            i += 1u64
+            let v0 = std.simd.u8x16.load(data, i)
+            let v1 = std.simd.u8x16.load(data, i + 16u64)
+            let v2 = std.simd.u8x16.load(data, i + 32u64)
+            let v3 = std.simd.u8x16.load(data, i + 48u64)
+            vs2_pre = std.simd.u32x4.wrapping_add(vs2_pre, vs1)
+            vs1 = std.simd.u8x16.udot(vs1, v0, ones)
+            vs1 = std.simd.u8x16.udot(vs1, v1, ones)
+            vs1 = std.simd.u8x16.udot(vs1, v2, ones)
+            vs1 = std.simd.u8x16.udot(vs1, v3, ones)
+            vs2_w = std.simd.u8x16.udot(vs2_w, v0, w0)
+            vs2_w = std.simd.u8x16.udot(vs2_w, v1, w1)
+            vs2_w = std.simd.u8x16.udot(vs2_w, v2, w2)
+            vs2_w = std.simd.u8x16.udot(vs2_w, v3, w3)
+            i += 64u64
         }
 
-        s1 = s1 % BASE
-        s2 = s2 % BASE
+        let sum1: u64 = std.simd.u32x4.reduce_add(vs1).to_u64()
+        let sum2_pre: u64 = std.simd.u32x4.reduce_add(vs2_pre).to_u64()
+        let sum2_w: u64 = std.simd.u32x4.reduce_add(vs2_w).to_u64()
+        s2 = (s2 + s1 * chunk_bytes + (sum2_pre << 6u64) + sum2_w) % BASE64
+        s1 = (s1 + sum1) % BASE64
     }
 
-    (s2 << 16u32) | s1
+    if i < len {
+        let s1_32: u32 = s1.to_u32()
+        let s2_32: u32 = s2.to_u32()
+        while i < len {
+            s1_32 += data[i].to_u32()
+            s2_32 += s1_32
+            i += 1u64
+        }
+        s1 = (s1_32 % BASE).to_u64()
+        s2 = (s2_32 % BASE).to_u64()
+    }
+
+    ((s2.to_u32()) << 16u32) | s1.to_u32()
+}
+
+// O(1) associative Adler-32 combination: combine(adler(A), adler(B), len(B)) == adler(A || B).
+// Note: for `-f crc` (initial seed 1), each chunk B should be hashed starting from seed 1u32.
+@overflow(wrap)
+pub fn combine(adler1: u32, adler2: u32, len2: u64) -> u32 {
+    let rem: u64 = len2 % BASE64
+    let sum1: u64 = (adler1 & 0xffffu32).to_u64()
+    let sum2: u64 = (rem * sum1) % BASE64
+    let a2_1: u64 = (adler2 & 0xffffu32).to_u64()
+    let a2_2: u64 = (adler2 >> 16u32).to_u64()
+    sum1 += a2_1 + BASE64 - 1u64
+    sum2 += (adler1 >> 16u32).to_u64() + a2_2 + BASE64 - rem
+    sum1 = sum1 % BASE64
+    sum2 = sum2 % BASE64
+    ((sum2.to_u32()) << 16u32) | sum1.to_u32()
 }
 
 pub fn push_hex8(mut out: std.bytes.Bytes, val: u32) {
