@@ -302,6 +302,7 @@ priv fn mv_ok(e: Enc, x: i32, y: i32, w: u64, h: u64, mv: (i32, i32)) -> bool {
     let v = e.cfg.vmv * 4i32
     mv.1 >= -v && mv.1 < v && px >= -REACH && py >= -REACH
         && px + w.to_i32() <= e.pw.to_i32() + REACH && py + h.to_i32() <= e.ph.to_i32() + REACH
+        && py + h.to_i32() + 4i32 <= e.ref_end
 }
 
 @inline(always)
