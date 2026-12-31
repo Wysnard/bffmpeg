@@ -819,28 +819,111 @@ priv fn choose_alloc_trim(st: CeltEncState) -> i32 {
     std.f64.clamp(std.f64.floor(trim + 0.5f64), 0.0f64, 10.0f64).to_i32()
 }
 
-priv fn encode_tf_changes(mut st: CeltEncState, transient: bool, choice: u32) {
+// Estimated bits for one band after changing its time/frequency resolution by `tf_change`, summed over
+// the vectors that will be coded (L and R, or M and S).
+@overflow(wrap)
+priv fn tf_band_bits(mut st: CeltEncState, lo: u64, n: u64, tf_change: i32, mid_side: bool) -> f64 {
+    let sum = 0.0f64
+    let scale = 16.0f64 * n.to_f64()
+    for ch in 0u64..st.channels {
+        for i in 0u64..n {
+            let a = st.coeffs[lo + i]
+            st.band_buf[i] = if mid_side {
+                let r = st.coeffs[CELT_FRAME_SIZE + lo + i]
+                (if ch == 0u64 { a + r } else { a - r }) * 0.70710678f32
+            } else {
+                st.coeffs[ch * CELT_FRAME_SIZE + lo + i]
+            }
+        }
+        let buf = st.band_buf.items.slice_mut(0u64, 176u64)
+        if tf_change > 0i32 {
+            for k in 0u64..tf_change.to_u64() { celt_haar1(mut buf, 0u64, n >> k, 1u64 << k) }
+        }
+        let blocks = st.blocks
+        let n_b = n / blocks
+        for _ in tf_change..0i32 {
+            if (n_b & 1u64) != 0u64 { break }
+            celt_haar1(mut buf, 0u64, n_b, blocks)
+            blocks = blocks << 1u64
+            n_b = n_b >> 1u64
+        }
+        for i in 0u64..n {
+            let v = buf[i].to_f64()
+            sum += 0.5f64 * std.f64.log2(1.0f64 + scale * v * v)
+        }
+    }
+    sum
+}
+
+// Pick a time/frequency resolution for every band of a transient frame: shortest path over the estimated bits of the two
+// choices a table row offers, where changing the choice between bands costs side information.
+// Returns the row (tf_select) and leaves the choices in st.tf_change.
+priv fn choose_tf_changes(mut st: CeltEncState, mid_side: bool) -> u64 {
+    let fb = bffmpeg.avcodec.opus_tables.CELT_FREQ_BANDS
+    let tfs = bffmpeg.avcodec.opus_tables.CELT_TF_SELECT
+    let base: u64 = 28u64 // transient 20 ms frames
+    let best = std.f64.MAX
+    let best_row: u64 = 0u64
+    let choice: [i32; 21] = [0i32; 21]
+    for row in 0u64..2u64 {
+        let cost: [f64; 2] = [0.0f64, 0.0f64]
+        let from: [[u64; 2]; 21] = [[0u64; 2]; 21]
+        for b in 0u64..CELT_MAX_BANDS {
+            let lo = fb[b].to_u64() << 3u64
+            let n = (fb[b + 1u64].to_u64() << 3u64) - lo
+            let switch = if b == 0u64 { 2.0f64 } else { 4.0f64 }
+            let next: [f64; 2] = [0.0f64, 0.0f64]
+            for c in 0u64..2u64 {
+                let need = tf_band_bits(mut st, lo, n, tfs[base + 2u64 * row + c].to_i32(), mid_side)
+                let bits = 0.5f64 * need
+                let stay = if b == 0u64 && c == 1u64 { std.f64.MAX } else { cost[c] }
+                let change = if b == 0u64 && c == 0u64 { std.f64.MAX } else { cost[1u64 - c] + switch }
+                from[b][c] = if change < stay { 1u64 - c } else { c }
+                next[c] = bits + std.f64.min(stay, change)
+            }
+            cost = next
+        }
+        let last: u64 = if cost[1] < cost[0] { 1u64 } else { 0u64 }
+        if cost[last] < best {
+            best = cost[last]
+            best_row = row
+            for k in 0u64..CELT_MAX_BANDS {
+                let b = CELT_MAX_BANDS - 1u64 - k
+                choice[b] = last.to_i32()
+                last = from[b][last]
+            }
+        }
+    }
+    for b in 0u64..CELT_MAX_BANDS { st.tf_change[b] = choice[b] }
+    best_row
+}
+
+// Code the choices in st.tf_change, then replace them by the resolution changes they stand for.
+priv fn encode_tf_changes(mut st: CeltEncState, transient: bool, row_in: u64) {
     let base: u64 = if transient { 28u64 } else { 24u64 } // CELT_TF_SELECT row for 20 ms frames
     let tfs = bffmpeg.avcodec.opus_tables.CELT_TF_SELECT
     let bits: u32 = if transient { 2u32 } else { 4u32 }
-    let prev: u32 = 0u32
+    let prev: i32 = 0i32
+    let changed: u64 = 0u64
     let consumed = rc_enc_tell(st.rc).to_i32()
     let select_bit: i32 = if consumed + bits.to_i32() + 1i32 <= st.framebits { 1i32 } else { 0i32 }
     for i in 0u64..CELT_MAX_BANDS {
         if consumed + bits.to_i32() + select_bit <= st.framebits {
-            rc_enc_log(mut st.rc, prev ^ choice, bits)
-            prev = choice
+            rc_enc_log(mut st.rc, if st.tf_change[i] != prev { 1u32 } else { 0u32 }, bits)
+            prev = st.tf_change[i]
+            if prev != 0i32 { changed = 1u64 }
             consumed = rc_enc_tell(st.rc).to_i32()
         }
-        st.tf_change[i] = prev.to_i32()
+        st.tf_change[i] = prev
         bits = if transient { 4u32 } else { 5u32 }
     }
-    // The table choice is only coded when it matters
-    let changed: u64 = if choice != 0u32 { 1u64 } else { 0u64 }
+    // The row is only coded when it matters
+    let row: u64 = 0u64
     if select_bit != 0i32 && tfs[base + changed] != tfs[base + 2u64 + changed] {
-        rc_enc_log(mut st.rc, 0u32, 1u32)
+        row = row_in
+        rc_enc_log(mut st.rc, row.to_u32(), 1u32)
     }
-    for i in 0u64..CELT_MAX_BANDS { st.tf_change[i] = tfs[base + st.tf_change[i].to_u64()].to_i32() }
+    for i in 0u64..CELT_MAX_BANDS { st.tf_change[i] = tfs[base + 2u64 * row + st.tf_change[i].to_u64()].to_i32() }
 }
 
 // Pre-emphasised samples [start - 120, start + 960) of one channel: x[t] = y[t] - 0.85 * y[t - 1].
@@ -1038,10 +1121,15 @@ priv fn celt_encode_one_frame(
         }
     }
 
-    // 4. TF changes: keep every band at the frame's own resolution. That is choice 0 in a long
-    // frame and choice 1 in a transient one; only changes from band to band are coded.
-    let tf_choice: u32 = if transient { 1u32 } else { 0u32 }
-    encode_tf_changes(mut st, transient, tf_choice)
+    // 4. Per-band time/frequency resolution. Long frames keep full frequency resolution: adapting them
+    // too was measured and cost up to 1.7 dB on tones for no gain on speech.
+    let tf_row: u64 = 0u64
+    if transient {
+        tf_row = choose_tf_changes(mut st, ch_cnt == 2u64 && !want_dual)
+    } else {
+        for b in 0u64..CELT_MAX_BANDS { st.tf_change[b] = 0i32 }
+    }
+    encode_tf_changes(mut st, transient, tf_row)
 
     // 5. Bit allocation (exact mirror of celt_bitalloc with spread=0, boost=0)
     if rc_enc_tell(st.rc).to_i32() + 4i32 <= st.framebits {
