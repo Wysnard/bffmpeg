@@ -221,3 +221,242 @@ priv fn ssd(a: [u8], ao: u64, ast: u64, b: [u8], bo: u64, bst: u64, w: u64, h: u
 
 @inline(always)
 priv fn ssd_lanes(d: simd<i16, 16>) -> i32 { std.simd.i32x8.reduce_add(std.simd.i16x16.madd(d, d)) }
+
+// ---- Transform coding ----
+//
+// Four 4x4 blocks at a time, as they lie in an 8x8 block (0 1 above 2 3): row vector i holds lanes 4k..4k+3 of block k. The
+// forward transform leaves its result transposed, vector h holding the coefficients of horizontal frequency h by
+// vertical frequency; the inverse wants it that way, and saves both a transposition.
+
+@derive(Copy)
+priv struct Quad {
+    a: simd<i16, 16>
+    b: simd<i16, 16>
+    c: simd<i16, 16>
+    d: simd<i16, 16>
+}
+
+// Source minus prediction of the 8x8 block at ao and bo
+@inline(always)
+@overflow(wrap)
+priv fn diff_quad(a: [u8], ao: u64, ast: u64, b: [u8], bo: u64, bst: u64) -> Quad {
+    let l = 4u64 * ast
+    let m = 4u64 * bst
+    Quad {
+        a: diff16(load8x2(a, ao, ao + l), load8x2(b, bo, bo + m))
+        b: diff16(load8x2(a, ao + ast, ao + ast + l), load8x2(b, bo + bst, bo + bst + m))
+        c: diff16(load8x2(a, ao + 2u64 * ast, ao + 2u64 * ast + l), load8x2(b, bo + 2u64 * bst, bo + 2u64 * bst + m))
+        d: diff16(load8x2(a, ao + 3u64 * ast, ao + 3u64 * ast + l), load8x2(b, bo + 3u64 * bst, bo + 3u64 * bst + m))
+    }
+}
+
+@inline(always)
+priv fn transpose(q: Quad) -> Quad {
+    let e = trn_even(q.a, q.b)
+    let f = trn_odd(q.a, q.b)
+    let g = trn_even(q.c, q.d)
+    let h = trn_odd(q.c, q.d)
+    Quad { a: trn2_even(e, g), b: trn2_even(f, h), c: trn2_odd(e, g), d: trn2_odd(f, h) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fdct_pass(q: Quad) -> Quad {
+    let s03 = q.a + q.d
+    let s12 = q.b + q.c
+    let d03 = q.a - q.d
+    let d12 = q.b - q.c
+    Quad { a: s03 + s12, b: d03 + d03 + d12, c: s03 - s12, d: d03 - d12 - d12 }
+}
+
+// Coefficients stay within 36 * 255
+@inline(always)
+priv fn fdct_quad(q: Quad) -> Quad { fdct_pass(transpose(fdct_pass(q))) }
+
+// The largest coefficient that quantises to 0, by QP * 6 + (3 if intra) + class of position (pos_type)
+priv const DEAD_ZONE: [i16; 312] = make_dead_zone()
+
+priv fn make_dead_zone() -> [i16; 312] {
+    let t: [i16; 312] = [0i16; 312]
+    for qp in 0u64..52u64 {
+        for c in 0u64..6u64 {
+            let one = 1i32 << (15u64 + qp / 6u64).to_i32()
+            let f = one / (if c >= 3u64 { 3i32 } else { 6i32 })
+            t[qp * 6u64 + c] = std.num.min((one - f - 1i32) / bffmpeg.avcodec.h264.QUANT_MF[qp % 6u64 * 3u64 + c % 3u64], 32767i32).to_i16()
+        }
+    }
+    t
+}
+
+// a and b by turns
+@inline(always)
+priv fn alternate(a: i16, b: i16) -> simd<i16, 16> { std.simd.i16x16.from_array([a, b, a, b, a, b, a, b, a, b, a, b, a, b, a, b]) }
+
+// Would every level of the four blocks be 0?
+@inline(always)
+@overflow(wrap)
+priv fn quad_is_dead(q: Quad, qp: i32, is_intra: bool) -> bool {
+    let i = qp.to_u64() * 6u64 + (if is_intra { 3u64 } else { 0u64 })
+    let x = DEAD_ZONE[i]
+    let y = DEAD_ZONE[i + 1u64]
+    let z = DEAD_ZONE[i + 2u64]
+    let even = std.simd.i16x16.max(abs16(q.a), abs16(q.c)) > alternate(x, z)
+    let odd = std.simd.i16x16.max(abs16(q.b), abs16(q.d)) > alternate(z, y)
+    !std.simd.boolx16.any(even | odd)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn quant_lanes(v: simd<i16, 16>, mf: simd<i32, 8>, f: simd<i32, 8>, sh: simd<i32, 8>) -> simd<i16, 16> {
+    let a = std.simd.i16x16.to_array(abs16(v))
+    let lo = std.simd.i32x8.widen_i16(std.simd.i16x8.from_array([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]))
+    let hi = std.simd.i32x8.widen_i16(std.simd.i16x8.from_array([a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]]))
+    let top = std.simd.i32x8.splat(2040i32)
+    let x = std.simd.i32x8.to_array(std.simd.i32x8.min((lo * mf + f) >> sh, top))
+    let y = std.simd.i32x8.to_array(std.simd.i32x8.min((hi * mf + f) >> sh, top))
+    let l = std.simd.i16x16.from_array([
+        x[0].to_i16(), x[1].to_i16(), x[2].to_i16(), x[3].to_i16(), x[4].to_i16(), x[5].to_i16(), x[6].to_i16(), x[7].to_i16(),
+        y[0].to_i16(), y[1].to_i16(), y[2].to_i16(), y[3].to_i16(), y[4].to_i16(), y[5].to_i16(), y[6].to_i16(), y[7].to_i16(),
+    ])
+    let s = v >> std.simd.i16x16.splat(15i16)
+    (l ^ s) - s
+}
+
+// Levels of the coefficients: (|c| * MF + f) >> qbits with the sign of c, f being a third of a step for intra, else a sixth
+@inline(always)
+@overflow(wrap)
+priv fn quant_quad(q: Quad, qp: i32, is_intra: bool) -> Quad {
+    let qbits = 15i32 + qp / 6i32
+    let f = std.simd.i32x8.splat((1i32 << qbits) / (if is_intra { 3i32 } else { 6i32 }))
+    let sh = std.simd.i32x8.splat(qbits)
+    let rem = (qp % 6i32).to_u64() * 3u64
+    let x = bffmpeg.avcodec.h264.QUANT_MF[rem]
+    let y = bffmpeg.avcodec.h264.QUANT_MF[rem + 1u64]
+    let z = bffmpeg.avcodec.h264.QUANT_MF[rem + 2u64]
+    let even = std.simd.i32x8.from_array([x, z, x, z, x, z, x, z])
+    let odd = std.simd.i32x8.from_array([z, y, z, y, z, y, z, y])
+    Quad { a: quant_lanes(q.a, even, f, sh), b: quant_lanes(q.b, odd, f, sh), c: quant_lanes(q.c, even, f, sh), d: quant_lanes(q.d, odd, f, sh) }
+}
+
+// Block k of the four, still transposed
+@inline(always)
+priv fn quad_block(q: Quad, k: u64) -> simd<i16, 16> {
+    let a = std.simd.i16x16.to_array(q.a)
+    let b = std.simd.i16x16.to_array(q.b)
+    let c = std.simd.i16x16.to_array(q.c)
+    let d = std.simd.i16x16.to_array(q.d)
+    let i = (k & 3u64) * 4u64
+    std.simd.i16x16.from_array([
+        a[i], a[i + 1u64], a[i + 2u64], a[i + 3u64], b[i], b[i + 1u64], b[i + 2u64], b[i + 3u64],
+        c[i], c[i + 1u64], c[i + 2u64], c[i + 3u64], d[i], d[i + 1u64], d[i + 2u64], d[i + 3u64],
+    ])
+}
+
+// A transposed block in zig-zag order, and back
+@inline(always)
+priv fn to_zigzag(v: simd<i16, 16>) -> simd<i16, 16> {
+    let x = std.simd.i16x16.to_array(v)
+    std.simd.i16x16.from_array([x[0], x[4], x[1], x[2], x[5], x[8], x[12], x[9], x[6], x[3], x[7], x[10], x[13], x[14], x[11], x[15]])
+}
+
+@inline(always)
+priv fn from_zigzag(v: simd<i16, 16>) -> simd<i16, 16> {
+    let x = std.simd.i16x16.to_array(v)
+    std.simd.i16x16.from_array([x[0], x[2], x[3], x[9], x[1], x[4], x[8], x[10], x[5], x[7], x[11], x[14], x[6], x[12], x[13], x[15]])
+}
+
+@inline(always)
+priv fn store16(v: simd<i16, 16>, mut dst: [i16], at: u64) { std.simd.i16x16.store_slice(v, mut dst, at) }
+
+@inline(always)
+priv fn count_levels(v: simd<i16, 16>) -> u8 { std.u32.popcount(std.simd.boolx16.bitmask(v != std.simd.i16x16.splat(0i16))).to_u8() }
+
+@derive(Copy)
+priv struct Rows4 {
+    a: simd<i32, 4>
+    b: simd<i32, 4>
+    c: simd<i32, 4>
+    d: simd<i32, 4>
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn idct_pass(w: Rows4) -> Rows4 {
+    let one = std.simd.i32x4.splat(1i32)
+    let z0 = w.a + w.c
+    let z1 = w.a - w.c
+    let z2 = (w.b >> one) - w.d
+    let z3 = w.b + (w.d >> one)
+    Rows4 { a: z0 + z3, b: z1 + z2, c: z1 - z2, d: z0 - z3 }
+}
+
+@inline(always)
+priv fn transpose4(w: Rows4) -> Rows4 {
+    let a = std.simd.i32x4.to_array(w.a)
+    let b = std.simd.i32x4.to_array(w.b)
+    let c = std.simd.i32x4.to_array(w.c)
+    let d = std.simd.i32x4.to_array(w.d)
+    Rows4 {
+        a: std.simd.i32x4.from_array([a[0], b[0], c[0], d[0]])
+        b: std.simd.i32x4.from_array([a[1], b[1], c[1], d[1]])
+        c: std.simd.i32x4.from_array([a[2], b[2], c[2], d[2]])
+        d: std.simd.i32x4.from_array([a[3], b[3], c[3], d[3]])
+    }
+}
+
+// Prediction plus the inverse transform of the scaled levels, of a transposed block. `dc`, already scaled, stands in for the
+// first coefficient when `dc_given`.
+@inline(always)
+@overflow(wrap)
+priv fn recon_block(levels: simd<i16, 16>, qp: i32, dc_given: bool, dc: i32, pred: simd<u8, 16>) -> simd<u8, 16> {
+    let rem = (qp % 6i32).to_u64() * 3u64
+    let x = bffmpeg.avcodec.h264.DEQUANT_V[rem]
+    let y = bffmpeg.avcodec.h264.DEQUANT_V[rem + 1u64]
+    let z = bffmpeg.avcodec.h264.DEQUANT_V[rem + 2u64]
+    let sh = std.simd.i32x4.splat(qp / 6i32)
+    let even = std.simd.i32x4.from_array([x, z, x, z])
+    let odd = std.simd.i32x4.from_array([z, y, z, y])
+    let l = std.simd.i16x16.to_array(levels)
+    let first = (std.simd.i32x4.from_array([l[0].to_i32(), l[1].to_i32(), l[2].to_i32(), l[3].to_i32()]) * even) << sh
+    if dc_given {
+        let f = std.simd.i32x4.to_array(first)
+        f[0] = dc
+        first = std.simd.i32x4.from_array(f)
+    }
+    let r = idct_pass(transpose4(idct_pass(Rows4 {
+        a: first
+        b: (std.simd.i32x4.from_array([l[4].to_i32(), l[5].to_i32(), l[6].to_i32(), l[7].to_i32()]) * odd) << sh
+        c: (std.simd.i32x4.from_array([l[8].to_i32(), l[9].to_i32(), l[10].to_i32(), l[11].to_i32()]) * even) << sh
+        d: (std.simd.i32x4.from_array([l[12].to_i32(), l[13].to_i32(), l[14].to_i32(), l[15].to_i32()]) * odd) << sh
+    })))
+    let p = std.simd.u8x16.to_array(pred)
+    let a = recon_row(r.a, p[0], p[1], p[2], p[3])
+    let b = recon_row(r.b, p[4], p[5], p[6], p[7])
+    let c = recon_row(r.c, p[8], p[9], p[10], p[11])
+    let d = recon_row(r.d, p[12], p[13], p[14], p[15])
+    std.simd.u8x16.from_array([
+        a[0].to_u8(), a[1].to_u8(), a[2].to_u8(), a[3].to_u8(), b[0].to_u8(), b[1].to_u8(), b[2].to_u8(), b[3].to_u8(),
+        c[0].to_u8(), c[1].to_u8(), c[2].to_u8(), c[3].to_u8(), d[0].to_u8(), d[1].to_u8(), d[2].to_u8(), d[3].to_u8(),
+    ])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn recon_row(r: simd<i32, 4>, p0: u8, p1: u8, p2: u8, p3: u8) -> [i32; 4] {
+    let p = std.simd.i32x4.from_array([p0.to_i32(), p1.to_i32(), p2.to_i32(), p3.to_i32()])
+    std.simd.i32x4.to_array(std.simd.i32x4.clamp(p + ((r + std.simd.i32x4.splat(32i32)) >> std.simd.i32x4.splat(6i32)), 0i32, 255i32))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn store4x4(v: simd<u8, 16>, mut dst: [u8], o: u64, st: u64) {
+    let x = std.simd.u8x16.to_array(v)
+    for y in 0u64..4u64 { let _ = std.slice.copy_bytes(mut dst[(o + y * st)..(o + y * st + 4u64)], x[(y * 4u64)..(y * 4u64 + 4u64)]) }
+}
+
+// The 8x8 block at `from`, to `to`
+@inline(always)
+@overflow(wrap)
+priv fn copy8x8(src: [u8], from: u64, mut dst: [u8], to: u64, st: u64) {
+    for y in 0u64..8u64 { let _ = std.slice.copy_bytes(mut dst[(to + y * st)..(to + y * st + 8u64)], src[(from + y * st)..(from + y * st + 8u64)]) }
+}
