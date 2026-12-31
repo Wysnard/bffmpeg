@@ -169,6 +169,7 @@ pub struct Enc {
     pub cabac: bffmpeg.avcodec.h264_enc_cabac.CabacEnc // the slice being written
     pub est: bffmpeg.avcodec.h264_enc_cabac.CabacEnc   // counts bits for count_mb
     pub sc: SliceCtx
+    pub flags: bffmpeg.avcodec.h264_enc_cabac.FlagCosts // follows cabac.state
 }
 
 priv fn mbbuf_new() -> MbBuf {
@@ -210,7 +211,7 @@ priv fn enc_new(cfg: Cfg) -> Enc {
     Enc {
         intra: Vec.filled<u8>(n, 0u8), prev_mv: Vec.filled<(i16, i16)>(n, (0i16, 0i16)), ref_rows: 0u64, ref_end: 0i32, memo: memo_new()
         top_y: Vec.filled<u8>(pw, 0u8), top_u: Vec.filled<u8>(cw, 0u8), top_v: Vec.filled<u8>(cw, 0u8)
-        cabac: bffmpeg.avcodec.h264_enc_cabac.CabacEnc.new(), est: est
+        cabac: bffmpeg.avcodec.h264_enc_cabac.CabacEnc.new(), est: est, flags: bffmpeg.avcodec.h264_enc_cabac.FlagCosts.new()
         sc: SliceCtx { dc: Vec.filled<u8>(n, 0u8), prev_qp: 0i32, prev_dqp: false }
         cfg: cfg, pw: pw, ph: ph, cw: cw, ch: ch
         src_y: Vec.filled<u8>(pw * ph, 128u8), src_u: Vec.filled<u8>(cw * ch, 128u8), src_v: Vec.filled<u8>(cw * ch, 128u8)

@@ -152,17 +152,18 @@ priv fn code_luma_inter(r: Rate, f: FrameRec, mut b: MbBuf, fenc: [u8], mx: u64,
             let k = g * 4u64 + i
             let po = po8 + (i >> 1u64) * 4u64 * YS + (i & 1u64) * 4u64
             let near = luma_near(f, b, mx, my, k)
-            let empty = block_bits(r, bffmpeg.avcodec.h264_enc_cabac.CAT_LUMA, near, false, ZEROS16, 0u64, 16u64)
+            let empty = block_bits(r, bffmpeg.avcodec.h264_enc_cabac.CAT_LUMA, near, false, ZEROS16, 0u64, 16u64, 0u32)
             let l = quad_block(levels, i)
-            let n = count_levels(l)
-            store16(to_zigzag(l), mut b.coef.items.slice_mut(0u64, MB_COEFS), k * 16u64)
-            if n != 0u8 {
+            let scan = to_zigzag(l)
+            let map = nonzero(scan)
+            store16(scan, mut b.coef.items.slice_mut(0u64, MB_COEFS), k * 16u64)
+            if map != 0u32 {
                 let px = recon_block(l, qp, false, 0i32, load4x4(pred, po, YS))
                 let gain = before[2u64 * i] + before[2u64 * i + 1u64] - ssd_lanes(diff16(load4x4(fenc, so8 + (i >> 1u64) * 64u64 + (i & 1u64) * 4u64, 16u64), px))
-                let bits = block_bits(r, bffmpeg.avcodec.h264_enc_cabac.CAT_LUMA, near, false, b.coef.view_of(), k * 16u64, 16u64)
+                let bits = block_bits(r, bffmpeg.avcodec.h264_enc_cabac.CAT_LUMA, near, false, b.coef.view_of(), k * 16u64, 16u64, map)
                 if gain > rate_cost(bits - empty, qp) {
                     store4x4(px, mut b.y.items.slice_mut(0u64, YS * 17u64), po, YS)
-                    b.nz[k] = n
+                    b.nz[k] = std.u32.popcount(map).to_u8()
                     gain8 += gain
                     bits8 += bits
                     continue
@@ -377,7 +378,7 @@ priv fn choose_chroma(mut e: Enc, mx: u64, my: u64, qp: i32) {
 priv fn code_i16(mut e: Enc, mx: u64, my: u64, qp: i32) -> i32 {
     choose_chroma(mut e, mx, my, qp)
     code_luma_i16(mut e.cur, e.fenc.view_of(), qp)
-    code_chroma(Rate { cabac: e.cfg.cabac, state: e.cabac.state, dc: e.sc.dc.view_of() }, e.f, mut e.cur, e.fenc.view_of(), mx, my, qp, true)
+    code_chroma(Rate { cabac: e.cfg.cabac, state: e.cabac.state, flags: e.flags.t, dc: e.sc.dc.view_of() }, e.f, mut e.cur, e.fenc.view_of(), mx, my, qp, true)
     let bits = if e.cfg.cabac {
         record_intra(mut e, mx, my, MB_I16, qp)
         count_mb(mut e, mx, my)
@@ -447,7 +448,7 @@ priv fn code_luma_i4(mut e: Enc, mx: u64, my: u64, qp: i32, limit: i32) -> i32 {
 
         let r = rate_of(e)
         let near = luma_near(e.f, e.cur, mx, my, k)
-        let empty = block_bits(r, bffmpeg.avcodec.h264_enc_cabac.CAT_LUMA, near, true, ZEROS16, 0u64, 16u64)
+        let empty = block_bits(r, bffmpeg.avcodec.h264_enc_cabac.CAT_LUMA, near, true, ZEROS16, 0u64, 16u64, 0u32)
         // The first few exist even without neighbours: DC is always usable, and its place filled again where there is no other
         let tried: [u8; 3] = [short[0], if short[1] != 255u8 { short[1] } else { short[0] }, if short[2] != 255u8 { short[2] } else { short[0] }]
         let px = [pred4(edge, tried[0]), pred4(edge, tried[1]), pred4(edge, tried[2])]
@@ -479,8 +480,10 @@ priv fn code_luma_i4(mut e: Enc, mx: u64, my: u64, qp: i32, limit: i32) -> i32 {
             let rec = recon_block(l, qp, false, 0i32, px[c])
             let dist = ssd_lanes(diff16(src, rec))
             if dist >= best { continue } // before its bits
-            let lv = std.simd.i16x16.to_array(to_zigzag(l))
-            let j1 = dist + rate_cost(mode_bits + block_bits(r, bffmpeg.avcodec.h264_enc_cabac.CAT_LUMA, near, true, lv, 0u64, 16u64), qp)
+            let scan = to_zigzag(l)
+            let map = nonzero(scan)
+            let lv = std.simd.i16x16.to_array(scan)
+            let j1 = dist + rate_cost(mode_bits + block_bits(r, bffmpeg.avcodec.h264_enc_cabac.CAT_LUMA, near, true, lv, 0u64, 16u64, map), qp)
             if j1 < best {
                 best = j1
                 best_nz = n
@@ -711,8 +714,8 @@ priv fn same_motion(a: [(i32, i32); 4], b: [(i32, i32); 4]) -> bool {
 
 // Code the residual of the inter prediction in e.cur
 priv fn code_residual(mut e: Enc, mx: u64, my: u64, qp: i32) {
-    code_luma_inter(Rate { cabac: e.cfg.cabac, state: e.cabac.state, dc: e.sc.dc.view_of() }, e.f, mut e.cur, e.fenc.view_of(), mx, my, qp)
-    code_chroma(Rate { cabac: e.cfg.cabac, state: e.cabac.state, dc: e.sc.dc.view_of() }, e.f, mut e.cur, e.fenc.view_of(), mx, my, qp, false)
+    code_luma_inter(Rate { cabac: e.cfg.cabac, state: e.cabac.state, flags: e.flags.t, dc: e.sc.dc.view_of() }, e.f, mut e.cur, e.fenc.view_of(), mx, my, qp)
+    code_chroma(Rate { cabac: e.cfg.cabac, state: e.cabac.state, flags: e.flags.t, dc: e.sc.dc.view_of() }, e.f, mut e.cur, e.fenc.view_of(), mx, my, qp, false)
 }
 
 // Try the macroblock with this motion, and keep it in e.best if it costs less than what is there. How it is split

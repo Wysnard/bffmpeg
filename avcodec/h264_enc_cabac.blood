@@ -452,53 +452,70 @@ pub fn CabacEnc.residual_block(mut c: CabacEnc, cat: u64, coeffs: [i32], a_coded
     true
 }
 
-// Position of the last of the n levels from coeffs[at] that is not 0, or n
-@inline(always)
-@overflow(wrap)
-priv fn last_level(v: [i16], n: u64) -> u64 {
-    let i = n
-    while i > 0 {
-        i -= 1
-        if v[i] != 0i16 { return i }
-    }
-    n
+/// Costs of the significance map of a block under fixed contexts, for all categories: see FlagCosts.update.
+pub struct FlagCosts {
+    pub t: [i32; 256]
 }
 
-/// Cost in 1/256 bit of what `residual_block` would code for the `n` levels from coeffs[at], given the contexts in
-/// `state`, without changing them. `cbf_inc` is a_coded + 2 * b_coded.
+pub fn FlagCosts.new() -> FlagCosts { FlagCosts { t: [0; 256] } }
+
+/// To be called whenever contexts of the map have changed. Per category from cat * 48: [0, 16) the map up to the last level at
+/// i if no other level came before, but for that level's own flags; [16, 32) what one more level at i adds; and
+/// [32, 48) the flags of a last level at i.
 @overflow(wrap)
-pub fn block_cost(state: [u8], cat: u64, coeffs: [i16], at: u64, n: u64, cbf_inc: u64) -> i32 {
-    let v = coeffs[at..(at + n)]
-    let last = last_level(v, n)
-    let cbf = state[85 + cat * 4 + cbf_inc].to_u64()
-    if last == n { return bin_cost(cbf, 0) }
-    let cost = bin_cost(cbf, 1)
-    let sig = state[bffmpeg.avcodec.h264_dec.H264_SIG_COEFF_OFFSET[cat].to_u64()..][0u64..15u64]
-    let lst = state[bffmpeg.avcodec.h264_dec.H264_LAST_COEFF_OFFSET[cat].to_u64()..][0u64..15u64]
-    for i in 0u64..last {
-        cost += if v[i] != 0i16 { bin_cost(sig[i].to_u64(), 1) + bin_cost(lst[i].to_u64(), 0) } else { bin_cost(sig[i].to_u64(), 0) }
+pub fn FlagCosts.update(mut f: FlagCosts, state: [u8]) {
+    for cat in 0u64..5u64 {
+        let sig = state[bffmpeg.avcodec.h264_dec.H264_SIG_COEFF_OFFSET[cat].to_u64()..][0u64..15u64]
+        let lst = state[bffmpeg.avcodec.h264_dec.H264_LAST_COEFF_OFFSET[cat].to_u64()..][0u64..15u64]
+        let run = 0
+        for i in 0u64..CAT_COEFFS[cat] - 1 {
+            let s = sig[i].to_u64()
+            let l = lst[i].to_u64()
+            f.t[cat * 48 + i] = run
+            f.t[cat * 48 + 16 + i] = bin_cost(s, 1) + bin_cost(l, 0) - bin_cost(s, 0)
+            f.t[cat * 48 + 32 + i] = bin_cost(s, 1) + bin_cost(l, 1)
+            run += bin_cost(s, 0)
+        }
+        f.t[cat * 48 + CAT_COEFFS[cat] - 1] = run // and no flags for a level in the final place
     }
-    if last < n - 1 { cost += bin_cost(sig[last].to_u64(), 1) + bin_cost(lst[last].to_u64(), 1) }
+}
+
+/// Cost in 1/256 bit of what `residual_block` would code for a block of category `cat`, given the contexts in `state`, without
+/// changing them. Bit i of `map` says whether the level coeffs[at + i] is not 0; `flags` is a FlagCosts.t up to date with
+/// `state`, and `cbf_inc` is a_coded + 2 * b_coded.
+@overflow(wrap)
+pub fn block_cost(state: [u8], flags: [i32], cat: u64, coeffs: [i16], at: u64, map: u32, cbf_inc: u64) -> i32 {
+    let cbf = state[85 + cat * 4 + cbf_inc].to_u64()
+    if map == 0 { return bin_cost(cbf, 0) }
+    let last = (31 - std.u32.leading_zeros(map)).to_u64()
+    let t = flags[(cat * 48)..(cat * 48 + 48)]
+    let cost = bin_cost(cbf, 1) + t[last] + t[32 + last]
+    let m = map ^ (1u32 << last.to_u32())
+    while m != 0 {
+        cost += t[16 + std.u32.trailing_zeros(m).to_u64()]
+        m = m & (m - 1)
+    }
     let base = bffmpeg.avcodec.h264_dec.H264_COEFF_ABS_M1_OFFSET[cat].to_u64()
     let ctx: [u8; 10] = [0u8; 10] // the level contexts recur within a block, so follow their adaptation
-    for i in 0u64..10u64 { ctx[i] = state[base + i] }
-    cost + levels_cost(mut ctx, 0, v, last, if cat == CAT_CHROMA_DC { 3u64 } else { 4u64 })
+    let from = state[base..(base + 10)]
+    for i in 0u64..10u64 { ctx[i] = from[i] }
+    cost + levels_cost(mut ctx, 0, coeffs, at, map, if cat == CAT_CHROMA_DC { 3u64 } else { 4u64 })
 }
 
-// Cost of the levels v[0..=last] whose ten contexts are st[base..], which adapt
+// Cost of the levels of a block, whose ten contexts are st[base..], which adapt
 @inline(always)
 @overflow(wrap)
-priv fn levels_cost(mut st: [u8], base: u64, v: [i16], last: u64, gt1_cap: u64) -> i32 {
+priv fn levels_cost(mut st: [u8], base: u64, coeffs: [i16], at: u64, map: u32, gt1_cap: u64) -> i32 {
     let cost: u32 = 0
     let first: u64 = 1 // context of the next first bin
     let above: u64 = 0
-    let r = last + 1
-    while r > 0 {
-        r -= 1
-        let level = v[r].to_i32()
-        if level == 0 { continue }
+    let m = map
+    while m != 0 {
+        let i = 31 - std.u32.leading_zeros(m)
+        m = m ^ (1u32 << i)
+        let level = coeffs[at + i.to_u64()].to_i32()
         let mag = (if level < 0 { -level } else { level }).to_u32()
-        let s = st[base + first].to_u64()
+        let s = (st[base + first] & 127).to_u64()
         if mag == 1 {
             let t = BIN_STEP[2 * s]
             cost += (t >> 8) + 256
@@ -509,7 +526,7 @@ priv fn levels_cost(mut st: [u8], base: u64, v: [i16], last: u64, gt1_cap: u64) 
         let t = BIN_STEP[2 * s + 1]
         st[base + first] = (t & 0xff).to_u8()
         let c = base + 5 + (if above < gt1_cap { above } else { gt1_cap })
-        let u = LEVEL_STEP[((if mag < 15 { mag - 2 } else { 13u32 }) << 7).to_u64() + st[c].to_u64()]
+        let u = LEVEL_STEP[((if mag < 15 { mag - 2 } else { 13u32 }) << 7).to_u64() + (st[c] & 127).to_u64()]
         st[c] = (u & 0xff).to_u8()
         cost += (t >> 8) + (u >> 8) + 256
         if mag >= 15 { cost += 256 * (63 - 2 * std.u32.leading_zeros(mag - 14)) }
@@ -519,29 +536,31 @@ priv fn levels_cost(mut st: [u8], base: u64, v: [i16], last: u64, gt1_cap: u64) 
     cost.to_i32()
 }
 
-/// As `residual_block` on a counting encoder, for the `n` levels from coeffs[at].
+/// As `residual_block` on a counting encoder, for the levels from coeffs[at] with the given map.
 @overflow(wrap)
-pub fn CabacEnc.count_block(mut c: CabacEnc, cat: u64, coeffs: [i16], at: u64, n: u64, cbf_inc: u64) -> bool {
-    let v = coeffs[at..(at + n)]
-    let last = last_level(v, n)
-    c.decision(85 + cat * 4 + cbf_inc, last != n)
-    if last == n { return false }
+pub fn CabacEnc.count_block(mut c: CabacEnc, cat: u64, coeffs: [i16], at: u64, map: u32, cbf_inc: u64) -> bool {
+    c.decision(85 + cat * 4 + cbf_inc, map != 0)
+    if map == 0 { return false }
+    let last = (31 - std.u32.leading_zeros(map)).to_u64()
     let cost: u32 = 0
     let sig = bffmpeg.avcodec.h264_dec.H264_SIG_COEFF_OFFSET[cat].to_u64()
     let lst = bffmpeg.avcodec.h264_dec.H264_LAST_COEFF_OFFSET[cat].to_u64()
-    for i in 0u64..(if last < n - 1 { last + 1 } else { last }) {
-        let nz = v[i] != 0i16
-        let t = BIN_STEP[2 * c.state[sig + i].to_u64() + (if nz { 1u64 } else { 0u64 })]
+    let flags = if last < CAT_COEFFS[cat] - 1 { last + 1 } else { last } // none for a level in the final place
+    for i in 0u64..flags {
+        let t = BIN_STEP[2 * (c.state[sig + i] & 127).to_u64() + ((map >> i.to_u32()) & 1).to_u64()]
         cost += t >> 8
         c.state[sig + i] = (t & 0xff).to_u8()
-        if nz {
-            let u = BIN_STEP[2 * c.state[lst + i].to_u64() + (if i == last { 1u64 } else { 0u64 })]
-            cost += u >> 8
-            c.state[lst + i] = (u & 0xff).to_u8()
-        }
+    }
+    let m = map & ((1u32 << flags.to_u32()) - 1)
+    while m != 0 {
+        let i = std.u32.trailing_zeros(m).to_u64()
+        m = m & (m - 1)
+        let u = BIN_STEP[2 * (c.state[lst + i] & 127).to_u64() + (if i == last { 1u64 } else { 0u64 })]
+        cost += u >> 8
+        c.state[lst + i] = (u & 0xff).to_u8()
     }
     let base = bffmpeg.avcodec.h264_dec.H264_COEFF_ABS_M1_OFFSET[cat].to_u64()
-    c.cost += cost.to_i32() + levels_cost(mut c.state, base, v, last, if cat == CAT_CHROMA_DC { 3u64 } else { 4u64 })
+    c.cost += cost.to_i32() + levels_cost(mut c.state, base, coeffs, at, map, if cat == CAT_CHROMA_DC { 3u64 } else { 4u64 })
     true
 }
 

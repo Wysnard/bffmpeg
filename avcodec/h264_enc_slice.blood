@@ -19,6 +19,7 @@ priv fn start_slice(mut e: Enc) {
     if !e.cfg.cabac { return }
     e.cabac = bffmpeg.avcodec.h264_enc_cabac.CabacEnc.new()
     e.cabac.init_contexts(e.f.is_idr, 0u32, e.f.qp)
+    e.flags.update(e.cabac.state)
 }
 
 priv fn put_mvd(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, f: FrameRec, bx: u64, by: u64) {
@@ -37,7 +38,7 @@ priv fn put_mvd(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, f: FrameRec, bx:
 priv fn coded_near(nz: [u8], inside: bool, i: u64, step: u64, edge: bool) -> bool { if inside { nz[i - step] != 0u8 } else { edge } }
 
 priv fn put_block(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, cat: u64, coef: [i16], at: u64, n: u64, a: bool, b: bool) -> bool {
-    if c.counting { return c.count_block(cat, coef, at, n, (if a { 1u64 } else { 0u64 }) + (if b { 2u64 } else { 0u64 })) }
+    if c.counting { return c.count_block(cat, coef, at, level_map(coef, at, n), (if a { 1u64 } else { 0u64 }) + (if b { 2u64 } else { 0u64 })) }
     let v: [i32; 16] = [0i32; 16]
     for i in 0u64..n { v[i] = coef[at + i].to_i32() }
     c.residual_block(cat, v[0u64..n], a, b)
@@ -157,6 +158,7 @@ priv fn finish_mb(mut e: Enc, mx: u64, my: u64) {
         return
     }
     put_mb(mut e.cabac, mut e.sc, e.f, mx, my)
+    if t == MB_I16 || (t != MB_PCM && e.f.cbp[mbi] != 0u8) { e.flags.update(e.cabac.state) } // residual was coded
     e.cabac.end_of_slice(mx + 1u64 == e.f.mb_w && my + 1u64 == e.f.mb_h)
 }
 

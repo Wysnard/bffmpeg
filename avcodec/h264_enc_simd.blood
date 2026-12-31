@@ -383,8 +383,23 @@ priv const AC_ONLY: simd<i16, 16> = std.simd.i16x16.from_array([0i16, -1i16, -1i
 @inline(always)
 priv fn store16(v: simd<i16, 16>, mut dst: [i16], at: u64) { std.simd.i16x16.store_slice(v, mut dst, at) }
 
+// Bit i says whether lane i is not 0
 @inline(always)
-priv fn count_levels(v: simd<i16, 16>) -> u8 { std.u32.popcount(std.simd.boolx16.bitmask(v != std.simd.i16x16.splat(0i16))).to_u8() }
+priv fn nonzero(v: simd<i16, 16>) -> u32 { std.simd.boolx16.bitmask(v != std.simd.i16x16.splat(0i16)) }
+
+// The same for the n levels from coef[at]. Blocks of 15 have an unused place before them.
+@inline(always)
+@overflow(wrap)
+priv fn level_map(coef: [i16], at: u64, n: u64) -> u32 {
+    if n == 16u64 { return nonzero(std.simd.i16x16.load_slice(coef, at)) }
+    if n == 15u64 { return nonzero(std.simd.i16x16.load_slice(coef, at - 1u64)) >> 1u32 }
+    let m: u32 = 0u32
+    for i in 0u64..n { if coef[at + i] != 0i16 { m = m | (1u32 << i.to_u32()) } }
+    m
+}
+
+@inline(always)
+priv fn count_levels(v: simd<i16, 16>) -> u8 { std.u32.popcount(nonzero(v)).to_u8() }
 
 @derive(Copy)
 priv struct Rows4 {

@@ -253,6 +253,7 @@ test "h264 encoder CABAC block cost equals what the counting and the real encode
     let real = bffmpeg.avcodec.h264_enc_cabac.CabacEnc.new()
     real.init_contexts(false, 0, 30)
     let total: i64 = 0i64
+    let flags = bffmpeg.avcodec.h264_enc_cabac.FlagCosts.new()
     for n in 0u64..6000u64 {
         let c: [i16; 16] = [0i16; 16]
         let cat = n % 5u64
@@ -273,10 +274,19 @@ test "h264 encoder CABAC block cost equals what the counting and the real encode
         for i in 0u64..max { wide[i] = c[i].to_i32() }
         let a = (n & 1u64) != 0u64
         let b = (n & 2u64) != 0u64
-        let cost = bffmpeg.avcodec.h264_enc_cabac.block_cost(real.state, cat, c, 0u64, max, n & 3u64)
+        let map: u32 = 0u32
+        for i in 0u64..max { if c[i] != 0i16 { map = map | (1u32 << i.to_u32()) } }
+        flags.update(real.state)
+        let cost = bffmpeg.avcodec.h264_enc_cabac.block_cost(real.state, flags.t, cat, c, 0u64, map, n & 3u64)
+        let fast = bffmpeg.avcodec.h264_enc_cabac.CabacEnc.new()
+        fast.counting = true
+        fast.state = real.state
+        let _ = fast.count_block(cat, c, 0u64, map, n & 3u64)
         let _ = est.residual_block(cat, wide[0u64..max], a, b)
         let _ = real.residual_block(cat, wide[0u64..max], a, b)
         std.test.assert_eq("block $n", cost, est.cost)
+        std.test.assert_eq("block $n, counted at once", fast.cost, est.cost)
+        std.test.assert_eq("contexts after block $n, counted at once", fast.state == est.state, true)
         std.test.assert_eq("contexts after block $n", est.state == real.state, true)
         total += cost.to_i64()
     }
