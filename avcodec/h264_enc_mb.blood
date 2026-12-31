@@ -706,19 +706,56 @@ priv fn search_parts(mut e: Enc, feed: Feed, mx: u64, my: u64, t: u8, cands: [(i
     r
 }
 
-// Predict and code the macroblock in e.cur with this motion; returns its cost J
-priv fn code_inter(mut e: Enc, mx: u64, my: u64, t: u8, m: PartMotion, qp: i32) -> i32 {
-    let (n, w, h) = part_shape(t)
-    let bits = 1i32 + part_type_bits(t) // skip run and type
-    for i in 0u64..n {
-        let q = part_quad(t, i)
-        predict_inter(mut e, mx, my, (q & 1u64) * 8u64, (q >> 1u64) * 8u64, w, h, m.mv[q])
-        bits += se_bits(m.mvd[q].0) + se_bits(m.mvd[q].1)
-    }
-    e.cur.mv = m.mv
-    e.cur.mvd = m.mvd
+// What MbBuf.mv holds while the buffer has no inter macroblock in it
+priv const NO_MOTION: [(i32, i32); 4] = [(std.i32.MIN, 0i32); 4]
+
+priv fn same_motion(a: [(i32, i32); 4], b: [(i32, i32); 4]) -> bool {
+    for i in 0u64..4u64 { if a[i].0 != b[i].0 || a[i].1 != b[i].1 { return false } }
+    true
+}
+
+// Code the residual of the inter prediction in e.cur
+priv fn code_residual(mut e: Enc, mx: u64, my: u64, qp: i32) {
     code_luma_inter(Rate { cabac: e.cfg.cabac, state: e.cabac.state, dc: e.sc.dc.view_of() }, e.f, mut e.cur, e.fenc.view_of(), mx, my, qp)
     code_chroma(Rate { cabac: e.cfg.cabac, state: e.cabac.state, dc: e.sc.dc.view_of() }, e.f, mut e.cur, e.fenc.view_of(), mx, my, qp, false)
+}
+
+// Try the macroblock with this motion, and keep it in e.best if it costs less than what is there. How it is split
+// changes the type and the vector differences alone: the residual of equal motion is taken over from e.cur or e.best.
+priv fn try_inter(mut e: Enc, mx: u64, my: u64, t: u8, m: PartMotion, qp: i32) {
+    if same_motion(m.mv, e.best.mv) {
+        let mvd = e.best.mvd
+        std.mem.swap<MbBuf>(mut e.cur, mut e.best)
+        let j = inter_cost(mut e, mx, my, t, m, qp)
+        std.mem.swap<MbBuf>(mut e.cur, mut e.best)
+        if j < e.best_j {
+            e.best_j = j
+            e.best_type = t
+        } else { e.best.mvd = mvd }
+        return
+    }
+    if !same_motion(m.mv, e.cur.mv) {
+        let (n, w, h) = part_shape(t)
+        for i in 0u64..n {
+            let q = part_quad(t, i)
+            predict_inter(mut e, mx, my, (q & 1u64) * 8u64, (q >> 1u64) * 8u64, w, h, m.mv[q])
+        }
+        e.cur.mv = m.mv
+        code_residual(mut e, mx, my, qp)
+    }
+    let j = inter_cost(mut e, mx, my, t, m, qp)
+    let _ = consider(mut e, t, j)
+}
+
+// Cost J of the macroblock coded in e.cur, split as t says with the vector differences of m
+priv fn inter_cost(mut e: Enc, mx: u64, my: u64, t: u8, m: PartMotion, qp: i32) -> i32 {
+    e.cur.mvd = m.mvd
+    let bits = 1i32 + part_type_bits(t) // skip run and type
+    let (n, _, _) = part_shape(t)
+    for i in 0u64..n {
+        let q = part_quad(t, i)
+        bits += se_bits(m.mvd[q].0) + se_bits(m.mvd[q].1)
+    }
     if e.cfg.cabac {
         record_inter(mut e, mx, my, t, qp)
         bits = count_mb(mut e, mx, my)
@@ -736,12 +773,14 @@ priv fn inter_mb(mut e: Enc, feed: Feed, mx: u64, my: u64, qp: i32) {
     // P_Skip at once when nothing of its residual survives quantisation; otherwise remember what skipping costs
     e.best_j = std.i32.MAX
     e.best_type = MB_P_SKIP
+    e.best.mv = NO_MOTION
+    e.cur.mv = NO_MOTION
     if mv_ok(e, x0, y0, 16u64, 16u64, smv) {
         await_ref(mut e, feed, y0, 16u64, smv)
         predict_inter(mut e, mx, my, 0u64, 0u64, 16u64, 16u64, smv)
         e.best_j = mb_ssd(e.fenc.view_of(), e.cur) + rate_cost(skip_bits(rate_of(e), e.f, mx, my), qp)
-        code_luma_inter(Rate { cabac: e.cfg.cabac, state: e.cabac.state, dc: e.sc.dc.view_of() }, e.f, mut e.cur, e.fenc.view_of(), mx, my, qp)
-        code_chroma(Rate { cabac: e.cfg.cabac, state: e.cabac.state, dc: e.sc.dc.view_of() }, e.f, mut e.cur, e.fenc.view_of(), mx, my, qp, false)
+        e.cur.mv = [smv; 4]
+        code_residual(mut e, mx, my, qp)
         if e.cur.cbp == 0u8 {
             commit_skip(mut e, mx, my, smv, qp)
             return
@@ -759,8 +798,7 @@ priv fn inter_mb(mut e: Enc, feed: Feed, mx: u64, my: u64, qp: i32) {
     let trial = [(MB_P16, m16), (MB_P16X8, m16x8), (MB_P8X16, m8x16), (MB_P8X8, m8)]
     for (t, m) in trial {
         if m.cost > low + low / 16i32 { continue }
-        let j = code_inter(mut e, mx, my, t, m, qp)
-        let _ = consider(mut e, t, j)
+        try_inter(mut e, mx, my, t, m, qp)
     }
 
     // Intra when its prediction is in the running at all, then on the full cost
