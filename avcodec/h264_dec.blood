@@ -576,6 +576,7 @@ priv fn decode_mb_cabac(
         } else {
             dec.sl_chroma_pred_mode = 0
         }
+        if !h264_intra_modes_valid(dec.cache, mb_type, dec.sl_intra16x16_mode, dec.sl_chroma_pred_mode) { return false }
     } else if part_count == 4 {
         let sub_pc: [i32; 4] = [0; 4]
         let has_dir = false
@@ -1201,6 +1202,7 @@ priv fn decode_mb_cavlc(
         } else {
             dec.sl_chroma_pred_mode = 0
         }
+        if !h264_intra_modes_valid(dec.cache, mb_type, dec.sl_intra16x16_mode, dec.sl_chroma_pred_mode) { return false }
     } else if part_count == 4 {
         let sub_pc: [i32; 4] = [0; 4]
         let has_dir = false
@@ -1637,7 +1639,7 @@ priv fn reconstruct_luma_plane_intra(
     } else {
         // Intra 16x16
         let has_top = (c.top_avail & 0x8000u32) != 0u32
-        let has_left = (c.left_avail & 0x8000u32) != 0u32
+        let has_left = (c.left_avail & 0x8080u32) == 0x8080u32
         // Prepare DC values into mb_coeffs[p*256 + block*16 + 0]
         if c.nnz[H264_SCAN8[(48 + plane_idx).to_u64()].to_u64()] != 0u8 {
             let dc_in: [i32; 16] = [0; 16]
@@ -2575,6 +2577,11 @@ priv fn finish_current_field_or_frame(mut dec: H264Decoder, force_complete_frame
     }
 }
 
+priv fn same_format(a: H264Sps, b: H264Sps) -> bool {
+    a.mb_width == b.mb_width && a.mb_height == b.mb_height
+        && a.chroma_format_idc == b.chroma_format_idc && a.bit_depth_luma == b.bit_depth_luma
+}
+
 priv fn is_new_picture(dec: H264Decoder, sps: H264Sps, sh: H264SliceHdr) -> bool {
     if !dec.has_cur_pic { return true }
     if sh.frame_num != dec.cur_frame_num { return true }
@@ -2590,6 +2597,11 @@ priv fn is_new_picture(dec: H264Decoder, sps: H264Sps, sh: H264SliceHdr) -> bool
         if sh.delta_poc0 != dec.cur_delta_poc0 || sh.delta_poc1 != dec.cur_delta_poc1 { return true }
     }
     return false
+}
+
+// The POC of a concealed field two after `poc`. An unpaired field has no POC for its other parity.
+priv fn next_field_poc(poc: i32) -> i32 {
+    if poc > 0x7FFFFFFD { poc } else { poc + 2 }
 }
 
 priv fn handle_gaps_in_frame_num(mut dec: H264Decoder, sps: H264Sps, sh: H264SliceHdr) {
@@ -2626,9 +2638,9 @@ priv fn handle_gaps_in_frame_num(mut dec: H264Decoder, sps: H264Sps, sh: H264Sli
                 dec.dpb.pool[gu].y = dec.dpb.pool[pu].y.clone()
                 dec.dpb.pool[gu].u = dec.dpb.pool[pu].u.clone()
                 dec.dpb.pool[gu].v = dec.dpb.pool[pu].v.clone()
-                dec.dpb.pool[gu].poc = dec.dpb.pool[pu].poc + 2
-                dec.dpb.pool[gu].field_poc0 = dec.dpb.pool[pu].field_poc0 + 2
-                dec.dpb.pool[gu].field_poc1 = dec.dpb.pool[pu].field_poc1 + 2
+                dec.dpb.pool[gu].poc = next_field_poc(dec.dpb.pool[pu].poc)
+                dec.dpb.pool[gu].field_poc0 = next_field_poc(dec.dpb.pool[pu].field_poc0)
+                dec.dpb.pool[gu].field_poc1 = next_field_poc(dec.dpb.pool[pu].field_poc1)
             }
         }
         let gap_sh = H264SliceHdr {
@@ -2735,6 +2747,7 @@ pub fn h264_feed_nalu(mut dec: H264Decoder, raw_nal: [u8]) {
                 && sh.pic_structure != dec.cur_pic_structure
                 && sh.frame_num == dec.cur_frame_num
                 && pps.sps_id.to_i32() == dec.active_sps_id
+                && same_format(dec.cur_sps, sps)
             finish_current_field_or_frame(mut dec, !is_comp_field)
         }
 
@@ -2745,6 +2758,7 @@ pub fn h264_feed_nalu(mut dec: H264Decoder, raw_nal: [u8]) {
             && sh.pic_structure != dec.cur_pic_structure
             && sh.frame_num == dec.cur_frame_num
             && pps.sps_id.to_i32() == dec.active_sps_id
+            && same_format(dec.cur_sps, sps)
 
         if !resume_pair && dec.first_field && dec.cur_slot >= 0 {
             // Unpaired first field: flush it into DPB before allocating new slot
@@ -2759,10 +2773,8 @@ pub fn h264_feed_nalu(mut dec: H264Decoder, raw_nal: [u8]) {
 
         // If SPS dimensions/format changed, flush DPB cleanly
         if dec.active_sps_id >= 0 && !resume_pair {
-            let old_sps = dec.sps_list[dec.active_sps_id.to_u64()]
-            if old_sps.mb_width != sps.mb_width || old_sps.mb_height != sps.mb_height
-                || old_sps.chroma_format_idc != sps.chroma_format_idc || old_sps.bit_depth_luma != sps.bit_depth_luma
-            {
+            // `cur_sps` and not the list, whose entry may have been replaced since.
+            if !same_format(dec.cur_sps, sps) {
                 h264_dpb_flush(mut dec.dpb, mut dec.out_frames)
                 dec.prev_frame_num_valid = false
             }
@@ -2871,6 +2883,9 @@ pub fn h264_feed_nalu(mut dec: H264Decoder, raw_nal: [u8]) {
         }
 
         h264_init_poc(mut dec.dpb, sps, sh, dec.cur_slot)
+    } else if !same_format(dec.cur_sps, sps) {
+        // A parameter set sent inside a picture cannot change the size the picture was started with.
+        return
     }
 
     // Build reference lists & prediction weights for this slice

@@ -350,6 +350,20 @@ pub fn h264_dpb_alloc_slot(mut dpb: H264Dpb, sps: H264Sps) -> i32 {
 
 // ---- POC Calculation (FFmpeg ff_h264_init_poc) ----
 
+// `a - b` clipped to -128..127, the form every use of a POC distance needs (8.4.1.2.3, 8.4.2.3.1).
+@inline(always)
+@overflow(wrap)
+pub fn h264_poc_diff(a: i32, b: i32) -> i32 {
+    let d = a.to_i64() - b.to_i64()
+    if d < -128i64 { -128 } else if d > 127i64 { 127 } else { d.to_i32() }
+}
+
+// Damaged streams can ask for any POC. The extremes are kept free because they mark missing values.
+priv fn clip_poc(poc: i64) -> i32 {
+    if poc < -0x40000000i64 { -0x40000000 } else if poc > 0x40000000i64 { 0x40000000 } else { poc.to_i32() }
+}
+
+@overflow(wrap)
 pub fn h264_init_poc(mut dpb: H264Dpb, sps: H264Sps, sh: H264SliceHdr, cur_slot: i32) {
     let max_frame_num = 1 << sps.log2_max_frame_num.to_i32()
     let fn_offset = dpb.prev_frame_num_offset
@@ -411,10 +425,10 @@ pub fn h264_init_poc(mut dpb: H264Dpb, sps: H264Sps, sh: H264SliceHdr, cur_slot:
 
     let su = cur_slot.to_u64()
     if sh.pic_structure != PICT_BOTTOM_FIELD {
-        dpb.pool[su].field_poc0 = fpoc0.to_i32()
+        dpb.pool[su].field_poc0 = clip_poc(fpoc0)
     }
     if sh.pic_structure != PICT_TOP_FIELD {
-        dpb.pool[su].field_poc1 = fpoc1.to_i32()
+        dpb.pool[su].field_poc1 = clip_poc(fpoc1)
     }
     if sh.pic_structure == PICT_FRAME {
         dpb.pool[su].poc = h264_imin(dpb.pool[su].field_poc0, dpb.pool[su].field_poc1)
@@ -829,9 +843,9 @@ pub fn h264_build_ref_list(
                     let e1 = ref_list1[(base + r1).to_u64()]
                     let w = 32
                     if e0.slot >= 0 && e1.slot >= 0 && !e0.long_ref && !e1.long_ref {
-                        let td = h264_iclip(e1.poc - e0.poc, -128, 127)
+                        let td = h264_poc_diff(e1.poc, e0.poc)
                         if td != 0 {
-                            let tb = h264_iclip(cp - e0.poc, -128, 127)
+                            let tb = h264_poc_diff(cp, e0.poc)
                             let tx = (16384 + (h264_iabs(td) >> 1)) / td
                             let dsf = h264_iclip((tb * tx + 32) >> 6, -1024, 1023)
                             let ww = dsf >> 2
@@ -862,9 +876,9 @@ pub fn h264_build_ref_list(
 @inline(always)
 pub fn h264_calc_implicit_weight(cur_poc: i32, e0: H264RefEntry, e1: H264RefEntry) -> i32 {
     if e0.slot < 0 || e1.slot < 0 || e0.long_ref || e1.long_ref { return 32 }
-    let td = h264_iclip(e1.poc - e0.poc, -128, 127)
+    let td = h264_poc_diff(e1.poc, e0.poc)
     if td == 0 { return 32 }
-    let tb = h264_iclip(cur_poc - e0.poc, -128, 127)
+    let tb = h264_poc_diff(cur_poc, e0.poc)
     let tx = (16384 + (h264_iabs(td) >> 1)) / td
     let dsf = h264_iclip((tb * tx + 32) >> 6, -1024, 1023)
     let w = dsf >> 2
