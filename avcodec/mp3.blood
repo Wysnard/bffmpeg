@@ -1083,6 +1083,22 @@ priv fn pick_mp3_sr_idx(sr: u32) -> (u8, u32) {
     else { (0u8, 44100u32) }
 }
 
+// Nearest MPEG-1 Layer III bitrate (ties go up); 0 means the 128 kb/s default.
+priv fn pick_mp3_br_idx(bit_rate: u32) -> u8 {
+    if bit_rate == 0u32 { return 9u8 }
+    let best: u64 = 1u64
+    for i in 2u64..15u64 {
+        if bit_rate >= (BITRATES_V1_L3[i - 1u64] + BITRATES_V1_L3[i]) / 2u32 { best = i }
+    }
+    best.to_u8()
+}
+
+// Byte offset of frame `f` in a CBR stream whose padding tracks the exact bitrate.
+@inline(always)
+priv fn mp3_frame_offset(f: u64, bit_rate: u32, sample_rate: u32) -> u64 {
+    (f * 144u64 * bit_rate.to_u64()) / sample_rate.to_u64()
+}
+
 // Build encoder lookup for Huffman table 24 (table_id 15, 16x16 with linbits=13 -> table_select=31)
 priv fn build_huff24_codes() -> (Vec<u32>, Vec<u8>) {
     // Table 15 is the 15th table (index 14 in MPA_HUFF_SIZES_M1)
@@ -1171,14 +1187,12 @@ priv fn mp3_analysis_dct32(y64: [f64; 64], tabs: Mp3DecTables, mut sb_samples: [
 pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rate: u32) -> Vec<u8> needs { std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError } {
     let nch: u64 = if channels == 1u16 { 1u64 } else { 2u64 }
     let (sr_idx, eff_sr) = pick_mp3_sr_idx(sample_rate)
-    let br_idx: u8 = if bit_rate >= 256000u32 { 13u8 }
-        else if bit_rate >= 192000u32 { 11u8 }
-        else if bit_rate >= 160000u32 { 10u8 }
-        else { 9u8 }
+    let br_idx = pick_mp3_br_idx(bit_rate)
     let eff_br = BITRATES_V1_L3[br_idx.to_u64()]
+    // Unpadded frame size; the padding bit adds one byte so the long-run rate is exact.
     let frame_bytes = (1152u64 * eff_br.to_u64()) / (8u64 * eff_sr.to_u64())
+    let slot_bytes = frame_bytes + 1u64
     let side_bytes: u64 = if nch == 1u64 { 17u64 } else { 32u64 }
-    let main_bytes = frame_bytes - 4u64 - side_bytes
 
     let (h24_codes, h24_bits) = build_huff24_codes()
     let planar = bffmpeg.avcodec.audio_dsp.s16le_to_f64_planar(pcm_s16le, nch)
@@ -1205,21 +1219,20 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
     let pad_total = total_samples + 1152u64
     let num_frames = (pad_total + 1151u64) / 1152u64
     let gr_count = 2u64 * nch
-    let bits_per_gr = (main_bytes * 8u64) / gr_count
-    let out = Vec.filled<u8>(num_frames * frame_bytes, 0u8)
+    let out = Vec.filled<u8>(num_frames * slot_bytes, 0u8)
     let p0_v = planar[0].view_of()
     let p1_v = if nch >= 2u64 { planar[1].view_of() } else { planar[0].view_of() }
     let hdr_b2 = (br_idx << 4u8) | (sr_idx << 2u8)
     let mode_bits: u8 = if nch == 1u64 { 0xc0u8 } else { 0x00u8 }
 
     let chunk_frames: u64 = 160u64
-    let chunk_bytes = chunk_frames * frame_bytes
+    let chunk_bytes = chunk_frames * slot_bytes
     std.tasks.par_for_chunks_mut<u8>(
-        mut out.items.slice_mut(0u64, num_frames * frame_bytes),
+        mut out.items.slice_mut(0u64, num_frames * slot_bytes),
         chunk_bytes,
         { chunk_idx, mut slice =>
             let f_start = chunk_idx * chunk_frames
-            let f_cnt = slice.len() / frame_bytes
+            let f_cnt = slice.len() / slot_bytes
             let x_fifo0 = Vec.filled<f64>(512u64, 0.0f64)
             let x_fifo1 = Vec.filled<f64>(512u64, 0.0f64)
             let fifo_pos0: u64 = 0u64
@@ -1281,6 +1294,11 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
 
             for lf in 0u64..f_cnt {
                 let pos = (f_start + lf) * 1152u64
+                let cur_bytes = mp3_frame_offset(f_start + lf + 1u64, eff_br, eff_sr) - mp3_frame_offset(f_start + lf, eff_br, eff_sr)
+                let main_bytes = cur_bytes - 4u64 - side_bytes
+                let bits_per_gr = (main_bytes * 8u64) / gr_count
+                // part2_3_length is a 12-bit field
+                if bits_per_gr > 4095u64 { bits_per_gr = 4095u64 }
                 for gr in 0u64..2u64 {
                     for ch in 0u64..nch {
                         let g_idx = gr * nch + ch
@@ -1434,11 +1452,11 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
                     gr_bigvals[g] = bv_f.to_u32()
                 }
 
-                // Write frame directly into slice[dst_off .. dst_off + frame_bytes]
-                let dst_off = lf * frame_bytes
+                // Write frame directly into slice[dst_off .. dst_off + cur_bytes]
+                let dst_off = lf * slot_bytes
                 slice[dst_off] = 0xffu8
                 slice[dst_off + 1u64] = 0xfbu8
-                slice[dst_off + 2u64] = hdr_b2
+                slice[dst_off + 2u64] = hdr_b2 | (if cur_bytes > frame_bytes { 0x02u8 } else { 0u8 })
                 slice[dst_off + 3u64] = mode_bits
 
                 let sbw = bffmpeg.avcodec.audio_dsp.bw_msb_new(32u64)
@@ -1499,5 +1517,15 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
         }
     )
 
+    // Close the gaps left by unpadded frames
+    for f in 0u64..num_frames {
+        let src = f * slot_bytes
+        let dst = mp3_frame_offset(f, eff_br, eff_sr)
+        let len = mp3_frame_offset(f + 1u64, eff_br, eff_sr) - dst
+        if dst != src {
+            for i in 0u64..len { out[dst + i] = out[src + i] }
+        }
+    }
+    out.truncate(mp3_frame_offset(num_frames, eff_br, eff_sr))
     out
 }
