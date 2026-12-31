@@ -292,6 +292,7 @@ pub fn probe_mp3(data: [u8]) -> Mp3Info fails { bffmpeg.avutil.error.AvError } {
     let sr: u32 = 0u32
     let ch: u16 = 0u16
     let br_sum: u64 = 0u64
+    let tagged = false
     let frames: u64 = 0u64
     let total_samples: u64 = 0u64
     while pos + 4u64 <= n {
@@ -300,6 +301,12 @@ pub fn probe_mp3(data: [u8]) -> Mp3Info fails { bffmpeg.avutil.error.AvError } {
             if frames == 0u64 {
                 sr = hdr.sample_rate
                 ch = hdr.channels
+            }
+            if frames == 0u64 && !tagged && xing_tag_offset(data[pos..(pos + hdr.frame_bytes)]) != 0u64 {
+                // The tag frame holds no audio
+                tagged = true
+                pos += hdr.frame_bytes
+                continue
             }
             br_sum += hdr.bit_rate.to_u64()
             total_samples += hdr.samples_per_frame
@@ -573,7 +580,8 @@ priv fn imdct_block_fast(
     }
 }
 
-priv fn is_xing_or_info_frame(frame: [u8]) -> bool {
+// Offset of a "Xing"/"Info" tag inside a frame, or 0 when the frame carries audio.
+priv fn xing_tag_offset(frame: [u8]) -> u64 {
     let n = frame.len()
     let lim = if n > 64u64 { 64u64 } else { n }
     for i in 4u64..lim {
@@ -581,11 +589,56 @@ priv fn is_xing_or_info_frame(frame: [u8]) -> bool {
             if (frame[i] == 'X' && frame[i + 1u64] == 'i' && frame[i + 2u64] == 'n' && frame[i + 3u64] == 'g')
                 || (frame[i] == 'I' && frame[i + 1u64] == 'n' && frame[i + 2u64] == 'f' && frame[i + 3u64] == 'o')
             {
-                return true
+                return i
             }
         }
     }
-    false
+    0u64
+}
+
+// Samples (per channel) to drop before the real audio, and the real length (MAX when unknown).
+@derive(Copy)
+priv struct Mp3Gapless {
+    skip: u64
+    length: u64
+}
+
+// Decoder delay of a Layer III decoder, not counted in the tag's encoder delay.
+priv const MP3_DECODER_DELAY: u64 = 529u64
+
+// Read the LAME-style encoder delay and padding that follow a Xing/Info tag. `stream_bytes` is what is
+// left of the file from this frame on: a much longer file is a concatenation, whose length is unknown.
+priv fn parse_gapless(frame: [u8], tag: u64, samples_per_frame: u64, stream_bytes: u64) -> Mp3Gapless {
+    let none = Mp3Gapless { skip: 0u64, length: std.u64.MAX }
+    if tag + 8u64 > frame.len() { return none }
+    let flags = std.bytes.load_u32_be(frame, tag + 4u64)
+    let at = tag + 8u64
+    let frames: u64 = 0u64
+    let tagged_bytes: u64 = 0u64
+    if (flags & 1u32) != 0u32 {
+        if at + 4u64 > frame.len() { return none }
+        frames = std.bytes.load_u32_be(frame, at).to_u64()
+        at += 4u64
+    }
+    if (flags & 2u32) != 0u32 {
+        if at + 4u64 > frame.len() { return none }
+        tagged_bytes = std.bytes.load_u32_be(frame, at).to_u64()
+        at += 4u64
+    }
+    if (flags & 4u32) != 0u32 { at += 100u64 }
+    if (flags & 8u32) != 0u32 { at += 4u64 }
+    if at + 24u64 > frame.len() { return none }
+    let name = frame[at..(at + 4u64)]
+    if !(name == b"LAME" || name == b"Lavf" || name == b"Lavc") { return none }
+    let v = (frame[at + 21u64].to_u64() << 16u64) | (frame[at + 22u64].to_u64() << 8u64) | frame[at + 23u64].to_u64()
+    let delay = v >> 12u64
+    let padding = v & 4095u64
+    let total = frames * samples_per_frame
+    let concatenated = tagged_bytes > 0u64 && stream_bytes > tagged_bytes + (tagged_bytes >> 4u64)
+    Mp3Gapless {
+        skip: delay + MP3_DECODER_DELAY
+        length: if frames == 0u64 || concatenated || total < delay + padding { std.u64.MAX } else { total - delay - padding }
+    }
 }
 
 pub fn decode_mp3_file(data: [u8]) -> (Vec<u8>, u32, u16) fails { bffmpeg.avutil.error.AvError } {
@@ -624,6 +677,7 @@ priv fn decode_mp3_file_fmt(data: [u8], as_f32: bool) -> (Vec<u8>, u32, u16) fai
     let out_sr: u32 = 44100u32
     let out_ch: u16 = 2u16
     let got_any = false
+    let gapless = Mp3Gapless { skip: 0u64, length: std.u64.MAX }
 
     let pos = skip_id3v2(data)
     let n = data.len()
@@ -642,13 +696,18 @@ priv fn decode_mp3_file_fmt(data: [u8], as_f32: bool) -> (Vec<u8>, u32, u16) fai
         if pos + side_off + side_bytes > n { break }
         let frame_end = if pos + hdr.frame_bytes <= n { pos + hdr.frame_bytes } else { n }
         let frame = data[pos..frame_end]
+        let frame_start = pos
         pos = frame_end
 
         if !got_any {
             out_sr = hdr.sample_rate
             out_ch = hdr.channels
             got_any = true
-            if is_xing_or_info_frame(frame) { continue }
+            let tag = xing_tag_offset(frame)
+            if tag != 0u64 {
+                gapless = parse_gapless(frame, tag, hdr.samples_per_frame, n - frame_start)
+                continue
+            }
         }
 
         if side_off + side_bytes > frame.len() { continue }
@@ -1071,7 +1130,13 @@ priv fn decode_mp3_file_fmt(data: [u8], as_f32: bool) -> (Vec<u8>, u32, u16) fai
     if !got_any {
         fail bffmpeg.avutil.error.AvError.BadHeader { msg: "no decodable MP3 frames found" }
     }
-    (std.bytes.Bytes.into_vec(move pcm_out), out_sr, out_ch)
+    let pcm = std.bytes.Bytes.into_vec(move pcm_out)
+    if gapless.skip == 0u64 { return (pcm, out_sr, out_ch) }
+    let stride = out_ch.to_u64() * (if as_f32 { 4u64 } else { 2u64 })
+    let have = pcm.len() / stride
+    let first = std.num.min(gapless.skip, have)
+    let count = std.num.min(gapless.length, have - first)
+    (pcm.slice(first * stride, (first + count) * stride), out_sr, out_ch)
 }
 
 // ---- Pure-Blood MPEG-1 Layer III Encoder (produces FFmpeg-decodable .mp3 frames) ----

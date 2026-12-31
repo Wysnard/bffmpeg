@@ -103,3 +103,19 @@ test "mp3 joint stereo codes dual mono almost as well as mono" {
         assert snr[1] > snr[0] - 7.0f64
     }
 }
+
+test "mp3 decoder drops the delay and padding of a libmp3lame file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mp3_gapless_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+        let mp3 = "$dir/a.mp3"
+        for samples in [1000u64, 44100u64, 50000u64] {
+            let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=440:r=44100", "-af", "atrim=end_sample=$samples", "-ac", "2", "-c:a", "libmp3lame", "$mp3"])?
+            let data = std.sys.Fs.read(mp3)?
+            let (pcm, _, ch) = bffmpeg.avcodec.mp3.decode_mp3_file(data.view_of())?
+            assert ch == 2u16
+            assert pcm.len() == samples * 4u64
+        }
+    }
+}
