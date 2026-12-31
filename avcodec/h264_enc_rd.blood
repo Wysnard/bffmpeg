@@ -1,0 +1,103 @@
+namespace bffmpeg.avcodec.h264_enc
+
+// H.264 encoder rate-distortion costs: J = SSD + lambda2 * bits, with bits counted as CAVLC would write them.
+
+// blkIdx of the 4x4 block at raster position y * 4 + x
+pub const RASTER_TO_BLK: [u64; 16] = [
+    0u64, 1u64, 4u64, 5u64, 2u64, 3u64, 6u64, 7u64,
+    8u64, 9u64, 12u64, 13u64, 10u64, 11u64, 14u64, 15u64
+]
+
+// lambda2 * bits, lambda2 = 0.85 * 2^((qp - 12) / 3)
+@inline(always)
+@overflow(wrap)
+priv fn rate_cost(bits: i32, qp: i32) -> i32 {
+    let l = LAMBDA16[qp.to_u64()].to_i64()
+    ((l * l * bits.to_i64() * 217i64 + 32768i64) >> 16i64).to_i32()
+}
+
+@overflow(wrap)
+priv fn ssd(a: [u8], ao: u64, ast: u64, b: [u8], bo: u64, bst: u64, w: u64, h: u64) -> i32 {
+    let sum: i32 = 0i32
+    for y in 0u64..h {
+        let p = a[(ao + y * ast)..(ao + y * ast + w)]
+        let q = b[(bo + y * bst)..(bo + y * bst + w)]
+        for i in 0u64..w {
+            let d = p[i].to_i32() - q[i].to_i32()
+            sum += d * d
+        }
+    }
+    sum
+}
+
+priv fn mb_ssd(fenc: [u8], b: MbBuf) -> i32 {
+    ssd(fenc, 0u64, 16u64, b.y.view_of(), YO, YS, 16u64, 16u64) + chroma_ssd(fenc, b)
+}
+
+priv fn chroma_ssd(fenc: [u8], b: MbBuf) -> i32 {
+    ssd(fenc, SRC_U, 8u64, b.u.view_of(), CO, CS, 8u64, 8u64)
+        + ssd(fenc, SRC_V, 8u64, b.v.view_of(), CO, CS, 8u64, 8u64)
+}
+
+// nC from the left and upper neighbours' level counts, -1 where there is none. Unlike block_nc, the callers
+// take neighbours inside the macroblock from the candidate and the others from the picture grid.
+@inline(always)
+priv fn nc_of(left: i32, top: i32) -> i32 {
+    if left >= 0i32 && top >= 0i32 { (left + top + 1i32) >> 1i32 } else if left >= 0i32 { left } else if top >= 0i32 { top } else { 0i32 }
+}
+
+priv fn luma_nc(f: FrameRec, b: MbBuf, mx: u64, my: u64, k: u64) -> i32 {
+    let x = BLK4_X[k]
+    let y = BLK4_Y[k]
+    let s = f.mb_w * 4u64
+    let i = (my * 4u64 + y) * s + mx * 4u64 + x
+    let left = if x > 0u64 { b.nz[RASTER_TO_BLK[y * 4u64 + x - 1u64]].to_i32() } else if mx > 0u64 { f.nz_y[i - 1u64].to_i32() } else { -1i32 }
+    let top = if y > 0u64 { b.nz[RASTER_TO_BLK[y * 4u64 + x - 4u64]].to_i32() } else if my > 0u64 { f.nz_y[i - s].to_i32() } else { -1i32 }
+    nc_of(left, top)
+}
+
+priv fn chroma_ac_bits(grid: [u8], b: MbBuf, at: u64, stride: u64, mx: u64, my: u64) -> i32 {
+    let bits: i32 = 0i32
+    for k in 0u64..4u64 {
+        let x = k & 1u64
+        let y = k >> 1u64
+        let i = (my * 2u64 + y) * stride + mx * 2u64 + x
+        let left = if x > 0u64 { b.nz[at + k - 1u64].to_i32() } else if mx > 0u64 { grid[i - 1u64].to_i32() } else { -1i32 }
+        let top = if y > 0u64 { b.nz[at + k - 2u64].to_i32() } else if my > 0u64 { grid[i - stride].to_i32() } else { -1i32 }
+        bits += cavlc_block_bits(nc_of(left, top), 15u64, b.coef.view_of(), COEF_CAC + (at - 16u64 + k) * 16u64 + 1u64)
+    }
+    bits
+}
+
+priv fn chroma_bits(f: FrameRec, b: MbBuf, mx: u64, my: u64) -> i32 {
+    if b.cbp < 16u8 { return 0i32 }
+    let bits = cavlc_block_bits(-1i32, 4u64, b.coef.view_of(), COEF_CDC) + cavlc_block_bits(-1i32, 4u64, b.coef.view_of(), COEF_CDC + 4u64)
+    if b.cbp >= 32u8 {
+        bits += chroma_ac_bits(f.nz_u.view_of(), b, 16u64, f.mb_w * 2u64, mx, my) + chroma_ac_bits(f.nz_v.view_of(), b, 20u64, f.mb_w * 2u64, mx, my)
+    }
+    bits
+}
+
+// Bits of coded_block_pattern (where it is coded), mb_qp_delta (assumed 0) and residual()
+priv fn residual_bits(f: FrameRec, b: MbBuf, mx: u64, my: u64, mb_type: u8) -> i32 {
+    let bits = chroma_bits(f, b, mx, my)
+    let is_i16 = mb_type == MB_I16
+    if is_i16 { bits += 1i32 + cavlc_block_bits(luma_nc(f, b, mx, my, 0u64), 16u64, b.coef.view_of(), COEF_LDC) }
+    else {
+        let c = b.cbp.to_u64()
+        bits += ue_bits((if mb_type == MB_I4 { INTRA_CBP_TO_GOLOMB[c] } else { INTER_CBP_TO_GOLOMB[c] }).to_u32())
+        if c != 0u64 { bits += 1i32 }
+    }
+    let first = if is_i16 { 1u64 } else { 0u64 }
+    for k in 0u64..16u64 {
+        if (b.cbp >> (k >> 2u64).to_u8()) & 1u8 == 0u8 { continue }
+        bits += cavlc_block_bits(luma_nc(f, b, mx, my, k), 16u64 - first, b.coef.view_of(), k * 16u64 + first)
+    }
+    bits
+}
+
+// mb_type, for a macroblock in an I or P slice
+priv fn i16_type_bits(is_idr: bool, mode: u8, cbp: u8) -> i32 {
+    let t = (if is_idr { 1u32 } else { 6u32 }) + mode.to_u32() + 4u32 * (cbp >> 4u8).to_u32() + (if (cbp & 15u8) != 0u8 { 12u32 } else { 0u32 })
+    ue_bits(t)
+}
