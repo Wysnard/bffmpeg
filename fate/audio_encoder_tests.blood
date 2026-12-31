@@ -261,3 +261,32 @@ test "mp3 bit reservoir stays decodable across chunks, rates and loud noise" {
         }
     }
 }
+
+test "mp3 decoder applies intensity stereo like ffmpeg" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mp3_is_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+        let mp3 = "$dir/a.mp3"
+        let raw = "$dir/a.raw"
+        // LAME never writes intensity stereo, so set the flag in its joint stereo frames: the right channel's
+        // scalefactors then act as positions above its last non-zero band. Clicks give short blocks as well.
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-f", "lavfi", "-i", "aevalsrc=0.3*sin(2764*t)+0.4*exp(-90*mod(t\\,0.25))*sin(25000*t)|0.2*sin(3100*t)+0.1*exp(-90*mod(t\\,0.25))*sin(9000*t):s=44100:d=2", "-c:a", "libmp3lame", "-b:a", "128k", "-joint_stereo", "1", "-write_xing", "0", "-id3v2_version", "0", "$mp3"])?
+        let data = std.sys.Fs.read(mp3)?
+        let plain = data.clone()
+        let pos: u64 = 0u64
+        while pos + 4u64 <= data.len() {
+            let .Some(hdr) = bffmpeg.avcodec.mp3.parse_frame_header(data.view_of(), pos) else { pos += 1u64; continue }
+            data[pos + 3u64] = data[pos + 3u64] | 0x50u8 // joint stereo, intensity on
+            pos += hdr.frame_bytes
+        }
+        std.sys.Fs.write(mp3, data.clone())?
+        let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-i", "$mp3", "-f", "s16le", "$raw"])?
+        let want = std.sys.Fs.read(raw)?
+        let (pcm, _, _) = bffmpeg.avcodec.mp3.decode_mp3_file(data.view_of())?
+        let (before, _, _) = bffmpeg.avcodec.mp3.decode_mp3_file(plain.view_of())?
+        assert pcm.len() == want.len()
+        assert snr_db(want.view_of(), pcm.view_of(), 2u64, 0u64) > 60.0f64
+        assert snr_db(want.view_of(), before.view_of(), 2u64, 0u64) < 40.0f64 // the flag matters here
+    }
+}

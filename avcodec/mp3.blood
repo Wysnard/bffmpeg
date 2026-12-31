@@ -693,6 +693,80 @@ priv fn parse_gapless(frame: [u8], tag: u64, samples_per_frame: u64, stream_byte
     }
 }
 
+@inline(always)
+priv fn mp3_unmix_ms(mut left: [f64], mut right: [f64], k: u64) {
+    let m = left[k]
+    let s = right[k]
+    left[k] = (m + s) * 0.7071067811865475244f64
+    right[k] = (m - s) * 0.7071067811865475244f64
+}
+
+// Left and right factors of intensity position `pos` (ISO 11172-3 2.4.3.4, ISO 13818-3 2.4.3.2).
+priv fn mp3_intensity_factors(ver: u8, compress: u32, pos: u32) -> (f64, f64) {
+    if ver == 1u8 {
+        if pos >= 6u32 { return (1.0f64, 0.0f64) }
+        let r = std.f64.tan(pos.to_f64() * std.f64.PI / 12.0f64)
+        return (r / (1.0f64 + r), 1.0f64 / (1.0f64 + r))
+    }
+    let step = if (compress & 1u32) != 0u32 { 0.5f64 } else { 0.25f64 }
+    let f = std.f64.exp2(-step * ((pos + 1u32) >> 1u32).to_f64())
+    if (pos & 1u32) != 0u32 { (f, 1.0f64) } else { (1.0f64, f) }
+}
+
+// Position value that marks a band as not intensity coded.
+priv const MP3_NO_POSITION: u32 = 255u32
+
+// Rebuild both channels of one granule from the left spectrum in every band above the right channel's
+// last non-zero one (tracked per window in short blocks). `pos` holds the right channel's positions:
+// 22 long bands, then 13 x 3 short ones. Short spectra are already interleaved line by line.
+priv fn mp3_intensity_stereo(hdr: Mp3FrameHeader, right_info: GranuleInfo, ms: bool, pos: [u32], mut left: [f64], mut right: [f64]) {
+    let short = right_info.window_switching && right_info.block_type == 2u32
+    let long_end: u64 = if !short { 22u64 } else if !right_info.mixed_block { 0u64 } else if hdr.mpeg_version == 1u8 { 8u64 } else { 6u64 }
+    let above = true
+    if short {
+        let first: u64 = if right_info.mixed_block { 3u64 } else { 0u64 }
+        for w in 0u64..3u64 {
+            let open = true
+            for n in 0u64..(13u64 - first) {
+                let b = 12u64 - n
+                let lo = sfb_short_at(hdr.mpeg_version, hdr.sr_idx, b)
+                let hi = sfb_short_at(hdr.mpeg_version, hdr.sr_idx, b + 1u64)
+                for i in lo..hi { if right[i * 3u64 + w] != 0.0f64 { open = false; break } }
+                // The last band has no position of its own and takes the one below
+                let p = pos[22u64 + std.num.min(b, 11u64) * 3u64 + w]
+                if open && p != MP3_NO_POSITION {
+                    let (fl, fr) = mp3_intensity_factors(hdr.mpeg_version, right_info.scalefac_compress, p)
+                    for i in lo..hi {
+                        let v = left[i * 3u64 + w]
+                        left[i * 3u64 + w] = v * fl
+                        right[i * 3u64 + w] = v * fr
+                    }
+                } else if ms {
+                    for i in lo..hi { mp3_unmix_ms(mut left, mut right, i * 3u64 + w) }
+                }
+            }
+            if !open { above = false }
+        }
+    }
+    for n in 0u64..long_end {
+        let b = long_end - 1u64 - n
+        let lo = sfb_long_at(hdr.mpeg_version, hdr.sr_idx, b)
+        let hi = sfb_long_at(hdr.mpeg_version, hdr.sr_idx, b + 1u64)
+        for i in lo..hi { if right[i] != 0.0f64 { above = false; break } }
+        let p = pos[std.num.min(b, 20u64)]
+        if above && p != MP3_NO_POSITION {
+            let (fl, fr) = mp3_intensity_factors(hdr.mpeg_version, right_info.scalefac_compress, p)
+            for i in lo..hi {
+                let v = left[i]
+                left[i] = v * fl
+                right[i] = v * fr
+            }
+        } else if ms {
+            for i in lo..hi { mp3_unmix_ms(mut left, mut right, i) }
+        }
+    }
+}
+
 pub fn decode_mp3_file(data: [u8]) -> (Vec<u8>, u32, u16) fails { bffmpeg.avutil.error.AvError } {
     decode_mp3_file_fmt(data, false)?
 }
@@ -724,6 +798,7 @@ priv fn decode_mp3_file_fmt(data: [u8], as_f32: bool) -> (Vec<u8>, u32, u16) fai
     let gr_pcm1 = Vec.filled<f64>(576u64, 0.0f64)
     let sf_long = Vec.filled<u32>(2u64 * 22u64, 0u32)
     let sf_short = Vec.filled<u32>(2u64 * 39u64, 0u32)
+    let is_pos = Vec.filled<u32>(22u64 + 39u64, 0u32) // right channel's intensity positions
     let scfsi: [u8; 8] = [0u8; 8]
 
     let out_sr: u32 = 44100u32
@@ -913,6 +988,10 @@ priv fn decode_mp3_file_fmt(data: [u8], as_f32: bool) -> (Vec<u8>, u32, u16) fai
                             for b in 16u64..21u64 { sf_long[ch * 22u64 + b] = bffmpeg.avcodec.audio_dsp.br_msb_read(mut mbr, md, s2) }
                         }
                     }
+                    if ch == 1u64 {
+                        for i in 0u64..22u64 { is_pos[i] = if sf_long[22u64 + i] >= 7u32 { MP3_NO_POSITION } else { sf_long[22u64 + i] } }
+                        for i in 0u64..39u64 { is_pos[22u64 + i] = if sf_short[39u64 + i] >= 7u32 { MP3_NO_POSITION } else { sf_short[39u64 + i] } }
+                    }
                 } else {
                     // MPEG-2 has no scalefactor sharing: every granule carries its own
                     for b in 0u64..22u64 { sf_long[ch * 22u64 + b] = 0u32 }
@@ -921,10 +1000,15 @@ priv fn decode_mp3_file_fmt(data: [u8], as_f32: bool) -> (Vec<u8>, u32, u16) fai
                     let kind: u64 = if !short { 0u64 } else if gi.mixed_block { 2u64 } else { 1u64 }
                     let intensity = ch == 1u64 && hdr.mode == 1u8 && (hdr.mode_ext & 1u8) != 0u8
                     let (row, slen) = lsf_scalefactor_lengths(gi.scalefac_compress, intensity)
+                    if intensity { for i in 0u64..61u64 { is_pos[i] = 0u32 } }
                     let j: u64 = 0u64
                     for g4 in 0u64..4u64 {
                         for _ in 0u64..LSF_SF_COUNT[row][kind][g4].to_u64() {
                             let v = bffmpeg.avcodec.audio_dsp.br_msb_read(mut mbr, md, slen[g4])
+                            if intensity {
+                                let at = if kind == 0u64 { j } else if kind == 1u64 { 22u64 + j } else if j < 6u64 { j } else { 25u64 + j }
+                                is_pos[at] = if slen[g4] > 0u32 && v == (1u32 << slen[g4]) - 1u32 { MP3_NO_POSITION } else { v }
+                            }
                             if kind == 0u64 { sf_long[ch * 22u64 + j] = v }
                             else if kind == 1u64 { sf_short[ch * 39u64 + j] = v }
                             else if j < 6u64 { sf_long[ch * 22u64 + j] = v }
@@ -1084,14 +1168,16 @@ priv fn decode_mp3_file_fmt(data: [u8], as_f32: bool) -> (Vec<u8>, u32, u16) fai
             }
             }
 
-            // 4. Mid-Side stereo decoding (mode == 1 && (mode_ext & 2) != 0)
-            if hdr.channels == 2u16 && hdr.mode == 1u8 && (hdr.mode_ext & 2u8) != 0u8 {
-                let inv_sqrt2 = 0.7071067811865475244f64
-                for k in 0u64..576u64 {
-                    let m = xr_ch0[k]
-                    let s = xr_ch1[k]
-                    xr_ch0[k] = (m + s) * inv_sqrt2
-                    xr_ch1[k] = (m - s) * inv_sqrt2
+            // 4. Joint stereo: intensity above the right channel's last non-zero band, mid/side (or plain) below
+            if hdr.channels == 2u16 && hdr.mode == 1u8 {
+                let ms = (hdr.mode_ext & 2u8) != 0u8
+                if (hdr.mode_ext & 1u8) != 0u8 {
+                    mp3_intensity_stereo(
+                        hdr, grs[gr * 2u64 + 1u64], ms, is_pos.view_of(),
+                        mut xr_ch0.items.slice_mut(0u64, 576u64), mut xr_ch1.items.slice_mut(0u64, 576u64)
+                    )
+                } else if ms {
+                    for k in 0u64..576u64 { mp3_unmix_ms(mut xr_ch0.items.slice_mut(0u64, 576u64), mut xr_ch1.items.slice_mut(0u64, 576u64), k) }
                 }
             }
 
