@@ -1,0 +1,295 @@
+namespace bffmpeg.fate.mp4_write_tests
+
+// Files written by mux_mp4 are read back with FFmpeg and with the project's own demuxer.
+
+// Annex-B access units, split at the access unit delimiters FFmpeg inserted.
+priv fn split_aud(data: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0u64
+    while at < data.len() {
+        let next = data.len()
+        if bffmpeg.fate.harness.find_subslice(data, b"\x00\x00\x00\x01\x09", at + 1u64) is .Some(i) { next = i }
+        out.push(data[at..next].to_vec())
+        at = next
+    }
+    out
+}
+
+priv fn parameter_sets(annexb: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for n in bffmpeg.avcodec.h264.split_annexb_nalus(annexb) {
+        let kind = n[0] & 0x1fu8
+        if kind == 7u8 || kind == 8u8 { out.push_u32_be(1u32); out.push_bytes(n.view_of()) }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn parse_signed(s: str) -> i64 fails { std.Malformed, std.Overflow } {
+    std.num.parse_i64(s.trim())?
+}
+
+// Encodes with x264 and FFmpeg's own MP4 muxer, then returns the same packets as a track.
+priv fn x264_track(dir: str, name: str, source: str, options: [str], width: u32, height: u32) -> bffmpeg.avformat.mp4_write.EncodedTrack
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.test.Asserts }
+    fails { std.sys.IoError, std.Malformed, std.Overflow }
+{
+    let args: Vec<str> = ["-v", "error", "-y", "-f", "lavfi", "-i", source.clone(), "-c:v", "libx264"]
+    for o in options { args.push(o.clone()) }
+    args.push("$dir/$name.ref.mp4")
+    let _ = bffmpeg.fate.harness.run_ffmpeg(args.view_of())?
+    let _ = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-y", "-i", "$dir/$name.ref.mp4", "-c", "copy", "-bsf:v", "h264_mp4toannexb,h264_metadata=aud=insert", "$dir/$name.h264"])?
+    let units = split_aud(bffmpeg.fate.harness.read_file_bytes("$dir/$name.h264")?.view_of())
+    let rows = bffmpeg.fate.harness.run_ffprobe(["-v", "error", "-show_entries", "packet=pts,dts,duration,flags", "-of", "csv=p=0", "$dir/$name.ref.mp4"])?.stdout.lines()
+    let timescale = bffmpeg.fate.harness.run_ffprobe(["-v", "error", "-show_entries", "stream=time_base", "-of", "csv=p=0", "$dir/$name.ref.mp4"])?.stdout.split("/")[1]
+    std.test.assert_eq("$name access units", units.len(), rows.len())
+    let packets: Vec<bffmpeg.avformat.mp4_write.EncodedPacket> = []
+    for i in 0u64..rows.len() {
+        let f = rows[i].split(",")
+        packets.push(bffmpeg.avformat.mp4_write.EncodedPacket {
+            data: units[i].clone()
+            pts: parse_signed(f[0])?
+            dts: parse_signed(f[1])?
+            duration: parse_signed(f[2])?.to_u32()
+            is_key: f[3].starts_with("K")
+        })
+    }
+    bffmpeg.avformat.mp4_write.EncodedTrack {
+        is_video: true, timescale: parse_signed(timescale)?.to_u32(), width, height, sample_rate: 0u32, channels: 0u16
+        codec_config: parameter_sets(units[0].view_of()), priming: 0u32, total_samples: 0u64, packets
+    }
+}
+
+// A different tone and level in each channel, so that a shift or a channel swap is visible.
+priv fn tones(rate: u32, channels: u16, frames: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(frames * channels.to_u64() * 2u64)
+    for i in 0u64..frames {
+        let t = i.to_f64() / rate.to_f64()
+        for c in 0u64..channels.to_u64() {
+            let f = 440.0f64 + 330.0f64 * c.to_f64()
+            let envelope = 0.55f64 + 0.45f64 * std.f64.sin(2.0f64 * std.f64.PI * 3.1f64 * t)
+            let v = (9000.0f64 * envelope * std.f64.sin(2.0f64 * std.f64.PI * f * t)).to_i32()
+            out.push_u16_le((v & 0xffffi32).to_u16())
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn aac_track(pcm: [u8], rate: u32, channels: u16) -> bffmpeg.avformat.mp4_write.EncodedTrack fails { bffmpeg.avutil.error.AvError } {
+    let s = bffmpeg.avcodec.aac.encode_aac_stream(pcm, rate, channels, 128000u32)?
+    let packets: Vec<bffmpeg.avformat.mp4_write.EncodedPacket> = []
+    for i in 0u64..s.frames.len() {
+        packets.push(bffmpeg.avformat.mp4_write.EncodedPacket { data: s.frames[i].clone(), pts: i.to_i64() * 1024i64, dts: i.to_i64() * 1024i64, duration: 1024u32, is_key: true })
+    }
+    bffmpeg.avformat.mp4_write.EncodedTrack {
+        is_video: false, timescale: rate, width: 0u32, height: 0u32, sample_rate: rate, channels
+        codec_config: s.config.clone(), priming: s.priming, total_samples: pcm.len() / (2u64 * channels.to_u64()), packets
+    }
+}
+
+priv fn probe(entries: str, stream: str, file: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    bffmpeg.fate.harness.run_ffprobe(["-v", "error", "-select_streams", stream.clone(), "-show_entries", entries.clone(), "-of", "csv=p=0", file.clone()])?.stdout
+}
+
+priv fn frame_hashes(file: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let text = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-xerror", "-i", file.clone(), "-map", "0:v", "-vsync", "passthrough", "-f", "framemd5", "-"])?.stdout
+    let hashes: Vec<str> = []
+    for l in text.lines() { if !l.starts_with("#") { let f = l.split(","); hashes.push(f[f.len() - 1u64].trim()) } }
+    std.text.join(hashes, "\n")
+}
+
+priv fn pcm_of(file: str) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-xerror", "-i", file.clone(), "-map", "0:a", "-f", "s16le", "-"])?.stdout_bytes
+}
+
+// Same packets, timing and pictures as FFmpeg's own muxer and the elementary stream.
+priv fn check_video(label: str, dir: str, name: str, file: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.test.Asserts }
+    fails { std.sys.IoError }
+{
+    let reference = "$dir/$name.ref.mp4"
+    let packets = "packet=pts_time,dts_time,duration_time,flags"
+    std.test.assert_eq_str("$label packet timing", probe(packets, "v", file)?, probe(packets, "v", reference)?)
+    let fields = "stream=codec_name,codec_tag_string,profile,width,height,pix_fmt,level,start_time,avg_frame_rate,nb_frames"
+    std.test.assert_eq_str("$label stream fields", probe(fields, "v", file)?, probe(fields, "v", reference)?)
+    std.test.assert_eq_str("$label frame hashes", frame_hashes(file)?, frame_hashes("$dir/$name.h264")?)
+}
+
+priv fn check_audio(label: str, dir: str, file: str, pcm: [u8], rate: u32, channels: u16)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.test.Asserts }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, bffmpeg.avutil.error.AvError }
+{
+    let frames = pcm.len() / (2u64 * channels.to_u64())
+    std.test.assert_eq_str("$label stream fields", probe("stream=codec_name,codec_tag_string,profile,sample_rate,channels,start_pts,duration_ts", "a", file)?, "aac,LC,mp4a,$rate,$channels,0,$frames")
+    // Presented packets end at the last real sample.
+    let rows = probe("packet=pts,duration", "a", file)?.lines()
+    let last = rows[rows.len() - 1u64].split(",")
+    std.test.assert_eq("$label last packet end", std.num.parse_i64(last[0])? + std.num.parse_i64(last[1])?, frames.to_i64())
+    std.test.assert_msg(rows[0].starts_with("-1024,1024"), "$label first packet ${rows[0]}")
+
+    // The ADTS stream decodes to the same samples after 1024 samples of priming.
+    bffmpeg.fate.harness.write_file_bytes("$dir/plain.aac", bffmpeg.avcodec.aac.encode_aac_adts_bitrate(pcm, rate, channels, 128000u32).view_of())?
+    let plain = bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-xerror", "-f", "aac", "-i", "$dir/plain.aac", "-f", "s16le", "-"])?.stdout_bytes
+    let got = pcm_of(file)?
+    let skip = 2048u64 * channels.to_u64()
+    std.test.assert_msg(got.len() >= pcm.len() && got.len() - pcm.len() < skip, "$label decoded ${got.len()} bytes for ${pcm.len()}")
+    std.test.assert_msg(bffmpeg.fate.harness.bytes_eq(got[0u64..pcm.len()], plain[skip..(skip + pcm.len())]), "$label matches the ADTS decode after the priming")
+    // Aligned with the source without any shift.
+    let signal = 0.0f64
+    let noise = 0.0f64
+    for i in 0u64..(pcm.len() / 2u64) {
+        let want = bffmpeg.fate.harness.s16le_at(pcm, i * 2u64).to_f64()
+        let diff = bffmpeg.fate.harness.s16le_at(got.view_of(), i * 2u64).to_f64() - want
+        signal += want * want
+        noise += diff * diff
+    }
+    std.test.assert_msg(signal > noise * 100.0f64, "$label is aligned with the source, signal=$signal noise=$noise")
+}
+
+test "fate-mp4-write video keeps FFmpeg's packet timing and every frame" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mp4_write_video_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+        for name in ["bframes", "plain", "odd", "single"] {
+            let t = match name {
+                "bframes" => x264_track(dir, name, "testsrc2=size=162x122:rate=30000/1001:duration=3", ["-pix_fmt", "yuv420p", "-bf", "3", "-g", "24"], 162u32, 122u32)?
+                "plain" => x264_track(dir, name, "testsrc2=size=160x120:rate=25:duration=2", ["-pix_fmt", "yuv420p", "-profile:v", "baseline"], 160u32, 120u32)?
+                "odd" => x264_track(dir, name, "testsrc2=size=161x121:rate=25:duration=1", ["-pix_fmt", "yuv444p"], 161u32, 121u32)?
+                _ => x264_track(dir, name, "testsrc2=size=160x120:rate=25", ["-pix_fmt", "yuv420p", "-frames:v", "1"], 160u32, 120u32)?
+            }
+            if name == "bframes" {
+                let reordered = false
+                for p in t.packets { if p.pts != p.dts { reordered = true } }
+                std.test.assert_msg(reordered, "source has B-frames")
+            }
+            let ticks: i64 = 0i64
+            for p in t.packets { ticks += p.duration.to_i64() }
+            let tracks: Vec<bffmpeg.avformat.mp4_write.EncodedTrack> = [t]
+            for faststart in [false, true] {
+                let file = "$dir/$name.$faststart.mp4"
+                let bytes = bffmpeg.avformat.mp4_write.mux_mp4(tracks, faststart)?
+                bffmpeg.fate.harness.write_file_bytes(file, bytes.view_of())?
+                check_video("$name faststart=$faststart", dir, name, file)?
+                std.test.assert_eq_str("$name duration", probe("stream=duration_ts", "v", file)?, "$ticks")
+                let moov = bffmpeg.fate.harness.find_subslice(bytes.view_of(), b"moov", 0u64) ?? 0u64
+                let mdat = bffmpeg.fate.harness.find_subslice(bytes.view_of(), b"mdat", 0u64) ?? 0u64
+                std.test.assert_eq("$name moov first", moov < mdat, faststart)
+                // Our own demuxer sees the same payload as FFmpeg.
+                std.test.assert_eq_str(
+                    "$name own demuxer"
+                    bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$file", "-map", "0:v", "-c", "copy", "-f", "md5", "-"])?.stdout
+                    bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$file", "-map", "0:v", "-c", "copy", "-f", "md5", "-"])?.stdout
+                )
+            }
+        }
+    }
+}
+
+test "fate-mp4-write audio hides the priming and ends at the last real sample" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mp4_write_audio_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+        for (rate, channels, frames) in [(48000u32, 2u16, 60000u64), (44100u32, 1u16, 44100u64), (48000u32, 1u16, 2048u64), (22050u32, 2u16, 700u64)] {
+            let pcm = tones(rate, channels, frames)
+            let t = aac_track(pcm.view_of(), rate, channels)?
+            let file = "$dir/$rate.$channels.$frames.mp4"
+            bffmpeg.fate.harness.write_file_bytes(file, bffmpeg.avformat.mp4_write.mux_mp4([t], false)?.view_of())?
+            check_audio("$rate Hz x$channels, $frames samples", dir, file, pcm.view_of(), rate, channels)?
+        }
+        // An encoder that counts from -priming means the same presentation.
+        let pcm = tones(48000u32, 2u16, 9000u64)
+        let t = aac_track(pcm.view_of(), 48000u32, 2u16)?
+        for i in 0u64..t.packets.len() { t.packets[i].pts -= 1024i64; t.packets[i].dts -= 1024i64 }
+        bffmpeg.fate.harness.write_file_bytes("$dir/negative.mp4", bffmpeg.avformat.mp4_write.mux_mp4([t], true)?.view_of())?
+        check_audio("negative first pts", dir, "$dir/negative.mp4", pcm.view_of(), 48000u32, 2u16)?
+    }
+}
+
+test "fate-mp4-write interleaves audio and video and keeps them in sync" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mp4_write_av_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+        let v = x264_track(dir, "av", "testsrc2=size=160x120:rate=25:duration=4", ["-pix_fmt", "yuv420p", "-bf", "2"], 160u32, 120u32)?
+        let pcm = tones(44100u32, 2u16, 176400u64)
+        let a = aac_track(pcm.view_of(), 44100u32, 2u16)?
+        let tracks: Vec<bffmpeg.avformat.mp4_write.EncodedTrack> = [v, a]
+        // The small limit exercises co64 and the 64-bit mdat size without a 4 GiB file.
+        for limit in [0xffffffffu64, 1000u64] {
+            for faststart in [false, true] {
+                let bytes = bffmpeg.avformat.mp4_write.mux_with_limit(tracks, faststart, limit)?
+                let file = "$dir/av.$limit.$faststart.mp4"
+                bffmpeg.fate.harness.write_file_bytes(file, bytes.view_of())?
+                std.test.assert_eq("co64 only past the limit", bffmpeg.fate.harness.find_subslice(bytes.view_of(), b"co64", 0u64) is .Some(_), limit == 1000u64)
+                check_video("A/V limit=$limit", dir, "av", file)?
+                check_audio("A/V limit=$limit", dir, file, pcm.view_of(), 44100u32, 2u16)?
+                std.test.assert_eq_str("movie duration", probe("format=duration", "v", file)?, "4.000000")
+                // Neither stream runs more than about a second ahead of the other in file order.
+                let newest: [f64; 2] = [0.0f64; 2]
+                for l in bffmpeg.fate.harness.run_ffprobe(["-v", "error", "-show_entries", "packet=stream_index,dts_time,pos", "-of", "csv=p=0", "$file"])?.stdout.lines() {
+                    let f = l.split(",")
+                    if f.len() < 3u64 { continue } // side data
+                    let time = std.num.parse_f64(f[1])?
+                    newest[if f[0] == "0" { 0u64 } else { 1u64 }] = time
+                    std.test.assert_msg(std.f64.abs(newest[0] - newest[1]) < 1.1f64, "streams interleave at $time s")
+                }
+                std.test.assert_eq_str(
+                    "own demuxer V+A"
+                    bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-i", "$file", "-map", "0:a", "-c", "copy", "-f", "md5", "-"])?.stdout
+                    bffmpeg.fate.harness.run_ffmpeg(["-v", "error", "-i", "$file", "-map", "0:a", "-c", "copy", "-f", "md5", "-"])?.stdout
+                )
+            }
+        }
+        // A track that starts late stays late.
+        for i in 0u64..tracks[0].packets.len() {
+            tracks[0].packets[i].pts += tracks[0].timescale.to_i64()
+            tracks[0].packets[i].dts += tracks[0].timescale.to_i64()
+        }
+        bffmpeg.fate.harness.write_file_bytes("$dir/late.mp4", bffmpeg.avformat.mp4_write.mux_mp4(tracks, false)?.view_of())?
+        std.test.assert_eq_str("late video start", probe("stream=start_time", "v", "$dir/late.mp4")?, "1.000000")
+        std.test.assert_eq_str("audio start", probe("stream=start_time", "a", "$dir/late.mp4")?, "0.000000")
+        std.test.assert_eq_str("late frames", frame_hashes("$dir/late.mp4")?, frame_hashes("$dir/av.h264")?)
+    }
+}
+
+test "fate-mp4-write one packet audio" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mp4_write_one_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let t = aac_track(tones(48000u32, 1u16, 3000u64).view_of(), 48000u32, 1u16)?
+        let packet = bffmpeg.avformat.mp4_write.EncodedPacket { data: t.packets[1].data.clone(), pts: 0i64, dts: 0i64, duration: 1024u32, is_key: true }
+        t.packets = [packet]
+        t.priming = 0u32
+        t.total_samples = 0u64
+        let file = "${tmp.path()}/one.mp4"
+        bffmpeg.fate.harness.write_file_bytes(file, bffmpeg.avformat.mp4_write.mux_mp4([t], false)?.view_of())?
+        std.test.assert_eq_str("one packet", probe("packet=pts,duration", "a", file)?, "0,1024")
+        std.test.assert_eq("decoded bytes", pcm_of(file)?.len(), 2048u64)
+    }
+}
+
+priv fn refuses(tracks: Vec<bffmpeg.avformat.mp4_write.EncodedTrack>) -> bool {
+    match try bffmpeg.avformat.mp4_write.mux_mp4(tracks, false) { .Ok(_) => false, .Err(_) => true }
+}
+
+test "fate-mp4-write refuses input it cannot represent" {
+    let pcm = tones(48000u32, 1u16, 3000u64)
+    assert refuses([])
+    let make = aac_track(pcm.view_of(), 48000u32, 1u16)?
+    make.packets = []
+    assert refuses([make])
+    let backwards = aac_track(pcm.view_of(), 48000u32, 1u16)?
+    backwards.packets[1].dts = 0i64
+    assert refuses([backwards])
+    let early = aac_track(pcm.view_of(), 48000u32, 1u16)?
+    early.packets[1].pts = 5i64
+    assert refuses([early])
+    let bare = aac_track(pcm.view_of(), 48000u32, 1u16)?
+    bare.is_video = true
+    assert refuses([bare])
+    let config = bffmpeg.avcodec.aac.encode_aac_stream(pcm.view_of(), 48000u32, 1u16, 128000u32)?.config
+    assert bffmpeg.fate.harness.bytes_eq(config.view_of(), b"\x11\x88")
+    assert (try bffmpeg.avcodec.aac.encode_aac_stream(pcm.view_of(), 47999u32, 1u16, 128000u32)).is_err()
+    assert (try bffmpeg.avcodec.aac.encode_aac_stream(pcm.view_of(), 48000u32, 6u16, 128000u32)).is_err()
+}
