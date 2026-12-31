@@ -1516,6 +1516,59 @@ priv fn mp3_common_gain(p75: [Vec<f64>], max_abs: [f64], pool: u64, sr_idx: u8, 
     (hi, need)
 }
 
+// CRC-16/ARC, as used by the LAME tag.
+@overflow(wrap)
+priv fn mp3_tag_crc(data: [u8]) -> u32 {
+    let crc: u32 = 0u32
+    for b in data {
+        crc = crc ^ b.to_u32()
+        for _ in 0u32..8u32 { crc = if (crc & 1u32) != 0u32 { (crc >> 1u32) ^ 0xa001u32 } else { crc >> 1u32 } }
+    }
+    crc
+}
+
+priv fn mp3_put_be(mut dst: Vec<u8>, at: u64, val: u64, bytes: u64) {
+    for i in 0u64..bytes { dst[at + i] = ((val >> (8u64 * (bytes - 1u64 - i))) & 0xffu64).to_u8() }
+}
+
+// Polyphase and MDCT delay of our encoder, on top of the decoder's 529 samples.
+priv const MP3_ENCODER_DELAY: u64 = 528u64
+priv const MP3_TAG_BYTES: u64 = 156u64
+
+// Info frame that tells players the exact length: `audio` holds `num_frames` CBR frames.
+priv fn build_info_frame(audio: [u8], num_frames: u64, total_samples: u64, br_idx: u8, sr_idx: u8, sample_rate: u32, mono: bool) -> Vec<u8> {
+    let tag: u64 = if mono { 21u64 } else { 36u64 }
+    // Very low rates have frames too small for the tag; use the next rate that fits, as other muxers do.
+    let idx = br_idx.to_u64()
+    while mp3_frame_offset(1u64, BITRATES_V1_L3[idx], sample_rate) < tag + MP3_TAG_BYTES { idx += 1u64 }
+    let size = mp3_frame_offset(1u64, BITRATES_V1_L3[idx], sample_rate)
+    let f = Vec.filled<u8>(size, 0u8)
+    f[0] = 0xffu8
+    f[1] = 0xfbu8
+    f[2] = (idx.to_u8() << 4u8) | (sr_idx << 2u8)
+    f[3] = if mono { 0xc0u8 } else { 0x40u8 }
+    let all_bytes = size + audio.len()
+    let name = b"Info"
+    let who = b"Lavcbffmp"
+    for i in 0u64..4u64 { f[tag + i] = name[i] }
+    mp3_put_be(mut f, tag + 4u64, 0x0fu64, 4u64)
+    mp3_put_be(mut f, tag + 8u64, num_frames, 4u64)
+    mp3_put_be(mut f, tag + 12u64, all_bytes, 4u64)
+    for i in 0u64..100u64 {
+        let at = size + mp3_frame_offset(num_frames * i / 100u64, BITRATES_V1_L3[br_idx.to_u64()], sample_rate)
+        f[tag + 16u64 + i] = std.num.min(at * 256u64 / all_bytes, 255u64).to_u8()
+    }
+    for i in 0u64..9u64 { f[tag + 120u64 + i] = who[i] }
+    let padding = num_frames * 1152u64 - MP3_ENCODER_DELAY - total_samples
+    f[tag + 129u64] = 0x01u8 // tag revision 0, CBR
+    f[tag + 140u64] = std.num.min(BITRATES_V1_L3[br_idx.to_u64()] / 1000u32, 255u32).to_u8()
+    mp3_put_be(mut f, tag + 141u64, (MP3_ENCODER_DELAY << 12u64) | padding, 3u64)
+    mp3_put_be(mut f, tag + 148u64, all_bytes, 4u64)
+    mp3_put_be(mut f, tag + 152u64, mp3_tag_crc(audio).to_u64(), 2u64)
+    mp3_put_be(mut f, tag + 154u64, mp3_tag_crc(f.view_of()[0u64..(tag + 154u64)]).to_u64(), 2u64)
+    f
+}
+
 @inline(never)
 @overflow(wrap)
 priv fn mp3_write_spectrum(mut bw: bffmpeg.avcodec.audio_dsp.BitWriterMsb, q: [i32], sp: Mp3Split, sr_idx: u8, huff: Mp3HuffEnc) {
@@ -1584,8 +1637,8 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
     let fmdct_v = fwd_mdct.view_of()
     let cwin_v = c_win.view_of()
 
-    let pad_total = total_samples + 1152u64
-    let num_frames = (pad_total + 1151u64) / 1152u64
+    // Enough frames to flush the encoder and decoder delay
+    let num_frames = (total_samples + MP3_ENCODER_DELAY + MP3_DECODER_DELAY + 1151u64) / 1152u64
     let gr_count = 2u64 * nch
     let out = Vec.filled<u8>(num_frames * slot_bytes, 0u8)
     let p0_v = planar[0].view_of()
@@ -1865,5 +1918,7 @@ pub fn encode_mp3_file(pcm_s16le: [u8], sample_rate: u32, channels: u16, bit_rat
         }
     }
     out.truncate(mp3_frame_offset(num_frames, eff_br, eff_sr))
-    out
+    let file = build_info_frame(out.view_of(), num_frames, total_samples, br_idx, sr_idx, eff_sr, nch == 1u64)
+    file.append_move(move out)
+    file
 }

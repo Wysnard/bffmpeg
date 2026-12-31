@@ -52,7 +52,7 @@ test "mp3 encoder applies alias reduction: round-trip SNR above 30 dB" {
         let mp3 = bffmpeg.avcodec.mp3.encode_mp3_file(src.view_of(), 48000u32, 1u16, 128000u32)?
         let (pcm, sr, ch) = bffmpeg.avcodec.mp3.decode_mp3_file(mp3.view_of())?
         assert sr == 48000u32 && ch == 1u16
-        let snr = snr_db(src.view_of(), pcm.view_of(), 1u64, 1057u64)
+        let snr = snr_db(src.view_of(), pcm.view_of(), 1u64, 0u64)
         assert snr > 30.0f64
     }
 }
@@ -67,7 +67,8 @@ test "mp3 encoder honours every MPEG-1 bitrate within 2 percent" {
                     let mp3 = bffmpeg.avcodec.mp3.encode_mp3_file(src.view_of(), sr, ch, kbps * 1000u32)?
                     let info = bffmpeg.avcodec.mp3.probe_mp3(mp3.view_of())?
                     assert info.bit_rate == kbps * 1000u32
-                    let actual = mp3.len().to_f64() * 8.0f64 * sr.to_f64() / (info.frame_count * 1152u64).to_f64()
+                    let .Some(tag) = bffmpeg.avcodec.mp3.parse_frame_header(mp3.view_of(), 0u64) else { assert false; return }
+                    let actual = (mp3.len() - tag.frame_bytes).to_f64() * 8.0f64 * sr.to_f64() / (info.frame_count * 1152u64).to_f64()
                     let ratio = actual / (kbps.to_f64() * 1000.0f64)
                     assert ratio > 0.98f64 && ratio < 1.02f64
                 }
@@ -83,7 +84,7 @@ test "mp3 encoder quality keeps rising with bitrate" {
         for kbps in [64u32, 128u32, 192u32, 256u32] {
             let mp3 = bffmpeg.avcodec.mp3.encode_mp3_file(src.view_of(), 48000u32, 1u16, kbps * 1000u32)?
             let (pcm, _, _) = bffmpeg.avcodec.mp3.decode_mp3_file(mp3.view_of())?
-            let snr = snr_db(src.view_of(), pcm.view_of(), 1u64, 1057u64)
+            let snr = snr_db(src.view_of(), pcm.view_of(), 1u64, 0u64)
             assert snr > prev + 1.0f64
             prev = snr
         }
@@ -98,7 +99,7 @@ test "mp3 joint stereo codes dual mono almost as well as mono" {
             let src = test_pcm(48000u64, ch, 48000u32)
             let mp3 = bffmpeg.avcodec.mp3.encode_mp3_file(src.view_of(), 48000u32, ch.to_u16(), 192000u32)?
             let (pcm, _, _) = bffmpeg.avcodec.mp3.decode_mp3_file(mp3.view_of())?
-            snr[ch - 1u64] = snr_db(src.view_of(), pcm.view_of(), ch, 1057u64)
+            snr[ch - 1u64] = snr_db(src.view_of(), pcm.view_of(), ch, 0u64)
         }
         assert snr[1] > snr[0] - 7.0f64
     }
@@ -116,6 +117,24 @@ test "mp3 decoder drops the delay and padding of a libmp3lame file" {
             let (pcm, _, ch) = bffmpeg.avcodec.mp3.decode_mp3_file(data.view_of())?
             assert ch == 2u16
             assert pcm.len() == samples * 4u64
+        }
+    }
+}
+
+test "mp3 round trip keeps the exact length and start" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for sr in [32000u32, 44100u32] {
+            for ch in 1u64..3u64 {
+                for samples in [1u64, 94u64, 95u64, 96u64, 1152u64, 20000u64] {
+                    let src = test_pcm(samples, ch, sr)
+                    for kbps in [32u32, 320u32] {
+                        let mp3 = bffmpeg.avcodec.mp3.encode_mp3_file(src.view_of(), sr, ch.to_u16(), kbps * 1000u32)?
+                        let (pcm, _, _) = bffmpeg.avcodec.mp3.decode_mp3_file(mp3.view_of())?
+                        assert pcm.len() == src.len()
+                        if samples == 20000u64 { assert snr_db(src.view_of(), pcm.view_of(), ch, 0u64) > 10.0f64 }
+                    }
+                }
+            }
         }
     }
 }
