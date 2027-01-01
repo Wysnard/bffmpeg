@@ -792,9 +792,14 @@ pub fn block8_cost(state: [u8], coeffs: [i16], at: u64) -> i32 {
 pub fn level_cost(state: [u8], base: u64, node: u64, mag: u32) -> i32 {
     let s = (state[base + (if node < 4 { node + 1 } else { 0u64 })] & 127).to_u64()
     if mag == 1 { return bin_cost(s, 0) + 256 }
-    let c = (state[base + 5 + (if node < 4 { 0u64 } else { node - 3 })] & 127).to_u64()
-    let more = (LEVEL_STEP[((if mag < 15 { mag - 2 } else { 13u32 }) << 7).to_u64() + c] >> 8).to_i32()
-    bin_cost(s, 1) + more + 256 + (if mag >= 15 { 256 * (63 - 2 * std.u32.leading_zeros(mag - 14)).to_i32() } else { 0 })
+    bin_cost(s, 1) + 256 + rest_cost((state[base + 5 + (if node < 4 { 0u64 } else { node - 3 })] & 127).to_u64(), mag)
+}
+
+/// The part of it for the bins after the first, of a level above 1 whose context for them is in state `s`.
+@inline(always)
+@overflow(wrap)
+pub fn rest_cost(s: u64, mag: u32) -> i32 {
+    (LEVEL_STEP[((if mag < 15 { mag - 2 } else { 13u32 }) << 7).to_u64() + s] >> 8).to_i32() + (if mag >= 15 { 256 * (63 - 2 * std.u32.leading_zeros(mag - 14)).to_i32() } else { 0 })
 }
 
 /// Cost of `bin` (0 or 1) in context state `s`.

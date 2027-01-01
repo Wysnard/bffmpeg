@@ -169,6 +169,7 @@ priv fn best_levels8(state: [u8], mag: [i32; 64]) -> [i16; 64] {
     let ways: [Way; 512] = [NO_WAY; 512]
     let end: u64 = 64u64
     while end > 0u64 && mag[end - 1u64] < 128i32 { end -= 1u64 }
+    let t = level_costs(state, 426u64, BIT_WEIGHT)
     let used: u64 = 0u64
     let i = end
     while i > 0u64 {
@@ -176,10 +177,10 @@ priv fn best_levels8(state: [u8], mag: [i32; 64]) -> [i16; 64] {
         let (s0, s1, l0, l1) = if i == 63u64 { (0i32, 0i32, 0i32, 0i32) } else {
             let s = state[402u64 + bffmpeg.avcodec.h264_dec.H264_SIG_COEFF_OFFSET_8X8[i].to_u64()].to_u64()
             let l = state[417u64 + bffmpeg.avcodec.h264_dec.H264_LAST_COEFF_OFFSET_8X8[i].to_u64()].to_u64()
-            (bffmpeg.avcodec.h264_enc_cabac.bin_cost(s, 0u64) * BIT_WEIGHT, bffmpeg.avcodec.h264_enc_cabac.bin_cost(s, 1u64)
-                bffmpeg.avcodec.h264_enc_cabac.bin_cost(l, 0u64), bffmpeg.avcodec.h264_enc_cabac.bin_cost(l, 1u64))
+            (bffmpeg.avcodec.h264_enc_cabac.bin_cost(s, 0u64) * BIT_WEIGHT, bffmpeg.avcodec.h264_enc_cabac.bin_cost(s, 1u64) * BIT_WEIGHT
+                bffmpeg.avcodec.h264_enc_cabac.bin_cost(l, 0u64) * BIT_WEIGHT, bffmpeg.avcodec.h264_enc_cabac.bin_cost(l, 1u64) * BIT_WEIGHT)
         }
-        used = trellis_step(state, 426u64, mut cost, mut ways, i * 8u64, used, mag[i], s0, s1, l0, l1, BIT_WEIGHT)
+        used = trellis_step(t, mut cost, mut ways, i * 8u64, used, mag[i], s0, s1, l0, l1, BIT_WEIGHT)
     }
     let at: u64 = 0u64
     for j in 1u64..=used { if cost[j] < cost[at] { at = j } }
