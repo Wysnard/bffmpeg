@@ -54,14 +54,20 @@ priv fn nc_of(left: i32, top: i32) -> i32 {
     if left >= 0i32 && top >= 0i32 { (left + top + 1i32) >> 1i32 } else if left >= 0i32 { left } else if top >= 0i32 { top } else { 0i32 }
 }
 
+// Context of coded_block_flag given the level counts of the neighbours, as in block_bits
+@inline(always)
+priv fn near_inc(nb: (i32, i32), intra: bool) -> u64 {
+    let a = if nb.0 < 0i32 { intra } else { nb.0 > 0i32 }
+    let b = if nb.1 < 0i32 { intra } else { nb.1 > 0i32 }
+    (if a { 1u64 } else { 0u64 }) + (if b { 2u64 } else { 0u64 })
+}
+
 // Bits of the `n` levels at coef[at], bit i of `map` telling whether level i is not 0. `nb` is the level count of the left and upper neighbour of the same kind, -1
 // where there is none. `cat` as in h264_enc_cabac.blood.
 @inline(always)
 priv fn block_bits(r: Rate, cat: u64, nb: (i32, i32), intra: bool, coef: [i16], at: u64, n: u64, map: u32) -> i32 {
     if !r.cabac { return cavlc_block_bits(if n == 4u64 { -1i32 } else { nc_of(nb.0, nb.1) }, n, coef, at) << 8i32 }
-    let a = if nb.0 < 0i32 { intra } else { nb.0 > 0i32 }
-    let b = if nb.1 < 0i32 { intra } else { nb.1 > 0i32 }
-    bffmpeg.avcodec.h264_enc_cabac.block_cost(r.state, r.flags, cat, coef, at, map, (if a { 1u64 } else { 0u64 }) + (if b { 2u64 } else { 0u64 }))
+    bffmpeg.avcodec.h264_enc_cabac.block_cost(r.state, r.flags, cat, coef, at, map, near_inc(nb, intra))
 }
 
 // The same for levels whose map is not at hand

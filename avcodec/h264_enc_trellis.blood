@@ -1,0 +1,112 @@
+namespace bffmpeg.avcodec.h264_enc
+
+// H.264 encoder: choice of the levels of a block for the least distortion + lambda * bits ("trellis" quantisation).
+//
+// Going down the scan from its end, each coefficient may take the nearest level or the one below. What a level costs
+// depends on those coded before it, which are the ones of higher frequency, through eight states (9.3.3.1.3):
+//   0         no level yet, so that the next one is the last of the block
+//   1, 2, 3   one, two, and more levels of 1
+//   4 .. 7    one, two, three, and more levels above 1
+// The best way into every state is kept. Contexts count as they stand, without their adaptation within the block.
+//
+// Costs are in units of (quantiser step / 256)^2. With lambda2 = 0.85 * 2^((qp - 12) / 3) and a step of 0.625 * 2^(qp / 6), a
+// bit is worth 0.136 steps squared whatever the quantiser, and bits come in 1/256.
+priv const BIT_WEIGHT: i32 = 35i32 // 0.136 * 65536 / 256
+
+// The same for chroma, by how far its quantiser lies below that of luma: times 2^(d / 3)
+priv const CHROMA_WEIGHT: [i32; 13] = [35i32, 44i32, 56i32, 70i32, 88i32, 111i32, 140i32, 176i32, 222i32, 280i32, 353i32, 444i32, 560i32]
+
+priv const AFTER_ONE: [u64; 8] = [1u64, 2u64, 3u64, 3u64, 4u64, 5u64, 6u64, 7u64]
+priv const AFTER_MORE: [u64; 8] = [4u64, 4u64, 4u64, 4u64, 5u64, 6u64, 7u64, 7u64]
+priv const FAR: i32 = 1i32 << 29i32
+
+@derive(Copy)
+priv struct Way {
+    from: u8
+    level: i16
+}
+
+// Magnitude of each coefficient, in 1/256 steps, in scan order from a transposed block
+@inline(always)
+@overflow(wrap)
+priv fn in_steps(coef: [i16; 16], qp: i32) -> [i32; 16] {
+    let rem = (qp % 6i32).to_u64() * 3u64
+    let x = bffmpeg.avcodec.h264.QUANT_MF[rem]
+    let y = bffmpeg.avcodec.h264.QUANT_MF[rem + 1u64]
+    let z = bffmpeg.avcodec.h264.QUANT_MF[rem + 2u64]
+    let mf = [x, z, z, x, y, x, z, z, z, z, y, x, y, z, z, y] // zig-zag order
+    let sh = 7i32 + qp / 6i32
+    let out: [i32; 16] = [0i32; 16]
+    for i in 0u64..16u64 {
+        let c = coef[i].to_i32()
+        out[i] = ((if c < 0i32 { -c } else { c }) * mf[i]) >> sh
+    }
+    out
+}
+
+// The levels, without sign, of the n coefficients mag[0..]; all 0 when that is best. `cbf_inc` as in block_cost.
+@overflow(wrap)
+priv fn best_levels(state: [u8], cat: u64, mag: [i32; 16], n: u64, cbf_inc: u64, weight: i32) -> [i16; 16] {
+    let sig = bffmpeg.avcodec.h264_dec.H264_SIG_COEFF_OFFSET[cat].to_u64()
+    let lst = bffmpeg.avcodec.h264_dec.H264_LAST_COEFF_OFFSET[cat].to_u64()
+    let abs = bffmpeg.avcodec.h264_dec.H264_COEFF_ABS_M1_OFFSET[cat].to_u64()
+    let cost: [i32; 8] = [FAR; 8]
+    cost[0] = 0i32
+    let ways: [Way; 128] = [Way { from: 0u8, level: 0i16 }; 128]
+    // State 0 costs the same as long as nothing is coded, so start at the last coefficient that can have a level
+    let end = n
+    while end > 0u64 && mag[end - 1u64] < 128i32 { end -= 1u64; cost[0] += mag[end] * mag[end] }
+    let i = end
+    while i > 0u64 {
+        i -= 1u64
+        let m = mag[i]
+        let near = std.num.min((m + 128i32) >> 8i32, 2040i32)
+        let final = i + 1u64 == n
+        let s1 = if final { 0i32 } else { bffmpeg.avcodec.h264_enc_cabac.bin_cost(state[sig + i].to_u64(), 1u64) }
+        let s0 = if final { 0i32 } else { bffmpeg.avcodec.h264_enc_cabac.bin_cost(state[sig + i].to_u64(), 0u64) }
+        let l1 = if final { 0i32 } else { bffmpeg.avcodec.h264_enc_cabac.bin_cost(state[lst + i].to_u64(), 1u64) }
+        let l0 = if final { 0i32 } else { bffmpeg.avcodec.h264_enc_cabac.bin_cost(state[lst + i].to_u64(), 0u64) }
+        let next: [i32; 8] = [FAR; 8]
+        let zero = if near < 2i32 { m * m } else { FAR }
+        for j in 0u64..8u64 {
+            if cost[j] >= FAR { continue }
+            if zero < FAR {
+                let c = cost[j] + zero + (if j == 0u64 { 0i32 } else { s0 * weight })
+                if c < next[j] { next[j] = c; ways[i * 8u64 + j] = Way { from: j.to_u8(), level: 0i16 } }
+            }
+            let flags = s1 + (if j == 0u64 { l1 } else { l0 })
+            for level in std.num.max(near - 1i32, 1i32)..=near {
+                let d = m - level * 256i32
+                let c = cost[j] + d * d + (flags + bffmpeg.avcodec.h264_enc_cabac.level_cost(state, abs, j, level.to_u32())) * weight
+                let to = if level == 1i32 { AFTER_ONE[j] } else { AFTER_MORE[j] }
+                if c < next[to] { next[to] = c; ways[i * 8u64 + to] = Way { from: j.to_u8(), level: level.to_i16() } }
+            }
+        }
+        cost = next
+    }
+    let cbf = state[85u64 + cat * 4u64 + cbf_inc].to_u64()
+    let best = cost[0] + bffmpeg.avcodec.h264_enc_cabac.bin_cost(cbf, 0u64) * weight
+    let at: u64 = 0u64
+    let coded = bffmpeg.avcodec.h264_enc_cabac.bin_cost(cbf, 1u64) * weight
+    for j in 1u64..8u64 { if cost[j] + coded < best { best = cost[j] + coded; at = j } }
+    let out: [i16; 16] = [0i16; 16]
+    if at == 0u64 { return out }
+    for k in 0u64..end {
+        let w = ways[k * 8u64 + at]
+        out[k] = w.level
+        at = w.from.to_u64()
+    }
+    out
+}
+
+// The levels in scan order of a transposed block of coefficients. The first of them is left out when `first` is 1.
+@overflow(wrap)
+priv fn trellis_block(state: [u8], cat: u64, coef: simd<i16, 16>, qp: i32, first: u64, cbf_inc: u64, weight: i32) -> simd<i16, 16> {
+    let c = std.simd.i16x16.to_array(to_zigzag(coef))
+    let mag = in_steps(c, qp)
+    if first == 1u64 { for i in 0u64..15u64 { mag[i] = mag[i + 1u64] } }
+    let l = best_levels(state, cat, mag, 16u64 - first, cbf_inc, weight)
+    let out: [i16; 16] = [0i16; 16]
+    for i in first..16u64 { out[i] = if c[i] < 0i16 { -l[i - first] } else { l[i - first] } }
+    std.simd.i16x16.from_array(out)
+}
