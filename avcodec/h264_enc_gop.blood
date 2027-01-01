@@ -460,6 +460,23 @@ priv fn bands_per_frame(cfg: Cfg) -> u64 { mb_rows(cfg) * bands_per_row(mb_cols(
 
 priv fn mb_rows(cfg: Cfg) -> u64 { ((cfg.h + 15u32) / 16u32).to_u64() }
 
+// The frames that the workers coded, in coding order
+priv fn in_order(plan: Plan, mut parts: Vec<Vec<Coded>>) -> Vec<Coded> {
+    let n = plan.order.len()
+    let place = Vec.filled<u64>(n, 0u64)
+    for k in 0u64..n { place[plan.order[k]] = k }
+    let all: Vec<Coded> = Vec.with_capacity<Coded>(n)
+    for _ in 0u64..n { all.push(Coded { at: 0u64, bytes: [], recon: [] }) }
+    for w in 0u64..parts.len() {
+        for k in 0u64..parts[w].len() {
+            let c = std.mem.replace<Coded>(mut parts[w][k], Coded { at: 0u64, bytes: [], recon: [] })
+            let at = place[c.at]
+            all[at] = c
+        }
+    }
+    all
+}
+
 // Frames as coded, in coding order
 priv fn encode_all(yuv: [bffmpeg.avutil.frame.VideoFrame], cfg: Cfg, keep_recon: bool) -> Vec<Coded> {
     let n = yuv.len()
@@ -494,7 +511,8 @@ priv fn encode_all(yuv: [bffmpeg.avutil.frame.VideoFrame], cfg: Cfg, keep_recon:
     }
     let done: Vec<Coded> = []
     work(Jobs { yuv: yuv, cfg: cfg, keep_recon: keep_recon, plan: plan.frames.view_of(), order: plan.order.view_of(), look: look.view_of(), qps: qps.view_of(), rows: rows.view_of(), bands: bands.view_linear(), ready: ready.view_of() }, claimed, mut done)
-    done
+    let parts: Vec<Vec<Coded>> = [done]
+    in_order(plan, mut parts)
 }
 
 // The same on all threads there are
@@ -542,16 +560,5 @@ priv fn encode_all_par(yuv: [bffmpeg.avutil.frame.VideoFrame], cfg: Cfg) -> Vec<
     for _ in 0u64..workers { parts.push([]) }
     let jobs = Jobs { yuv: yuv, cfg: cfg, keep_recon: false, plan: plan.frames.view_of(), order: plan.order.view_of(), look: look.view_of(), qps: qps.view_of(), rows: rows.view_of(), bands: bands.view_linear(), ready: ready.view_of() }
     std.tasks.par_for_chunks_mut<Vec<Coded>>(mut parts.items.slice_mut(0u64, workers), 1u64, { _, mut slot => work(jobs, claimed, mut slot[0]) })
-    let place = Vec.filled<u64>(n, 0u64)
-    for k in 0u64..n { place[plan.order[k]] = k }
-    let all: Vec<Coded> = Vec.with_capacity<Coded>(n)
-    for _ in 0u64..n { all.push(Coded { at: 0u64, bytes: [], recon: [] }) }
-    for w in 0u64..workers {
-        for k in 0u64..parts[w].len() {
-            let c = std.mem.replace<Coded>(mut parts[w][k], Coded { at: 0u64, bytes: [], recon: [] })
-            let at = place[c.at]
-            all[at] = c
-        }
-    }
-    all
+    in_order(plan, mut parts)
 }
