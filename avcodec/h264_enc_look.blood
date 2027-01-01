@@ -59,6 +59,9 @@ priv const NEVER: u64 = 1u64 << 40u64
 // Added to both costs: what coding a block takes even when it is predicted well. Keeps flat areas in proportion.
 priv const LOOK_FLOOR: i32 = 5i32
 
+// SATD below which a whole-sample match is taken as it is, without a look at half samples
+priv const LOOK_GOOD: i32 = 300i32
+
 // Half-size luma, padded to whole macroblocks by repeating the last column and row
 @overflow(wrap)
 priv fn half_luma(f: bffmpeg.avutil.frame.VideoFrame) -> Vec<u8> {
@@ -144,6 +147,7 @@ priv fn look_inter(cur: [u8], prev: [u8], w: u64, h: u64, x: u64, y: u64, cands:
     }
     let r = py.to_u64() * w + px.to_u64()
     let cost = satd8x8(cur, o, w, prev, r, r, w)
+    if cost < LOOK_GOOD { return (cost, ((px - x0).to_i16(), (py - y0).to_i16())) }
     if px < xm { cost = std.num.min(cost, satd8x8(cur, o, w, prev, r, r + 1u64, w)) }
     if py < ym { cost = std.num.min(cost, satd8x8(cur, o, w, prev, r, r + w, w)) }
     if px > 0i32 { cost = std.num.min(cost, satd8x8(cur, o, w, prev, r - 1u64, r, w)) }

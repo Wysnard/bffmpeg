@@ -241,12 +241,12 @@ priv fn take_chroma(mut e: Enc, luma: u8) {
 
 // ---- Intra8x8 ----
 
-// Filtered neighbours of an 8x8 block (8.3.2.2.1) in one line: [0..=7] the left ones upwards, [8] the corner, [9..=24] those above
+// Filtered neighbours of an 8x8 block (8.3.2.2.1) in one line, [0..=7] the left ones upwards, [8] the corner, [9..=24] those above; from
+// 32 the rounded means of i and i + 1, and from 64 those of i - 1, i twice and i + 1, the ends counting again beyond them
 @derive(Copy)
 priv struct Edge8 {
-    p: [i32; 25]
-    top: bool
-    left: bool
+    all: [u8; 128]
+    dc: u8
 }
 
 @overflow(wrap)
@@ -262,64 +262,66 @@ priv fn edge8_of(b: [u8], o: u64, st: u64, top: bool, left: bool, corner: bool, 
         raw[26] = raw[25]
     }
     if corner { raw[9] = b[o - st - 1u64].to_i32() }
-    let e = Edge8 { p: [128i32; 25], top: top, left: left }
-    for i in 0u64..25u64 { e.p[i] = (raw[i] + 2i32 * raw[i + 1u64] + raw[i + 2u64] + 2i32) >> 2i32 }
+    let p: [i32; 25] = [128i32; 25]
+    for i in 0u64..25u64 { p[i] = (raw[i] + 2i32 * raw[i + 1u64] + raw[i + 2u64] + 2i32) >> 2i32 }
     if !corner { // its neighbours are filtered without it
-        e.p[7] = (raw[7] + 3i32 * raw[8] + 2i32) >> 2i32
-        e.p[9] = (3i32 * raw[10] + raw[11] + 2i32) >> 2i32
+        p[7] = (raw[7] + 3i32 * raw[8] + 2i32) >> 2i32
+        p[9] = (3i32 * raw[10] + raw[11] + 2i32) >> 2i32
+    }
+    let sum: i32 = 0i32
+    if top { for i in 9u64..17u64 { sum += p[i] } }
+    if left { for i in 0u64..8u64 { sum += p[i] } }
+    let e = Edge8 { all: [0u8; 128], dc: (if top && left { (sum + 8i32) >> 4i32 } else if top || left { (sum + 4i32) >> 3i32 } else { 128i32 }).to_u8() }
+    for i in 0u64..25u64 {
+        let before = p[if i == 0u64 { 0u64 } else { i - 1u64 }]
+        let after = p[if i == 24u64 { 24u64 } else { i + 1u64 }]
+        e.all[i] = p[i].to_u8()
+        e.all[32u64 + i] = ((p[i] + after + 1i32) >> 1i32).to_u8()
+        e.all[64u64 + i] = ((before + 2i32 * p[i] + after + 2i32) >> 2i32).to_u8()
     }
     e
 }
 
-@overflow(wrap)
-priv fn pred8(e: Edge8, mode: u8) -> [u8; 64] {
-    let out: [u8; 64] = [0u8; 64]
-    if mode == 2u8 {
-        let sum: i32 = 0i32
-        if e.top { for i in 9u64..17u64 { sum += e.p[i] } }
-        if e.left { for i in 0u64..8u64 { sum += e.p[i] } }
-        let dc = if e.top && e.left { (sum + 8i32) >> 4i32 } else if e.top || e.left { (sum + 4i32) >> 3i32 } else { 128i32 }
-        return [dc.to_u8(); 64]
-    }
-    for y in 0i32..8i32 {
-        for x in 0i32..8i32 {
-            // Place in the line, and whether to take the mean of two samples there (from it on) or of three (around it)
-            let (k, three) = match mode {
-                0u8 => (-100i32 - 9i32 - x, false)
-                1u8 => (-100i32 - 7i32 + y, false)
-                3u8 => (10i32 + x + y, true)
-                4u8 => (8i32 + x - y, true)
-                5u8 => {
-                    let z = 2i32 * x - y
-                    if z >= 0i32 { if (z & 1i32) == 0i32 { (8i32 + (z >> 1i32), false) } else { (9i32 + (z >> 1i32), true) } }
-                    else if z == -1i32 { (8i32, true) } else { (9i32 + z, true) }
+// Every sample of a directional mode is a place in the line, in the means of two samples there (from 32) or in those of three (from 64)
+priv const PLACES8: [[u8; 64]; 9] = make_places8()
+
+priv fn make_places8() -> [[u8; 64]; 9] {
+    let t: [[u8; 64]; 9] = [[0u8; 64]; 9]
+    for m in 0u64..9u64 {
+        for y in 0i32..8i32 {
+            for x in 0i32..8i32 {
+                let vr = 2i32 * x - y
+                let hd = 2i32 * y - x
+                let hu = x + 2i32 * y
+                // Means of two start at their place, those of three are centred on it
+                let p = match m {
+                    0u64 => 9i32 + x
+                    1u64 => 7i32 - y
+                    3u64 => 64i32 + 10i32 + x + y
+                    4u64 => 64i32 + 8i32 + x - y
+                    5u64 => if vr >= 0i32 { (if (vr & 1i32) == 0i32 { 32i32 + 8i32 } else { 64i32 + 9i32 }) + (vr >> 1i32) } else if vr == -1i32 { 64i32 + 8i32 } else { 64i32 + 9i32 + vr }
+                    6u64 => if hd >= 0i32 { (if (hd & 1i32) == 0i32 { 32i32 } else { 64i32 }) + 7i32 - (hd >> 1i32) } else if hd == -1i32 { 64i32 + 8i32 } else { 64i32 + 7i32 - hd }
+                    7u64 => (if (y & 1i32) == 0i32 { 32i32 + 9i32 } else { 64i32 + 10i32 }) + x + (y >> 1i32)
+                    8u64 => if hu > 13i32 { 0i32 } else { (if (hu & 1i32) == 0i32 { 32i32 } else { 64i32 }) + 6i32 - (hu >> 1i32) }
+                    _ => 0i32
                 }
-                6u8 => {
-                    let z = 2i32 * y - x
-                    if z >= 0i32 { if (z & 1i32) == 0i32 { (7i32 - (z >> 1i32), false) } else { (7i32 - (z >> 1i32), true) } }
-                    else if z == -1i32 { (8i32, true) } else { (7i32 - z, true) }
-                }
-                7u8 => if (y & 1i32) == 0i32 { (9i32 + x + (y >> 1i32), false) } else { (10i32 + x + (y >> 1i32), true) }
-                _ => {
-                    let z = x + 2i32 * y
-                    if z > 13i32 { (-100i32, false) } else if (z & 1i32) == 0i32 { (6i32 - (z >> 1i32), false) } else { (6i32 - (z >> 1i32), true) }
-                }
+                t[m][(y * 8i32 + x).to_u64()] = p.to_u8()
             }
-            let v = if k <= -100i32 { e.p[(-100i32 - k).to_u64()] }
-                else if !three { (e.p[k.to_u64()] + e.p[k.to_u64() + 1u64] + 1i32) >> 1i32 }
-                else {
-                    // Beyond either end the last sample counts again
-                    let a = e.p[std.num.max(k - 1i32, 0i32).to_u64()]
-                    let c = e.p[std.num.min(k + 1i32, 24i32).to_u64()]
-                    (a + 2i32 * e.p[k.to_u64()] + c + 2i32) >> 2i32
-                }
-            out[(y * 8i32 + x).to_u64()] = v.to_u8()
         }
     }
+    t
+}
+
+@overflow(wrap)
+priv fn pred8(e: Edge8, mode: u8) -> [u8; 64] {
+    if mode == 2u8 { return [e.dc; 64] }
+    let at = PLACES8[mode.to_u64()]
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0u64..64u64 { out[i] = e.all[(at[i] & 127u8).to_u64()] }
     out
 }
 
-// Intra8x8 luma in e.cur: as code_luma_i4, the two best modes by SATD competing on full cost
+// Intra8x8 luma in e.cur: as code_luma_i4, but the modes compete by SATD alone
 @overflow(wrap)
 priv fn code_luma_i8(mut e: Enc, mx: u64, my: u64, qp: i32, limit: i32) -> i32 {
     let lam = LAMBDA16[qp.to_u64()]
@@ -342,50 +344,35 @@ priv fn code_luma_i8(mut e: Enc, mx: u64, my: u64, qp: i32, limit: i32) -> i32 {
             )
         }
         let edge = edge8_of(e.cur.y.view_of(), po, YS, top, left, top && left, tr)
-        let short: [u8; 2] = [255u8; 2]
-        let cost: [i32; 2] = [std.i32.MAX; 2]
-        for m in 0u8..9u8 {
-            if !i4_usable(m, top, left) { continue }
-            let p: [u8; 72] = [0u8; 72] // see load8x2
-            let _ = std.slice.copy_bytes(mut p[0u64..64u64], pred8(edge, m))
-            let c = satd8x8(e.fenc.view_of(), so, 16u64, p, 0u64, 0u64, 8u64) + ((lam * (if m == pm { 1i32 } else { 4i32 })) >> 4i32)
-            if c < cost[0] { cost[1] = cost[0]; short[1] = short[0]; cost[0] = c; short[0] = m }
-            else if c < cost[1] { cost[1] = c; short[1] = m }
+        let m: u8 = 2u8
+        let least = std.i32.MAX
+        let p: [u8; 72] = [0u8; 72] // see load8x2
+        for t in 0u8..9u8 {
+            if !i4_usable(t, top, left) { continue }
+            let q: [u8; 72] = [0u8; 72]
+            let _ = std.slice.copy_bytes(mut q[0u64..64u64], pred8(edge, t))
+            let c = satd8x8(e.fenc.view_of(), so, 16u64, q, 0u64, 0u64, 8u64) + ((lam * (if t == pm { 1i32 } else { 4i32 })) >> 4i32)
+            if c < least { least = c; m = t; p = q }
         }
         let r = rate_of(e)
-        let best = std.i32.MAX
-        let best_mode: u8 = 2u8
-        let best_lv: [i16; 64] = [0i16; 64]
-        let best_px: [u8; 64] = [0u8; 64]
+        let mode_bits = i4_mode_bits(r, m, pm)
+        let best = ssd(e.fenc.view_of(), so, 16u64, p, 0u64, 8u64, 8u64, 8u64) + rate_cost(mode_bits, qp)
+        let lv: [i16; 64] = [0i16; 64]
         let coded = false
-        for m in short {
-            if m == 255u8 { continue }
-            let p: [u8; 72] = [0u8; 72]
-            let _ = std.slice.copy_bytes(mut p[0u64..64u64], pred8(edge, m))
-            let mode_bits = i4_mode_bits(r, m, pm)
-            let j0 = ssd(e.fenc.view_of(), so, 16u64, p, 0u64, 8u64, 8u64, 8u64) + rate_cost(mode_bits, qp)
-            if j0 < best { best = j0; best_mode = m; best_px = pred8(edge, m); coded = false }
-            let lv: [i16; 64] = [0i16; 64]
-            if !code8(r.state, e.fenc.view_of(), so, p, 0u64, 8u64, qp, true, mut lv, 0u64) { continue }
+        if code8(r.state, e.fenc.view_of(), so, p, 0u64, 8u64, qp, true, mut lv, 0u64) {
             let q: [u8; 72] = [0u8; 72]
             recon8(lv, 0u64, qp, p, 0u64, 8u64, mut q, 0u64, 8u64)
-            let j1 = ssd(e.fenc.view_of(), so, 16u64, q, 0u64, 8u64, 8u64, 8u64) + rate_cost(mode_bits + bffmpeg.avcodec.h264_enc_cabac.block8_cost(r.state, lv, 0u64), qp)
-            if j1 < best {
-                best = j1
-                best_mode = m
-                best_lv = lv
-                coded = true
-                let _ = std.slice.copy_bytes(mut best_px, q[0u64..64u64])
-            }
+            let j = ssd(e.fenc.view_of(), so, 16u64, q, 0u64, 8u64, 8u64, 8u64) + rate_cost(mode_bits + bffmpeg.avcodec.h264_enc_cabac.block8_cost(r.state, lv, 0u64), qp)
+            if j < best { best = j; coded = true; p = q }
         }
-        copy_block(best_px, 0u64, 8u64, mut e.cur.y.items.slice_mut(0u64, YS * 17u64), po, YS, 8u64, 8u64)
+        copy_block(p, 0u64, 8u64, mut e.cur.y.items.slice_mut(0u64, YS * 17u64), po, YS, 8u64, 8u64)
         for k in 0u64..4u64 {
-            e.cur.i4_mode[g * 4u64 + k] = best_mode
+            e.cur.i4_mode[g * 4u64 + k] = m
             e.cur.nz[g * 4u64 + k] = if coded { 1u8 } else { 0u8 }
         }
         if coded {
             cbp = cbp | (1u8 << g.to_u8())
-            let _ = std.slice.copy_from<i16>(mut e.cur.coef.items.slice_mut(g * 64u64, g * 64u64 + 64u64), best_lv)
+            let _ = std.slice.copy_from<i16>(mut e.cur.coef.items.slice_mut(g * 64u64, g * 64u64 + 64u64), lv)
         }
         total += best
         if total >= limit { return std.i32.MAX }

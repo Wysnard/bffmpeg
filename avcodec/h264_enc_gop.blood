@@ -258,7 +258,7 @@ priv fn encode_frame(
     for my in 0u64..mb_h {
         let row = my * e.f.mb_w
         analyse_row(mut e, feeds, out, plan.uses, my, qps[row..(row + e.f.mb_w)], look[row..(row + e.f.mb_w)])
-        rows.store(my.to_u32() + 1u32, std.sync.Ordering.Relaxed)
+        rows.store(my.to_u32() + 1u32, std.sync.Ordering.Release)
     }
     let recon: Vec<u8> = []
     if keep_recon {
@@ -389,33 +389,55 @@ priv struct Jobs {
 }
 
 // How far ahead of the first frame that nobody has taken yet others may be. Bounds what is kept for that one.
-priv const WINDOW: u64 = 32u64
+priv const WINDOW: u64 = 48u64
 
-// Rows a reference should be ahead for a frame to follow it without much waiting
-priv const HEAD_START: u32 = 5u32
+// Rows a reference should be ahead before a P picture follows it. They all hang on one another, so they start early.
+priv const P_START: u32 = 3u32
 
-// Claims a frame in `taken_yet`, which goes by places in the coding order, and returns its place: of those whose references have been claimed, one that others wait for if its own
-// references are some way ahead, else the one whose references have come furthest. The stream does not depend on it.
-priv fn next_job(jobs: Jobs, taken_yet: std.sync.Mutex<Vec<bool>>) -> Option<u64> {
-    std.sync.Mutex.with<Vec<bool>, Option<u64>>(taken_yet, { mut claimed =>
+priv enum Next {
+    Job { at: u64 }   // a place in the coding order, now claimed
+    Later { latch: u64 } // nothing worth starting before this band is there
+    Done
+}
+
+// What a free worker should do. Of the frames whose references have been claimed it takes a P picture as soon as P_START rows of its
+// reference are done, or else the frame whose references have come furthest. But it rather waits than to follow a
+// reference from less than a third of a picture behind: it would stop at every row, and could not take what gets
+// ready meanwhile. All this was found by simulation with measured times per row. The stream does not depend on it.
+// `taken_yet` goes by places in the coding order.
+priv fn next_job(jobs: Jobs, taken_yet: std.sync.Mutex<Vec<bool>>) -> Next {
+    std.sync.Mutex.with<Vec<bool>, Next>(taken_yet, { mut claimed =>
         let n = jobs.order.len()
+        let mb_h = mb_rows(jobs.cfg).to_u32()
         let first: u64 = 0u64
         while first < n && claimed[first] { first += 1u64 }
-        let best: Option<u64> = .None
+        if first == n { return Next.Done }
+        let best: u64 = n
         let most: u32 = 0u32
+        let soon: u32 = std.u32.MAX // rows until the next one may start, and the latch that tells
+        let latch: u64 = 0u64
         for k in first..std.num.min(first + WINDOW, n) {
             if claimed[k] { continue }
             let p = jobs.plan[jobs.order[k]]
-            let ahead = if p.idr { std.u32.MAX } else {
-                let a = jobs.rows[p.l0].load(std.sync.Ordering.Relaxed)
-                if p.is_b { std.num.min(a, jobs.rows[p.l1].load(std.sync.Ordering.Relaxed)) } else { a }
+            if p.idr { best = k; break }
+            let a = jobs.rows[p.l0].load(std.sync.Ordering.Acquire)
+            let b = if p.is_b { jobs.rows[p.l1].load(std.sync.Ordering.Acquire) } else { mb_h }
+            let ahead = std.num.min(a, b)
+            if ahead == 0u32 && !(taken(jobs, claimed, p.l0, k) && (!p.is_b || taken(jobs, claimed, p.l1, k))) { continue }
+            let need = std.num.min(if p.is_b { mb_h / 3u32 + 1u32 } else { P_START }, mb_h)
+            if ahead < need {
+                if need - ahead < soon {
+                    soon = need - ahead
+                    latch = (if a <= b { p.l0 } else { p.l1 }) * bands_per_frame(jobs.cfg) + need.to_u64() * bands_per_row(mb_cols(jobs.cfg)) - 1u64
+                }
+                continue
             }
-            if ahead == 0u32 && !p.idr && !(taken(jobs, claimed, p.l0, k) && (!p.is_b || taken(jobs, claimed, p.l1, k))) { continue }
-            let worth = if p.uses > 0u32 && ahead >= HEAD_START { std.u32.MAX } else { ahead }
-            if best.is_none() || worth > most { best = .Some(k); most = worth }
+            let worth = if p.is_b { ahead } else { mb_h + 1u32 }
+            if worth > most { best = k; most = worth }
         }
-        if best is .Some(k) { claimed[k] = true }
-        best
+        if best == n { return Next.Later { latch } }
+        claimed[best] = true
+        Next.Job { at: best }
     })
 }
 
@@ -433,7 +455,15 @@ priv fn taken(jobs: Jobs, claimed: Vec<bool>, i: u64, k: u64) -> bool {
 priv fn work(jobs: Jobs, claimed: std.sync.Mutex<Vec<bool>>, mut done: Vec<Coded>) {
     let e = enc_new(jobs.cfg)
     let each = bands_per_frame(jobs.cfg)
-    while next_job(jobs, claimed) is .Some(k) {
+    loop {
+        let k = match next_job(jobs, claimed) {
+            Next.Job { at } => at
+            Next.Later { latch } => {
+                std.sync.Latch.wait(jobs.ready[latch])
+                continue
+            }
+            Next.Done => break
+        }
         let i = jobs.order[k]
         let p = jobs.plan[i]
         let at = i * each
