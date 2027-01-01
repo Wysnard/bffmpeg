@@ -1,7 +1,7 @@
 namespace bffmpeg.avcodec.h264_enc
 
-// H.264 encoder lookahead: what each frame takes from the one before, found on half-size source pictures before
-// anything is coded. It decides where IDR pictures go and how the quantiser varies over a frame.
+// H.264 encoder lookahead: what each frame takes from those around it, found on half-size source pictures before
+// anything is coded. It decides where IDR and B pictures go and how the quantiser varies over a frame.
 //
 // A macroblock that later frames copy is worth more bits than one that is soon covered: its error would
 // return in every copy. So the detail of each macroblock is followed back through the frames along the motion found
@@ -16,14 +16,45 @@ namespace bffmpeg.avcodec.h264_enc
 pub struct LookMb {
     pub intra: i32
     pub inter: i32 // never above intra
-    pub mv: (i16, i16) // whole samples of the half-size picture
+    pub mv: (i16, i16) // whole samples of the half-size picture, into the frame it is predicted from
+    pub mv1: (i16, i16) // into the later one, for a B picture
+    pub from: u8 // DIR_*: the side that `inter` takes, or both
     pub energy: u32 // squared deviation from the mean over the real macroblock, all three planes
 }
 
 pub struct LookFrame {
     pub mbs: Vec<LookMb>
     pub novelty: u32 // share of the detail not explained by the frame before, of 256
+    pub left: u64 // sum of `inter`
 }
+
+// A block found in another frame
+@derive(Copy)
+pub struct Hit {
+    pub cost: i32 // as LookMb.inter
+    pub mv: (i16, i16)
+}
+
+// The same as in LookMb for the other frames that one may be predicted from; empty where there is none before the next scene
+pub struct LookWide {
+    pub back2: Vec<Hit> // two frames before
+    pub back4: Vec<Hit>
+    pub next1: Vec<Hit>
+    pub next2: Vec<Hit>
+    pub mean1: Vec<i32> // cost of averaging the frames one before and one after
+    pub mean2: Vec<i32>
+    pub sum2: u64 // cost of the frame from two before
+    pub sum4: u64
+    pub both1: u64 // cost of the frame from one before and one after
+    pub both2: u64
+}
+
+priv fn no_wide() -> LookWide {
+    LookWide { back2: [], back4: [], next1: [], next2: [], mean1: [], mean2: [], sum2: NEVER, sum4: NEVER, both1: NEVER, both2: NEVER }
+}
+
+// Cost of a prediction that cannot be had
+priv const NEVER: u64 = 1u64 << 40u64
 
 // Added to both costs: what coding a block takes even when it is predicted well. Keeps flat areas in proportion.
 priv const LOOK_FLOOR: i32 = 5i32
@@ -157,7 +188,7 @@ priv fn look_at(f: bffmpeg.avutil.frame.VideoFrame, cur: [u8], prev: [u8], alone
         for mx in 0u64..mb_w {
             let i = my * mb_w + mx
             let intra = look_intra(cur, my * 8u64 * w + mx * 8u64, w, mx > 0u64, my > 0u64) + LOOK_FLOOR
-            let m = LookMb { intra: intra, inter: intra, mv: (0i16, 0i16), energy: mb_energy(f, mx, my) }
+            let m = LookMb { intra: intra, inter: intra, mv: (0i16, 0i16), mv1: (0i16, 0i16), from: DIR_L0, energy: mb_energy(f, mx, my) }
             if !alone {
                 let c: [(i16, i16); 5] = [(0i16, 0i16); 5]
                 if mx > 0u64 { c[0] = mbs[i - 1u64].mv }
@@ -175,7 +206,99 @@ priv fn look_at(f: bffmpeg.avutil.frame.VideoFrame, cur: [u8], prev: [u8], alone
     }
     // Without the floor, which both sums hold, so that a flat frame following its like is not taken for a cut
     let floors = mb_w * mb_h * LOOK_FLOOR.to_u64()
-    LookFrame { mbs: mbs, novelty: if alone { 0u32 } else { ((left - floors) * 256u64 / own).to_u32() } }
+    LookFrame { mbs: mbs, novelty: if alone { 0u32 } else { ((left - floors) * 256u64 / own).to_u32() }, left: left }
+}
+
+// Find every macroblock of `cur` in `other`, starting from `num` times the motion in `seed`, or in `look` if that is empty
+priv fn look_far(cur: [u8], other: [u8], look: LookFrame, seed: [Hit], num: i32, mb_w: u64, mb_h: u64) -> Vec<Hit> {
+    let out: Vec<Hit> = Vec.with_capacity<Hit>(mb_w * mb_h)
+    for my in 0u64..mb_h {
+        for mx in 0u64..mb_w {
+            let i = my * mb_w + mx
+            let c: [(i16, i16); 5] = [(0i16, 0i16); 5]
+            if mx > 0u64 { c[0] = out[i - 1u64].mv }
+            if my > 0u64 { c[1] = out[i - mb_w].mv }
+            if my > 0u64 && mx + 1u64 < mb_w { c[2] = out[i - mb_w + 1u64].mv }
+            c[3] = (median3(c[0].0.to_i32(), c[1].0.to_i32(), c[2].0.to_i32()).to_i16(), median3(c[0].1.to_i32(), c[1].1.to_i32(), c[2].1.to_i32()).to_i16())
+            let from = if seed.len() > 0u64 { seed[i].mv } else { look.mbs[i].mv }
+            c[4] = (std.num.clamp(from.0.to_i32() * num, -16000i32, 16000i32).to_i16(), std.num.clamp(from.1.to_i32() * num, -16000i32, 16000i32).to_i16())
+            let (cost, mv) = look_inter(cur, other, mb_w * 8u64, mb_h * 8u64, mx * 8u64, my * 8u64, c)
+            out.push(Hit { cost: std.num.min(cost + LOOK_FLOOR, look.mbs[i].intra), mv: mv })
+        }
+    }
+    out
+}
+
+// Cost of predicting a macroblock by the mean of its blocks in two frames
+@overflow(wrap)
+priv fn look_mean(cur: [u8], a: [u8], b: [u8], va: (i16, i16), vb: (i16, i16), mx: u64, my: u64, w: u64) -> i32 {
+    let p: [u8; 72] = [0u8; 72]
+    let o = my * 8u64 * w + mx * 8u64
+    let oa = ((my * 8u64).to_i32() + va.1.to_i32()).to_u64() * w + ((mx * 8u64).to_i32() + va.0.to_i32()).to_u64()
+    let ob = ((my * 8u64).to_i32() + vb.1.to_i32()).to_u64() * w + ((mx * 8u64).to_i32() + vb.0.to_i32()).to_u64()
+    for y in 0u64..8u64 {
+        for x in 0u64..8u64 { p[y * 8u64 + x] = ((a[oa + y * w + x].to_u32() + b[ob + y * w + x].to_u32() + 1u32) >> 1u32).to_u8() }
+    }
+    satd8x8(cur, o, w, p, 0u64, 0u64, 8u64) + LOOK_FLOOR
+}
+
+// Frame i against those two and four before and one and two after it, unless another scene comes between
+priv fn look_wide(half: [Vec<u8>], look: [LookFrame], starts: [bool], i: u64, mb_w: u64, mb_h: u64) -> LookWide {
+    let w = no_wide()
+    let n = starts.len()
+    let before: u64 = 0u64 // frames of the same scene, as far as they matter
+    while before < 4u64 && !starts[i - before] { before += 1u64 }
+    let after: u64 = 0u64
+    while after < 2u64 && i + after + 1u64 < n && !starts[i + after + 1u64] { after += 1u64 }
+    let cur = half[i].view_of()
+    if before >= 2u64 {
+        w.back2 = look_far(cur, half[i - 2u64].view_of(), look[i], [], 2i32, mb_w, mb_h)
+        w.sum2 = 0u64
+        for h in w.back2 { w.sum2 += h.cost.to_u64() }
+    }
+    if before >= 4u64 {
+        w.back4 = look_far(cur, half[i - 4u64].view_of(), look[i], w.back2.view_of(), 2i32, mb_w, mb_h)
+        w.sum4 = 0u64
+        for h in w.back4 { w.sum4 += h.cost.to_u64() }
+    }
+    if before >= 1u64 && after >= 1u64 {
+        w.next1 = look_far(cur, half[i + 1u64].view_of(), look[i], [], -1i32, mb_w, mb_h)
+        w.both1 = 0u64
+        for k in 0u64..(mb_w * mb_h) {
+            let m = look[i].mbs[k]
+            let c = look_mean(cur, half[i - 1u64].view_of(), half[i + 1u64].view_of(), m.mv, w.next1[k].mv, k % mb_w, k / mb_w, mb_w * 8u64)
+            w.mean1.push(c)
+            w.both1 += std.num.min(c, std.num.min(m.inter, w.next1[k].cost)).to_u64()
+        }
+    }
+    if before >= 2u64 && after >= 2u64 {
+        w.next2 = look_far(cur, half[i + 2u64].view_of(), look[i], w.next1.view_of(), 2i32, mb_w, mb_h)
+        w.both2 = 0u64
+        for k in 0u64..(mb_w * mb_h) {
+            let c = look_mean(cur, half[i - 2u64].view_of(), half[i + 2u64].view_of(), w.back2[k].mv, w.next2[k].mv, k % mb_w, k / mb_w, mb_w * 8u64)
+            w.mean2.push(c)
+            w.both2 += std.num.min(c, std.num.min(w.back2[k].cost, w.next2[k].cost)).to_u64()
+        }
+    }
+    w
+}
+
+// Once the plan stands: what the frame takes from the frames it is predicted from
+priv fn settle(mut look: LookFrame, w: LookWide, p: FramePlan) {
+    if p.idr || (!p.is_b && p.d0 == 1u32) { return }
+    for k in 0u64..look.mbs.len() {
+        let m = look.mbs[k]
+        if p.d0 == 2u32 { m.inter = w.back2[k].cost; m.mv = w.back2[k].mv }
+        if p.d0 == 4u32 { m.inter = w.back4[k].cost; m.mv = w.back4[k].mv }
+        if p.is_b {
+            let next = if p.d1 == 1u32 { w.next1[k] } else { w.next2[k] }
+            let mean = if p.d1 == 1u32 { w.mean1[k] } else { w.mean2[k] }
+            m.mv1 = next.mv
+            if next.cost < m.inter { m.inter = next.cost; m.from = DIR_L1 }
+            if mean < m.inter { m.inter = mean; m.from = DIR_BI }
+        }
+        look.mbs[k] = m
+    }
 }
 
 // log2 of x >= 1, by arithmetic alone so that every machine gets the same bits
@@ -194,40 +317,45 @@ priv fn log2_of(x: f64) -> f64 {
 
 priv const TREE_STRENGTH: f64 = 2.0f64
 
-// The detail passed to every macroblock of every frame by the one after it. Goes backwards from the last frame.
-priv fn tree_passed(look: [LookFrame], plan: [FramePlan], mb_w: u64, mb_h: u64) -> Vec<Vec<f64>> {
+// The detail passed to every macroblock of every frame by those predicted from it. Goes backwards through the coding order.
+priv fn tree_passed(look: [LookFrame], plan: Plan, mb_w: u64, mb_h: u64) -> Vec<Vec<f64>> {
     let n = look.len()
     let nmb = mb_w * mb_h
     let out: Vec<Vec<f64>> = []
-    for _ in 0u64..n { out.push([]) }
-    let passed = Vec.filled<f64>(nmb, 0.0f64) // to the frame at hand, by the one after it
+    for _ in 0u64..n { out.push(Vec.filled<f64>(nmb, 0.0f64)) }
     let t = n
     while t > 0u64 {
         t -= 1u64
-        let back = Vec.filled<f64>(nmb, 0.0f64)
-        for my in 0u64..mb_h {
-            for mx in 0u64..mb_w {
-                let i = my * mb_w + mx
-                let m = look[t].mbs[i]
-                let own = m.intra.to_f64()
-                if plan[t].idr || m.inter >= m.intra { continue }
-                let share = (own + passed[i]) * (m.intra - m.inter).to_f64() / own
-                // Split over the up to four macroblocks the reference block covers
-                let x = (mx * 8u64).to_i32() + m.mv.0.to_i32()
-                let y = (my * 8u64).to_i32() + m.mv.1.to_i32()
-                let fx = x & 7i32
-                let fy = y & 7i32
-                for k in 0i32..4i32 {
-                    let bx = ((x >> 3i32) + (k & 1i32)).to_u64()
-                    let by = ((y >> 3i32) + (k >> 1i32)).to_u64()
-                    let area = (if (k & 1i32) != 0i32 { fx } else { 8i32 - fx }) * (if k >= 2i32 { fy } else { 8i32 - fy })
-                    if area > 0i32 && bx < mb_w && by < mb_h { back[by * mb_w + bx] += share * area.to_f64() / 64.0f64 }
-                }
-            }
+        let p = plan.frames[plan.order[t]]
+        if p.idr { continue }
+        let passed = std.mem.replace<Vec<f64>>(mut out[plan.order[t]], [])
+        for i in 0u64..nmb {
+            let m = look[plan.order[t]].mbs[i]
+            if m.inter >= m.intra { continue }
+            let own = m.intra.to_f64()
+            let share = (own + passed[i]) * (m.intra - m.inter).to_f64() / own
+            if !p.is_b { pass_back(mut out[p.l0], share, m.mv, i, mb_w, mb_h); continue }
+            let part = if m.from == DIR_BI { share / 2.0f64 } else { share }
+            if (m.from & DIR_L0) != 0u8 { pass_back(mut out[p.l0], part, m.mv, i, mb_w, mb_h) }
+            if (m.from & DIR_L1) != 0u8 { pass_back(mut out[p.l1], part, m.mv1, i, mb_w, mb_h) }
         }
-        out[t] = std.mem.replace<Vec<f64>>(mut passed, back)
+        out[plan.order[t]] = passed
     }
     out
+}
+
+// Split what macroblock i hands back over the up to four macroblocks that its reference block covers
+priv fn pass_back(mut to: Vec<f64>, share: f64, mv: (i16, i16), i: u64, mb_w: u64, mb_h: u64) {
+    let x = (i % mb_w * 8u64).to_i32() + mv.0.to_i32()
+    let y = (i / mb_w * 8u64).to_i32() + mv.1.to_i32()
+    let fx = x & 7i32
+    let fy = y & 7i32
+    for k in 0i32..4i32 {
+        let bx = ((x >> 3i32) + (k & 1i32)).to_u64()
+        let by = ((y >> 3i32) + (k >> 1i32)).to_u64()
+        let area = (if (k & 1i32) != 0i32 { fx } else { 8i32 - fx }) * (if k >= 2i32 { fy } else { 8i32 - fy })
+        if area > 0i32 && bx < mb_w && by < mb_h { to[by * mb_w + bx] += share * area.to_f64() / 64.0f64 }
+    }
 }
 
 // Quantiser change of a macroblock in 1/256 steps, at most 0, given the detail passed to it
@@ -246,12 +374,16 @@ priv fn aq_offset(energy: u32) -> i32 {
     (AQ_STRENGTH * 256.0f64 * (log2_of(std.num.max(energy, 1u32).to_f64()) - AQ_LEVEL)).to_i32()
 }
 
+// How much higher the quantiser of a B picture is, in 1/256 steps: one that others predict from, and one that none does
+priv const QP_MID: i32 = 256i32
+priv const QP_LEAF: i32 = 512i32
+
 // The luma quantiser of every macroblock of a frame
-priv fn qp_map(cfg: Cfg, idr: bool, look: LookFrame, passed: [f64]) -> Vec<u8> {
-    let base = if idr { cfg.qp_i } else { cfg.qp_p }
+priv fn qp_map(cfg: Cfg, plan: FramePlan, look: LookFrame, passed: [f64]) -> Vec<u8> {
+    let base = (if plan.idr { cfg.qp_i } else { cfg.qp_p }) * 256i32 + (if !plan.is_b { 0i32 } else if plan.kept { QP_MID } else { QP_LEAF })
     let out: Vec<u8> = Vec.with_capacity<u8>(passed.len())
     for i in 0u64..passed.len() {
-        let q = base * 256i32 + tree_offset(look.mbs[i], idr, passed[i]) + aq_offset(look.mbs[i].energy)
+        let q = base + tree_offset(look.mbs[i], plan.idr, passed[i]) + aq_offset(look.mbs[i].energy)
         out.push(std.num.clamp((q + 128i32) >> 8i32, 1i32, 51i32).to_u8())
     }
     out

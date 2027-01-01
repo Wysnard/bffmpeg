@@ -1,0 +1,240 @@
+namespace bffmpeg.avcodec.h264_enc
+
+// H.264 encoder: macroblocks of B slices. Each side has one reference, the picture before and the one after in display
+// order, so no ref_idx is ever coded and averages are plain. Direct motion is spatial (8.4.1.2.2).
+
+// Mean of two predictions of the w x h luma block at (ox, oy), and of its chroma, into `dst`
+@overflow(wrap)
+priv fn average(mut dst: MbBuf, a: MbBuf, b: MbBuf, ox: u64, oy: u64, w: u64, h: u64) {
+    average_plane(mut dst.y.items.slice_mut(0u64, YS * 17u64), a.y.view_of(), b.y.view_of(), YO + oy * YS + ox, YS, w, h)
+    let o = CO + oy / 2u64 * CS + ox / 2u64
+    average_plane(mut dst.u.items.slice_mut(0u64, CHROMA_BUF), a.u.view_of(), b.u.view_of(), o, CS, w / 2u64, h / 2u64)
+    average_plane(mut dst.v.items.slice_mut(0u64, CHROMA_BUF), a.v.view_of(), b.v.view_of(), o, CS, w / 2u64, h / 2u64)
+}
+
+// The same of two luma predictions, into the first
+@overflow(wrap)
+priv fn average_onto(mut a: [u8], b: [u8], at: u64, w: u64, h: u64) {
+    for j in 0u64..h {
+        let o = at + j * YS
+        let v = mean_u8(std.simd.u8x16.load_slice(a, o), std.simd.u8x16.load_slice(b, o))
+        if w == 16u64 { std.simd.u8x16.store_slice(v, mut a, o) }
+        else {
+            let x = std.simd.u8x16.to_array(v)
+            let _ = std.slice.copy_bytes(mut a[o..(o + 8u64)], x[0u64..8u64])
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn average_plane(mut dst: [u8], a: [u8], b: [u8], at: u64, stride: u64, w: u64, h: u64) {
+    for j in 0u64..h {
+        let o = at + j * stride
+        let v = mean_u8(std.simd.u8x16.load_slice(a, o), std.simd.u8x16.load_slice(b, o))
+        if w == 16u64 { std.simd.u8x16.store_slice(v, mut dst, o) }
+        else {
+            let x = std.simd.u8x16.to_array(v)
+            let _ = if w == 8u64 { std.slice.copy_bytes(mut dst[o..(o + 8u64)], x[0u64..8u64]) } else { std.slice.copy_bytes(mut dst[o..(o + 4u64)], x[0u64..4u64]) }
+        }
+    }
+}
+
+// Predict the w x h block at (ox, oy) of macroblock (mx, my) into e.cur, from the sides `from` says
+priv fn predict_part(mut e: Enc, mx: u64, my: u64, ox: u64, oy: u64, w: u64, h: u64, from: u8, mv0: (i32, i32), mv1: (i32, i32)) {
+    let x = (mx * 16u64 + ox).to_i32()
+    let y = (my * 16u64 + oy).to_i32()
+    if from == DIR_L0 { mc_block(e.refs[0].r, mut e.cur, x, y, ox, oy, w, h, mv0) }
+    else if from == DIR_L1 { mc_block(e.refs[1].r, mut e.cur, x, y, ox, oy, w, h, mv1) }
+    else {
+        mc_block(e.refs[0].r, mut e.alt, x, y, ox, oy, w, h, mv0)
+        mc_block(e.refs[1].r, mut e.alt1, x, y, ox, oy, w, h, mv1)
+        average(mut e.cur, e.alt, e.alt1, ox, oy, w, h)
+    }
+}
+
+// SATD of the luma of such a prediction. What it reads must be there already.
+priv fn part_satd(mut e: Enc, mx: u64, my: u64, ox: u64, oy: u64, w: u64, h: u64, from: u8, mv0: (i32, i32), mv1: (i32, i32)) -> i32 {
+    let x = (mx * 16u64 + ox).to_i32()
+    let y = (my * 16u64 + oy).to_i32()
+    let at = YO + oy * YS + ox
+    if (from & DIR_L0) != 0u8 { mc_luma(e.refs[0].r, x, y, mv0, mut e.alt.y.items.slice_mut(0u64, YS * 17u64), at, w, h) }
+    if (from & DIR_L1) != 0u8 { mc_luma(e.refs[1].r, x, y, mv1, mut e.alt1.y.items.slice_mut(0u64, YS * 17u64), at, w, h) }
+    if from == DIR_BI { average_onto(mut e.alt.y.items.slice_mut(0u64, YS * 17u64), e.alt1.y.view_of(), at, w, h) }
+    satd_wh(e.fenc.view_of(), oy * 16u64 + ox, 16u64, if from == DIR_L1 { e.alt1.y.view_of() } else { e.alt.y.view_of() }, at, at, YS, w, h)
+}
+
+// Does a neighbour that decides about the macroblock at 4x4 block (bx, by) use this side?
+priv fn side_used(g: MotionGrid, s: u64, bx: u64, by: u64) -> bool {
+    let i = by * s + bx
+    if bx > 0u64 && g.ref_idx[i - 1u64] >= 0i8 { return true }
+    if by == 0u64 { return false }
+    if g.ref_idx[i - s] >= 0i8 { return true }
+    if bx + 4u64 < s { g.ref_idx[i - s + 4u64] >= 0i8 } else { bx > 0u64 && g.ref_idx[i - s - 1u64] >= 0i8 }
+}
+
+// The motion a direct macroblock gets
+priv fn direct_motion(e: Enc, mx: u64, my: u64) -> PartMotion {
+    let s = e.f.mb_w * 4u64
+    let bx = mx * 4u64
+    let by = my * 4u64
+    let m = NO_MOTION
+    m.dir = [DIR_DIRECT; 4]
+    let u0 = side_used(e.f.m0, s, bx, by)
+    let u1 = side_used(e.f.m1, s, bx, by)
+    if !u0 && !u1 {
+        m.from = [DIR_BI; 4]
+        return m
+    }
+    m.from = [(if u0 { DIR_L0 } else { 0u8 }) | (if u1 { DIR_L1 } else { 0u8 }); 4]
+    let p0 = if u0 { pred_mv(e.f.m0, s, bx, by, 4u64, 4u64) } else { (0i32, 0i32) }
+    let p1 = if u1 { pred_mv(e.f.m1, s, bx, by, 4u64, 4u64) } else { (0i32, 0i32) }
+    let still = e.refs[1].still[my * e.f.mb_w + mx]
+    for q in 0u64..4u64 {
+        if (still >> q.to_u8()) & 1u8 != 0u8 { continue }
+        m.mv[q] = p0
+        m.mv1[q] = p1
+    }
+    m
+}
+
+// May all four quadrants use these vectors? If so, waits for what they read.
+priv fn reach_motion(mut e: Enc, feeds: Feeds, mx: u64, my: u64, m: PartMotion) -> bool {
+    let x = (mx * 16u64).to_i32()
+    let y = (my * 16u64).to_i32()
+    let r = mv_range(e, x, y, 16u64, 16u64)
+    for q in 0u64..4u64 {
+        if (m.from[q] & DIR_L0) != 0u8 && !mv_ok(r, m.mv[q]) { return false }
+        if (m.from[q] & DIR_L1) != 0u8 && !mv_ok(r, m.mv1[q]) { return false }
+    }
+    for q in 0u64..4u64 {
+        if (m.from[q] & DIR_L0) != 0u8 { await_ref(mut e, feeds, 0u64, x, y, 16u64, 16u64, m.mv[q]) }
+        if (m.from[q] & DIR_L1) != 0u8 { await_ref(mut e, feeds, 1u64, x, y, 16u64, 16u64, m.mv1[q]) }
+    }
+    true
+}
+
+priv fn predict_quads(mut e: Enc, mx: u64, my: u64, m: PartMotion) {
+    let whole = true
+    for q in 1u64..4u64 { if m.from[q] != m.from[0] || m.mv[q].0 != m.mv[0].0 || m.mv[q].1 != m.mv[0].1 || m.mv1[q].0 != m.mv1[0].0 || m.mv1[q].1 != m.mv1[0].1 { whole = false } }
+    if whole {
+        predict_part(mut e, mx, my, 0u64, 0u64, 16u64, 16u64, m.from[0], m.mv[0], m.mv1[0])
+        return
+    }
+    for q in 0u64..4u64 { predict_part(mut e, mx, my, (q & 1u64) * 8u64, (q >> 1u64) * 8u64, 8u64, 8u64, m.from[q], m.mv[q], m.mv1[q]) }
+}
+
+// Find motion and direction of every partition of type t, in decoding order. Quadrants may also be `direct`, when that is allowed.
+priv fn search_bidir(mut e: Enc, feeds: Feeds, mx: u64, my: u64, t: u8, c0: [(i32, i32)], c1: [(i32, i32)], direct: PartMotion, direct_ok: bool, qp: i32) -> PartMotion {
+    let (n, w, h) = part_shape(t)
+    let lam = LAMBDA16[qp.to_u64()]
+    let s = e.f.mb_w * 4u64
+    let r = NO_MOTION
+    r.cost = (lam * (if t == MB_P16 { 0i32 } else { 4i32 })) >> 4i32
+    for i in 0u64..n {
+        let q = part_quad(t, i)
+        let ox = (q & 1u64) * 8u64
+        let oy = (q >> 1u64) * 8u64
+        let p0 = pred_mv(e.f.m0, s, mx * 4u64 + ox / 4u64, my * 4u64 + oy / 4u64, w / 4u64, h / 4u64)
+        let p1 = pred_mv(e.f.m1, s, mx * 4u64 + ox / 4u64, my * 4u64 + oy / 4u64, w / 4u64, h / 4u64)
+        let a = motion_search(mut e, feeds, 0u64, mx, my, ox, oy, w, h, p0, c0, qp)
+        let b = motion_search(mut e, feeds, 1u64, mx, my, ox, oy, w, h, p1, c1, qp)
+        let one = (lam * 3i32) >> 4i32
+        let dir = if a.cost <= b.cost { DIR_L0 } else { DIR_L1 }
+        let best = std.num.min(a.cost, b.cost) + one
+        let both = part_satd(mut e, mx, my, ox, oy, w, h, DIR_BI, a.mv, b.mv) + mv_cost(a.mv, p0, lam) + mv_cost(b.mv, p1, lam) + ((lam * 5i32) >> 4i32)
+        if both < best { best = both; dir = DIR_BI }
+        let from = dir
+        let (ma, mb) = (a.mv, b.mv)
+        if t == MB_P8X8 && direct_ok {
+            let d = part_satd(mut e, mx, my, ox, oy, w, h, direct.from[q], direct.mv[q], direct.mv1[q]) + (lam >> 4i32)
+            if d <= best { best = d; dir = DIR_DIRECT; from = direct.from[q]; ma = direct.mv[q]; mb = direct.mv1[q] }
+        }
+        r.cost += best
+        for y in 0u64..(h / 8u64) {
+            for x in 0u64..(w / 8u64) {
+                let k = q + y * 2u64 + x
+                r.dir[k] = dir
+                r.from[k] = from
+                r.mv[k] = ma
+                r.mv1[k] = mb
+                if dir != DIR_DIRECT {
+                    r.mvd[k] = (ma.0 - p0.0, ma.1 - p0.1)
+                    r.mvd1[k] = (mb.0 - p1.0, mb.1 - p1.1)
+                }
+            }
+        }
+        set_part(mut e.f, mx, my, t, i, r)
+    }
+    r
+}
+
+priv fn commit_direct_skip(mut e: Enc, mx: u64, my: u64, m: PartMotion, qp: i32) {
+    e.cur.cbp = 0u8
+    e.cur.nz = [0u8; 24]
+    e.cur.m = m
+    commit_pixels(mut e, mx, my)
+    record_inter(mut e, mx, my, MB_P_SKIP, qp)
+}
+
+priv fn bidir_mb(mut e: Enc, feeds: Feeds, look: LookMb, mx: u64, my: u64, qp: i32) {
+    let x0 = (mx * 16u64).to_i32()
+    let y0 = (my * 16u64).to_i32()
+    // The later reference also tells where it stands still
+    await_ref(mut e, feeds, 0u64, x0, y0, 16u64, 16u64, (0i32, 0i32))
+    await_ref(mut e, feeds, 1u64, x0, y0, 16u64, 16u64, (0i32, 0i32))
+    e.memo.now += 1u32
+    e.best_j = std.i32.MAX
+    e.best_type = MB_P_SKIP
+    e.best.m = NO_MOTION
+    e.cur.m = NO_MOTION
+    let direct = direct_motion(e, mx, my)
+    let direct_ok = reach_motion(mut e, feeds, mx, my, direct)
+    if direct_ok {
+        predict_quads(mut e, mx, my, direct)
+        e.best_j = mb_ssd(e.fenc.view_of(), e.cur) + rate_cost(skip_bits(rate_of(e), e.f, mx, my), qp)
+        e.cur.m = direct
+        code_residual(mut e, mx, my, qp, false)
+        if e.cur.cbp == 0u8 {
+            commit_direct_skip(mut e, mx, my, direct, qp)
+            return
+        }
+        try_inter(mut e, mx, my, MB_DIRECT, direct, qp)
+    }
+
+    let near0 = search_candidates(e, 0u64, mx, my, direct.mv[0], look.mv)
+    let near1 = search_candidates(e, 1u64, mx, my, direct.mv1[0], look.mv1)
+    let m16 = search_bidir(mut e, feeds, mx, my, MB_P16, near0, near1, direct, false, qp)
+    let m8 = search_bidir(mut e, feeds, mx, my, MB_P8X8, [m16.mv[0], near0[1], near0[2]], [m16.mv1[0], near1[1], near1[2]], direct, direct_ok, qp)
+    let halves = worth_halves(m16, m8)
+    let split0 = [m16.mv[0], m8.mv[0], m8.mv[1], m8.mv[2], m8.mv[3]]
+    let split1 = [m16.mv1[0], m8.mv1[0], m8.mv1[1], m8.mv1[2], m8.mv1[3]]
+    let m16x8 = if halves { search_bidir(mut e, feeds, mx, my, MB_P16X8, split0, split1, direct, false, qp) } else { m16 }
+    let m8x16 = if halves { search_bidir(mut e, feeds, mx, my, MB_P8X16, split0, split1, direct, false, qp) } else { m16 }
+    let low = std.num.min(std.num.min(m16.cost, m8.cost), std.num.min(m16x8.cost, m8x16.cost))
+    let trial = [(MB_P16, m16), (MB_P16X8, m16x8), (MB_P8X16, m8x16), (MB_P8X8, m8)]
+    for (t, m) in trial {
+        if m.cost > low + low / 16i32 || (!halves && (t == MB_P16X8 || t == MB_P8X16)) { continue }
+        try_inter(mut e, mx, my, t, m, qp)
+    }
+    refine_inter(mut e, mx, my, qp)
+    try_inter8(mut e, mx, my, qp)
+
+    load_borders(e, mut e.cur, mx, my)
+    let icost = choose_i16(mut e, mx, my, qp)
+    if icost < low + low / 4i32 {
+        e.cur.m = NO_MOTION
+        consider_intra(mut e, mx, my, qp)
+        if e.best_type >= MB_I16 {
+            commit_intra(mut e, mx, my, qp)
+            return
+        }
+    }
+    if e.best_type == MB_P_SKIP {
+        predict_quads(mut e, mx, my, direct)
+        commit_direct_skip(mut e, mx, my, direct, qp)
+        return
+    }
+    std.mem.swap<MbBuf>(mut e.cur, mut e.best)
+    commit_pixels(mut e, mx, my)
+    record_inter(mut e, mx, my, e.best_type, qp)
+}

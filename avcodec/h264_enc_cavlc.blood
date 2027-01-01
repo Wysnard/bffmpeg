@@ -71,8 +71,8 @@ priv fn write_residual(mut bw: bffmpeg.avcodec.audio_dsp.BitWriterMsb, f: FrameR
 
 priv fn write_mvd(mut bw: bffmpeg.avcodec.audio_dsp.BitWriterMsb, f: FrameRec, bx: u64, by: u64) {
     let i = by * f.mb_w * 4u64 + bx
-    bffmpeg.avcodec.h264.write_se(mut bw, f.mvdx[i].to_i32())
-    bffmpeg.avcodec.h264.write_se(mut bw, f.mvdy[i].to_i32())
+    bffmpeg.avcodec.h264.write_se(mut bw, f.m0.mvdx[i].to_i32())
+    bffmpeg.avcodec.h264.write_se(mut bw, f.m0.mvdy[i].to_i32())
 }
 
 // slice_data() without its trailing bits

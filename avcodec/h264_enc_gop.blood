@@ -3,15 +3,15 @@ namespace bffmpeg.avcodec.h264_enc
 // H.264 encoder: frame plan and row-level threading.
 //
 // Every frame is one job. It works down the macroblock rows, deblocks each macroblock right behind the coding, and
-// passes on what that made final in bands: pieces of a row, BAND_MBS macroblocks wide. The frame that predicts from it
-// thus runs a little behind. That is all the parallelism there is: IDR distance is a rate decision only.
+// passes on what that made final in bands: pieces of a row, BAND_MBS macroblocks wide. The frames that predict from it
+// thus run a little behind. That is all the parallelism there is: IDR distance is a rate decision only.
 //
 // A frame waits for a band just before it first reads it (await_ref). With little motion a macroblock needs the
 // reference as far as the one below and right of it, so frames follow each other a row and a band apart; motion down the
 // picture adds to that.
 // Which vectors are tried never depends on how far the reference has come, thus the stream does not depend on the number
-// of threads or their timing. Jobs are claimed in display order: a job only ever waits for one that is already
-// running, and one thread alone never waits at all.
+// of threads or their timing. A job is claimed only once the frames it predicts from are (next_job), so it only
+// ever waits for one that is running, and one thread alone never waits at all.
 
 // Longest distance between IDR pictures. A scene cut starts a new one early.
 pub const MAX_GOP: u64 = 250u64
@@ -36,7 +36,11 @@ pub struct Band {
     pub u: Vec<u8>
     pub v: Vec<u8>
     pub mv: Vec<(i16, i16)>
+    pub still: Vec<u8> // see RefSide
+    pub uses: u32 // frames that have yet to take it
 }
+
+priv fn no_band() -> Band { Band { y: [], u: [], v: [], mv: [], still: [], uses: 0u32 } }
 
 // Where the reference of a frame comes in: the bands row by row, and a latch for each
 @derive(Copy)
@@ -45,12 +49,33 @@ pub struct Feed {
     pub ready: [std.sync.Latch]
 }
 
+// Those of the picture before and the one after
+@derive(Copy)
+pub struct Feeds {
+    pub a: Feed
+    pub b: Feed
+}
+
 @derive(Copy)
 pub struct FramePlan {
     pub idr: bool
-    pub is_ref: bool // the next frame predicts from this one
+    pub is_b: bool
+    pub kept: bool // stays a reference picture, used or not
+    pub uses: u32 // frames that predict from this one
     pub frame_num: u32
     pub idr_id: u32
+    pub poc: u32
+    pub l0: u64 // the frames it predicts from
+    pub l1: u64
+    pub back: u32 // how many kept pictures ago l0 was coded, for P slices
+    pub d0: u32 // distance to l0, 0 for an IDR picture
+    pub d1: u32 // distance to l1, 0 but in B slices
+}
+
+// Frames in display order, and the order to code them in
+pub struct Plan {
+    pub frames: Vec<FramePlan>
+    pub order: Vec<u64>
 }
 
 pub struct Coded {
@@ -86,10 +111,23 @@ priv fn cut_out(src: [u8], w: u64, y0: u64, y1: u64, x0: u64, x1: u64) -> Vec<u8
     std.bytes.Bytes.into_vec(move out)
 }
 
+// colZeroFlag (8.4.1.2.2) of each quadrant of a coded macroblock, as bits: it uses the nearest picture with hardly any motion
+priv fn still_quads(f: FrameRec, mx: u64, my: u64) -> u8 {
+    let bits: u8 = 0u8
+    for q in 0u64..4u64 {
+        let i = (my * 4u64 + (q >> 1u64) * 3u64) * f.mb_w * 4u64 + mx * 4u64 + (q & 1u64) * 3u64
+        let first = f.m0.ref_idx[i] >= 0i8
+        if !first && !(f.is_b && f.m1.ref_idx[i] >= 0i8) { continue }
+        let (x, y) = if first { (f.m0.mvx[i], f.m0.mvy[i]) } else { (f.m1.mvx[i], f.m1.mvy[i]) }
+        if x >= -1i16 && x <= 1i16 && y >= -1i16 && y <= 1i16 { bits = bits | (1u8 << q.to_u8()) }
+    }
+    bits
+}
+
 // Macroblock (mx, my) needs no unfiltered neighbour any more: deblock it, and pass its band on if it is the last of it
-priv fn pass_on(mut e: Enc, out: Feed, is_ref: bool, mx: u64, my: u64) {
+priv fn pass_on(mut e: Enc, out: Feed, uses: u32, mx: u64, my: u64) {
     filter_mb(mut e, mx, my)
-    if !is_ref { return }
+    if uses == 0u32 { return }
     let mb_w = e.f.mb_w
     let s = std.num.min(mx / BAND_MBS, bands_per_row(mb_w) - 1u64)
     if mx + 1u64 != band_start(s + 1u64, mb_w) { return }
@@ -100,9 +138,11 @@ priv fn pass_on(mut e: Enc, out: Feed, is_ref: bool, mx: u64, my: u64) {
     let ub = cut_out(e.rec_u.view_of(), e.cw, c0, c1, x0 / 2u64, x1 / 2u64)
     let vb = cut_out(e.rec_v.view_of(), e.cw, c0, c1, x0 / 2u64, x1 / 2u64)
     let mvs: Vec<(i16, i16)> = Vec.with_capacity<(i16, i16)>(mx + 1u64 - from)
+    let still: Vec<u8> = Vec.with_capacity<u8>(mx + 1u64 - from)
     for x in from..(mx + 1u64) {
         let i = my * 16u64 * mb_w + x * 4u64
-        mvs.push((e.f.mvx[i], e.f.mvy[i]))
+        mvs.push((e.f.m0.mvx[i], e.f.m0.mvy[i]))
+        still.push(still_quads(e.f, x, my))
     }
     let at = my * bands_per_row(mb_w) + s
     std.sync.Mutex.with<Band, ()>(out.bands[at], { mut c =>
@@ -110,6 +150,8 @@ priv fn pass_on(mut e: Enc, out: Feed, is_ref: bool, mx: u64, my: u64) {
         c.u = ub
         c.v = vb
         c.mv = mvs
+        c.still = still
+        c.uses = uses
     })
     std.sync.Latch.count_down(out.ready[at])
 }
@@ -142,41 +184,49 @@ priv fn extend_block(src: [u8], w: u64, h: u64, y0: u64, x0: u64, x1: u64, mut d
 }
 
 // Take the next band of the reference and extend the reference picture by it: samples, half samples and motion.
-priv fn import_band(mut e: Enc, feed: Feed) {
+priv fn import_band(mut e: Enc, feed: Feed, side: u64) {
     let mb_w = e.f.mb_w
     let per_row = bands_per_row(mb_w)
-    let b = e.ref_bands / per_row
-    let s = e.ref_bands % per_row
-    std.sync.Latch.wait(feed.ready[e.ref_bands])
-    let empty = Band { y: [], u: [], v: [], mv: [] }
-    let band = std.sync.Mutex.with<Band, Band>(feed.bands[e.ref_bands], { mut c => std.mem.replace<Band>(mut c, move empty) })
+    let b = e.refs[side].bands / per_row
+    let s = e.refs[side].bands % per_row
+    std.sync.Latch.wait(feed.ready[e.refs[side].bands])
+    // The last frame to come for a band takes it away
+    let band = std.sync.Mutex.with<Band, Band>(feed.bands[e.refs[side].bands], { mut c =>
+        c.uses -= 1u32
+        if c.uses > 0u32 { c.clone() } else { std.mem.replace<Band>(mut c, no_band()) }
+    })
     let (y0, y1, c0, _) = band_lines(b, e.f.mb_h)
     let first = band_start(s, mb_w)
     let (x0, x1) = band_columns(first, band_start(s + 1u64, mb_w), mb_w)
-    extend_block(band.y.view_of(), e.pw, e.ph, y0, x0, x1, mut e.r.y.items.slice_mut(0u64, e.r.yp), PAD)
-    extend_block(band.u.view_of(), e.cw, e.ch, c0, x0 / 2u64, x1 / 2u64, mut e.r.u.items.slice_mut(0u64, e.r.cs * (e.ch + PAD)), PAD / 2u64)
-    extend_block(band.v.view_of(), e.cw, e.ch, c0, x0 / 2u64, x1 / 2u64, mut e.r.v.items.slice_mut(0u64, e.r.cs * (e.ch + PAD)), PAD / 2u64)
-    for i in 0u64..band.mv.len() { e.prev_mv[b * mb_w + first + i] = band.mv[i] }
+    extend_block(band.y.view_of(), e.pw, e.ph, y0, x0, x1, mut e.refs[side].r.y.items.slice_mut(0u64, e.refs[side].r.yp), PAD)
+    extend_block(band.u.view_of(), e.cw, e.ch, c0, x0 / 2u64, x1 / 2u64, mut e.refs[side].r.u.items.slice_mut(0u64, e.refs[side].r.cs * (e.ch + PAD)), PAD / 2u64)
+    extend_block(band.v.view_of(), e.cw, e.ch, c0, x0 / 2u64, x1 / 2u64, mut e.refs[side].r.v.items.slice_mut(0u64, e.refs[side].r.cs * (e.ch + PAD)), PAD / 2u64)
+    for i in 0u64..band.mv.len() {
+        e.refs[side].mv[b * mb_w + first + i] = band.mv[i]
+        e.refs[side].still[b * mb_w + first + i] = band.still[i]
+    }
     // A half sample needs three lines below it, and three columns to the right
     let from = if b == 0u64 { 2u64 } else { y0 + PAD - 3u64 }
     let to = if y1 == e.ph { e.ph + 2u64 * PAD - 3u64 } else { y1 + PAD - 3u64 }
     let left = if x0 == 0u64 { 2u64 } else { x0 + PAD - 3u64 }
-    let right = if x1 == e.pw { e.r.ys - 3u64 } else { x1 + PAD - 3u64 }
-    build_hpel(mut e.r, from, to, left, right)
-    e.ref_bands += 1u64
+    let right = if x1 == e.pw { e.refs[side].r.ys - 3u64 } else { x1 + PAD - 3u64 }
+    build_hpel(mut e.refs[side].r, from, to, left, right)
+    e.refs[side].bands += 1u64
     let end = if y1 == e.ph { std.i32.MAX } else { y1.to_i32() }
-    e.part_end = end
-    e.part_x = x1.to_i32()
+    e.refs[side].part_end = end
+    e.refs[side].part_x = x1.to_i32()
     if x1 == e.pw {
-        e.ref_end = end
-        e.part_x = std.i32.MAX
+        e.refs[side].end = end
+        e.refs[side].part_x = std.i32.MAX
     }
 }
 
 // Take bands until the reference is there above luma line y1 as far as column x1, or as far as it goes
 @cold
-priv fn fetch_ref(mut e: Enc, feed: Feed, x1: i32, y1: i32) {
-    while e.ref_end < y1 && (e.part_end < y1 || e.part_x < x1) { import_band(mut e, feed) }
+priv fn fetch_ref(mut e: Enc, feeds: Feeds, side: u64, x1: i32, y1: i32) {
+    while e.refs[side].end < y1 && (e.refs[side].part_end < y1 || e.refs[side].part_x < x1) {
+        if side == 0u64 { import_band(mut e, feeds.a, 0u64) } else { import_band(mut e, feeds.b, 1u64) }
+    }
 }
 
 priv fn mean_qp(qps: [u8]) -> i32 {
@@ -185,23 +235,30 @@ priv fn mean_qp(qps: [u8]) -> i32 {
     (sum / qps.len()).to_i32()
 }
 
-// Code one frame, macroblock i with quantiser qps[i]. `feed` belongs to the frame before, `out` to this one.
+// Code one frame, macroblock i with quantiser qps[i]. `feeds` belong to the frames it predicts from, `out` to this one.
 priv fn encode_frame(
-    mut e: Enc, src: [u8], plan: FramePlan, qps: [u8], keep_recon: bool
-    feed: Feed, out: Feed
+    mut e: Enc, src: [u8], plan: FramePlan, own_dist: [u32; 2], qps: [u8], look: [LookMb], keep_recon: bool, rows: std.sync.Atomic<u32>
+    feeds: Feeds, out: Feed
 ) -> (Vec<u8>, Vec<u8>) {
     let cfg = e.cfg
     let mb_h = e.f.mb_h
     load_source(mut e, src)
     e.f.is_idr = plan.idr
     e.f.qp = mean_qp(qps)
-    e.ref_bands = 0u64
-    e.ref_end = 0i32
-    e.part_end = 0i32
-    e.part_x = 0i32
+    e.f.is_b = plan.is_b
+    for k in 0u64..e.refs.len() {
+        e.refs[k].bands = 0u64
+        e.refs[k].end = 0i32
+        e.refs[k].part_end = 0i32
+        e.refs[k].part_x = 0i32
+        e.refs[k].dist = (if k == 0u64 { plan.d0 } else { plan.d1 }).to_i32()
+        e.refs[k].own_dist = own_dist[k].to_i32()
+    }
     start_slice(mut e)
     for my in 0u64..mb_h {
-        analyse_row(mut e, feed, out, plan.is_ref, my, qps[(my * e.f.mb_w)..(my * e.f.mb_w + e.f.mb_w)])
+        let row = my * e.f.mb_w
+        analyse_row(mut e, feeds, out, plan.uses, my, qps[row..(row + e.f.mb_w)], look[row..(row + e.f.mb_w)])
+        rows.store(my.to_u32() + 1u32, std.sync.Ordering.Relaxed)
     }
     let recon: Vec<u8> = []
     if keep_recon {
@@ -211,28 +268,104 @@ priv fn encode_frame(
         pic.push_bytes(e.rec_v.view_of())
         recon = std.bytes.Bytes.into_vec(move pic)
     }
-    (write_slice(e.f, cfg.cabac, e.cabac.out.view_of(), pps_qp(cfg), plan.frame_num, plan.idr_id), recon)
+    (write_slice(e.f, cfg.cabac, e.cabac.out.view_of(), pps_qp(cfg), cfg.reorder, plan), recon)
 }
 
 // ---- Frame plan ----
 
 // Which of the n frames start afresh. The first always does; so do all when the coding is lossless.
-priv fn make_plan(look: [LookFrame], n: u64, cfg: Cfg) -> Vec<FramePlan> {
-    let plan: Vec<FramePlan> = Vec.with_capacity<FramePlan>(n)
+priv fn fresh_starts(look: [LookFrame], n: u64, cfg: Cfg) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity<bool>(n)
     let since: u64 = 0u64
-    let idrs: u32 = 0u32
     for i in 0u64..n {
         let idr = i == 0u64 || cfg.lossless || since >= cfg.max_gop || look[i].novelty >= CUT_LEVEL
-        if idr {
-            since = 0u64
-            if i > 0u64 { plan[i - 1u64].is_ref = false }
-        }
-        // Neighbouring IDR pictures must differ in idr_pic_id, also across calls: only a first frame has 0
-        plan.push(FramePlan { idr: idr, is_ref: i + 1u64 < n, frame_num: (since & 15u64).to_u32(), idr_id: if i == 0u64 { 0u32 } else { 1u32 + idrs % 65534u32 } })
-        if idr && i > 0u64 { idrs += 1u32 }
+        if idr { since = 0u64 }
+        out.push(idr)
         since += 1u64
     }
-    plan
+    out
+}
+
+// Gives every frame its type, references and place in the coding order. `wide` is empty when frames keep their order: each is
+// then predicted from the one before. Otherwise they come in groups of 1, 2 or 4, each ending with a P picture:
+//   P    b P    b B b P
+// The B of a group of four is coded before its neighbours, which predict from it.
+priv fn make_plan(starts: [bool], look: [LookFrame], wide: [LookWide]) -> Plan {
+    let n = starts.len()
+    let none = FramePlan { idr: false, is_b: false, kept: true, uses: 0u32, frame_num: 0u32, idr_id: 0u32, poc: 0u32, l0: 0u64, l1: 0u64, back: 1u32, d0: 0u32, d1: 0u32 }
+    let p = Plan { frames: Vec.filled<FramePlan>(n, none), order: [] }
+    let idrs: u32 = 0u32
+    let s: u64 = 0u64
+    while s < n {
+        let e = s + 1u64
+        while e < n && !starts[e] { e += 1u64 }
+        // Neighbouring IDR pictures must differ in idr_pic_id, also across calls: only a first frame has 0
+        p.frames[s].idr = true
+        p.frames[s].idr_id = if s == 0u64 { 0u32 } else { 1u32 + idrs % 65534u32 }
+        if s > 0u64 { idrs += 1u32 }
+        p.order.push(s)
+        let kept: u32 = 1u32 // pictures kept since the IDR one
+        let number = Vec.filled<u32>(e - s, 0u32) // which of them each is
+        let at = s
+        for g in if wide.len() > 0u64 { group_sizes(look, wide, s, e) } else { Vec.filled<u64>(e - s - 1u64, 1u64) } {
+            let to = at + g
+            let group: [(u64, u64, u64); 4] = [(to, at, to), (at + g / 2u64, at, to), (at + 1u64, at, at + 2u64), (at + 3u64, at + 2u64, to)]
+            for k in 0u64..g {
+                let (i, a, b) = group[k]
+                let is_b = k > 0u64
+                p.frames[i] = FramePlan {
+                    idr: false, is_b: is_b, kept: !is_b || (g == 4u64 && k == 1u64), uses: 0u32, frame_num: kept & 15u32, idr_id: 0u32
+                    poc: ((i - s) * 2u64).to_u32(), l0: a, l1: b, back: kept - number[a - s], d0: (i - a).to_u32(), d1: (b - i).to_u32()
+                }
+                p.frames[a].uses += 1u32
+                if is_b { p.frames[b].uses += 1u32 }
+                if p.frames[i].kept { number[i - s] = kept; kept += 1u32 }
+                p.order.push(i)
+            }
+            at = to
+        }
+        s = e
+    }
+    p
+}
+
+// What a B picture costs beside a P picture of the same SATD, in 1/256: its quantiser is higher. By trial.
+priv const COST_MID: u64 = 200u64
+priv const COST_LEAF: u64 = 150u64
+
+// Sizes of the groups that frames s + 1 .. e - 1 fall into, for the least cost by the lookahead
+priv fn group_sizes(look: [LookFrame], wide: [LookWide], s: u64, e: u64) -> Vec<u64> {
+    let n = e - s
+    let cost = Vec.filled<u64>(n, 0u64)
+    let size = Vec.filled<u64>(n, 1u64)
+    for k in 1u64..n {
+        let i = s + k
+        cost[k] = cost[k - 1u64] + look[i].left * 256u64
+        if k >= 2u64 {
+            let c = cost[k - 2u64] + wide[i].sum2 * 256u64 + wide[i - 1u64].both1 * COST_LEAF
+            if c <= cost[k] { cost[k] = c; size[k] = 2u64 }
+        }
+        if k >= 4u64 {
+            let c = cost[k - 4u64] + wide[i].sum4 * 256u64 + wide[i - 2u64].both2 * COST_MID + (wide[i - 1u64].both1 + wide[i - 3u64].both1) * COST_LEAF
+            if c <= cost[k] { cost[k] = c; size[k] = 4u64 }
+        }
+    }
+    let out: Vec<u64> = []
+    let k = n - 1u64
+    while k > 0u64 { out.push(size[k]); k -= size[k] }
+    let m = out.len()
+    for i in 0u64..(m / 2u64) {
+        let t = out[i]
+        out[i] = out[m - 1u64 - i]
+        out[m - 1u64 - i] = t
+    }
+    out
+}
+
+// Lookahead of lossless coding, which has no use for one
+priv fn no_look(cfg: Cfg, n: u64) -> Vec<LookFrame> {
+    let none = LookMb { intra: 1i32, inter: 1i32, mv: (0i16, 0i16), mv1: (0i16, 0i16), from: DIR_L0, energy: 0u32 }
+    Vec.filled<LookFrame>(n, LookFrame { mbs: Vec.filled<LookMb>(mb_cols(cfg) * mb_rows(cfg), none), novelty: 0u32, left: 0u64 })
 }
 
 // Quantisers of a frame of lossless coding: unused by PCM, but in the slice header
@@ -247,23 +380,71 @@ priv struct Jobs {
     cfg: Cfg
     keep_recon: bool
     plan: [FramePlan]
+    order: [u64]
+    look: [LookFrame]
     qps: [Vec<u8>] // per frame and macroblock
+    rows: [std.sync.Atomic<u32>] // macroblock rows done of each frame
     bands: [std.sync.Mutex<Band>] // per frame, macroblock row and piece of it
     ready: [std.sync.Latch]       // likewise
 }
 
-// Take frames in display order until none is left
-priv fn work(jobs: Jobs, next: std.sync.Atomic<u64>, mut done: Vec<Coded>) {
+// How far ahead of the first frame that nobody has taken yet others may be. Bounds what is kept for that one.
+priv const WINDOW: u64 = 32u64
+
+// Rows a reference should be ahead for a frame to follow it without much waiting
+priv const HEAD_START: u32 = 5u32
+
+// Claims a frame in `taken_yet`, which goes by places in the coding order, and returns its place: of those whose references have been claimed, one that others wait for if its own
+// references are some way ahead, else the one whose references have come furthest. The stream does not depend on it.
+priv fn next_job(jobs: Jobs, taken_yet: std.sync.Mutex<Vec<bool>>) -> Option<u64> {
+    std.sync.Mutex.with<Vec<bool>, Option<u64>>(taken_yet, { mut claimed =>
+        let n = jobs.order.len()
+        let first: u64 = 0u64
+        while first < n && claimed[first] { first += 1u64 }
+        let best: Option<u64> = .None
+        let most: u32 = 0u32
+        for k in first..std.num.min(first + WINDOW, n) {
+            if claimed[k] { continue }
+            let p = jobs.plan[jobs.order[k]]
+            let ahead = if p.idr { std.u32.MAX } else {
+                let a = jobs.rows[p.l0].load(std.sync.Ordering.Relaxed)
+                if p.is_b { std.num.min(a, jobs.rows[p.l1].load(std.sync.Ordering.Relaxed)) } else { a }
+            }
+            if ahead == 0u32 && !p.idr && !(taken(jobs, claimed, p.l0, k) && (!p.is_b || taken(jobs, claimed, p.l1, k))) { continue }
+            let worth = if p.uses > 0u32 && ahead >= HEAD_START { std.u32.MAX } else { ahead }
+            if best.is_none() || worth > most { best = .Some(k); most = worth }
+        }
+        if best is .Some(k) { claimed[k] = true }
+        best
+    })
+}
+
+// Has frame i, which comes before place k in the coding order, been claimed?
+priv fn taken(jobs: Jobs, claimed: Vec<bool>, i: u64, k: u64) -> bool {
+    let at = k
+    while at > 0u64 {
+        at -= 1u64
+        if jobs.order[at] == i { return claimed[at] }
+    }
+    false
+}
+
+// Code frames until none is left
+priv fn work(jobs: Jobs, claimed: std.sync.Mutex<Vec<bool>>, mut done: Vec<Coded>) {
     let e = enc_new(jobs.cfg)
     let each = bands_per_frame(jobs.cfg)
-    loop {
-        let i = next.fetch_add(1u64, std.sync.Ordering.AcqRel)
-        if i >= jobs.yuv.len() { break }
+    while next_job(jobs, claimed) is .Some(k) {
+        let i = jobs.order[k]
+        let p = jobs.plan[i]
         let at = i * each
-        let from = if i > 0u64 { at - each } else { 0u64 }
+        let a = p.l0 * each
+        let b = p.l1 * each
         let (bytes, recon) = encode_frame(
-            mut e, jobs.yuv[i].data.view_of(), jobs.plan[i], jobs.qps[i].view_of(), jobs.keep_recon
-            Feed { bands: jobs.bands[from..(from + each)], ready: jobs.ready[from..(from + each)] }, Feed { bands: jobs.bands[at..(at + each)], ready: jobs.ready[at..(at + each)] }
+            mut e, jobs.yuv[i].data.view_of(), p, [jobs.plan[p.l0].d0, jobs.plan[p.l1].d0], jobs.qps[i].view_of(), jobs.look[i].mbs.view_of(), jobs.keep_recon, jobs.rows[i]
+            Feeds {
+                a: Feed { bands: jobs.bands[a..(a + each)], ready: jobs.ready[a..(a + each)] }
+                b: Feed { bands: jobs.bands[b..(b + each)], ready: jobs.ready[b..(b + each)] }
+            }, Feed { bands: jobs.bands[at..(at + each)], ready: jobs.ready[at..(at + each)] }
         )
         done.push(Coded { at: i, bytes: bytes, recon: recon })
     }
@@ -279,31 +460,59 @@ priv fn bands_per_frame(cfg: Cfg) -> u64 { mb_rows(cfg) * bands_per_row(mb_cols(
 
 priv fn mb_rows(cfg: Cfg) -> u64 { ((cfg.h + 15u32) / 16u32).to_u64() }
 
+// The frames that the workers coded, in coding order
+priv fn in_order(plan: Plan, mut parts: Vec<Vec<Coded>>) -> Vec<Coded> {
+    let n = plan.order.len()
+    let place = Vec.filled<u64>(n, 0u64)
+    for k in 0u64..n { place[plan.order[k]] = k }
+    let all: Vec<Coded> = Vec.with_capacity<Coded>(n)
+    for _ in 0u64..n { all.push(Coded { at: 0u64, bytes: [], recon: [] }) }
+    for w in 0u64..parts.len() {
+        for k in 0u64..parts[w].len() {
+            let c = std.mem.replace<Coded>(mut parts[w][k], Coded { at: 0u64, bytes: [], recon: [] })
+            let at = place[c.at]
+            all[at] = c
+        }
+    }
+    all
+}
+
+// Frames as coded, in coding order
 priv fn encode_all(yuv: [bffmpeg.avutil.frame.VideoFrame], cfg: Cfg, keep_recon: bool) -> Vec<Coded> {
     let n = yuv.len()
     let look: Vec<LookFrame> = []
+    let wide: Vec<LookWide> = []
+    let starts = Vec.filled<bool>(n, true)
     if !cfg.lossless {
         let half: Vec<Vec<u8>> = []
         for i in 0u64..n { half.push(half_luma(yuv[i])) }
         for i in 0u64..n { look.push(look_of(yuv, half.view_of(), i, cfg)) }
-    }
-    let plan = make_plan(look.view_of(), n, cfg)
+        starts = fresh_starts(look.view_of(), n, cfg)
+        if cfg.reorder { for i in 0u64..n { wide.push(look_wide(half.view_of(), look.view_of(), starts.view_of(), i, mb_cols(cfg), mb_rows(cfg))) } }
+    } else { look = no_look(cfg, n) }
+    let plan = make_plan(starts.view_of(), look.view_of(), wide.view_of())
+    for i in 0u64..wide.len() { settle(mut look[i], wide[i], plan.frames[i]) }
     let qps: Vec<Vec<u8>> = []
     if cfg.lossless { for _ in 0u64..n { qps.push(no_qps(cfg)) } }
     else {
-        let passed = tree_passed(look.view_of(), plan.view_of(), mb_cols(cfg), mb_rows(cfg))
-        for i in 0u64..n { qps.push(qp_map(cfg, plan[i].idr, look[i], passed[i].view_of())) }
+        let passed = tree_passed(look.view_of(), plan, mb_cols(cfg), mb_rows(cfg))
+        for i in 0u64..n { qps.push(qp_map(cfg, plan.frames[i], look[i], passed[i].view_of())) }
     }
+    let claimed = std.sync.Mutex.new<Vec<bool>>(Vec.filled<bool>(n, false))
+    defer { let _ = std.sync.Mutex.into_inner(move claimed) }
+    let rows: Vec<std.sync.Atomic<u32>> = []
+    for _ in 0u64..n { rows.push(std.sync.Atomic.new<u32>(0u32)) }
     let bands = Vec.new_linear<std.sync.Mutex<Band>>()
     defer bands.drain_with({ move m => let _ = std.sync.Mutex.into_inner(move m) })
     let ready: Vec<std.sync.Latch> = Vec.with_capacity<std.sync.Latch>(n * bands_per_frame(cfg))
     for _ in 0u64..(n * bands_per_frame(cfg)) {
-        bands.push_linear(std.sync.Mutex.new<Band>(Band { y: [], u: [], v: [], mv: [] }))
+        bands.push_linear(std.sync.Mutex.new<Band>(no_band()))
         ready.push(std.sync.Latch.new(1u64))
     }
     let done: Vec<Coded> = []
-    work(Jobs { yuv: yuv, cfg: cfg, keep_recon: keep_recon, plan: plan.view_of(), qps: qps.view_of(), bands: bands.view_linear(), ready: ready.view_of() }, std.sync.Atomic.new<u64>(0u64), mut done)
-    done
+    work(Jobs { yuv: yuv, cfg: cfg, keep_recon: keep_recon, plan: plan.frames.view_of(), order: plan.order.view_of(), look: look.view_of(), qps: qps.view_of(), rows: rows.view_of(), bands: bands.view_linear(), ready: ready.view_of() }, claimed, mut done)
+    let parts: Vec<Vec<Coded>> = [done]
+    in_order(plan, mut parts)
 }
 
 // The same on all threads there are
@@ -312,40 +521,44 @@ priv fn encode_all_par(yuv: [bffmpeg.avutil.frame.VideoFrame], cfg: Cfg) -> Vec<
     let workers = std.num.min(std.tasks.Tasks.width(), n)
     if workers <= 1u64 { return encode_all(yuv, cfg, false) }
     let look: Vec<LookFrame> = []
+    let wide: Vec<LookWide> = []
+    let starts = Vec.filled<bool>(n, true)
     if !cfg.lossless {
         let half = std.tasks.par_map<bffmpeg.avutil.frame.VideoFrame, Vec<u8>>(yuv, { f => half_luma(f) })
-        for _ in 0u64..n { look.push(LookFrame { mbs: [], novelty: 0u32 }) }
+        for _ in 0u64..n { look.push(LookFrame { mbs: [], novelty: 0u32, left: 0u64 }) }
         let halves = half.view_of()
         std.tasks.par_for_chunks_mut<LookFrame>(mut look.items.slice_mut(0u64, n), 1u64, { i, mut slot => slot[0] = look_of(yuv, halves, i, cfg) })
-    }
-    let plan = make_plan(look.view_of(), n, cfg)
+        starts = fresh_starts(look.view_of(), n, cfg)
+        if cfg.reorder {
+            for _ in 0u64..n { wide.push(no_wide()) }
+            let first = look.view_of()
+            let fresh = starts.view_of()
+            std.tasks.par_for_chunks_mut<LookWide>(mut wide.items.slice_mut(0u64, n), 1u64, { i, mut slot => slot[0] = look_wide(halves, first, fresh, i, mb_cols(cfg), mb_rows(cfg)) })
+        }
+    } else { look = no_look(cfg, n) }
+    let plan = make_plan(starts.view_of(), look.view_of(), wide.view_of())
+    for i in 0u64..wide.len() { settle(mut look[i], wide[i], plan.frames[i]) }
     let qps: Vec<Vec<u8>> = []
     for _ in 0u64..n { qps.push([]) }
     if cfg.lossless { for i in 0u64..n { qps[i] = no_qps(cfg) } }
     else {
-        let passed = tree_passed(look.view_of(), plan.view_of(), mb_cols(cfg), mb_rows(cfg))
-        std.tasks.par_for_chunks_mut<Vec<u8>>(mut qps.items.slice_mut(0u64, n), 1u64, { i, mut slot => slot[0] = qp_map(cfg, plan[i].idr, look[i], passed[i].view_of()) })
+        let passed = tree_passed(look.view_of(), plan, mb_cols(cfg), mb_rows(cfg))
+        std.tasks.par_for_chunks_mut<Vec<u8>>(mut qps.items.slice_mut(0u64, n), 1u64, { i, mut slot => slot[0] = qp_map(cfg, plan.frames[i], look[i], passed[i].view_of()) })
     }
+    let claimed = std.sync.Mutex.new<Vec<bool>>(Vec.filled<bool>(n, false))
+    defer { let _ = std.sync.Mutex.into_inner(move claimed) }
+    let rows: Vec<std.sync.Atomic<u32>> = []
+    for _ in 0u64..n { rows.push(std.sync.Atomic.new<u32>(0u32)) }
     let bands = Vec.new_linear<std.sync.Mutex<Band>>()
     defer bands.drain_with({ move m => let _ = std.sync.Mutex.into_inner(move m) })
     let ready: Vec<std.sync.Latch> = Vec.with_capacity<std.sync.Latch>(n * bands_per_frame(cfg))
     for _ in 0u64..(n * bands_per_frame(cfg)) {
-        bands.push_linear(std.sync.Mutex.new<Band>(Band { y: [], u: [], v: [], mv: [] }))
+        bands.push_linear(std.sync.Mutex.new<Band>(no_band()))
         ready.push(std.sync.Latch.new(1u64))
     }
     let parts: Vec<Vec<Coded>> = []
     for _ in 0u64..workers { parts.push([]) }
-    let next = std.sync.Atomic.new<u64>(0u64)
-    let jobs = Jobs { yuv: yuv, cfg: cfg, keep_recon: false, plan: plan.view_of(), qps: qps.view_of(), bands: bands.view_linear(), ready: ready.view_of() }
-    std.tasks.par_for_chunks_mut<Vec<Coded>>(mut parts.items.slice_mut(0u64, workers), 1u64, { _, mut slot => work(jobs, next, mut slot[0]) })
-    let all: Vec<Coded> = Vec.with_capacity<Coded>(n)
-    for _ in 0u64..n { all.push(Coded { at: 0u64, bytes: [], recon: [] }) }
-    for w in 0u64..workers {
-        for k in 0u64..parts[w].len() {
-            let c = std.mem.replace<Coded>(mut parts[w][k], Coded { at: 0u64, bytes: [], recon: [] })
-            let at = c.at
-            all[at] = c
-        }
-    }
-    all
+    let jobs = Jobs { yuv: yuv, cfg: cfg, keep_recon: false, plan: plan.frames.view_of(), order: plan.order.view_of(), look: look.view_of(), qps: qps.view_of(), rows: rows.view_of(), bands: bands.view_linear(), ready: ready.view_of() }
+    std.tasks.par_for_chunks_mut<Vec<Coded>>(mut parts.items.slice_mut(0u64, workers), 1u64, { _, mut slot => work(jobs, claimed, mut slot[0]) })
+    in_order(plan, mut parts)
 }

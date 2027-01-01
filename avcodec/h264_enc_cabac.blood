@@ -1,7 +1,7 @@
 namespace bffmpeg.avcodec.h264_enc_cabac
 
 // H.264 CABAC writer (ITU-T H.264 clause 9.3): arithmetic encoder, context states and syntax element
-// writers for I and P macroblocks of progressive 4:2:0 frames with the 4x4 transform. Standalone: neighbour
+// writers for I, P and B macroblocks of progressive 4:2:0 frames. Standalone: neighbour
 // information comes in as plain arguments. Context and range tables are the decoder's (h264_dec_tables.blood).
 //
 // How to code a slice
@@ -60,6 +60,9 @@ pub const P_16x16: u32 = 0
 pub const P_16x8: u32 = 1
 pub const P_8x16: u32 = 2
 pub const P_8x8: u32 = 3
+
+/// mb_type of B macroblocks (table 7-14): 0 is B_Direct_16x16, 1..3 are 16x16 from list 0, list 1 or both; see `b_split_type`.
+pub const B_8x8: u32 = 22
 
 /// mb_type of I macroblocks (table 7-11). For I_16x16 use `i16_mb_type`.
 pub const I_NXN: u32 = 0
@@ -272,9 +275,9 @@ priv fn inc(a: bool, b: bool, weight_b: u64) -> u64 { (if a { 1u64 } else { 0u64
 /// end_of_slice_flag, after every macroblock. True flushes and completes the slice data.
 pub fn CabacEnc.end_of_slice(mut c: CabacEnc, last: bool) { c.terminate(last) }
 
-/// mb_skip_flag of a P slice.
-pub fn CabacEnc.mb_skip_flag(mut c: CabacEnc, skip: bool, a_coded: bool, b_coded: bool) {
-    c.decision(11 + inc(a_coded, b_coded, 1), skip)
+/// mb_skip_flag of a P or B slice.
+pub fn CabacEnc.mb_skip_flag(mut c: CabacEnc, is_b: bool, skip: bool, a_coded: bool, b_coded: bool) {
+    c.decision((if is_b { 24u64 } else { 11u64 }) + inc(a_coded, b_coded, 1), skip)
 }
 
 // The bins of an I mb_type after the first. `x` is 1 in I slices, where two more contexts are in use.
@@ -309,6 +312,60 @@ pub fn CabacEnc.mb_type_p(mut c: CabacEnc, mb_type: u32) {
     c.decision(14, false)
     c.decision(15, halves)
     if halves { c.decision(17, mb_type == P_16x8) } else { c.decision(16, mb_type == P_8x8) }
+}
+
+/// mb_type of a B slice with two partitions, 16x8; add 1 for 8x16. Each of `first` and `second` is 1 (list 0), 2 (list 1) or 3 (both).
+pub fn b_split_type(first: u32, second: u32) -> u32 {
+    let t: [u32; 9] = [4, 8, 12, 10, 6, 14, 16, 18, 20]
+    t[((first - 1) * 3 + second - 1).to_u64()]
+}
+
+// The bins of a B mb_type; 23 stands for the prefix of an intra one
+priv fn mb_type_b_bins(mut c: CabacEnc, mb_type: u32, a: bool, b: bool) {
+    c.decision(27 + inc(a, b, 1), mb_type != 0)
+    if mb_type == 0 { return }
+    c.decision(30, mb_type > 2)
+    if mb_type <= 2 {
+        c.decision(32, mb_type == 2)
+        return
+    }
+    let long = mb_type >= 12 && mb_type < 22
+    let four = match mb_type {
+        11 => 14u32
+        22 => 15u32
+        23 => 13u32
+        _ => if long { (mb_type + 4) >> 1 } else { mb_type - 3 }
+    }
+    c.decision(31, (four & 8) != 0)
+    c.decision(32, (four & 4) != 0)
+    c.decision(32, (four & 2) != 0)
+    c.decision(32, (four & 1) != 0)
+    if long { c.decision(32, (mb_type & 1) != 0) }
+}
+
+/// mb_type of an inter macroblock in a B slice (table 7-14), 0..22. `a` and `b`: that neighbour is available and neither
+/// skipped nor B_Direct_16x16.
+pub fn CabacEnc.mb_type_b(mut c: CabacEnc, mb_type: u32, a: bool, b: bool) { mb_type_b_bins(mut c, mb_type, a, b) }
+
+/// mb_type of an intra macroblock in a B slice, numbered as in I slices.
+pub fn CabacEnc.mb_type_i_in_b(mut c: CabacEnc, mb_type: u32, a: bool, b: bool) {
+    mb_type_b_bins(mut c, 23, a, b)
+    c.decision(32, mb_type != I_NXN)
+    if mb_type != I_NXN { mb_type_i_tail(mut c, 32, 0, mb_type) }
+}
+
+/// sub_mb_type of one undivided 8x8 block of a B_8x8 macroblock: 0 direct, 1 list 0, 2 list 1, 3 both.
+pub fn CabacEnc.sub_mb_type_b(mut c: CabacEnc, sub_type: u32) {
+    c.decision(36, sub_type != 0)
+    if sub_type == 0 { return }
+    c.decision(37, sub_type == 3)
+    if sub_type < 3 {
+        c.decision(39, sub_type == 2)
+        return
+    }
+    c.decision(38, false)
+    c.decision(39, false)
+    c.decision(39, false)
 }
 
 /// sub_mb_type of one 8x8 block of a P_8x8 macroblock.
@@ -656,6 +713,93 @@ pub fn CabacEnc.count_block(mut c: CabacEnc, cat: u64, coeffs: [i16], at: u64, m
     let base = bffmpeg.avcodec.h264_dec.H264_COEFF_ABS_M1_OFFSET[cat].to_u64()
     c.cost += cost.to_i32() + levels_cost(mut c.state, base, coeffs, at, map, if cat == CAT_CHROMA_DC { 3u64 } else { 4u64 })
     true
+}
+
+// Bit i says whether level coeffs[at + i] of 64 is not 0
+@overflow(wrap)
+priv fn map64(coeffs: [i16], at: u64) -> u64 {
+    let m: u64 = 0
+    let zero = std.simd.i16x16.splat(0i16)
+    for k in 0u64..4u64 { m = m | (std.simd.boolx16.bitmask(std.simd.i16x16.load_slice(coeffs, at + k * 16) != zero).to_u64() << (k * 16)) }
+    m
+}
+
+/// transform_size_8x8_flag; `a` and `b` say whether that neighbour has it set.
+pub fn CabacEnc.transform_size(mut c: CabacEnc, t8: bool, a: bool, b: bool) { c.decision(399 + inc(a, b, 1), t8) }
+
+/// The levels of a luma 8x8 block (category 5), of which at least one is not 0, in scan order from coeffs[at].
+@overflow(wrap)
+pub fn CabacEnc.code_block8(mut c: CabacEnc, coeffs: [i16], at: u64) {
+    let map = map64(coeffs, at)
+    let last = 63 - std.u64.leading_zeros(map)
+    for i in 0u64..(if last < 63 { last + 1 } else { 63u64 }) {
+        let on = (map >> i) & 1 != 0
+        c.decision(402 + bffmpeg.avcodec.h264_dec.H264_SIG_COEFF_OFFSET_8X8[i].to_u64(), on)
+        if on { c.decision(417 + bffmpeg.avcodec.h264_dec.H264_LAST_COEFF_OFFSET_8X8[i].to_u64(), i == last) }
+    }
+    let first: u64 = 1
+    let above: u64 = 0
+    let m = map
+    while m != 0 {
+        let i = 63 - std.u64.leading_zeros(m)
+        m = m ^ (1u64 << i)
+        let level = coeffs[at + i].to_i32()
+        let mag = (if level < 0 { -level } else { level }).to_u32()
+        c.decision(426 + first, mag > 1)
+        if mag > 1 {
+            let ctx = 431 + (if above < 4 { above } else { 4u64 })
+            for k in 2u32..15u32 {
+                c.decision(ctx, mag > k)
+                if mag <= k { break }
+            }
+            if mag >= 15 { exp_golomb(mut c, mag - 15, 0) }
+            above += 1
+            first = 0
+        } else if first != 0 && first < 4 { first += 1 }
+        c.bypass(level < 0)
+    }
+}
+
+/// About what `code_block8` would cost with the contexts in `state`, in 1/256 bit.
+@overflow(wrap)
+pub fn block8_cost(state: [u8], coeffs: [i16], at: u64) -> i32 {
+    let map = map64(coeffs, at)
+    let last = 63 - std.u64.leading_zeros(map)
+    let cost = 0
+    for i in 0u64..(if last < 63 { last + 1 } else { 63u64 }) {
+        let s = state[402 + bffmpeg.avcodec.h264_dec.H264_SIG_COEFF_OFFSET_8X8[i].to_u64()].to_u64()
+        let on = (map >> i) & 1
+        cost += bin_cost(s, on)
+        if on != 0 { cost += bin_cost(state[417 + bffmpeg.avcodec.h264_dec.H264_LAST_COEFF_OFFSET_8X8[i].to_u64()].to_u64(), if i == last { 1u64 } else { 0u64 }) }
+    }
+    let node: u64 = 0
+    let m = map
+    while m != 0 {
+        let i = 63 - std.u64.leading_zeros(m)
+        m = m ^ (1u64 << i)
+        let level = coeffs[at + i].to_i32()
+        let mag = (if level < 0 { -level } else { level }).to_u32()
+        cost += level_cost(state, 426, node, mag)
+        node = if mag == 1 { if node < 3 { node + 1 } else { node } } else if node < 4 { 4u64 } else if node < 7 { node + 1 } else { 7u64 }
+    }
+    cost
+}
+
+/// Cost of one level of magnitude `mag`, sign included, whose block's level contexts start at `base`. `node` tells which levels came
+/// before it: 0 to 3 that many of 1 (3 for more), 4 to 7 one to four (or more) above 1.
+@inline(always)
+@overflow(wrap)
+pub fn level_cost(state: [u8], base: u64, node: u64, mag: u32) -> i32 {
+    let s = (state[base + (if node < 4 { node + 1 } else { 0u64 })] & 127).to_u64()
+    if mag == 1 { return bin_cost(s, 0) + 256 }
+    bin_cost(s, 1) + 256 + rest_cost((state[base + 5 + (if node < 4 { 0u64 } else { node - 3 })] & 127).to_u64(), mag)
+}
+
+/// The part of it for the bins after the first, of a level above 1 whose context for them is in state `s`.
+@inline(always)
+@overflow(wrap)
+pub fn rest_cost(s: u64, mag: u32) -> i32 {
+    (LEVEL_STEP[((if mag < 15 { mag - 2 } else { 13u32 }) << 7).to_u64() + s] >> 8).to_i32() + (if mag >= 15 { 256 * (63 - 2 * std.u32.leading_zeros(mag - 14)).to_i32() } else { 0 })
 }
 
 /// Cost of `bin` (0 or 1) in context state `s`.

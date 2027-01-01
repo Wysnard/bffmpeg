@@ -42,15 +42,16 @@ priv fn scene(w: u32, h: u32, n: u64, dx: i64, dy: i64, cut: u64) -> Vec<bffmpeg
     frames
 }
 
-// Both entropy coders. Returns the mean squared luma error against the source, times 100, of the default one
+// Both entropy coders, and frames out of order with B slices. Returns the mean squared luma error against the source, times 100, of the default one
 priv fn check_roundtrip(label: str, frames: Vec<bffmpeg.avutil.frame.VideoFrame>, crf: i32) -> u64 needs { std.test.Asserts } fails { bffmpeg.avutil.error.AvError } {
-    let _ = check_one("$label cavlc", frames, crf, false)?
-    check_one("$label cabac", frames, crf, true)?
+    let _ = check_one("$label cavlc", frames, crf, false, false)?
+    let _ = check_one("$label reordered", frames, crf, true, true)?
+    check_one("$label cabac", frames, crf, true, false)?
 }
 
-priv fn check_one(label: str, frames: Vec<bffmpeg.avutil.frame.VideoFrame>, crf: i32, cabac: bool) -> u64 needs { std.test.Asserts } fails { bffmpeg.avutil.error.AvError } {
-    let (bytes, recon) = bffmpeg.avcodec.h264_enc.encode_with_recon(frames, crf, cabac, bffmpeg.avcodec.h264_enc.MAX_GOP)
-    if cabac {
+priv fn check_one(label: str, frames: Vec<bffmpeg.avutil.frame.VideoFrame>, crf: i32, cabac: bool, reorder: bool) -> u64 needs { std.test.Asserts } fails { bffmpeg.avutil.error.AvError } {
+    let (bytes, recon) = bffmpeg.avcodec.h264_enc.encode_with_recon(frames, crf, cabac, bffmpeg.avcodec.h264_enc.MAX_GOP, reorder)
+    if cabac && !reorder {
         let public = bffmpeg.avcodec.h264.encode_annexb(frames, crf)?
         std.test.assert_eq("$label: public API gives the same bytes", public == bytes, true)
     }
@@ -116,6 +117,12 @@ priv fn nal_types(bytes: [u8]) -> str {
     s
 }
 
+// The stream of encode_reordered, made on this thread alone
+priv fn reordered_alone(frames: Vec<bffmpeg.avutil.frame.VideoFrame>, crf: i32) -> Vec<u8> {
+    let (bytes, _) = bffmpeg.avcodec.h264_enc.encode_with_recon(frames, crf, true, bffmpeg.avcodec.h264_enc.MAX_GOP, true)
+    bytes
+}
+
 test "h264 encoder output does not depend on threads" {
     // Tall enough for frames to overlap; the fast motion reaches down several rows of the reference
     for dy in [330i64, -290i64] {
@@ -124,6 +131,7 @@ test "h264 encoder output does not depend on threads" {
         provide { std.tasks.PoolTasks } {
             for k in 0u64..3u64 {
                 std.test.assert_eq("motion $dy, run $k", bffmpeg.avcodec.h264_enc.encode_annexb_par(frames, 16i32)? == one, true)
+                std.test.assert_eq("motion $dy, reordered, run $k", bffmpeg.avcodec.h264_enc.encode_reordered(frames, 16i32, 0u32, 1u32)? == reordered_alone(frames, 16i32), true)
             }
         }
         let _ = check_roundtrip("motion $dy", frames, 16i32)?
@@ -164,10 +172,25 @@ test "h264 encoder never predicts from reference rows it has not waited for" {
         provide { std.tasks.PoolTasks } {
             for k in 0u64..3u64 {
                 std.test.assert_eq("scroll by $step, run $k", bffmpeg.avcodec.h264_enc.encode_annexb_par(frames, 20i32)? == one, true)
+                std.test.assert_eq("scroll by $step, reordered, run $k", bffmpeg.avcodec.h264_enc.encode_reordered(frames, 20i32, 0u32, 1u32)? == reordered_alone(frames, 20i32), true)
             }
         }
-        let _ = check_one("scroll by $step", frames, 20i32, true)?
+        let _ = check_one("scroll by $step", frames, 20i32, true, false)?
     }
+}
+
+test "h264 encoder puts B pictures into a still scene and none across a cut" {
+    let frames = scene(160u32, 96u32, 9u64, 1i64, 1i64, 99u64)
+    for f in scene(160u32, 96u32, 4u64, 90i64, 61i64, 0u64) { frames.push(f.clone()) }
+    let stream = reordered_alone(frames, 26i32)
+    let kinds = ""
+    for nal in bffmpeg.avcodec.h264.split_annexb_nalus(stream.view_of()) {
+        let kind = nal[0] & 31u8
+        if kind == 1u8 || kind == 5u8 { kinds.push("${nal[0]}:${bffmpeg.avcodec.h264_enc.slice_poc(nal.view_of())} ") }
+    }
+    // Two groups of four, and the second scene counts from its own IDR picture
+    std.test.assert_msg(kinds.starts_with("101:0 65:8 65:4 1:2 1:6 65:16 65:12 1:10 1:14 101:0 "), "nal_unit header and order count: $kinds")
+    std.test.assert_eq("decoded", bffmpeg.avcodec.h264.decode_annexb(stream.view_of())?.len(), 13u64)
 }
 
 test "h264 encoder starts a scene, and a GOP that got too long, with an IDR picture" {
@@ -181,7 +204,7 @@ test "h264 encoder starts a scene, and a GOP that got too long, with an IDR pict
     }
     let one = bffmpeg.avcodec.h264.encode_annexb(frames, 16i32)?
     std.test.assert_eq("NAL units", nal_types(one.view_of()), "7 8 5 1 1 1 1 1 1 1 1 5 1 1 1 1 ")
-    let (short, _) = bffmpeg.avcodec.h264_enc.encode_with_recon(frames, 16i32, true, 4u64)
+    let (short, _) = bffmpeg.avcodec.h264_enc.encode_with_recon(frames, 16i32, true, 4u64, false)
     std.test.assert_eq("NAL units, short GOPs", nal_types(short.view_of()), "7 8 5 1 1 1 5 1 1 1 5 5 1 1 1 5 ")
 }
 
@@ -230,7 +253,7 @@ test "h264 encoder counts CAVLC block bits exactly as it writes them" {
 }
 
 priv fn level_of(w: u32, h: u32, num: u32, den: u32, kbps: u64) -> u64 {
-    bffmpeg.avcodec.h264_enc.build_sps(w, h, num, den, kbps, true)[3].to_u64()
+    bffmpeg.avcodec.h264_enc.build_sps(w, h, num, den, kbps, true, false)[3].to_u64()
 }
 
 test "h264 encoder level follows size, frame rate and bit rate" {
@@ -244,7 +267,7 @@ test "h264 encoder level follows size, frame rate and bit rate" {
     std.test.assert_eq("2160p60", level_of(3840u32, 2160u32, 60u32, 1u32, 90000u64), 52u64)
     // Very wide pictures need a level for their width alone
     std.test.assert_eq("4096x16", level_of(4096u32, 16u32, 1u32, 1u32, 0u64), 40u64)
-    let sps = bffmpeg.avcodec.h264.parse_sps(bffmpeg.avcodec.h264_enc.build_sps(1280u32, 720u32, 30000u32, 1001u32, 0u64, true).view_of())?
+    let sps = bffmpeg.avcodec.h264.parse_sps(bffmpeg.avcodec.h264_enc.build_sps(1280u32, 720u32, 30000u32, 1001u32, 0u64, true, false).view_of())?
     std.test.assert_eq("width with VUI", sps.width, 1280u32)
 }
 

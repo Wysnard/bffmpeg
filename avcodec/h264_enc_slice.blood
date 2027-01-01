@@ -22,15 +22,43 @@ priv fn start_slice(mut e: Enc) {
     e.flags.update(e.cabac.state)
 }
 
-priv fn put_mvd(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, f: FrameRec, bx: u64, by: u64) {
-    let s = f.mb_w * 4u64
+// The mvd of the partition at 4x4 block (bx, by)
+priv fn put_mvd(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, g: MotionGrid, s: u64, bx: u64, by: u64) {
     let i = by * s + bx
     let ax: i32 = 0i32
     let ay: i32 = 0i32
-    if bx > 0u64 { ax += iabs(f.mvdx[i - 1u64]); ay += iabs(f.mvdy[i - 1u64]) }
-    if by > 0u64 { ax += iabs(f.mvdx[i - s]); ay += iabs(f.mvdy[i - s]) }
-    c.mvd(bffmpeg.avcodec.h264_enc_cabac.MVD_X, f.mvdx[i].to_i32(), ax.to_u32())
-    c.mvd(bffmpeg.avcodec.h264_enc_cabac.MVD_Y, f.mvdy[i].to_i32(), ay.to_u32())
+    if bx > 0u64 { ax += iabs(g.mvdx[i - 1u64]); ay += iabs(g.mvdy[i - 1u64]) }
+    if by > 0u64 { ax += iabs(g.mvdx[i - s]); ay += iabs(g.mvdy[i - s]) }
+    c.mvd(bffmpeg.avcodec.h264_enc_cabac.MVD_X, g.mvdx[i].to_i32(), ax.to_u32())
+    c.mvd(bffmpeg.avcodec.h264_enc_cabac.MVD_Y, g.mvdy[i].to_i32(), ay.to_u32())
+}
+
+// mb_type and motion of an inter macroblock in a B slice
+priv fn put_bidir(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, f: FrameRec, mx: u64, my: u64, t: u8, a: bool, b: bool) {
+    let dir = f.dirs[my * f.mb_w + mx]
+    if t == MB_DIRECT {
+        c.mb_type_b(0u32, a, b)
+        return
+    }
+    let second = if t == MB_P16X8 { dir[2] } else { dir[1] }
+    c.mb_type_b(match t {
+        1u8 => dir[0].to_u32() // MB_P16
+        2u8 => bffmpeg.avcodec.h264_enc_cabac.b_split_type(dir[0].to_u32(), second.to_u32()) // MB_P16X8
+        3u8 => bffmpeg.avcodec.h264_enc_cabac.b_split_type(dir[0].to_u32(), second.to_u32()) + 1u32 // MB_P8X16
+        _ => bffmpeg.avcodec.h264_enc_cabac.B_8x8
+    }, a, b)
+    if t == MB_P8X8 { for q in 0u64..4u64 { c.sub_mb_type_b(dir[q].to_u32()) } }
+    let (n, _, _) = part_shape(t)
+    for side in 0u64..2u64 {
+        for i in 0u64..n {
+            let q = part_quad(t, i)
+            if (dir[q] >> side.to_u8()) & 1u8 == 0u8 { continue }
+            let x = mx * 4u64 + (q & 1u64) * 2u64
+            let y = my * 4u64 + (q >> 1u64) * 2u64
+            // Not the grid by an `if` expression, which would copy it
+            if side == 0u64 { put_mvd(mut c, f.m0, f.mb_w * 4u64, x, y) } else { put_mvd(mut c, f.m1, f.mb_w * 4u64, x, y) }
+        }
+    }
 }
 
 // Is the block left of (or above) index i of a per-block count grid coded? `edge` when there is none.
@@ -63,7 +91,13 @@ priv fn put_residual(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, mut sc: Sli
     let first = if t == MB_I16 { 1u64 } else { 0u64 }
     let cat = if t == MB_I16 { bffmpeg.avcodec.h264_enc_cabac.CAT_I16_AC } else { bffmpeg.avcodec.h264_enc_cabac.CAT_LUMA }
     let s = f.mb_w * 4u64
-    for k in 0u64..16u64 {
+    if f.t8[mbi] != 0u8 {
+        for g in 0u64..4u64 {
+            if c.counting && c.cost >= c.limit { return false }
+            if (cbp >> g.to_u32()) & 1u32 != 0u32 { c.code_block8(coef, g * 64u64) }
+        }
+    }
+    for k in 0u64..(if f.t8[mbi] != 0u8 { 0u64 } else { 16u64 }) {
         if c.counting && c.cost >= c.limit { return false }
         if (cbp >> (k >> 2u64).to_u32()) & 1u32 == 0u32 { continue }
         let x = mx * 4u64 + BLK4_X[k]
@@ -114,14 +148,14 @@ priv fn put_head(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, mut sc: SliceCt
     sc.prev_dqp = false
     sc.dc[mbi] = 0u8
     if !f.is_idr {
-        c.mb_skip_flag(t == MB_P_SKIP, tl != MB_P_SKIP, tu != MB_P_SKIP)
+        c.mb_skip_flag(f.is_b, t == MB_P_SKIP, tl != MB_P_SKIP, tu != MB_P_SKIP)
         if t == MB_P_SKIP { return false }
     }
     let cbp = f.cbp[mbi].to_u32()
     if t >= MB_I16 {
         let mt = if t == MB_PCM { bffmpeg.avcodec.h264_enc_cabac.I_PCM } else if t == MB_I4 { bffmpeg.avcodec.h264_enc_cabac.I_NXN }
             else { bffmpeg.avcodec.h264_enc_cabac.i16_mb_type(f.i16_mode[mbi].to_u32(), cbp >> 4u32, (cbp & 15u32) != 0u32) }
-        if f.is_idr { c.mb_type_i(mt, left && tl != MB_I4, up && tu != MB_I4) } else { c.mb_type_i_in_p(mt) }
+        if f.is_idr { c.mb_type_i(mt, left && tl != MB_I4, up && tu != MB_I4) } else if f.is_b { c.mb_type_i_in_b(mt, tl != MB_P_SKIP && tl != MB_DIRECT, tu != MB_P_SKIP && tu != MB_DIRECT) } else { c.mb_type_i_in_p(mt) }
         if t == MB_PCM {
             let px: [u8; 384] = [0u8; 384]
             for i in 0u64..384u64 { px[i] = f.coef[mbi * MB_COEFS + i].to_u8() }
@@ -131,7 +165,10 @@ priv fn put_head(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, mut sc: SliceCt
         }
         if t == MB_I4 {
             let s = f.mb_w * 4u64
+            let t8 = f.t8[mbi] != 0u8
+            if f.high { c.transform_size(t8, left && f.t8[mbi - 1u64] != 0u8, up && f.t8[mbi - f.mb_w] != 0u8) }
             for k in 0u64..16u64 {
+                if t8 && (k & 3u64) != 0u64 { continue }
                 let x = mx * 4u64 + BLK4_X[k]
                 let y = my * 4u64 + BLK4_Y[k]
                 c.intra4x4_pred_mode(f.i4_mode[y * s + x].to_u32(), pred_i4_mode(f.i4_mode.view_of(), x, y, s).to_u32())
@@ -140,19 +177,22 @@ priv fn put_head(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, mut sc: SliceCt
         // MB_I16 and MB_I4 only: PCM has no chroma mode
         c.intra_chroma_pred_mode(f.chroma_mode[mbi].to_u32(), (tl == MB_I16 || tl == MB_I4) && f.chroma_mode[mbi - 1u64] != 0u8
             (tu == MB_I16 || tu == MB_I4) && f.chroma_mode[mbi - f.mb_w] != 0u8)
+    } else if f.is_b {
+        put_bidir(mut c, f, mx, my, t, tl != MB_P_SKIP && tl != MB_DIRECT, tu != MB_P_SKIP && tu != MB_DIRECT)
     } else {
         c.mb_type_p((t - MB_P16).to_u32())
         if t == MB_P8X8 { for _ in 0u64..4u64 { c.sub_mb_type_p(bffmpeg.avcodec.h264_enc_cabac.SUB_8x8) } }
         let bx = mx * 4u64
         let by = my * 4u64
-        put_mvd(mut c, f, bx, by)
-        if t == MB_P8X16 || t == MB_P8X8 { put_mvd(mut c, f, bx + 2u64, by) }
-        if t == MB_P16X8 || t == MB_P8X8 { put_mvd(mut c, f, bx, by + 2u64) }
-        if t == MB_P8X8 { put_mvd(mut c, f, bx + 2u64, by + 2u64) }
+        put_mvd(mut c, f.m0, f.mb_w * 4u64, bx, by)
+        if t == MB_P8X16 || t == MB_P8X8 { put_mvd(mut c, f.m0, f.mb_w * 4u64, bx + 2u64, by) }
+        if t == MB_P16X8 || t == MB_P8X8 { put_mvd(mut c, f.m0, f.mb_w * 4u64, bx, by + 2u64) }
+        if t == MB_P8X8 { put_mvd(mut c, f.m0, f.mb_w * 4u64, bx + 2u64, by + 2u64) }
     }
     if t != MB_I16 {
         c.cbp(cbp, if left { f.cbp[mbi - 1u64].to_u32() } else { 0x0fu32 }, if up { f.cbp[mbi - f.mb_w].to_u32() } else { 0x0fu32 })
         if cbp == 0u32 { return false }
+        if f.high && t < MB_I16 && (cbp & 15u32) != 0u32 { c.transform_size(f.t8[mbi] != 0u8, left && f.t8[mbi - 1u64] != 0u8, up && f.t8[mbi - f.mb_w] != 0u8) }
     }
     true
 }
