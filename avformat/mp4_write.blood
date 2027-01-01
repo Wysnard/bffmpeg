@@ -2,6 +2,10 @@ namespace bffmpeg.avformat.mp4_write
 
 // Progressive MP4 muxer for encoded H.264 (avc1) and AAC (mp4a) packets.
 // Boxes follow ISO/IEC 14496-12, -14 (esds) and -15 (avcC).
+//
+// `Mp4Muxer` takes packets as they are encoded and gives the file's bytes back piece by piece, so only the
+// index stays in memory: `mux_new`, then `mux_push` and `mux_drain` while there are packets, `mux_end` for
+// every track and `mux_finish`. It does no I/O; the caller writes `ready` and clears it.
 
 // One access unit. `pts`, `dts` and `duration` use the track timescale.
 // Video `data` is Annex-B. Audio `data` is one raw AAC frame without an ADTS header.
@@ -47,6 +51,43 @@ priv struct Run {
     pub value: u32
 }
 
+// What the index keeps of a packet.
+@derive(Copy)
+pub struct Sample {
+    pub size: u32
+    pub pts: i64
+    pub dts: i64
+    pub duration: u32
+    pub is_key: bool
+}
+
+pub struct MuxTrack {
+    pub info: EncodedTrack // `packets` stays empty
+    pub samples: Vec<Sample>
+    priv pending: std.bytes.Bytes // payload of the samples that are in no chunk yet
+    priv chunked: u64 // samples in chunks
+    priv ended: bool
+}
+
+pub struct Mp4Muxer {
+    pub tracks: Vec<MuxTrack>
+    pub ready: std.bytes.Bytes // the next bytes of the file
+    priv chunks: Vec<Chunk>
+    priv payload: u64 // mdat bytes given out so far
+    priv head_len: u64 // ftyp
+}
+
+// What is left to write after the last packet: `header` replaces the 16 bytes at `at`, and `moov` goes to
+// the end of the file, or is inserted at `at` for a faststart file.
+pub struct Mp4Tail {
+    pub at: u64
+    pub header: Vec<u8>
+    pub moov: Vec<u8>
+}
+
+// `free` box and mdat header, or one 64-bit mdat header.
+priv const DATA_HEADER: u64 = 16u64
+
 @derive(Copy)
 priv struct Chunk {
     pub track: u64
@@ -55,10 +96,9 @@ priv struct Chunk {
     pub offset: u64 // from the first mdat payload byte
 }
 
-// A track with sample payloads and timing worked out, ready to serialize.
+// A track with its timing worked out, ready to serialize.
 priv struct Prepared {
     pub entry: Vec<u8> // avc1 or mp4a box
-    pub sizes: Vec<u32>
     pub stts: Vec<Run>
     pub ctts: Vec<Run> // empty when every pts equals its dts
     pub media_duration: u64
@@ -192,11 +232,12 @@ priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
 }
 
 // Appends the access unit with length prefixes. avc1 keeps parameter sets in avcC only.
-priv fn push_avc_sample(mut out: std.bytes.Bytes, annexb: [u8], sps: [Vec<u8>], pps: [Vec<u8>]) fails { bffmpeg.avutil.error.AvError } {
+priv fn push_avc_sample(mut out: std.bytes.Bytes, annexb: [u8], info: EncodedTrack) fails { bffmpeg.avutil.error.AvError } {
     for n in bffmpeg.avcodec.h264.split_annexb_nalus(annexb) {
         let kind = n[0] & 0x1fu8
         if kind == 7u8 || kind == 8u8 {
-            if !contains_nal(if kind == 7u8 { sps } else { pps }, n.view_of()) {
+            let (sps, pps) = parameter_sets(info)
+            if !contains_nal(if kind == 7u8 { sps.view_of() } else { pps.view_of() }, n.view_of()) {
                 fail bffmpeg.avutil.error.AvError.Unsupported { msg: "MP4 mux: H.264 parameter sets change mid-stream" }
             }
             continue
@@ -243,7 +284,7 @@ priv fn bits_per_second(bytes: u64, timescale: u64, ticks: u64) -> u32 {
     if v >= 4294967295.0f64 { 0xffffffffu32 } else { v.to_u32() }
 }
 
-priv fn mp4a_entry(t: EncodedTrack, track_id: u64, sizes: [u32], media_duration: u64) -> Vec<u8> fails { bffmpeg.avutil.error.AvError } {
+priv fn mp4a_entry(t: EncodedTrack, track_id: u64, samples: [Sample], media_duration: u64) -> Vec<u8> fails { bffmpeg.avutil.error.AvError } {
     if t.codec_config.len() < 2u64 { fail invalid("AAC track needs an AudioSpecificConfig") }
     if t.sample_rate == 0u32 || t.channels == 0u16 { fail invalid("AAC track needs a sample rate and channels") }
     let asc = t.codec_config.len()
@@ -253,12 +294,12 @@ priv fn mp4a_entry(t: EncodedTrack, track_id: u64, sizes: [u32], media_duration:
     let window: u64 = 0u64
     let busiest: u64 = 0u64
     let tail: u64 = 0u64
-    for i in 0u64..sizes.len() {
-        total += sizes[i].to_u64()
-        largest = if sizes[i] > largest { sizes[i] } else { largest }
-        window += sizes[i].to_u64()
-        while t.packets[i].dts - t.packets[tail].dts >= t.timescale.to_i64() {
-            window -= sizes[tail].to_u64()
+    for i in 0u64..samples.len() {
+        total += samples[i].size.to_u64()
+        largest = std.num.max(largest, samples[i].size)
+        window += samples[i].size.to_u64()
+        while samples[i].dts - samples[tail].dts >= t.timescale.to_i64() {
+            window -= samples[tail].size.to_u64()
             tail += 1u64
         }
         busiest = if window > busiest { window } else { busiest }
@@ -295,43 +336,36 @@ priv fn mp4a_entry(t: EncodedTrack, track_id: u64, sizes: [u32], media_duration:
     std.bytes.Bytes.into_vec(move out)
 }
 
-// Converts the packets to samples appended to `payload` and derives the timing tables.
-priv fn prepare(t: EncodedTrack, track_id: u64, mut payload: std.bytes.Bytes) -> Prepared fails { bffmpeg.avutil.error.AvError } {
-    let n = t.packets.len()
-    let copied = t.sample_entry.len() > 0u64
-    if copied && t.sample_entry.len() < 16u64 { fail invalid("truncated sample entry") }
-    if t.timescale == 0u32 { fail invalid("track timescale is zero") }
-    if n == 0u64 { fail invalid("track has no packets") }
-
+// The parameter sets of an encoded video track.
+priv fn parameter_sets(t: EncodedTrack) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
     let sps: Vec<Vec<u8>> = []
     let pps: Vec<Vec<u8>> = []
-    if t.is_video && !copied {
+    if t.is_video && t.sample_entry.len() == 0u64 {
         for nal in bffmpeg.avcodec.h264.split_annexb_nalus(t.codec_config.view_of()) {
             let kind = nal[0] & 0x1fu8
             if kind == 7u8 && !contains_nal(sps.view_of(), nal.view_of()) { sps.push(nal.clone()) }
             if kind == 8u8 && !contains_nal(pps.view_of(), nal.view_of()) { pps.push(nal.clone()) }
         }
     }
+    (sps, pps)
+}
 
-    let sizes: Vec<u32> = Vec.with_capacity<u32>(n)
-    for p in t.packets {
-        let at = payload.len()
-        if t.is_video && !copied { push_avc_sample(mut payload, p.data.view_of(), sps.view_of(), pps.view_of())? }
-        else { payload.push_bytes(p.data.view_of()) }
-        let size = payload.len() - at
-        if size == 0u64 { fail invalid("empty packet") }
-        if size > U32_LIMIT { fail invalid("packet exceeds 4 GiB") }
-        sizes.push(size.to_u32())
-    }
+// Derives the timing tables and the sample entry.
+priv fn prepare(t: EncodedTrack, samples: [Sample], track_id: u64) -> Prepared fails { bffmpeg.avutil.error.AvError } {
+    let n = samples.len()
+    let copied = t.sample_entry.len() > 0u64
+    if copied && t.sample_entry.len() < 16u64 { fail invalid("truncated sample entry") }
+    if t.timescale == 0u32 { fail invalid("track timescale is zero") }
+    if n == 0u64 { fail invalid("track has no packets") }
 
-    let base = t.packets[0].dts
+    let base = samples[0].dts
     let steps: Vec<u32> = Vec.with_capacity<u32>(n)
     let offsets: Vec<Run> = []
     let elapsed: u64 = 0u64 // decode time of the last packet
-    let min_pts = t.packets[0].pts
+    let min_pts = samples[0].pts
     let max_end = std.i64.MIN
     for i in 0u64..n {
-        let p = t.packets[i]
+        let p = samples[i]
         if p.duration == 0u32 { fail invalid("packet duration is zero") }
         if p.pts < p.dts || (p.pts - p.dts).to_u64() > 0x7fffffffu64 { fail invalid("packet pts precedes its dts or is too far ahead") }
         push_run(mut offsets, (p.pts - p.dts).to_u32())
@@ -339,13 +373,13 @@ priv fn prepare(t: EncodedTrack, track_id: u64, mut payload: std.bytes.Bytes) ->
         let end = p.pts + p.duration.to_i64()
         max_end = if end > max_end { end } else { max_end }
         if i + 1u64 < n {
-            let next = t.packets[i + 1u64].dts
+            let next = samples[i + 1u64].dts
             if next <= p.dts || (next - p.dts).to_u64() > U32_LIMIT { fail invalid("packet dts must increase") }
             steps.push((next - p.dts).to_u32())
             elapsed += (next - p.dts).to_u64()
         }
     }
-    let last = t.packets[n - 1u64].duration
+    let last = samples[n - 1u64].duration
 
     let start: u64 = 0u64
     let media_time: u64 = 0u64
@@ -354,7 +388,7 @@ priv fn prepare(t: EncodedTrack, track_id: u64, mut payload: std.bytes.Bytes) ->
         if max_end <= 0i64 || max_end <= min_pts { fail invalid("video track has nothing to present") }
         // Readers put the first shown picture at the start of its edit, so a gap before it needs its own.
         let first = max_end
-        for p in t.packets { if p.pts >= 0i64 && p.pts < first { first = p.pts } }
+        for p in samples { if p.pts >= 0i64 && p.pts < first { first = p.pts } }
         if first == max_end { first = 0i64 }
         start = first.to_u64()
         media_time = (first - base).to_u64()
@@ -369,7 +403,7 @@ priv fn prepare(t: EncodedTrack, track_id: u64, mut payload: std.bytes.Bytes) ->
         let ts = t.timescale.to_u64()
         let sr = t.sample_rate.to_u64()
         let priming = rescale_up(t.priming.to_u64(), ts, sr)
-        let first = t.packets[0].pts
+        let first = samples[0].pts
         media_time = priming
         if first >= 0i64 {
             start = first.to_u64()
@@ -395,39 +429,101 @@ priv fn prepare(t: EncodedTrack, track_id: u64, mut payload: std.bytes.Bytes) ->
 
     let media_duration = elapsed + last.to_u64()
     let entry = if copied { t.sample_entry.clone() }
-        else if t.is_video { avc1_entry(t, sps.view_of(), pps.view_of())? }
-        else { mp4a_entry(t, track_id, sizes.view_of(), media_duration)? }
-    Prepared { entry, sizes, stts, ctts, media_duration, start, media_time, shown: media_end - media_time }
+        else if t.is_video { {
+            let (sps, pps) = parameter_sets(t)
+            avc1_entry(t, sps.view_of(), pps.view_of())?
+        } }
+        else { mp4a_entry(t, track_id, samples, media_duration)? }
+    Prepared { entry, stts, ctts, media_duration, start, media_time, shown: media_end - media_time }
 }
 
-// Half-second chunks, merged across tracks by decode time.
-priv fn plan_chunks(tracks: [EncodedTrack], prepared: [Prepared]) -> Vec<Chunk> {
-    let out: Vec<Chunk> = []
-    let next: Vec<u64> = Vec.filled<u64>(tracks.len(), 0u64)
-    let offset: u64 = 0u64
+// Starts a file. `tracks` has to say only which tracks are video; the rest of `info` may be filled in later,
+// but the timescale is needed before the track's first packet.
+pub fn mux_new(move tracks: Vec<EncodedTrack>) -> Mp4Muxer {
+    let has_video = false
+    let list: Vec<MuxTrack> = []
+    for info in move tracks {
+        if info.is_video { has_video = true }
+        list.push(MuxTrack { info, samples: [], pending: std.bytes.Bytes.new(), chunked: 0u64, ended: false })
+    }
+    let ready = std.bytes.Bytes.new()
+    let ftyp = begin_box(mut ready, b"ftyp")
+    ready.push_bytes(b"isom")
+    ready.push_u32_be(512u32)
+    ready.push_str(if has_video { "isomiso2avc1mp41" } else { "isomiso2mp41" })
+    end_box(mut ready, ftyp)
+    let head_len = ready.len()
+    push_zeros(mut ready, DATA_HEADER)
+    Mp4Muxer { tracks: list, ready, chunks: [], payload: 0u64, head_len }
+}
+
+// Adds the next packet of a track, in decoding order. Only the last packet's duration counts.
+pub fn mux_push(mut m: Mp4Muxer, track: u64, data: [u8], sample: Sample) fails { bffmpeg.avutil.error.AvError } {
+    let at = m.tracks[track].pending.len()
+    if m.tracks[track].info.is_video && m.tracks[track].info.sample_entry.len() == 0u64 {
+        push_avc_sample(mut m.tracks[track].pending, data, m.tracks[track].info)?
+    } else {
+        m.tracks[track].pending.push_bytes(data)
+    }
+    let size = m.tracks[track].pending.len() - at
+    if size == 0u64 { fail invalid("empty packet") }
+    if size > U32_LIMIT { fail invalid("packet exceeds 4 GiB") }
+    let s = sample
+    s.size = size.to_u32()
+    m.tracks[track].samples.push(s)
+}
+
+// No more packets will come for this track.
+pub fn mux_end(mut m: Mp4Muxer, track: u64) { m.tracks[track].ended = true }
+
+pub fn mux_ended(m: Mp4Muxer, track: u64) -> bool { m.tracks[track].ended }
+
+// The unfinished track that is furthest behind, whose packets are needed next.
+pub fn mux_wanted(m: Mp4Muxer) -> Option<u64> {
+    let pick: Option<u64> = .None
+    let earliest = 0.0f64
+    for i in 0u64..m.tracks.len() {
+        if m.tracks[i].ended { continue }
+        let n = m.tracks[i].samples.len()
+        if n == 0u64 { return .Some(i) }
+        let at = m.tracks[i].samples[n - 1u64].dts.to_f64() / m.tracks[i].info.timescale.to_f64()
+        if pick.is_none() || at < earliest { pick = .Some(i); earliest = at }
+    }
+    pick
+}
+
+// Moves the chunks whose place in the file is settled to `ready`: half a second each, merged across tracks by
+// decode time. What is given out does not depend on how the packets of the tracks came mixed.
+pub fn mux_drain(mut m: Mp4Muxer) {
     loop {
-        let pick = tracks.len()
+        let pick = m.tracks.len()
         let earliest = 0.0f64
-        for i in 0u64..tracks.len() {
-            if next[i] >= tracks[i].packets.len() { continue }
-            let at = tracks[i].packets[next[i]].dts.to_f64() / tracks[i].timescale.to_f64()
-            if pick == tracks.len() || at < earliest { pick = i; earliest = at }
+        for i in 0u64..m.tracks.len() {
+            let next = m.tracks[i].chunked
+            if next >= m.tracks[i].samples.len() {
+                if !m.tracks[i].ended { return }
+                continue
+            }
+            let at = m.tracks[i].samples[next].dts.to_f64() / m.tracks[i].info.timescale.to_f64()
+            if pick == m.tracks.len() || at < earliest { pick = i; earliest = at }
         }
-        if pick == tracks.len() { break }
-        let first = next[pick]
-        let packets = tracks[pick].packets.view_of()
-        let limit = packets[first].dts + (tracks[pick].timescale / 2u32).to_i64()
+        if pick == m.tracks.len() { return }
+        let first = m.tracks[pick].chunked
+        let total = m.tracks[pick].samples.len()
+        let limit = m.tracks[pick].samples[first].dts + (m.tracks[pick].info.timescale / 2u32).to_i64()
         let end = first
         let bytes: u64 = 0u64
-        while end < packets.len() && (end == first || packets[end].dts < limit) {
-            bytes += prepared[pick].sizes[end].to_u64()
+        while end < total && (end == first || m.tracks[pick].samples[end].dts < limit) {
+            bytes += m.tracks[pick].samples[end].size.to_u64()
             end += 1u64
         }
-        out.push(Chunk { track: pick, first, count: end - first, offset })
-        offset += bytes
-        next[pick] = end
+        if end == total && !m.tracks[pick].ended { return }
+        m.chunks.push(Chunk { track: pick, first, count: end - first, offset: m.payload })
+        m.payload += bytes
+        m.ready.push_bytes(m.tracks[pick].pending.view_of()[0u64..bytes])
+        m.tracks[pick].pending.consume(bytes)
+        m.tracks[pick].chunked = end
     }
-    out
 }
 
 // Version 1 headers widen the times to 64 bits.
@@ -435,7 +531,7 @@ priv fn push_time(mut out: std.bytes.Bytes, wide: bool, v: u64) {
     if wide { out.push_u64_be(v) } else { out.push_u32_be(v.to_u32()) }
 }
 
-priv fn write_stbl(mut out: std.bytes.Bytes, t: EncodedTrack, p: Prepared, chunks: [Chunk], track: u64, mdat_at: u64, wide_offsets: bool) {
+priv fn write_stbl(mut out: std.bytes.Bytes, t: EncodedTrack, samples: [Sample], p: Prepared, chunks: [Chunk], track: u64, mdat_at: u64, wide_offsets: bool) {
     let at = begin_box(mut out, b"stbl")
     let stsd = begin_full(mut out, b"stsd", 0u32)
     out.push_u32_be(1u32)
@@ -446,8 +542,8 @@ priv fn write_stbl(mut out: std.bytes.Bytes, t: EncodedTrack, p: Prepared, chunk
 
     if t.is_video {
         let keys: Vec<u32> = []
-        for i in 0u64..t.packets.len() { if t.packets[i].is_key { keys.push((i + 1u64).to_u32()) } }
-        if keys.len() < t.packets.len() {
+        for i in 0u64..samples.len() { if samples[i].is_key { keys.push((i + 1u64).to_u32()) } }
+        if keys.len() < samples.len() {
             let stss = begin_full(mut out, b"stss", 0u32)
             out.push_u32_be(keys.len().to_u32())
             for k in keys { out.push_u32_be(k) }
@@ -473,8 +569,8 @@ priv fn write_stbl(mut out: std.bytes.Bytes, t: EncodedTrack, p: Prepared, chunk
 
     let stsz = begin_full(mut out, b"stsz", 0u32)
     out.push_u32_be(0u32)
-    out.push_u32_be(p.sizes.len().to_u32())
-    for s in p.sizes { out.push_u32_be(s) }
+    out.push_u32_be(samples.len().to_u32())
+    for s in samples { out.push_u32_be(s.size) }
     end_box(mut out, stsz)
 
     let stco = begin_full(mut out, if wide_offsets { b"co64" } else { b"stco" }, 0u32)
@@ -493,7 +589,7 @@ priv fn write_stbl(mut out: std.bytes.Bytes, t: EncodedTrack, p: Prepared, chunk
         let sbgp = begin_full(mut out, b"sbgp", 0u32)
         out.push_bytes(b"roll")
         out.push_u32_be(1u32)
-        out.push_u32_be(p.sizes.len().to_u32())
+        out.push_u32_be(samples.len().to_u32())
         out.push_u32_be(1u32)
         end_box(mut out, sbgp)
     }
@@ -503,6 +599,7 @@ priv fn write_stbl(mut out: std.bytes.Bytes, t: EncodedTrack, p: Prepared, chunk
 priv fn write_trak(
     mut out: std.bytes.Bytes
     t: EncodedTrack
+    samples: [Sample]
     p: Prepared
     chunks: [Chunk]
     track: u64
@@ -574,16 +671,16 @@ priv fn write_trak(
     end_box(mut out, url)
     end_box(mut out, dref)
     end_box(mut out, dinf)
-    write_stbl(mut out, t, p, chunks, track, mdat_at, wide_offsets)
+    write_stbl(mut out, t, samples, p, chunks, track, mdat_at, wide_offsets)
     end_box(mut out, minf)
     end_box(mut out, mdia)
     end_box(mut out, trak)
 }
 
-priv fn build_moov(tracks: [EncodedTrack], prepared: [Prepared], chunks: [Chunk], movie_scale: u64, mdat_at: u64, wide_offsets: bool) -> Vec<u8> {
+priv fn build_moov(tracks: [MuxTrack], prepared: [Prepared], chunks: [Chunk], movie_scale: u64, mdat_at: u64, wide_offsets: bool) -> Vec<u8> {
     let duration: u64 = 0u64
     for i in 0u64..tracks.len() {
-        let ts = tracks[i].timescale.to_u64()
+        let ts = tracks[i].info.timescale.to_u64()
         let d = rescale_up(prepared[i].start, movie_scale, ts) + rescale_up(prepared[i].shown, movie_scale, ts)
         duration = if d > duration { d } else { duration }
     }
@@ -603,7 +700,7 @@ priv fn build_moov(tracks: [EncodedTrack], prepared: [Prepared], chunks: [Chunk]
     out.push_u32_be((tracks.len() + 1u64).to_u32())
     end_box(mut out, mvhd)
     for i in 0u64..tracks.len() {
-        write_trak(mut out, tracks[i], prepared[i], chunks, i, movie_scale, mdat_at, wide_offsets)
+        write_trak(mut out, tracks[i].info, tracks[i].samples.view_of(), prepared[i], chunks, i, movie_scale, mdat_at, wide_offsets)
     }
     end_box(mut out, moov)
     std.bytes.Bytes.into_vec(move out)
@@ -611,12 +708,12 @@ priv fn build_moov(tracks: [EncodedTrack], prepared: [Prepared], chunks: [Chunk]
 
 // Edits are exact when the movie timescale is a multiple of every track timescale. Fall back to
 // the audio timescale when that would be unreasonably fine, so that audio stays exact.
-priv fn pick_movie_scale(tracks: [EncodedTrack]) -> u64 {
+priv fn pick_movie_scale(tracks: [MuxTrack]) -> u64 {
     let common: u64 = 1u64
-    let fallback = tracks[0].timescale.to_u64()
+    let fallback = tracks[0].info.timescale.to_u64()
     for t in tracks {
-        let ts = t.timescale.to_u64()
-        if !t.is_video { fallback = ts }
+        let ts = t.info.timescale.to_u64()
+        if !t.info.is_video { fallback = ts }
         if common <= 10000000u64 { common = common / gcd(common, ts) * ts }
     }
     // Very coarse scales are legal but round badly in players that rescale to milliseconds.
@@ -624,57 +721,67 @@ priv fn pick_movie_scale(tracks: [EncodedTrack]) -> u64 {
     if common <= 10000000u64 { common } else { fallback }
 }
 
+// Ends the file once every track has ended. Tracks without packets are left out of it. `offset_limit` is the
+// file size past which 64-bit offsets are used; `mux_finish` takes the real one and tests lower it.
+pub fn mux_finish_with_limit(mut m: Mp4Muxer, faststart: bool, offset_limit: u64) -> Mp4Tail fails { bffmpeg.avutil.error.AvError } {
+    mux_drain(mut m)
+    let i: u64 = 0u64
+    while i < m.tracks.len() {
+        if m.tracks[i].samples.len() > 0u64 { i += 1u64; continue }
+        let _ = m.tracks.try_remove(i)
+        for c in 0u64..m.chunks.len() { if m.chunks[c].track > i { m.chunks[c].track -= 1u64 } }
+    }
+    if m.tracks.len() == 0u64 { fail invalid("no tracks") }
+    if m.tracks.len() > 0xfffeu64 { fail invalid("too many tracks") }
+    let prepared: Vec<Prepared> = []
+    for i in 0u64..m.tracks.len() { prepared.push(prepare(m.tracks[i].info, m.tracks[i].samples.view_of(), i + 1u64)?) }
+    let movie_scale = pick_movie_scale(m.tracks.view_of())
+
+    // The offsets do not change the size of moov, only their width does.
+    let moov_len = build_moov(m.tracks.view_of(), prepared.view_of(), m.chunks.view_of(), movie_scale, 0u64, false).len()
+    let wide = m.head_len + moov_len + DATA_HEADER + m.payload > offset_limit
+    if wide { moov_len += 4u64 * m.chunks.len() }
+    let data_at = m.head_len + DATA_HEADER + (if faststart { moov_len } else { 0u64 })
+    let moov = build_moov(m.tracks.view_of(), prepared.view_of(), m.chunks.view_of(), movie_scale, data_at, wide)
+
+    let header = std.bytes.Bytes.with_capacity(DATA_HEADER)
+    if wide {
+        header.push_u32_be(1u32)
+        header.push_bytes(b"mdat")
+        header.push_u64_be(DATA_HEADER + m.payload)
+    } else {
+        header.push_u32_be(8u32)
+        header.push_bytes(b"free")
+        header.push_u32_be((8u64 + m.payload).to_u32())
+        header.push_bytes(b"mdat")
+    }
+    Mp4Tail { at: m.head_len, header: std.bytes.Bytes.into_vec(move header), moov }
+}
+
+pub fn mux_finish(mut m: Mp4Muxer, faststart: bool) -> Mp4Tail fails { bffmpeg.avutil.error.AvError } {
+    mux_finish_with_limit(mut m, faststart, U32_LIMIT)?
+}
+
+// Writes tracks whose packets are all there already as one file in memory.
 pub fn mux_mp4(tracks: Vec<EncodedTrack>, faststart: bool) -> Vec<u8> fails { bffmpeg.avutil.error.AvError } {
     mux_with_limit(tracks, faststart, U32_LIMIT)?
 }
 
-// `offset_limit` is the file size past which 64-bit offsets are used. Tests lower it.
 pub fn mux_with_limit(tracks: Vec<EncodedTrack>, faststart: bool, offset_limit: u64) -> Vec<u8> fails { bffmpeg.avutil.error.AvError } {
-    if tracks.len() == 0u64 { fail invalid("no tracks") }
-    if tracks.len() > 0xfffeu64 { fail invalid("too many tracks") }
-    // Samples are gathered per track first, then copied to the file in chunk order.
-    let prepared: Vec<Prepared> = []
-    let payloads: Vec<Vec<u8>> = []
-    let data_len: u64 = 0u64
-    let has_video = false
+    let m = mux_new(tracks.clone())
     for i in 0u64..tracks.len() {
-        let payload = std.bytes.Bytes.new()
-        prepared.push(prepare(tracks[i], i + 1u64, mut payload)?)
-        data_len += payload.len()
-        payloads.push(std.bytes.Bytes.into_vec(move payload))
-        if tracks[i].is_video { has_video = true }
+        m.tracks[i].info.packets = []
+        for p in tracks[i].packets {
+            mux_push(mut m, i, p.data.view_of(), Sample { size: 0u32, pts: p.pts, dts: p.dts, duration: p.duration, is_key: p.is_key })?
+        }
+        mux_end(mut m, i)
     }
-    let chunks = plan_chunks(tracks.view_of(), prepared.view_of())
-    let movie_scale = pick_movie_scale(tracks.view_of())
-
-    let ftyp = std.bytes.Bytes.with_capacity(32u64)
-    let ftyp_at = begin_box(mut ftyp, b"ftyp")
-    ftyp.push_bytes(b"isom")
-    ftyp.push_u32_be(512u32)
-    ftyp.push_str(if has_video { "isomiso2avc1mp41" } else { "isomiso2mp41" })
-    end_box(mut ftyp, ftyp_at)
-
-    // The offsets do not change the size of moov, only their width does.
-    let moov_len = build_moov(tracks.view_of(), prepared.view_of(), chunks.view_of(), movie_scale, 0u64, false).len()
-    let wide = ftyp.len() + moov_len + 16u64 + data_len > offset_limit
-    if wide { moov_len += 4u64 * chunks.len() }
-    let mdat_header: u64 = if wide { 16u64 } else { 8u64 }
-    let data_at = ftyp.len() + mdat_header + (if faststart { moov_len } else { 0u64 })
-    let moov = build_moov(tracks.view_of(), prepared.view_of(), chunks.view_of(), movie_scale, data_at, wide)
-
-    let out = std.bytes.Bytes.with_capacity(ftyp.len() + moov.len() + mdat_header + data_len)
-    out.push_bytes(ftyp.view_of())
-    if faststart { out.push_bytes(moov.view_of()) }
-    out.push_u32_be(if wide { 1u32 } else { (mdat_header + data_len).to_u32() })
-    out.push_bytes(b"mdat")
-    if wide { out.push_u64_be(mdat_header + data_len) }
-    let taken: Vec<u64> = Vec.filled<u64>(tracks.len(), 0u64)
-    for c in chunks {
-        let len: u64 = 0u64
-        for s in c.first..(c.first + c.count) { len += prepared[c.track].sizes[s].to_u64() }
-        out.push_bytes(payloads[c.track][taken[c.track]..(taken[c.track] + len)])
-        taken[c.track] += len
-    }
-    if !faststart { out.push_bytes(moov.view_of()) }
+    let tail = mux_finish_with_limit(mut m, faststart, offset_limit)?
+    let out = std.bytes.Bytes.with_capacity(m.ready.len() + tail.moov.len())
+    out.push_bytes(m.ready.view_of()[0u64..tail.at])
+    if faststart { out.push_bytes(tail.moov.view_of()) }
+    out.push_bytes(tail.header.view_of())
+    out.push_bytes(m.ready.view_of()[(tail.at + DATA_HEADER)..m.ready.len()])
+    if !faststart { out.push_bytes(tail.moov.view_of()) }
     std.bytes.Bytes.into_vec(move out)
 }
