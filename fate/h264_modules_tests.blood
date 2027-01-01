@@ -331,7 +331,7 @@ priv fn write_elem(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, e: Elem) {
     match e.kind {
         0 => { c.decision(e.a.to_u64(), e.v != 0) }
         1 => { c.bypass(e.v != 0) }
-        2 => { c.mb_skip_flag(e.flag_a, e.flag_a, e.flag_b) }
+        2 => { c.mb_skip_flag(false, e.flag_a, e.flag_a, e.flag_b) }
         3 => { c.mb_type_i(e.v.to_u32(), e.flag_a, e.flag_b) }
         4 => { c.mb_type_i_in_p(e.v.to_u32()) }
         5 => { c.mb_type_p(e.v.to_u32()) }
@@ -709,7 +709,7 @@ priv fn syn_picture(mut rng: std.rand.Rng, mut s: SynState, frame: u64, simple: 
         let intra = kind != KIND_SKIP && kind != KIND_INTER
         s.kind[mb] = kind
         if is_p {
-            c.mb_skip_flag(kind == KIND_SKIP, a_kind != 0 && a_kind != KIND_SKIP, b_kind != 0 && b_kind != KIND_SKIP)
+            c.mb_skip_flag(false, kind == KIND_SKIP, a_kind != 0 && a_kind != KIND_SKIP, b_kind != 0 && b_kind != KIND_SKIP)
         }
         s.qp[mb] = if kind == KIND_PCM { 0u8 } else { qp.to_u8() }
         if kind == KIND_SKIP {

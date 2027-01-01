@@ -17,10 +17,12 @@ pub struct H264Track {
     pub height: u32
     pub sps: Vec<u8> // NAL units without start codes
     pub pps: Vec<u8>
-    pub units: Vec<Vec<u8>> // Annex-B access units that are not written yet, one per frame
-    pub sizes: Vec<u32> // of the units of all frames, as are `keys` and `pts`
+    pub units: Vec<Vec<u8>> // Annex-B access units that are not written yet, one per frame, in coding order
+    pub sizes: Vec<u32> // of the units of all frames, as are `keys` and `shown`
     pub keys: Vec<bool>
-    pub pts: Vec<i64>
+    pub shown: Vec<u64> // which frame each unit is
+    pub pts: Vec<i64> // of the frames, in display order
+    pub lead: i64 // how long before the first frame is shown decoding starts
     pub batch: Vec<bffmpeg.avutil.frame.VideoFrame>
 }
 
@@ -29,7 +31,7 @@ pub fn h264_track_new(crf: i32, timescale: u32, fps_num: i64, fps_den: i64) -> H
     let known = fps_num > 0i64 && fps_den > 0i64 && fps_num < 0x7fffffffi64 && fps_den < 0x7fffffffi64
     H264Track {
         crf, timescale, fps_num: if known { fps_num.to_u32() } else { 0u32 }, fps_den: if known { fps_den.to_u32() } else { 1u32 }
-        width: 0u32, height: 0u32, sps: [], pps: [], units: [], sizes: [], keys: [], pts: [], batch: []
+        width: 0u32, height: 0u32, sps: [], pps: [], units: [], sizes: [], keys: [], shown: [], pts: [], lead: 0i64, batch: []
     }
 }
 
@@ -62,9 +64,9 @@ pub fn h264_track_admit(mut t: H264Track, move frame: bffmpeg.avutil.frame.Video
     }
 }
 
-// Encodes one batch as an Annex-B stream.
+// Encodes one batch as an Annex-B stream, its frames in coding order.
 pub fn h264_encode_frames(frames: Vec<bffmpeg.avutil.frame.VideoFrame>, crf: i32, fps_num: u32, fps_den: u32) -> Vec<u8> needs { std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError } {
-    bffmpeg.avcodec.h264_enc.encode_annexb_par_fps(frames, crf, fps_num, fps_den)?
+    bffmpeg.avcodec.h264_enc.encode_reordered(frames, crf, fps_num, fps_den)?
 }
 
 priv fn encode_batch(mut t: H264Track) needs { std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError } {
@@ -77,7 +79,13 @@ priv fn encode_batch(mut t: H264Track) needs { std.tasks.Tasks } fails { bffmpeg
 
 // Takes the encoded pictures of a batch of `count` frames.
 pub fn h264_track_accept(mut t: H264Track, stream: [u8], count: u64) fails { bffmpeg.avutil.error.AvError } {
-    let expected = t.sizes.len() + count
+    let first = t.sizes.len()
+    let expected = first + count
+    if first == 0u64 && count > 0u64 {
+        let depth = bffmpeg.avcodec.h264_enc.REORDER_DEPTH
+        t.lead = if count > depth { t.pts[depth] - t.pts[0] } else { t.pts[count - 1u64] - t.pts[0] + 1i64 }
+    }
+    let scene = first // the frame of the last IDR picture: all coded before it are shown before it
     for nal in bffmpeg.avcodec.h264.split_annexb_nalus(stream) {
         let kind = nal[0] & 0x1fu8
         if kind == 7u8 { keep_sps(mut t, nal)?; continue }
@@ -96,11 +104,25 @@ pub fn h264_track_accept(mut t: H264Track, stream: [u8], count: u64) fails { bff
         unit.push_bytes(nal.view_of())
         t.sizes.push(unit.len().to_u32())
         t.units.push(std.bytes.Bytes.into_vec(move unit))
+        if kind == 5u8 { scene = t.keys.len() }
         t.keys.push(kind == 5u8)
+        t.shown.push(scene + bffmpeg.avcodec.h264_enc.slice_poc(nal.view_of()).to_u64() / 2u64)
+    }
+    for i in first..t.shown.len() {
+        if t.shown[i] >= expected || t.shown[i] + bffmpeg.avcodec.h264_enc.REORDER_DEPTH < i {
+            fail bffmpeg.avutil.error.AvError.Unsupported { msg: "H.264 encoder put picture $i out of reach of its place" }
+        }
     }
     if t.sizes.len() != expected {
         fail bffmpeg.avutil.error.AvError.Unsupported { msg: "H.264 encoder produced ${t.sizes.len()} pictures for $expected frames" }
     }
+}
+
+// When unit i is decoded. Times of decoding are those of the frames in display order, moved ahead just enough that none is shown
+// before it is decoded.
+priv fn h264_dts(t: H264Track, i: u64) -> i64 {
+    let depth = bffmpeg.avcodec.h264_enc.REORDER_DEPTH
+    if i < depth { t.pts[i] - t.lead } else { t.pts[i - depth] }
 }
 
 priv fn changed(what: str) -> bffmpeg.avutil.error.AvError {
@@ -123,12 +145,12 @@ pub fn h264_track_finish(mut t: H264Track) needs { std.tasks.Tasks } fails { bff
     let peak_frames: u64 = 0u64
     for i in 0u64..t.sizes.len() {
         bytes += t.sizes[i].to_u64()
-        while t.pts[i] - t.pts[tail] >= t.timescale.to_i64() { bytes -= t.sizes[tail].to_u64(); tail += 1u64 }
+        while h264_dts(t, i) - h264_dts(t, tail) >= t.timescale.to_i64() { bytes -= t.sizes[tail].to_u64(); tail += 1u64 }
         peak_bytes = std.num.max(peak_bytes, bytes)
         peak_frames = std.num.max(peak_frames, i + 1u64 - tail)
     }
     let (num, den) = if t.fps_num > 0u32 { (t.fps_num, t.fps_den) } else { (peak_frames.to_u32(), 1u32) }
-    let whole = bffmpeg.avcodec.h264_enc.build_sps(t.width, t.height, num, den, peak_bytes * 8u64 / 1000u64, true)
+    let whole = bffmpeg.avcodec.h264_enc.build_sps(t.width, t.height, num, den, peak_bytes * 8u64 / 1000u64, true, true)
     t.sps[3] = std.num.max(t.sps[3], whole[3])
 }
 
@@ -147,9 +169,8 @@ pub fn h264_track_mux(mut t: H264Track, mut m: bffmpeg.avformat.mp4_write.Mp4Mux
     m.tracks[track].info.timescale = t.timescale
     let first = t.sizes.len() - t.units.len()
     for i in 0u64..t.units.len() {
-        let pts = t.pts[first + i]
         bffmpeg.avformat.mp4_write.mux_push(mut m, track, t.units[i].view_of(), bffmpeg.avformat.mp4_write.Sample {
-            size: 0u32, pts, dts: pts, duration: 1u32, is_key: t.keys[first + i]
+            size: 0u32, pts: t.pts[t.shown[first + i]], dts: h264_dts(t, first + i), duration: 1u32, is_key: t.keys[first + i]
         })?
     }
     t.units.clear()
@@ -159,7 +180,8 @@ pub fn h264_track_mux(mut t: H264Track, mut m: bffmpeg.avformat.mp4_write.Mp4Mux
 pub fn h264_track_mux_end(t: H264Track, mut m: bffmpeg.avformat.mp4_write.Mp4Muxer, track: u64, last_ticks: i64, matrix: Vec<u8>) {
     let n = m.tracks[track].samples.len()
     for i in 0u64..n {
-        let ticks = if i + 1u64 < n { t.pts[i + 1u64] - t.pts[i] } else { last_ticks }
+        let at = t.shown[i]
+        let ticks = if at + 1u64 < n { t.pts[at + 1u64] - t.pts[at] } else { last_ticks }
         m.tracks[track].samples[i].duration = std.num.clamp(ticks, 1i64, 0xffffffffi64).to_u32()
     }
     m.tracks[track].info = bffmpeg.avformat.mp4_write.EncodedTrack {
