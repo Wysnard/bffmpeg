@@ -336,10 +336,10 @@ test "fate-mp4-transcode encoding in batches gives the packets of the whole stre
             bffmpeg.cli.encode_tracks.aac_track_push(mut t, pcm.view_of()[at..to])?
             at = to
         }
-        let track = bffmpeg.cli.encode_tracks.aac_track_take(mut t)?
-        std.test.assert_eq("AAC samples", track.total_samples, 200000u64)
-        std.test.assert_eq("AAC frames", track.packets.len(), whole.frames.len())
-        for i in 0u64..whole.frames.len() { assert track.packets[i].data == whole.frames[i] }
+        bffmpeg.cli.encode_tracks.aac_track_finish(mut t)?
+        std.test.assert_eq("AAC samples", t.total, 200000u64)
+        std.test.assert_eq("AAC frames", t.packets.len(), whole.frames.len())
+        for i in 0u64..whole.frames.len() { assert t.packets[i].data == whole.frames[i] }
 
         // 2.5 s of noise that gets heavier, so the level has to rise after the first batch.
         let enc = bffmpeg.cli.encode_tracks.h264_track_new(4i32, 25u32, 25i64, 1i64)

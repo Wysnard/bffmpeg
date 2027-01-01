@@ -1,7 +1,7 @@
 namespace bffmpeg.cli.encode_tracks
 
-// Incremental encoders for MP4 and .h264 output: frames and PCM go in as they are decoded, and only
-// compressed packets are kept. All timestamps are in ticks of the track's timescale.
+// Incremental encoders for MP4 and .h264 output: frames and PCM go in as they are decoded, and packets go
+// to the file as they are encoded. All timestamps are in ticks of the track's timescale.
 
 // Raw frames held per batch. Every batch costs a key frame, so small pictures get up to a whole GOP and
 // large ones at least MIN_BATCH frames, even where those need more memory.
@@ -17,7 +17,8 @@ pub struct H264Track {
     pub height: u32
     pub sps: Vec<u8> // NAL units without start codes
     pub pps: Vec<u8>
-    pub units: Vec<Vec<u8>> // one Annex-B access unit per frame
+    pub units: Vec<Vec<u8>> // Annex-B access units that are not written yet, one per frame
+    pub sizes: Vec<u32> // of the units of all frames, as are `keys` and `pts`
     pub keys: Vec<bool>
     pub pts: Vec<i64>
     pub batch: Vec<bffmpeg.avutil.frame.VideoFrame>
@@ -28,7 +29,7 @@ pub fn h264_track_new(crf: i32, timescale: u32, fps_num: i64, fps_den: i64) -> H
     let known = fps_num > 0i64 && fps_den > 0i64 && fps_num < 0x7fffffffi64 && fps_den < 0x7fffffffi64
     H264Track {
         crf, timescale, fps_num: if known { fps_num.to_u32() } else { 0u32 }, fps_den: if known { fps_den.to_u32() } else { 1u32 }
-        width: 0u32, height: 0u32, sps: [], pps: [], units: [], keys: [], pts: [], batch: []
+        width: 0u32, height: 0u32, sps: [], pps: [], units: [], sizes: [], keys: [], pts: [], batch: []
     }
 }
 
@@ -76,7 +77,7 @@ priv fn encode_batch(mut t: H264Track) needs { std.tasks.Tasks } fails { bffmpeg
 
 // Takes the encoded pictures of a batch of `count` frames.
 pub fn h264_track_accept(mut t: H264Track, stream: [u8], count: u64) fails { bffmpeg.avutil.error.AvError } {
-    let expected = t.units.len() + count
+    let expected = t.sizes.len() + count
     for nal in bffmpeg.avcodec.h264.split_annexb_nalus(stream) {
         let kind = nal[0] & 0x1fu8
         if kind == 7u8 { keep_sps(mut t, nal)?; continue }
@@ -93,11 +94,12 @@ pub fn h264_track_accept(mut t: H264Track, stream: [u8], count: u64) fails { bff
         let unit = std.bytes.Bytes.with_capacity(nal.len() + 4u64)
         unit.push_u32_be(1u32)
         unit.push_bytes(nal.view_of())
+        t.sizes.push(unit.len().to_u32())
         t.units.push(std.bytes.Bytes.into_vec(move unit))
         t.keys.push(kind == 5u8)
     }
-    if t.units.len() != expected {
-        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "H.264 encoder produced ${t.units.len()} pictures for $expected frames" }
+    if t.sizes.len() != expected {
+        fail bffmpeg.avutil.error.AvError.Unsupported { msg: "H.264 encoder produced ${t.sizes.len()} pictures for $expected frames" }
     }
 }
 
@@ -113,15 +115,15 @@ priv fn keep_sps(mut t: H264Track, nal: Vec<u8>) fails { bffmpeg.avutil.error.Av
 // Encodes the remaining frames and settles the level, which the encoder takes from size and frame rate alone.
 pub fn h264_track_finish(mut t: H264Track) needs { std.tasks.Tasks } fails { bffmpeg.avutil.error.AvError } {
     encode_batch(mut t)?
-    if t.units.len() == 0u64 { return }
+    if t.sizes.len() == 0u64 { return }
     // Busiest second, which may span two batches.
     let tail: u64 = 0u64
     let bytes: u64 = 0u64
     let peak_bytes: u64 = 0u64
     let peak_frames: u64 = 0u64
-    for i in 0u64..t.units.len() {
-        bytes += t.units[i].len()
-        while t.pts[i] - t.pts[tail] >= t.timescale.to_i64() { bytes -= t.units[tail].len(); tail += 1u64 }
+    for i in 0u64..t.sizes.len() {
+        bytes += t.sizes[i].to_u64()
+        while t.pts[i] - t.pts[tail] >= t.timescale.to_i64() { bytes -= t.sizes[tail].to_u64(); tail += 1u64 }
         peak_bytes = std.num.max(peak_bytes, bytes)
         peak_frames = std.num.max(peak_frames, i + 1u64 - tail)
     }
@@ -140,20 +142,46 @@ pub fn h264_track_config(t: H264Track) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-// Moves the finished packets out. `last_ticks` is the duration of the last frame.
-pub fn h264_track_take(mut t: H264Track, last_ticks: i64, matrix: Vec<u8>) -> bffmpeg.avformat.mp4_write.EncodedTrack {
-    let packets: Vec<bffmpeg.avformat.mp4_write.EncodedPacket> = Vec.with_capacity<bffmpeg.avformat.mp4_write.EncodedPacket>(t.units.len())
+// Moves the finished packets to a track of `m`.
+pub fn h264_track_mux(mut t: H264Track, mut m: bffmpeg.avformat.mp4_write.Mp4Muxer, track: u64) fails { bffmpeg.avutil.error.AvError } {
+    m.tracks[track].info.timescale = t.timescale
+    let first = t.sizes.len() - t.units.len()
     for i in 0u64..t.units.len() {
-        let ticks = if i + 1u64 < t.units.len() { t.pts[i + 1u64] - t.pts[i] } else { last_ticks }
-        packets.push(bffmpeg.avformat.mp4_write.EncodedPacket {
-            data: std.mem.replace<Vec<u8>>(mut t.units[i], []), pts: t.pts[i], dts: t.pts[i]
-            duration: std.num.clamp(ticks, 1i64, 0xffffffffi64).to_u32(), is_key: t.keys[i]
-        })
+        let pts = t.pts[first + i]
+        bffmpeg.avformat.mp4_write.mux_push(mut m, track, t.units[i].view_of(), bffmpeg.avformat.mp4_write.Sample {
+            size: 0u32, pts, dts: pts, duration: 1u32, is_key: t.keys[first + i]
+        })?
     }
-    bffmpeg.avformat.mp4_write.EncodedTrack {
+    t.units.clear()
+}
+
+// Ends the track of `m` once the encoder has finished. `last_ticks` is the duration of the last frame.
+pub fn h264_track_mux_end(t: H264Track, mut m: bffmpeg.avformat.mp4_write.Mp4Muxer, track: u64, last_ticks: i64, matrix: Vec<u8>) {
+    let n = m.tracks[track].samples.len()
+    for i in 0u64..n {
+        let ticks = if i + 1u64 < n { t.pts[i + 1u64] - t.pts[i] } else { last_ticks }
+        m.tracks[track].samples[i].duration = std.num.clamp(ticks, 1i64, 0xffffffffi64).to_u32()
+    }
+    m.tracks[track].info = bffmpeg.avformat.mp4_write.EncodedTrack {
         is_video: true, timescale: t.timescale, width: t.width, height: t.height, sample_rate: 0u32, channels: 0u16
-        codec_config: h264_track_config(t), priming: 0u32, total_samples: 0u64, sample_entry: [], matrix: matrix.clone(), packets
+        codec_config: h264_track_config(t), priming: 0u32, total_samples: 0u64, sample_entry: [], matrix: matrix.clone(), packets: []
     }
+    bffmpeg.avformat.mp4_write.mux_end(mut m, track)
+}
+
+// Appends the finished packets to a raw .h264 file.
+pub fn h264_track_write(mut t: H264Track, mut f: OutFile) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if t.units.len() == 0u64 { return }
+    if t.units.len() == t.sizes.len() { out_append(mut f, h264_track_config(t).view_of())? }
+    for u in t.units { out_append(mut f, u.view_of())? }
+    t.units.clear()
+}
+
+// Writes what is left of a finished track and the level in its SPS, which is known only now.
+pub fn h264_track_write_end(mut t: H264Track, mut f: OutFile) needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    h264_track_write(mut t, mut f)?
+    out_patch(mut f, 0u64, h264_track_config(t).view_of())?
+    out_commit(mut f)?
 }
 
 // ---- AAC ----
@@ -173,7 +201,8 @@ pub struct AacTrack {
     pub overlap: bool
     pub config: Vec<u8>
     pub priming: u32
-    pub packets: Vec<bffmpeg.avformat.mp4_write.EncodedPacket>
+    pub made: u64 // packets encoded so far
+    pub packets: Vec<bffmpeg.avformat.mp4_write.EncodedPacket> // those that are not written yet
 }
 
 pub fn aac_track_new(rate: u32, channels: u16, bit_rate: u32) -> AacTrack fails { bffmpeg.avutil.error.AvError } {
@@ -189,7 +218,7 @@ pub fn aac_track_new(rate: u32, channels: u16, bit_rate: u32) -> AacTrack fails 
     }
     AacTrack {
         rate, channels, bit_rate, start: 0i64, total: 0u64, pending: std.bytes.Bytes.new(), overlap: false
-        config: probe.config.clone(), priming: probe.priming, packets: []
+        config: probe.config.clone(), priming: probe.priming, made: 0u64, packets: []
     }
 }
 
@@ -225,8 +254,9 @@ priv fn aac_drain(mut t: AacTrack, last: bool) fails { bffmpeg.avutil.error.AvEr
         }
         let end = if rest { s.frames.len() } else { blocks }
         for i in skip..end {
-            let at = t.start + (t.packets.len() * AAC_FRAME).to_i64()
+            let at = t.start + (t.made * AAC_FRAME).to_i64()
             t.packets.push(bffmpeg.avformat.mp4_write.EncodedPacket { data: s.frames[i].clone(), pts: at, dts: at, duration: AAC_FRAME.to_u32(), is_key: true })
+            t.made += 1u64
         }
         if rest { t.pending.clear(); return }
         let kept = t.pending.view_of()[(take - block)..t.pending.len()].to_vec()
@@ -236,13 +266,34 @@ priv fn aac_drain(mut t: AacTrack, last: bool) fails { bffmpeg.avutil.error.AvEr
     }
 }
 
-// Encodes what is left and moves the packets out.
-pub fn aac_track_take(mut t: AacTrack) -> bffmpeg.avformat.mp4_write.EncodedTrack fails { bffmpeg.avutil.error.AvError } {
+// Encodes what is left.
+pub fn aac_track_finish(mut t: AacTrack) fails { bffmpeg.avutil.error.AvError } {
     if t.total > 0u64 { aac_drain(mut t, true)? }
+}
+
+// Moves the finished packets to a track of `m`.
+pub fn aac_track_mux(mut t: AacTrack, mut m: bffmpeg.avformat.mp4_write.Mp4Muxer, track: u64) fails { bffmpeg.avutil.error.AvError } {
+    m.tracks[track].info = aac_track_info(t)
+    for p in t.packets {
+        bffmpeg.avformat.mp4_write.mux_push(mut m, track, p.data.view_of(), bffmpeg.avformat.mp4_write.Sample {
+            size: 0u32, pts: p.pts, dts: p.dts, duration: p.duration, is_key: true
+        })?
+    }
+    t.packets.clear()
+}
+
+priv fn aac_track_info(t: AacTrack) -> bffmpeg.avformat.mp4_write.EncodedTrack {
     bffmpeg.avformat.mp4_write.EncodedTrack {
         is_video: false, timescale: t.rate, width: 0u32, height: 0u32, sample_rate: t.rate, channels: t.channels
-        codec_config: t.config.clone(), priming: t.priming, total_samples: t.total, sample_entry: [], matrix: []
-        packets: std.mem.replace<Vec<bffmpeg.avformat.mp4_write.EncodedPacket>>(mut t.packets, [])
+        codec_config: t.config.clone(), priming: t.priming, total_samples: t.total, sample_entry: [], matrix: [], packets: []
+    }
+}
+
+// A track about which only its kind and timescale are known yet.
+pub fn blank_track(is_video: bool, timescale: u32) -> bffmpeg.avformat.mp4_write.EncodedTrack {
+    bffmpeg.avformat.mp4_write.EncodedTrack {
+        is_video, timescale, width: 0u32, height: 0u32, sample_rate: 0u32, channels: 0u16, codec_config: []
+        priming: 0u32, total_samples: 0u64, sample_entry: [], matrix: [], packets: []
     }
 }
 
@@ -263,41 +314,129 @@ pub fn check_encode_options(opts: bffmpeg.cli.args.CliOptions) fails { bffmpeg.a
     }
 }
 
-priv fn is_special(path: str) -> bool needs { std.sys.Fs } {
-    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
-    st.kind != std.sys.FileKind.File
+@derive(Copy, std.Eq)
+priv enum OutKind {
+    File    // written beside its final place and renamed when complete
+    InPlace // a link to nothing, or a directory, which fails to open
+    Pipe    // cannot seek, so it gets everything at the end
+    Null
 }
 
-// Writes `parts` and then `units` to `path`. A regular file appears only once it is complete.
-pub fn write_parts(path: str, parts: Vec<Vec<u8>>, units: Vec<Vec<u8>>) needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+// An output file that is written as its contents are made and can be changed until `out_commit`. Without
+// that, `out_close` removes what was written, and a file that was there before stays as it was.
+pub linear struct OutFile {
+    priv fd: std.os.Fd
+    priv kind: OutKind
+    priv temp: str // the file being written
+    priv target: str
+    priv len: u64
+    priv held: std.bytes.Bytes // contents for a pipe
+    priv done: bool
+}
+
+pub fn out_create(path: str) -> OutFile needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError } {
     if path == "-" || path == "pipe:" || path == "pipe:1" || path == "/dev/stdout" {
         fail bffmpeg.avutil.error.AvError.Unsupported { msg: "this output requires a file path (not stdout)" }
     }
-    let special = is_special(path) // a device or a symbolic link: written in place
-    let target = if special { path.clone() } else { "${path}.bffmpeg.tmp" }
-    let done = special
-    defer {
-        if !done { std.sys.Fs.remove(target) catch { std.sys.IoError { .. } => {} } }
+    let target = path.clone()
+    let kind = out_kind(path)
+    if kind == OutKind.File {
+        // Through a symbolic link, the file it leads to is replaced and not the link.
+        target = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => path.clone() }
     }
-    {
-        let fd = std.sys.Fs.open(target, std.sys.OpenHow.Truncate) catch {
-            std.sys.IoError { kind, .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "cannot write output '$path': $kind" }
+    let temp = if kind == OutKind.File { "${target}.bffmpeg.tmp" } else { path.clone() }
+    let how = if kind == OutKind.File || kind == OutKind.InPlace { std.sys.OpenHow.ReadWriteCreateTrunc } else { std.sys.OpenHow.WriteOnly }
+    let fd = std.sys.Fs.open(temp, how) catch {
+        std.sys.IoError { kind: why, .. } => fail bffmpeg.avutil.error.AvError.InvalidArg { msg: "cannot write output '$path': $why" }
+    }
+    OutFile { fd, kind, temp, target, len: 0u64, held: std.bytes.Bytes.new(), done: false }
+}
+
+priv fn out_kind(path: str) -> OutKind needs { std.sys.Fs } {
+    if path == "/dev/null" { return OutKind.Null }
+    let own = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return OutKind.File }
+    if own.kind == std.sys.FileKind.File { return OutKind.File }
+    let real = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return OutKind.InPlace }
+    match real.kind {
+        std.sys.FileKind.File => OutKind.File
+        std.sys.FileKind.Other => OutKind.Pipe
+        _ => OutKind.InPlace
+    }
+}
+
+pub fn out_append(mut f: OutFile, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if f.kind == OutKind.Pipe { f.held.push_bytes(bytes) } else { out_write_at(mut f, f.len, bytes)? }
+    f.len += bytes.len()
+}
+
+// Replaces bytes that were written before.
+pub fn out_patch(mut f: OutFile, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if f.kind == OutKind.Pipe {
+        for i in 0u64..bytes.len() { f.held.set(at + i, bytes[i]) }
+    } else { out_write_at(mut f, at, bytes)? }
+}
+
+priv fn out_write_at(mut f: OutFile, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let done: u64 = 0u64
+    while done < bytes.len() {
+        let n = std.sys.Fs.write_at(f.fd, at + done, bytes[done..bytes.len()])?
+        if n == 0u64 { fail std.sys.IoError { path: f.target.clone(), kind: std.sys.IoKind.Other { code: 28i32 } } }
+        done += n
+    }
+}
+
+priv const MOVE_BYTES: u64 = 4000000u64
+
+// Inserts bytes at `at`, moving what follows a block at a time from the end.
+pub fn out_insert(mut f: OutFile, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    if f.kind == OutKind.Pipe {
+        let rest = f.held.view_of()[at..f.held.len()].to_vec()
+        f.held.truncate(at)
+        f.held.push_bytes(bytes)
+        f.held.push_bytes(rest.view_of())
+    } else if f.kind != OutKind.Null {
+        let block = std.bytes.Bytes.new()
+        let end = f.len
+        while end > at {
+            let from = end - std.num.min(end - at, MOVE_BYTES)
+            block.clear()
+            while block.len() < end - from {
+                let n = std.sys.Fs.read_at(f.fd, from + block.len(), end - from - block.len(), mut block)?
+                if n == 0u64 { fail bffmpeg.avutil.error.AvError.Truncated { msg: "output '${f.target}' was shortened while it was written" } }
+            }
+            out_write_at(mut f, from + bytes.len(), block.view_of())?
+            end = from
         }
-        defer std.sys.Fs.close_quiet(move fd)
-        for p in parts { std.sys.Fs.write_all(fd, p.view_of())? }
-        for u in units { std.sys.Fs.write_all(fd, u.view_of())? }
+        out_write_at(mut f, at, bytes)?
     }
-    if !special {
-        std.sys.Fs.rename(target, path)?
-        done = true
-    }
+    f.len += bytes.len()
 }
 
-pub fn write_mp4(path: str, move tracks: Vec<bffmpeg.avformat.mp4_write.EncodedTrack>, faststart: bool) needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
-    let file = bffmpeg.avformat.mp4_write.mux_mp4(tracks, faststart)?
-    write_parts(path, [file], [])?
+// Puts the complete file in its place.
+pub fn out_commit(mut f: OutFile) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if f.kind == OutKind.Pipe { std.sys.Fs.write_all(f.fd, f.held.view_of())? }
+    if f.kind == OutKind.File { std.sys.Fs.rename(f.temp, f.target)? }
+    f.done = true
 }
 
-pub fn write_h264(path: str, t: H264Track) needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
-    write_parts(path, [h264_track_config(t)], t.units)?
+pub fn out_close(move f: OutFile) needs { std.sys.Fs } {
+    let OutFile { fd, kind, temp, done, .. } = move f
+    std.sys.Fs.close_quiet(move fd)
+    if !done && kind == OutKind.File { std.sys.Fs.remove(temp) catch { std.sys.IoError { .. } => {} } }
+}
+
+// Writes the packets whose place is settled.
+pub fn mp4_write_ready(mut m: bffmpeg.avformat.mp4_write.Mp4Muxer, mut f: OutFile) needs { std.sys.Fs } fails { std.sys.IoError } {
+    bffmpeg.avformat.mp4_write.mux_drain(mut m)
+    out_append(mut f, m.ready.view_of())?
+    m.ready.clear()
+}
+
+// Writes the rest of an MP4 file whose tracks have all ended.
+pub fn mp4_write_end(mut m: bffmpeg.avformat.mp4_write.Mp4Muxer, mut f: OutFile, faststart: bool) needs { std.sys.Fs } fails { bffmpeg.avutil.error.AvError, std.sys.IoError } {
+    mp4_write_ready(mut m, mut f)?
+    let tail = bffmpeg.avformat.mp4_write.mux_finish(mut m, faststart)?
+    out_patch(mut f, tail.at, tail.header.view_of())?
+    if faststart { out_insert(mut f, tail.at, tail.moov.view_of())? } else { out_append(mut f, tail.moov.view_of())? }
+    out_commit(mut f)?
 }

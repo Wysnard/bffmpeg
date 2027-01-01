@@ -253,6 +253,65 @@ test "fate-mp4-write interleaves audio and video and keeps them in sync" {
     }
 }
 
+test "fate-mp4-write packets may come in any mix and a failed run leaves the old file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mp4_write_mix_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+        let v = x264_track(dir, "mix", "testsrc2=size=160x120:rate=25:duration=3", ["-pix_fmt", "yuv420p", "-bf", "2"], 160u32, 120u32)?
+        let a = aac_track(tones(44100u32, 2u16, 132300u64).view_of(), 44100u32, 2u16)?
+        let tracks: Vec<bffmpeg.avformat.mp4_write.EncodedTrack> = [v, a]
+        let whole = bffmpeg.avformat.mp4_write.mux_mp4(tracks, false)?
+        for (first, second) in [(1u64, 1u64), (40u64, 1u64), (1u64, 1000u64), (1000u64, 7u64)] {
+            let infos = tracks.clone()
+            infos[0].packets = []
+            infos[1].packets = []
+            let m = bffmpeg.avformat.mp4_write.mux_new(move infos)
+            let got = std.bytes.Bytes.new()
+            let at: [u64; 2] = [0u64; 2]
+            while !bffmpeg.avformat.mp4_write.mux_ended(m, 0u64) || !bffmpeg.avformat.mp4_write.mux_ended(m, 1u64) {
+                for t in 0u64..2u64 {
+                    for _ in 0u64..(if t == 0u64 { first } else { second }) {
+                        if at[t] == tracks[t].packets.len() { break }
+                        let p = tracks[t].packets[at[t]]
+                        bffmpeg.avformat.mp4_write.mux_push(mut m, t, p.data.view_of(), bffmpeg.avformat.mp4_write.Sample {
+                            size: 0u32, pts: p.pts, dts: p.dts, duration: p.duration, is_key: p.is_key
+                        })?
+                        at[t] += 1u64
+                    }
+                    if at[t] == tracks[t].packets.len() { bffmpeg.avformat.mp4_write.mux_end(mut m, t) }
+                    bffmpeg.avformat.mp4_write.mux_drain(mut m)
+                    got.push_bytes(m.ready.view_of())
+                    m.ready.clear()
+                }
+            }
+            let tail = bffmpeg.avformat.mp4_write.mux_finish(mut m, false)?
+            std.test.assert_eq("nothing held back", m.ready.len(), 0u64)
+            for i in 0u64..tail.header.len() { got.set(tail.at + i, tail.header[i]) }
+            got.push_bytes(tail.moov.view_of())
+            std.test.assert_msg(bffmpeg.fate.harness.bytes_eq(got.view_of(), whole.view_of()), "same file for $first and $second packets in turn")
+        }
+
+        // The file ends within its samples, so copying the audio fails after the video was written.
+        let file = bffmpeg.avformat.mp4_write.mux_mp4(tracks, true)?
+        bffmpeg.fate.harness.write_file_bytes("$dir/cut.mp4", file.view_of()[0u64..(file.len() - 2000u64)])?
+        bffmpeg.fate.harness.write_file_bytes("$dir/out.mp4", b"old")?
+        let run = bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-loglevel", "error", "-y", "-i", "$dir/cut.mp4", "-c:v", "h264", "-c:a", "copy", "$dir/out.mp4"])?
+        std.test.assert_msg(run.exit_code != 0i32, "a cut file is an error")
+        std.test.assert_eq_str("old output", std.sys.Fs.read_text("$dir/out.mp4")?, "old")
+        std.test.assert_msg(!std.sys.Fs.exists("$dir/out.mp4.bffmpeg.tmp")?, "no partial file is left")
+
+        // A link stays a link, and the file it leads to is replaced only by a complete one.
+        bffmpeg.fate.harness.write_file_bytes("$dir/good.mp4", file.view_of())?
+        std.sys.Fs.symlink("$dir/out.mp4", "$dir/link.mp4")?
+        let _ = bffmpeg.fate.harness.run_bffmpeg_allow_fail(["-loglevel", "error", "-y", "-i", "$dir/cut.mp4", "-c:v", "h264", "-c:a", "copy", "$dir/link.mp4"])?
+        std.test.assert_eq_str("old output behind a link", std.sys.Fs.read_text("$dir/out.mp4")?, "old")
+        let _ = bffmpeg.fate.harness.run_bffmpeg(["-loglevel", "error", "-y", "-i", "$dir/good.mp4", "-c:v", "h264", "-c:a", "copy", "$dir/link.mp4"])?
+        assert std.sys.Fs.lstat("$dir/link.mp4")?.kind == std.sys.FileKind.Symlink
+        std.test.assert_eq_str("packets behind the link", probe("stream=nb_frames", "v", "$dir/out.mp4")?, "75")
+    }
+}
+
 test "fate-mp4-write one packet audio" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("mp4_write_one_")?
