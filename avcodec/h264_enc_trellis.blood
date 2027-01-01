@@ -44,6 +44,42 @@ priv fn in_steps(coef: [i16; 16], qp: i32) -> [i32; 16] {
     out
 }
 
+priv const NO_WAY: Way = Way { from: 0u8, level: 0i16 }
+
+// Extends the best ways by one coefficient of magnitude `m`, noting them at ways[at..]. `used` is the highest state reached so far; returns the
+// same for after it. s0, already weighted, is what it costs to skip the coefficient, s1 to have it, and l0 or l1 that it is not or is the last.
+@inline(always)
+@overflow(wrap)
+priv fn trellis_step(state: [u8], abs: u64, mut cost: [i32; 8], mut ways: [Way], at: u64, used: u64, m: i32, s0: i32, s1: i32, l0: i32, l1: i32, weight: i32) -> u64 {
+    if m < 128i32 { // no choice
+        for j in 0u64..=used {
+            cost[j] += m * m + (if j == 0u64 { 0i32 } else { s0 })
+            ways[at + j] = Way { from: j.to_u8(), level: 0i16 }
+        }
+        return used
+    }
+    let near = std.num.min((m + 128i32) >> 8i32, 2040i32)
+    let next: [i32; 8] = [FAR; 8]
+    let low = std.num.max(near - 1i32, 1i32)
+    for j in 0u64..=used {
+        let c0 = cost[j]
+        if c0 >= FAR { continue }
+        if near == 1i32 {
+            let c = c0 + m * m + (if j == 0u64 { 0i32 } else { s0 })
+            if c < next[j] { next[j] = c; ways[at + j] = Way { from: j.to_u8(), level: 0i16 } }
+        }
+        let flags = c0 + (s1 + (if j == 0u64 { l1 } else { l0 })) * weight
+        for level in low..=near {
+            let d = m - level * 256i32
+            let c = flags + d * d + bffmpeg.avcodec.h264_enc_cabac.level_cost(state, abs, j, level.to_u32()) * weight
+            let to = if level == 1i32 { AFTER_ONE[j] } else { AFTER_MORE[j] }
+            if c < next[to] { next[to] = c; ways[at + to] = Way { from: j.to_u8(), level: level.to_i16() } }
+        }
+    }
+    cost = next
+    if near >= 2i32 { AFTER_MORE[used] } else { AFTER_ONE[used] }
+}
+
 // The levels, without sign, of the n coefficients mag[0..]; all 0 when that is best. `cbf_inc` as in block_cost.
 @overflow(wrap)
 priv fn best_levels(state: [u8], cat: u64, mag: [i32; 16], n: u64, cbf_inc: u64, weight: i32) -> [i16; 16] {
@@ -52,43 +88,26 @@ priv fn best_levels(state: [u8], cat: u64, mag: [i32; 16], n: u64, cbf_inc: u64,
     let abs = bffmpeg.avcodec.h264_dec.H264_COEFF_ABS_M1_OFFSET[cat].to_u64()
     let cost: [i32; 8] = [FAR; 8]
     cost[0] = 0i32
-    let ways: [Way; 128] = [Way { from: 0u8, level: 0i16 }; 128]
-    // State 0 costs the same as long as nothing is coded, so start at the last coefficient that can have a level
+    let ways: [Way; 128] = [NO_WAY; 128]
     let end = n
-    while end > 0u64 && mag[end - 1u64] < 128i32 { end -= 1u64; cost[0] += mag[end] * mag[end] }
+    while end > 0u64 && mag[end - 1u64] < 128i32 { end -= 1u64 } // what lies behind counts the same for every choice
+    let used: u64 = 0u64 // the highest state there is a way into
     let i = end
     while i > 0u64 {
         i -= 1u64
-        let m = mag[i]
-        let near = std.num.min((m + 128i32) >> 8i32, 2040i32)
-        let final = i + 1u64 == n
-        let s1 = if final { 0i32 } else { bffmpeg.avcodec.h264_enc_cabac.bin_cost(state[sig + i].to_u64(), 1u64) }
-        let s0 = if final { 0i32 } else { bffmpeg.avcodec.h264_enc_cabac.bin_cost(state[sig + i].to_u64(), 0u64) }
-        let l1 = if final { 0i32 } else { bffmpeg.avcodec.h264_enc_cabac.bin_cost(state[lst + i].to_u64(), 1u64) }
-        let l0 = if final { 0i32 } else { bffmpeg.avcodec.h264_enc_cabac.bin_cost(state[lst + i].to_u64(), 0u64) }
-        let next: [i32; 8] = [FAR; 8]
-        let zero = if near < 2i32 { m * m } else { FAR }
-        for j in 0u64..8u64 {
-            if cost[j] >= FAR { continue }
-            if zero < FAR {
-                let c = cost[j] + zero + (if j == 0u64 { 0i32 } else { s0 * weight })
-                if c < next[j] { next[j] = c; ways[i * 8u64 + j] = Way { from: j.to_u8(), level: 0i16 } }
-            }
-            let flags = s1 + (if j == 0u64 { l1 } else { l0 })
-            for level in std.num.max(near - 1i32, 1i32)..=near {
-                let d = m - level * 256i32
-                let c = cost[j] + d * d + (flags + bffmpeg.avcodec.h264_enc_cabac.level_cost(state, abs, j, level.to_u32())) * weight
-                let to = if level == 1i32 { AFTER_ONE[j] } else { AFTER_MORE[j] }
-                if c < next[to] { next[to] = c; ways[i * 8u64 + to] = Way { from: j.to_u8(), level: level.to_i16() } }
-            }
+        let (s0, s1, l0, l1) = if i + 1u64 == n { (0i32, 0i32, 0i32, 0i32) } else {
+            let s = state[sig + i].to_u64()
+            let l = state[lst + i].to_u64()
+            (bffmpeg.avcodec.h264_enc_cabac.bin_cost(s, 0u64) * weight, bffmpeg.avcodec.h264_enc_cabac.bin_cost(s, 1u64)
+                bffmpeg.avcodec.h264_enc_cabac.bin_cost(l, 0u64), bffmpeg.avcodec.h264_enc_cabac.bin_cost(l, 1u64))
         }
-        cost = next
+        used = trellis_step(state, abs, mut cost, mut ways, i * 8u64, used, mag[i], s0, s1, l0, l1, weight)
     }
     let cbf = state[85u64 + cat * 4u64 + cbf_inc].to_u64()
     let best = cost[0] + bffmpeg.avcodec.h264_enc_cabac.bin_cost(cbf, 0u64) * weight
     let at: u64 = 0u64
     let coded = bffmpeg.avcodec.h264_enc_cabac.bin_cost(cbf, 1u64) * weight
-    for j in 1u64..8u64 { if cost[j] + coded < best { best = cost[j] + coded; at = j } }
+    for j in 1u64..=used { if cost[j] + coded < best { best = cost[j] + coded; at = j } }
     let out: [i16; 16] = [0i16; 16]
     if at == 0u64 { return out }
     for k in 0u64..end {

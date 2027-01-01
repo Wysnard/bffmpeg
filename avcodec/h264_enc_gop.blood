@@ -10,8 +10,8 @@ namespace bffmpeg.avcodec.h264_enc
 // reference as far as the one below and right of it, so frames follow each other a row and a band apart; motion down the
 // picture adds to that.
 // Which vectors are tried never depends on how far the reference has come, thus the stream does not depend on the number
-// of threads or their timing. Jobs are claimed in coding order: a job only ever waits for one that is already
-// running, and one thread alone never waits at all.
+// of threads or their timing. A job is claimed only once the frames it predicts from are (next_job), so it only
+// ever waits for one that is running, and one thread alone never waits at all.
 
 // Longest distance between IDR pictures. A scene cut starts a new one early.
 pub const MAX_GOP: u64 = 250u64
@@ -237,7 +237,7 @@ priv fn mean_qp(qps: [u8]) -> i32 {
 
 // Code one frame, macroblock i with quantiser qps[i]. `feeds` belong to the frames it predicts from, `out` to this one.
 priv fn encode_frame(
-    mut e: Enc, src: [u8], plan: FramePlan, own_dist: [u32; 2], qps: [u8], look: [LookMb], keep_recon: bool
+    mut e: Enc, src: [u8], plan: FramePlan, own_dist: [u32; 2], qps: [u8], look: [LookMb], keep_recon: bool, rows: std.sync.Atomic<u32>
     feeds: Feeds, out: Feed
 ) -> (Vec<u8>, Vec<u8>) {
     let cfg = e.cfg
@@ -258,6 +258,7 @@ priv fn encode_frame(
     for my in 0u64..mb_h {
         let row = my * e.f.mb_w
         analyse_row(mut e, feeds, out, plan.uses, my, qps[row..(row + e.f.mb_w)], look[row..(row + e.f.mb_w)])
+        rows.store(my.to_u32() + 1u32, std.sync.Ordering.Relaxed)
     }
     let recon: Vec<u8> = []
     if keep_recon {
@@ -382,24 +383,64 @@ priv struct Jobs {
     order: [u64]
     look: [LookFrame]
     qps: [Vec<u8>] // per frame and macroblock
+    rows: [std.sync.Atomic<u32>] // macroblock rows done of each frame
     bands: [std.sync.Mutex<Band>] // per frame, macroblock row and piece of it
     ready: [std.sync.Latch]       // likewise
 }
 
-// Take frames in coding order until none is left
-priv fn work(jobs: Jobs, next: std.sync.Atomic<u64>, mut done: Vec<Coded>) {
+// How far ahead of the first frame that nobody has taken yet others may be. Bounds what is kept for that one.
+priv const WINDOW: u64 = 32u64
+
+// Rows a reference should be ahead for a frame to follow it without much waiting
+priv const HEAD_START: u32 = 5u32
+
+// Claims a frame in `taken_yet`, which goes by places in the coding order, and returns its place: of those whose references have been claimed, one that others wait for if its own
+// references are some way ahead, else the one whose references have come furthest. The stream does not depend on it.
+priv fn next_job(jobs: Jobs, taken_yet: std.sync.Mutex<Vec<bool>>) -> Option<u64> {
+    std.sync.Mutex.with<Vec<bool>, Option<u64>>(taken_yet, { mut claimed =>
+        let n = jobs.order.len()
+        let first: u64 = 0u64
+        while first < n && claimed[first] { first += 1u64 }
+        let best: Option<u64> = .None
+        let most: u32 = 0u32
+        for k in first..std.num.min(first + WINDOW, n) {
+            if claimed[k] { continue }
+            let p = jobs.plan[jobs.order[k]]
+            let ahead = if p.idr { std.u32.MAX } else {
+                let a = jobs.rows[p.l0].load(std.sync.Ordering.Relaxed)
+                if p.is_b { std.num.min(a, jobs.rows[p.l1].load(std.sync.Ordering.Relaxed)) } else { a }
+            }
+            if ahead == 0u32 && !p.idr && !(taken(jobs, claimed, p.l0, k) && (!p.is_b || taken(jobs, claimed, p.l1, k))) { continue }
+            let worth = if p.uses > 0u32 && ahead >= HEAD_START { std.u32.MAX } else { ahead }
+            if best.is_none() || worth > most { best = .Some(k); most = worth }
+        }
+        if best is .Some(k) { claimed[k] = true }
+        best
+    })
+}
+
+// Has frame i, which comes before place k in the coding order, been claimed?
+priv fn taken(jobs: Jobs, claimed: Vec<bool>, i: u64, k: u64) -> bool {
+    let at = k
+    while at > 0u64 {
+        at -= 1u64
+        if jobs.order[at] == i { return claimed[at] }
+    }
+    false
+}
+
+// Code frames until none is left
+priv fn work(jobs: Jobs, claimed: std.sync.Mutex<Vec<bool>>, mut done: Vec<Coded>) {
     let e = enc_new(jobs.cfg)
     let each = bands_per_frame(jobs.cfg)
-    loop {
-        let k = next.fetch_add(1u64, std.sync.Ordering.AcqRel)
-        if k >= jobs.yuv.len() { break }
+    while next_job(jobs, claimed) is .Some(k) {
         let i = jobs.order[k]
         let p = jobs.plan[i]
         let at = i * each
         let a = p.l0 * each
         let b = p.l1 * each
         let (bytes, recon) = encode_frame(
-            mut e, jobs.yuv[i].data.view_of(), p, [jobs.plan[p.l0].d0, jobs.plan[p.l1].d0], jobs.qps[i].view_of(), jobs.look[i].mbs.view_of(), jobs.keep_recon
+            mut e, jobs.yuv[i].data.view_of(), p, [jobs.plan[p.l0].d0, jobs.plan[p.l1].d0], jobs.qps[i].view_of(), jobs.look[i].mbs.view_of(), jobs.keep_recon, jobs.rows[i]
             Feeds {
                 a: Feed { bands: jobs.bands[a..(a + each)], ready: jobs.ready[a..(a + each)] }
                 b: Feed { bands: jobs.bands[b..(b + each)], ready: jobs.ready[b..(b + each)] }
@@ -440,6 +481,10 @@ priv fn encode_all(yuv: [bffmpeg.avutil.frame.VideoFrame], cfg: Cfg, keep_recon:
         let passed = tree_passed(look.view_of(), plan, mb_cols(cfg), mb_rows(cfg))
         for i in 0u64..n { qps.push(qp_map(cfg, plan.frames[i], look[i], passed[i].view_of())) }
     }
+    let claimed = std.sync.Mutex.new<Vec<bool>>(Vec.filled<bool>(n, false))
+    defer { let _ = std.sync.Mutex.into_inner(move claimed) }
+    let rows: Vec<std.sync.Atomic<u32>> = []
+    for _ in 0u64..n { rows.push(std.sync.Atomic.new<u32>(0u32)) }
     let bands = Vec.new_linear<std.sync.Mutex<Band>>()
     defer bands.drain_with({ move m => let _ = std.sync.Mutex.into_inner(move m) })
     let ready: Vec<std.sync.Latch> = Vec.with_capacity<std.sync.Latch>(n * bands_per_frame(cfg))
@@ -448,7 +493,7 @@ priv fn encode_all(yuv: [bffmpeg.avutil.frame.VideoFrame], cfg: Cfg, keep_recon:
         ready.push(std.sync.Latch.new(1u64))
     }
     let done: Vec<Coded> = []
-    work(Jobs { yuv: yuv, cfg: cfg, keep_recon: keep_recon, plan: plan.frames.view_of(), order: plan.order.view_of(), look: look.view_of(), qps: qps.view_of(), bands: bands.view_linear(), ready: ready.view_of() }, std.sync.Atomic.new<u64>(0u64), mut done)
+    work(Jobs { yuv: yuv, cfg: cfg, keep_recon: keep_recon, plan: plan.frames.view_of(), order: plan.order.view_of(), look: look.view_of(), qps: qps.view_of(), rows: rows.view_of(), bands: bands.view_linear(), ready: ready.view_of() }, claimed, mut done)
     done
 }
 
@@ -482,6 +527,10 @@ priv fn encode_all_par(yuv: [bffmpeg.avutil.frame.VideoFrame], cfg: Cfg) -> Vec<
         let passed = tree_passed(look.view_of(), plan, mb_cols(cfg), mb_rows(cfg))
         std.tasks.par_for_chunks_mut<Vec<u8>>(mut qps.items.slice_mut(0u64, n), 1u64, { i, mut slot => slot[0] = qp_map(cfg, plan.frames[i], look[i], passed[i].view_of()) })
     }
+    let claimed = std.sync.Mutex.new<Vec<bool>>(Vec.filled<bool>(n, false))
+    defer { let _ = std.sync.Mutex.into_inner(move claimed) }
+    let rows: Vec<std.sync.Atomic<u32>> = []
+    for _ in 0u64..n { rows.push(std.sync.Atomic.new<u32>(0u32)) }
     let bands = Vec.new_linear<std.sync.Mutex<Band>>()
     defer bands.drain_with({ move m => let _ = std.sync.Mutex.into_inner(move m) })
     let ready: Vec<std.sync.Latch> = Vec.with_capacity<std.sync.Latch>(n * bands_per_frame(cfg))
@@ -491,9 +540,8 @@ priv fn encode_all_par(yuv: [bffmpeg.avutil.frame.VideoFrame], cfg: Cfg) -> Vec<
     }
     let parts: Vec<Vec<Coded>> = []
     for _ in 0u64..workers { parts.push([]) }
-    let next = std.sync.Atomic.new<u64>(0u64)
-    let jobs = Jobs { yuv: yuv, cfg: cfg, keep_recon: false, plan: plan.frames.view_of(), order: plan.order.view_of(), look: look.view_of(), qps: qps.view_of(), bands: bands.view_linear(), ready: ready.view_of() }
-    std.tasks.par_for_chunks_mut<Vec<Coded>>(mut parts.items.slice_mut(0u64, workers), 1u64, { _, mut slot => work(jobs, next, mut slot[0]) })
+    let jobs = Jobs { yuv: yuv, cfg: cfg, keep_recon: false, plan: plan.frames.view_of(), order: plan.order.view_of(), look: look.view_of(), qps: qps.view_of(), rows: rows.view_of(), bands: bands.view_linear(), ready: ready.view_of() }
+    std.tasks.par_for_chunks_mut<Vec<Coded>>(mut parts.items.slice_mut(0u64, workers), 1u64, { _, mut slot => work(jobs, claimed, mut slot[0]) })
     let place = Vec.filled<u64>(n, 0u64)
     for k in 0u64..n { place[plan.order[k]] = k }
     let all: Vec<Coded> = Vec.with_capacity<Coded>(n)
