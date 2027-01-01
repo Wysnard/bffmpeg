@@ -29,17 +29,17 @@ priv fn to_pixels(v: simd<i16, 16>) -> simd<u8, 16> {
     ])
 }
 
-// (a - 5 b + 20 c + 512) >> 10 of eight lanes, each a sum of two filtered samples
+// (a - 5 b + 20 c + 512) >> 10 of sums of two filtered samples. The detour by quarters stays within 16 bits and gives the same.
 @inline(always)
 @overflow(wrap)
-priv fn centre_half(a: simd<i16, 8>, b: simd<i16, 8>, c: simd<i16, 8>) -> [i32; 8] {
-    std.simd.i32x8.to_array((std.simd.i32x8.widen_i16(a) - std.simd.i32x8.widen_i16(b) * std.simd.i32x8.splat(5i32) + std.simd.i32x8.widen_i16(c) * std.simd.i32x8.splat(20i32)
-        + std.simd.i32x8.splat(512i32)) >> std.simd.i32x8.splat(10i32))
+priv fn centre_half(a: simd<i16, 16>, b: simd<i16, 16>, c: simd<i16, 16>) -> simd<i16, 16> {
+    let two = std.simd.i16x16.splat(2i16)
+    ((((((a - b) >> two) - b + c) >> two) + c + std.simd.i16x16.splat(32i16)) >> std.simd.i16x16.splat(6i16))
 }
 
 @inline(always)
 @overflow(wrap)
-priv fn sum8(a: [i16], at: u64, bt: u64) -> simd<i16, 8> { std.simd.i16x8.load_slice(a, at) + std.simd.i16x8.load_slice(a, bt) }
+priv fn sum16x(a: [i16], at: u64, bt: u64) -> simd<i16, 16> { std.simd.i16x16.load_slice(a, at) + std.simd.i16x16.load_slice(a, bt) }
 
 // Fill the half samples of planes 1..3 from plane 0, in lines `from` .. `to` and columns x0 .. x1 (at least 16) of the
 // extended picture. The samples two before to three after must be there.
@@ -64,12 +64,7 @@ priv fn build_hpel(mut r: RefPic, from: u64, to: u64, x0: u64, x1: u64) {
             let s = r.y.view_of()
             let at = o + i
             let across = tap6_lanes(load_i16(s, at - 2u64), load_i16(s, at - 1u64), load_i16(s, at), load_i16(s, at + 1u64), load_i16(s, at + 2u64), load_i16(s, at + 3u64))
-            let p = centre_half(sum8(t, i, i + 5u64), sum8(t, i + 1u64, i + 4u64), sum8(t, i + 2u64, i + 3u64))
-            let q = centre_half(sum8(t, i + 8u64, i + 13u64), sum8(t, i + 9u64, i + 12u64), sum8(t, i + 10u64, i + 11u64))
-            let c = std.simd.i16x16.from_array([
-                p[0].to_i16(), p[1].to_i16(), p[2].to_i16(), p[3].to_i16(), p[4].to_i16(), p[5].to_i16(), p[6].to_i16(), p[7].to_i16(),
-                q[0].to_i16(), q[1].to_i16(), q[2].to_i16(), q[3].to_i16(), q[4].to_i16(), q[5].to_i16(), q[6].to_i16(), q[7].to_i16(),
-            ])
+            let c = centre_half(sum16x(t, i, i + 5u64), sum16x(t, i + 1u64, i + 4u64), sum16x(t, i + 2u64, i + 3u64))
             let down = to_pixels((std.simd.i16x16.load_slice(t, i + 2u64) + half) >> sh)
             std.simd.u8x16.store_slice(to_pixels((across + half) >> sh), mut r.y, r.yp + at)
             std.simd.u8x16.store_slice(down, mut r.y, 2u64 * r.yp + at)
@@ -359,6 +354,7 @@ priv fn motion_search(mut e: Enc, feeds: Feeds, side: u64, mx: u64, my: u64, ox:
     let lam = LAMBDA16[qp.to_u64()]
     let range = mv_range(e, x, y, w, h)
 
+    if w != 16u64 || h != 16u64 { return refine_part(mut e, feeds, side, p, range, pmv, cands, lam) }
     let mv = (0i32, 0i32)
     let best = whole_cost(mut e, feeds, side, p, mv, pmv, lam)
     for i in 0u64..=cands.len() {
@@ -399,11 +395,36 @@ priv fn motion_search(mut e: Enc, feeds: Feeds, side: u64, mx: u64, my: u64, ox:
         let s = sub_cost(mut e, feeds, side, p, pmv, pmv, lam)
         if s < best { best = s; mv = pmv }
     }
+    diamond(mut e, feeds, side, p, range, pmv, Motion { mv: mv, cost: best }, 2i32, 3u64, lam)
+}
+
+// Of a partition, whose search starts from vectors found for larger or neighbouring blocks: take the best of them as they
+// are, which the memo mostly knows, and look around it.
+priv fn refine_part(mut e: Enc, feeds: Feeds, side: u64, p: Part, range: MvRange, pmv: (i32, i32), cands: [(i32, i32)], lam: i32) -> Motion {
+    let m = Motion { mv: (0i32, 0i32), cost: sub_cost(mut e, feeds, side, p, (0i32, 0i32), pmv, lam) }
+    for i in 0u64..=cands.len() {
+        let c = if i == 0u64 { pmv } else { cands[i - 1u64] }
+        if (c.0 == m.mv.0 && c.1 == m.mv.1) || !mv_ok(range, c) { continue }
+        let s = sub_cost(mut e, feeds, side, p, c, pmv, lam)
+        if s < m.cost { m = Motion { mv: c, cost: s } }
+    }
+    diamond(mut e, feeds, side, p, range, pmv, m, PART_STEP, PART_ROUNDS, lam)
+}
+
+priv const PART_STEP: i32 = 2i32
+priv const PART_ROUNDS: u64 = 2u64
+
+// Improve a vector by steps of `first` quarter samples and then single ones, in at most `rounds` rounds each
+@inline(always)
+priv fn diamond(mut e: Enc, feeds: Feeds, side: u64, p: Part, range: MvRange, pmv: (i32, i32), from: Motion, first: i32, rounds: u64, lam: i32) -> Motion {
+    let mv = from.mv
+    let best = from.cost
     let dx: [i32; 4] = [-1i32, 1i32, 0i32, 0i32]
     let dy: [i32; 4] = [0i32, 0i32, -1i32, 1i32]
     for step in [2i32, 1i32] {
+        if step > first { continue }
         let back: u64 = 4u64 // the direction that would undo the last move
-        for _ in 0u64..3u64 {
+        for _ in 0u64..rounds {
             let c1 = mv
             let skip = back
             for i in 0u64..4u64 {

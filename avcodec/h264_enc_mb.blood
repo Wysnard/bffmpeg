@@ -146,10 +146,11 @@ priv fn add_residual(coef: [i16], co: u64, qp: i32, dc_given: bool, dc: i32, mut
 priv fn clear_levels(mut coef: [i16], at: u64, n: u64) { std.slice.fill<i16>(mut coef[at..(at + n)], 0i16) }
 
 // Inter luma: b.y holds the prediction on entry and the reconstruction on return. Sets the luma bits of cbp.
-// A 4x4 block, then an 8x8 block, keeps its levels only when the distortion they remove is worth their bits.
+// Returns about the bits of its levels. A 4x4 block, then an 8x8 block, keeps its levels only when the distortion they remove is worth their bits.
 @overflow(wrap)
-priv fn code_luma_inter(r: Rate, f: FrameRec, mut b: MbBuf, fenc: [u8], mx: u64, my: u64, qp: i32, trellis: bool) {
+priv fn code_luma_inter(r: Rate, f: FrameRec, mut b: MbBuf, fenc: [u8], mx: u64, my: u64, qp: i32, trellis: bool) -> i32 {
     let cbp: u8 = 0u8
+    let bits: i32 = 0i32 // of the blocks kept
     b.nz = [0u8; 24]
     let pred: [u8; 552] = [0u8; 552]
     let _ = std.slice.copy_bytes(mut pred, b.y.view_of())
@@ -194,12 +195,14 @@ priv fn code_luma_inter(r: Rate, f: FrameRec, mut b: MbBuf, fenc: [u8], mx: u64,
         }
         if gain8 > rate_cost(bits8, qp) {
             cbp = cbp | (1u8 << g.to_u8())
+            bits += bits8
         } else {
             copy8x8(pred, po8, mut b.y.items.slice_mut(0u64, YS * 17u64), po8, YS)
             for k in 0u64..4u64 { b.nz[g * 4u64 + k] = 0u8 }
         }
     }
     b.cbp = (b.cbp & 0xf0u8) | cbp
+    bits
 }
 
 // Intra16x16 luma, same contract
@@ -298,8 +301,8 @@ priv fn recon_chroma(pred: [u8], mut rec: [u8], cqp: i32, coef: [i16], dc_at: u6
 }
 
 // Both chroma planes: prediction in, reconstruction out. Sets the chroma bits of cbp, coding AC levels,
-// DC only or nothing, whichever has the lowest cost.
-priv fn code_chroma(rate: Rate, f: FrameRec, mut b: MbBuf, fenc: [u8], mx: u64, my: u64, qp: i32, is_intra: bool) {
+// DC only or nothing, whichever has the lowest cost. Returns about the bits of its levels.
+priv fn code_chroma(rate: Rate, f: FrameRec, mut b: MbBuf, fenc: [u8], mx: u64, my: u64, qp: i32, is_intra: bool) -> i32 {
     let cqp = bffmpeg.avcodec.h264.CHROMA_QP_TAB[qp.to_u64()]
     let weight = CHROMA_WEIGHT[std.num.max(qp - cqp, 0i32).to_u64()]
     let (nu, du) = quant_chroma(rate, weight, b.u.view_of(), fenc, SRC_U, cqp, is_intra, mut b.coef.items.slice_mut(0u64, MB_COEFS), COEF_CDC, COEF_CAC)
@@ -311,7 +314,8 @@ priv fn code_chroma(rate: Rate, f: FrameRec, mut b: MbBuf, fenc: [u8], mx: u64, 
         if (nu[k] | nv[k]) != 0u8 { r = 2u8 }
     }
     b.cbp = b.cbp & 15u8
-    if r == 0u8 { return }
+    if r == 0u8 { return 0i32 }
+    let bits: i32 = 0i32 // of the choice
     let pu: [u8; 160] = [0u8; 160]
     let pv: [u8; 160] = [0u8; 160]
     let _ = std.slice.copy_bytes(mut pu, b.u.view_of())
@@ -323,8 +327,9 @@ priv fn code_chroma(rate: Rate, f: FrameRec, mut b: MbBuf, fenc: [u8], mx: u64, 
         b.cbp = (b.cbp & 15u8) | (t << 4u8)
         recon_chroma(pu, mut b.u.items.slice_mut(0u64, CHROMA_BUF), cqp, b.coef.view_of(), COEF_CDC, COEF_CAC, t == 2u8)
         recon_chroma(pv, mut b.v.items.slice_mut(0u64, CHROMA_BUF), cqp, b.coef.view_of(), COEF_CDC + 4u64, COEF_CAC + 64u64, t == 2u8)
-        let j = chroma_ssd(fenc, b) + rate_cost(chroma_bits(rate, f, b, mx, my, is_intra), qp)
-        if j < best { best = j; choice = t }
+        let cost = chroma_bits(rate, f, b, mx, my, is_intra)
+        let j = chroma_ssd(fenc, b) + rate_cost(cost, qp)
+        if j < best { best = j; choice = t; bits = cost }
     }
     if choice != r {
         if choice == 0u8 {
@@ -337,6 +342,7 @@ priv fn code_chroma(rate: Rate, f: FrameRec, mut b: MbBuf, fenc: [u8], mx: u64, 
     }
     if choice != 2u8 { for k in 16u64..24u64 { b.nz[k] = 0u8 } }
     b.cbp = (b.cbp & 15u8) | (choice << 4u8)
+    bits
 }
 
 // ---- Intra ----
@@ -402,7 +408,7 @@ priv fn code_i16(mut e: Enc, mx: u64, my: u64, qp: i32) -> i32 {
     e.cur.t8 = false
     choose_chroma(mut e, mx, my, qp)
     code_luma_i16(Rate { cabac: e.cfg.cabac, state: e.cabac.state, flags: e.flags.t, dc: e.sc.dc.view_of() }, mut e.cur, e.fenc.view_of(), qp)
-    code_chroma(Rate { cabac: e.cfg.cabac, state: e.cabac.state, flags: e.flags.t, dc: e.sc.dc.view_of() }, e.f, mut e.cur, e.fenc.view_of(), mx, my, qp, true)
+    let _ = code_chroma(Rate { cabac: e.cfg.cabac, state: e.cabac.state, flags: e.flags.t, dc: e.sc.dc.view_of() }, e.f, mut e.cur, e.fenc.view_of(), mx, my, qp, true)
     let dist = mb_ssd(e.fenc.view_of(), e.cur)
     let bits = if e.cfg.cabac {
         record_intra(mut e, mx, my, MB_I16, qp)
@@ -815,8 +821,9 @@ priv fn same_motion(a: PartMotion, b: PartMotion) -> bool {
 priv fn code_residual(mut e: Enc, mx: u64, my: u64, qp: i32, trellis: bool) {
     e.cur.t8 = false
     e.cur.level_bits = -1i32
-    code_luma_inter(Rate { cabac: e.cfg.cabac, state: e.cabac.state, flags: e.flags.t, dc: e.sc.dc.view_of() }, e.f, mut e.cur, e.fenc.view_of(), mx, my, qp, trellis && e.cfg.cabac)
-    code_chroma(Rate { cabac: e.cfg.cabac, state: e.cabac.state, flags: e.flags.t, dc: e.sc.dc.view_of() }, e.f, mut e.cur, e.fenc.view_of(), mx, my, qp, false)
+    let luma = code_luma_inter(Rate { cabac: e.cfg.cabac, state: e.cabac.state, flags: e.flags.t, dc: e.sc.dc.view_of() }, e.f, mut e.cur, e.fenc.view_of(), mx, my, qp, trellis && e.cfg.cabac)
+    let chroma = code_chroma(Rate { cabac: e.cfg.cabac, state: e.cabac.state, flags: e.flags.t, dc: e.sc.dc.view_of() }, e.f, mut e.cur, e.fenc.view_of(), mx, my, qp, false)
+    if e.cfg.cabac { e.cur.level_bits = 256i32 + luma + chroma }
 }
 
 // Try the macroblock with this motion, and keep it in e.best if it costs less than what is there. How it is split
@@ -846,6 +853,15 @@ priv fn try_inter(mut e: Enc, mx: u64, my: u64, t: u8, m: PartMotion, qp: i32) {
     let _ = consider(mut e, t, j)
 }
 
+// Once the best inter type is known, choose its transform and levels with care
+priv fn settle_transform(mut e: Enc, mx: u64, my: u64, qp: i32) {
+    let plain = e.best_j
+    try_inter8(mut e, mx, my, qp)
+    // Care gains a few percent at most
+    if e.best.t8 && plain - e.best_j > plain / 16i32 { return }
+    refine_inter(mut e, mx, my, qp)
+}
+
 // Once the best inter type is known, choose its levels with more care
 priv fn refine_inter(mut e: Enc, mx: u64, my: u64, qp: i32) {
     if !e.cfg.cabac || e.best_type == MB_P_SKIP || e.best_type >= MB_I16 || (e.best.cbp & 15u8) == 0u8 { return }
@@ -855,7 +871,7 @@ priv fn refine_inter(mut e: Enc, mx: u64, my: u64, qp: i32) {
     copy_block(e.best.u.view_of(), CO, CS, mut e.cur.u.items.slice_mut(0u64, CHROMA_BUF), CO, CS, 8u64, 8u64)
     copy_block(e.best.v.view_of(), CO, CS, mut e.cur.v.items.slice_mut(0u64, CHROMA_BUF), CO, CS, 8u64, 8u64)
     e.cur.t8 = false
-    code_luma_inter(Rate { cabac: true, state: e.cabac.state, flags: e.flags.t, dc: e.sc.dc.view_of() }, e.f, mut e.cur, e.fenc.view_of(), mx, my, qp, true)
+    let _ = code_luma_inter(Rate { cabac: true, state: e.cabac.state, flags: e.flags.t, dc: e.sc.dc.view_of() }, e.f, mut e.cur, e.fenc.view_of(), mx, my, qp, true)
     take_chroma(mut e, (e.cur.cbp & 15u8))
     e.cur.level_bits = -1i32
     let j = inter_cost(mut e, mx, my, t, m, qp)
@@ -920,11 +936,10 @@ priv fn inter_mb(mut e: Enc, feeds: Feeds, look: LookMb, mx: u64, my: u64, qp: i
     let low = std.num.min(std.num.min(m16.cost, m8.cost), std.num.min(m16x8.cost, m8x16.cost))
     let trial = [(MB_P16, m16), (MB_P16X8, m16x8), (MB_P8X16, m8x16), (MB_P8X8, m8)]
     for (t, m) in trial {
-        if m.cost > low + low / 16i32 || (!halves && (t == MB_P16X8 || t == MB_P8X16)) { continue }
+        if m.cost > low + low / 48i32 || (!halves && (t == MB_P16X8 || t == MB_P8X16)) { continue }
         try_inter(mut e, mx, my, t, m, qp)
     }
-    refine_inter(mut e, mx, my, qp)
-    try_inter8(mut e, mx, my, qp)
+    settle_transform(mut e, mx, my, qp)
 
     // Intra when its prediction is in the running at all, then on the full cost
     load_borders(e, mut e.cur, mx, my)

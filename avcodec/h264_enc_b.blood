@@ -113,10 +113,14 @@ priv fn reach_motion(mut e: Enc, feeds: Feeds, mx: u64, my: u64, m: PartMotion) 
     true
 }
 
+// Do all four quadrants have the same motion?
+priv fn is_whole(m: PartMotion) -> bool {
+    for q in 1u64..4u64 { if m.from[q] != m.from[0] || m.mv[q].0 != m.mv[0].0 || m.mv[q].1 != m.mv[0].1 || m.mv1[q].0 != m.mv1[0].0 || m.mv1[q].1 != m.mv1[0].1 { return false } }
+    true
+}
+
 priv fn predict_quads(mut e: Enc, mx: u64, my: u64, m: PartMotion) {
-    let whole = true
-    for q in 1u64..4u64 { if m.from[q] != m.from[0] || m.mv[q].0 != m.mv[0].0 || m.mv[q].1 != m.mv[0].1 || m.mv1[q].0 != m.mv1[0].0 || m.mv1[q].1 != m.mv1[0].1 { whole = false } }
-    if whole {
+    if is_whole(m) {
         predict_part(mut e, mx, my, 0u64, 0u64, 16u64, 16u64, m.from[0], m.mv[0], m.mv1[0])
         return
     }
@@ -213,11 +217,10 @@ priv fn bidir_mb(mut e: Enc, feeds: Feeds, look: LookMb, mx: u64, my: u64, qp: i
     let low = std.num.min(std.num.min(m16.cost, m8.cost), std.num.min(m16x8.cost, m8x16.cost))
     let trial = [(MB_P16, m16), (MB_P16X8, m16x8), (MB_P8X16, m8x16), (MB_P8X8, m8)]
     for (t, m) in trial {
-        if m.cost > low + low / 16i32 || (!halves && (t == MB_P16X8 || t == MB_P8X16)) { continue }
+        if m.cost > low + low / 48i32 || (!halves && (t == MB_P16X8 || t == MB_P8X16)) { continue }
         try_inter(mut e, mx, my, t, m, qp)
     }
-    refine_inter(mut e, mx, my, qp)
-    try_inter8(mut e, mx, my, qp)
+    settle_transform(mut e, mx, my, qp)
 
     load_borders(e, mut e.cur, mx, my)
     let icost = choose_i16(mut e, mx, my, qp)
