@@ -193,7 +193,7 @@ priv fn bidir_mb(mut e: Enc, feeds: Feeds, look: LookMb, mx: u64, my: u64, qp: i
         predict_quads(mut e, mx, my, direct)
         e.best_j = mb_ssd(e.fenc.view_of(), e.cur) + rate_cost(skip_bits(rate_of(e), e.f, mx, my), qp)
         e.cur.m = direct
-        code_residual(mut e, mx, my, qp)
+        code_residual(mut e, mx, my, qp, false)
         if e.cur.cbp == 0u8 {
             commit_direct_skip(mut e, mx, my, direct, qp)
             return
@@ -205,16 +205,18 @@ priv fn bidir_mb(mut e: Enc, feeds: Feeds, look: LookMb, mx: u64, my: u64, qp: i
     let near1 = search_candidates(e, 1u64, mx, my, direct.mv1[0], look.mv1)
     let m16 = search_bidir(mut e, feeds, mx, my, MB_P16, near0, near1, direct, false, qp)
     let m8 = search_bidir(mut e, feeds, mx, my, MB_P8X8, [m16.mv[0], near0[1], near0[2]], [m16.mv1[0], near1[1], near1[2]], direct, direct_ok, qp)
+    let halves = worth_halves(m16, m8)
     let split0 = [m16.mv[0], m8.mv[0], m8.mv[1], m8.mv[2], m8.mv[3]]
     let split1 = [m16.mv1[0], m8.mv1[0], m8.mv1[1], m8.mv1[2], m8.mv1[3]]
-    let m16x8 = search_bidir(mut e, feeds, mx, my, MB_P16X8, split0, split1, direct, false, qp)
-    let m8x16 = search_bidir(mut e, feeds, mx, my, MB_P8X16, split0, split1, direct, false, qp)
+    let m16x8 = if halves { search_bidir(mut e, feeds, mx, my, MB_P16X8, split0, split1, direct, false, qp) } else { m16 }
+    let m8x16 = if halves { search_bidir(mut e, feeds, mx, my, MB_P8X16, split0, split1, direct, false, qp) } else { m16 }
     let low = std.num.min(std.num.min(m16.cost, m8.cost), std.num.min(m16x8.cost, m8x16.cost))
     let trial = [(MB_P16, m16), (MB_P16X8, m16x8), (MB_P8X16, m8x16), (MB_P8X8, m8)]
     for (t, m) in trial {
-        if m.cost > low + low / 16i32 { continue }
+        if m.cost > low + low / 16i32 || (!halves && (t == MB_P16X8 || t == MB_P8X16)) { continue }
         try_inter(mut e, mx, my, t, m, qp)
     }
+    refine_inter(mut e, mx, my, qp)
     try_inter8(mut e, mx, my, qp)
 
     load_borders(e, mut e.cur, mx, my)

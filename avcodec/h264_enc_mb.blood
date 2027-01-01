@@ -148,7 +148,7 @@ priv fn clear_levels(mut coef: [i16], at: u64, n: u64) { std.slice.fill<i16>(mut
 // Inter luma: b.y holds the prediction on entry and the reconstruction on return. Sets the luma bits of cbp.
 // A 4x4 block, then an 8x8 block, keeps its levels only when the distortion they remove is worth their bits.
 @overflow(wrap)
-priv fn code_luma_inter(r: Rate, f: FrameRec, mut b: MbBuf, fenc: [u8], mx: u64, my: u64, qp: i32) {
+priv fn code_luma_inter(r: Rate, f: FrameRec, mut b: MbBuf, fenc: [u8], mx: u64, my: u64, qp: i32, trellis: bool) {
     let cbp: u8 = 0u8
     b.nz = [0u8; 24]
     let pred: [u8; 552] = [0u8; 552]
@@ -171,7 +171,7 @@ priv fn code_luma_inter(r: Rate, f: FrameRec, mut b: MbBuf, fenc: [u8], mx: u64,
             let l = quad_block(levels, i)
             let scan = to_zigzag(l)
             let map = nonzero(scan)
-            if r.cabac && map != 0u32 {
+            if trellis && map != 0u32 {
                 scan = trellis_block(r.state, bffmpeg.avcodec.h264_enc_cabac.CAT_LUMA, quad_block(dct, i), qp, 0u64, near_inc(near, false), BIT_WEIGHT)
                 l = from_zigzag(scan)
                 map = nonzero(scan)
@@ -586,7 +586,7 @@ priv fn share_chroma(mut e: Enc, mx: u64, my: u64) {
     load_borders(e, mut e.cur, mx, my)
     copy_block(e.best.u.view_of(), CO, CS, mut e.cur.u.items.slice_mut(0u64, CHROMA_BUF), CO, CS, 8u64, 8u64)
     copy_block(e.best.v.view_of(), CO, CS, mut e.cur.v.items.slice_mut(0u64, CHROMA_BUF), CO, CS, 8u64, 8u64)
-    take_chroma(mut e)
+    take_chroma(mut e, 0u8)
 }
 
 // Write the winning candidate, of intra type, to the picture
@@ -710,6 +710,10 @@ priv fn spanned(e: Enc, side: u64, m: u64) -> (i32, i32) {
     (v.0.to_i32() * d / over, v.1.to_i32() * d / over)
 }
 
+// Where quarters do clearly worse than the whole macroblock, two halves will not do better
+@inline(always)
+priv fn worth_halves(whole: PartMotion, quarters: PartMotion) -> bool { quarters.cost < whole.cost + whole.cost / 32i32 }
+
 // Bits of mb_skip_flag for a skipped macroblock; next to nothing in a CAVLC skip run
 priv fn skip_bits(r: Rate, f: FrameRec, mx: u64, my: u64) -> i32 {
     if !r.cabac { return 0i32 }
@@ -807,11 +811,11 @@ priv fn same_motion(a: PartMotion, b: PartMotion) -> bool {
     true
 }
 
-// Code the residual of the inter prediction in e.cur
-priv fn code_residual(mut e: Enc, mx: u64, my: u64, qp: i32) {
+// Code the residual of the inter prediction in e.cur. `trellis` takes more time over the luma levels.
+priv fn code_residual(mut e: Enc, mx: u64, my: u64, qp: i32, trellis: bool) {
     e.cur.t8 = false
     e.cur.level_bits = -1i32
-    code_luma_inter(Rate { cabac: e.cfg.cabac, state: e.cabac.state, flags: e.flags.t, dc: e.sc.dc.view_of() }, e.f, mut e.cur, e.fenc.view_of(), mx, my, qp)
+    code_luma_inter(Rate { cabac: e.cfg.cabac, state: e.cabac.state, flags: e.flags.t, dc: e.sc.dc.view_of() }, e.f, mut e.cur, e.fenc.view_of(), mx, my, qp, trellis && e.cfg.cabac)
     code_chroma(Rate { cabac: e.cfg.cabac, state: e.cabac.state, flags: e.flags.t, dc: e.sc.dc.view_of() }, e.f, mut e.cur, e.fenc.view_of(), mx, my, qp, false)
 }
 
@@ -836,8 +840,24 @@ priv fn try_inter(mut e: Enc, mx: u64, my: u64, t: u8, m: PartMotion, qp: i32) {
             predict_part(mut e, mx, my, (q & 1u64) * 8u64, (q >> 1u64) * 8u64, w, h, m.from[q], m.mv[q], m.mv1[q])
         }
         e.cur.m = m
-        code_residual(mut e, mx, my, qp)
+        code_residual(mut e, mx, my, qp, false)
     }
+    let j = inter_cost(mut e, mx, my, t, m, qp)
+    let _ = consider(mut e, t, j)
+}
+
+// Once the best inter type is known, choose its levels with more care
+priv fn refine_inter(mut e: Enc, mx: u64, my: u64, qp: i32) {
+    if !e.cfg.cabac || e.best_type == MB_P_SKIP || e.best_type >= MB_I16 || (e.best.cbp & 15u8) == 0u8 { return }
+    let t = e.best_type
+    let m = e.best.m
+    predict_quads(mut e, mx, my, m)
+    copy_block(e.best.u.view_of(), CO, CS, mut e.cur.u.items.slice_mut(0u64, CHROMA_BUF), CO, CS, 8u64, 8u64)
+    copy_block(e.best.v.view_of(), CO, CS, mut e.cur.v.items.slice_mut(0u64, CHROMA_BUF), CO, CS, 8u64, 8u64)
+    e.cur.t8 = false
+    code_luma_inter(Rate { cabac: true, state: e.cabac.state, flags: e.flags.t, dc: e.sc.dc.view_of() }, e.f, mut e.cur, e.fenc.view_of(), mx, my, qp, true)
+    take_chroma(mut e, (e.cur.cbp & 15u8))
+    e.cur.level_bits = -1i32
     let j = inter_cost(mut e, mx, my, t, m, qp)
     let _ = consider(mut e, t, j)
 }
@@ -882,7 +902,7 @@ priv fn inter_mb(mut e: Enc, feeds: Feeds, look: LookMb, mx: u64, my: u64, qp: i
         predict_inter(mut e, mx, my, 0u64, 0u64, 16u64, 16u64, smv)
         e.best_j = mb_ssd(e.fenc.view_of(), e.cur) + rate_cost(skip_bits(rate_of(e), e.f, mx, my), qp)
         e.cur.m = whole_motion(smv)
-        code_residual(mut e, mx, my, qp)
+        code_residual(mut e, mx, my, qp, false)
         if e.cur.cbp == 0u8 {
             commit_skip(mut e, mx, my, smv, qp)
             return
@@ -893,15 +913,17 @@ priv fn inter_mb(mut e: Enc, feeds: Feeds, look: LookMb, mx: u64, my: u64, qp: i
     let near = search_candidates(e, 0u64, mx, my, smv, look.mv)
     let m16 = search_parts(mut e, feeds, mx, my, MB_P16, near, qp)
     let m8 = search_parts(mut e, feeds, mx, my, MB_P8X8, [m16.mv[0], smv, near[1], near[2]], qp)
+    let halves = worth_halves(m16, m8)
     let split = [m16.mv[0], m8.mv[0], m8.mv[1], m8.mv[2], m8.mv[3]]
-    let m16x8 = search_parts(mut e, feeds, mx, my, MB_P16X8, split, qp)
-    let m8x16 = search_parts(mut e, feeds, mx, my, MB_P8X16, split, qp)
+    let m16x8 = if halves { search_parts(mut e, feeds, mx, my, MB_P16X8, split, qp) } else { m16 }
+    let m8x16 = if halves { search_parts(mut e, feeds, mx, my, MB_P8X16, split, qp) } else { m16 }
     let low = std.num.min(std.num.min(m16.cost, m8.cost), std.num.min(m16x8.cost, m8x16.cost))
     let trial = [(MB_P16, m16), (MB_P16X8, m16x8), (MB_P8X16, m8x16), (MB_P8X8, m8)]
     for (t, m) in trial {
-        if m.cost > low + low / 16i32 { continue }
+        if m.cost > low + low / 16i32 || (!halves && (t == MB_P16X8 || t == MB_P8X16)) { continue }
         try_inter(mut e, mx, my, t, m, qp)
     }
+    refine_inter(mut e, mx, my, qp)
     try_inter8(mut e, mx, my, qp)
 
     // Intra when its prediction is in the running at all, then on the full cost

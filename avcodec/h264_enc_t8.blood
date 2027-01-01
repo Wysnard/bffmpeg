@@ -221,7 +221,7 @@ priv fn try_inter8(mut e: Enc, mx: u64, my: u64, qp: i32) {
     predict_quads(mut e, mx, my, m)
     copy_block(e.best.u.view_of(), CO, CS, mut e.cur.u.items.slice_mut(0u64, CHROMA_BUF), CO, CS, 8u64, 8u64)
     copy_block(e.best.v.view_of(), CO, CS, mut e.cur.v.items.slice_mut(0u64, CHROMA_BUF), CO, CS, 8u64, 8u64)
-    take_chroma(mut e)
+    take_chroma(mut e, 0u8)
     e.cur.level_bits = -1i32
     code_luma_inter8(Rate { cabac: true, state: e.cabac.state, flags: e.flags.t, dc: e.sc.dc.view_of() }, mut e.cur, e.fenc.view_of(), qp)
     if (e.cur.cbp & 15u8) == 0u8 { return }
@@ -230,12 +230,12 @@ priv fn try_inter8(mut e: Enc, mx: u64, my: u64, qp: i32) {
     let _ = consider(mut e, t, j)
 }
 
-// Chroma levels and modes from e.best to e.cur
-priv fn take_chroma(mut e: Enc) {
+// Chroma levels and modes from e.best to e.cur, whose coded_block_pattern has `luma` besides
+priv fn take_chroma(mut e: Enc, luma: u8) {
     for i in COEF_CDC..MB_COEFS { e.cur.coef[i] = e.best.coef[i] }
     for k in 16u64..24u64 { e.cur.nz[k] = e.best.nz[k] }
     e.cur.chroma_mode = e.best.chroma_mode
-    e.cur.cbp = e.best.cbp
+    e.cur.cbp = (e.best.cbp & 0xf0u8) | luma
 }
 
 // ---- Intra8x8 ----
