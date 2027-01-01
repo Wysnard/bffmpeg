@@ -16,6 +16,7 @@ namespace bffmpeg.avcodec.h264_enc
 //   mb_qp        luma QP of the macroblock (a macroblock with no residual still holds the QP the filter must use).
 //   cbp          coded_block_pattern: bits 0..3 luma 8x8 blocks, bits 4..5 chroma (0 none, 1 DC, 2 DC + AC).
 //                For MB_I16 the luma bits are 0 or 15 (AC present).
+//   t8           1 if the luma is transformed in 8x8 blocks; an MB_I4 is then Intra8x8, its modes repeated over each block.
 //   i16_mode     Intra16x16PredMode 0..3 (MB_I16).
 //   chroma_mode  intra_chroma_pred_mode 0..3 (all intra types but PCM).
 // Per 4x4 luma block, raster over the whole picture, index by * (mb_w * 4) + bx:
@@ -25,11 +26,12 @@ namespace bffmpeg.avcodec.h264_enc
 //                one picture a side, so this names the picture, as the deblocking filter wants it.
 //   mvx, mvy     motion vector in quarter samples, repeated over the partition; 0 for intra.
 //   mvdx, mvdy   the coded mvd of the partition holding the block, repeated likewise; 0 for skip and intra.
-//   nz_y         number of non-zero levels in the block (for MB_I16 the AC levels only, 16 for PCM).
+//   nz_y         number of non-zero levels in the block (or 1 throughout an 8x8 block with any; for MB_I16 the AC levels only, 16 for PCM).
 // Per 4x4 chroma block, raster, index by * (mb_w * 2) + bx:
 //   nz_u, nz_v   number of non-zero AC levels.
 // Levels, MB_COEFS i16 per macroblock from mbi * MB_COEFS, all in zig-zag order, luma blocks in blkIdx order:
 //   [0, 256)     16 luma blocks x 16 (for MB_I16 position 0 of each is 0)
+//                or, if t8, 4 luma blocks x 64
 //   [256, 272)   Intra16x16 DC
 //   [272, 276)   Cb DC   [276, 280) Cr DC
 //   [280, 344)   4 Cb blocks x 16, position 0 unused   [344, 408) 4 Cr blocks x 16
@@ -87,10 +89,12 @@ pub struct FrameRec {
     pub mb_h: u64
     pub is_idr: bool
     pub is_b: bool
+    pub high: bool // transform_8x8_mode_flag
     pub qp: i32 // slice QP
     pub mb_type: Vec<u8>
     pub mb_qp: Vec<u8>
     pub cbp: Vec<u8>
+    pub t8: Vec<u8>
     pub i16_mode: Vec<u8>
     pub chroma_mode: Vec<u8>
     pub i4_mode: Vec<u8>
@@ -141,6 +145,7 @@ pub struct MbBuf {
     pub chroma_mode: u8
     pub i4_mode: [u8; 16] // blkIdx order
     pub m: PartMotion // `cost` unused
+    pub t8: bool
     pub level_bits: i32 // what mb_qp_delta and the levels take by count_mb, -1 before it is known
 }
 
@@ -165,7 +170,7 @@ pub struct Cfg {
     pub fps_den: u32
     pub cabac: bool // Main profile with CABAC, else Baseline with CAVLC
     pub max_gop: u64 // frames from one IDR picture to the next at most
-    pub reorder: bool // B slices, and frames in an order of their own; CABAC only
+    pub reorder: bool // High profile: B slices, frames in an order of their own, and 8x8 transforms; CABAC only
     pub vmv: i32 // vertical motion vectors stay in -vmv <= mv < vmv whole samples (level limit)
 }
 
@@ -212,7 +217,7 @@ priv fn mbbuf_new() -> MbBuf {
     MbBuf {
         y: Vec.filled<u8>(YS * 17u64, 128u8), u: Vec.filled<u8>(CHROMA_BUF, 128u8), v: Vec.filled<u8>(CHROMA_BUF, 128u8)
         coef: Vec.filled<i16>(MB_COEFS, 0i16), nz: [0u8; 24], cbp: 0u8, i16_mode: 0u8, chroma_mode: 0u8, i4_mode: [2u8; 16]
-        m: NO_MOTION, level_bits: -1i32
+        m: NO_MOTION, t8: false, level_bits: -1i32
     }
 }
 
@@ -228,8 +233,8 @@ priv fn enc_new(cfg: Cfg) -> Enc {
     let yp = ys * (ph + 2u64 * PAD)
     let cs = cw + PAD
     let f = FrameRec {
-        mb_w: mb_w, mb_h: mb_h, is_idr: true, is_b: false, qp: cfg.qp_i
-        mb_type: Vec.filled<u8>(n, 0u8), mb_qp: Vec.filled<u8>(n, 0u8), cbp: Vec.filled<u8>(n, 0u8)
+        mb_w: mb_w, mb_h: mb_h, is_idr: true, is_b: false, high: cfg.reorder, qp: cfg.qp_i
+        mb_type: Vec.filled<u8>(n, 0u8), mb_qp: Vec.filled<u8>(n, 0u8), cbp: Vec.filled<u8>(n, 0u8), t8: Vec.filled<u8>(n, 0u8)
         i16_mode: Vec.filled<u8>(n, 0u8), chroma_mode: Vec.filled<u8>(n, 0u8)
         i4_mode: Vec.filled<u8>(n * 16u64, 2u8), m0: grid_new(n * 16u64), m1: grid_new(if cfg.reorder { n * 16u64 } else { 0u64 })
         dirs: Vec.filled<[u8; 4]>(n, [DIR_L0; 4])
@@ -324,10 +329,15 @@ pub fn build_sps(width: u32, height: u32, fps_num: u32, fps_den: u32, kbps: u64,
     let crop_b = (mb_h * 16u32 - height) / 2u32
     let bw = bffmpeg.avcodec.audio_dsp.bw_msb_new(32u64)
     bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0x67u32, 8u32) // SPS NAL
-    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, if main { 77u32 } else { 66u32 }, 8u32) // Main or Baseline profile
-    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, if main { 0x40u32 } else { 0xc0u32 }, 8u32) // constraint_set1, and set0 for Baseline
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, if reorder { 100u32 } else if main { 77u32 } else { 66u32 }, 8u32) // High, Main or Baseline profile
+    bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, if reorder { 0u32 } else if main { 0x40u32 } else { 0xc0u32 }, 8u32) // constraint_set1, and set0 for Baseline
     bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, LEVELS[level_index(width, height, fps_num, fps_den, kbps, kept)][0], 8u32)
     bffmpeg.avcodec.h264.write_ue(mut bw, 0u32) // sps_id
+    if reorder {
+        bffmpeg.avcodec.h264.write_ue(mut bw, 1u32) // chroma_format_idc = 4:2:0
+        for _ in 0u64..2u64 { bffmpeg.avcodec.h264.write_ue(mut bw, 0u32) } // 8 bits a sample
+        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0u32, 2u32) // no lossless bypass, no scaling matrix
+    }
     bffmpeg.avcodec.h264.write_ue(mut bw, 0u32) // log2_max_frame_num_minus4 = 0
     if reorder {
         bffmpeg.avcodec.h264.write_ue(mut bw, 0u32) // pic_order_cnt_type = 0
@@ -372,9 +382,9 @@ pub fn build_sps(width: u32, height: u32, fps_num: u32, fps_den: u32, kbps: u64,
     bffmpeg.avcodec.audio_dsp.bw_msb_finish(mut bw)
 }
 
-pub fn build_pps_rbsp(qp: i32) -> Vec<u8> { build_pps(qp, false) }
+pub fn build_pps_rbsp(qp: i32) -> Vec<u8> { build_pps(qp, false, false) }
 
-pub fn build_pps(qp: i32, cabac: bool) -> Vec<u8> {
+pub fn build_pps(qp: i32, cabac: bool, high: bool) -> Vec<u8> {
     let bw = bffmpeg.avcodec.audio_dsp.bw_msb_new(16u64)
     bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 0x68u32, 8u32) // PPS NAL
     bffmpeg.avcodec.h264.write_ue(mut bw, 0u32) // pps_id
@@ -389,6 +399,10 @@ pub fn build_pps(qp: i32, cabac: bool) -> Vec<u8> {
     bffmpeg.avcodec.h264.write_se(mut bw, 0i32)       // pic_init_qs_minus26
     bffmpeg.avcodec.h264.write_se(mut bw, 0i32)       // chroma_qp_index_offset
     bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 4u32, 3u32) // deblock_ctrl=1, constrained=0, redundant=0
+    if high {
+        bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 2u32, 2u32) // transform_8x8_mode, no scaling matrix
+        bffmpeg.avcodec.h264.write_se(mut bw, 0i32)              // second_chroma_qp_index_offset
+    }
     bffmpeg.avcodec.audio_dsp.bw_msb_put(mut bw, 1u32, 1u32) // rbsp trailing bit
     bffmpeg.avcodec.audio_dsp.bw_msb_finish(mut bw)
 }
@@ -442,7 +456,7 @@ priv fn filter_mb(mut e: Enc, mx: u64, my: u64) {
     let no_mv: [i16] = []
     let b = e.f.is_b
     bffmpeg.avcodec.h264_enc_lf.deblock_mb(
-        p, mx, my, e.f.mb_qp.view_of(), e.intra.view_of(), e.f.nz_y.view_of()
+        p, mx, my, e.f.mb_qp.view_of(), e.intra.view_of(), e.f.nz_y.view_of(), e.f.t8.view_of()
         e.f.m0.ref_idx.view_of(), e.f.m0.mvx.view_of(), e.f.m0.mvy.view_of()
         if b { e.f.m1.ref_idx.view_of() } else { no_ref }, if b { e.f.m1.mvx.view_of() } else { no_mv }, if b { e.f.m1.mvy.view_of() } else { no_mv }
         mut e.rec_y.items.slice_mut(0u64, e.pw * e.ph), mut e.rec_u.items.slice_mut(0u64, e.cw * e.ch), mut e.rec_v.items.slice_mut(0u64, e.cw * e.ch)
@@ -520,7 +534,7 @@ priv fn assemble(cfg: Cfg, frames: Vec<Coded>) -> Vec<u8> {
     for f in frames { total += f.bytes.len() + 16u64 }
     let out = std.bytes.Bytes.with_capacity(total)
     push_annexb_nal(mut out, build_sps(cfg.w, cfg.h, cfg.fps_num, cfg.fps_den, kbps, cfg.cabac, cfg.reorder).view_of())
-    push_annexb_nal(mut out, build_pps(pps_qp(cfg), cfg.cabac).view_of())
+    push_annexb_nal(mut out, build_pps(pps_qp(cfg), cfg.cabac, cfg.reorder).view_of())
     for f in frames { push_annexb_nal(mut out, f.bytes.view_of()) }
     std.bytes.Bytes.into_vec(move out)
 }

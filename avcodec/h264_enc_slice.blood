@@ -91,7 +91,13 @@ priv fn put_residual(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, mut sc: Sli
     let first = if t == MB_I16 { 1u64 } else { 0u64 }
     let cat = if t == MB_I16 { bffmpeg.avcodec.h264_enc_cabac.CAT_I16_AC } else { bffmpeg.avcodec.h264_enc_cabac.CAT_LUMA }
     let s = f.mb_w * 4u64
-    for k in 0u64..16u64 {
+    if f.t8[mbi] != 0u8 {
+        for g in 0u64..4u64 {
+            if c.counting && c.cost >= c.limit { return false }
+            if (cbp >> g.to_u32()) & 1u32 != 0u32 { c.code_block8(coef, g * 64u64) }
+        }
+    }
+    for k in 0u64..(if f.t8[mbi] != 0u8 { 0u64 } else { 16u64 }) {
         if c.counting && c.cost >= c.limit { return false }
         if (cbp >> (k >> 2u64).to_u32()) & 1u32 == 0u32 { continue }
         let x = mx * 4u64 + BLK4_X[k]
@@ -159,7 +165,10 @@ priv fn put_head(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, mut sc: SliceCt
         }
         if t == MB_I4 {
             let s = f.mb_w * 4u64
+            let t8 = f.t8[mbi] != 0u8
+            if f.high { c.transform_size(t8, left && f.t8[mbi - 1u64] != 0u8, up && f.t8[mbi - f.mb_w] != 0u8) }
             for k in 0u64..16u64 {
+                if t8 && (k & 3u64) != 0u64 { continue }
                 let x = mx * 4u64 + BLK4_X[k]
                 let y = my * 4u64 + BLK4_Y[k]
                 c.intra4x4_pred_mode(f.i4_mode[y * s + x].to_u32(), pred_i4_mode(f.i4_mode.view_of(), x, y, s).to_u32())
@@ -183,6 +192,7 @@ priv fn put_head(mut c: bffmpeg.avcodec.h264_enc_cabac.CabacEnc, mut sc: SliceCt
     if t != MB_I16 {
         c.cbp(cbp, if left { f.cbp[mbi - 1u64].to_u32() } else { 0x0fu32 }, if up { f.cbp[mbi - f.mb_w].to_u32() } else { 0x0fu32 })
         if cbp == 0u32 { return false }
+        if f.high && t < MB_I16 && (cbp & 15u32) != 0u32 { c.transform_size(f.t8[mbi] != 0u8, left && f.t8[mbi - 1u64] != 0u8, up && f.t8[mbi - f.mb_w] != 0u8) }
     }
     true
 }

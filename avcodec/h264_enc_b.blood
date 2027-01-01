@@ -115,7 +115,7 @@ priv fn reach_motion(mut e: Enc, feeds: Feeds, mx: u64, my: u64, m: PartMotion) 
 
 priv fn predict_quads(mut e: Enc, mx: u64, my: u64, m: PartMotion) {
     let whole = true
-    for q in 1u64..4u64 { if m.mv[q].0 != m.mv[0].0 || m.mv[q].1 != m.mv[0].1 || m.mv1[q].0 != m.mv1[0].0 || m.mv1[q].1 != m.mv1[0].1 { whole = false } }
+    for q in 1u64..4u64 { if m.from[q] != m.from[0] || m.mv[q].0 != m.mv[0].0 || m.mv[q].1 != m.mv[0].1 || m.mv1[q].0 != m.mv1[0].0 || m.mv1[q].1 != m.mv1[0].1 { whole = false } }
     if whole {
         predict_part(mut e, mx, my, 0u64, 0u64, 16u64, 16u64, m.from[0], m.mv[0], m.mv1[0])
         return
@@ -215,6 +215,7 @@ priv fn bidir_mb(mut e: Enc, feeds: Feeds, look: LookMb, mx: u64, my: u64, qp: i
         if m.cost > low + low / 16i32 { continue }
         try_inter(mut e, mx, my, t, m, qp)
     }
+    try_inter8(mut e, mx, my, qp)
 
     load_borders(e, mut e.cur, mx, my)
     let icost = choose_i16(mut e, mx, my, qp)

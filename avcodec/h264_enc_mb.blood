@@ -38,7 +38,7 @@ priv fn load_border(plane: [u8], top: [u8], stride: u64, x0: u64, y0: u64, w: u6
 }
 
 priv fn load_borders(e: Enc, mut b: MbBuf, mx: u64, my: u64) {
-    load_border(e.rec_y.view_of(), e.top_y.view_of(), e.pw, mx * 16u64, my * 16u64, 16u64, 4u64, mut b.y.items.slice_mut(0u64, YS * 17u64), YO, YS)
+    load_border(e.rec_y.view_of(), e.top_y.view_of(), e.pw, mx * 16u64, my * 16u64, 16u64, 8u64, mut b.y.items.slice_mut(0u64, YS * 17u64), YO, YS)
     load_border(e.rec_u.view_of(), e.top_u.view_of(), e.cw, mx * 8u64, my * 8u64, 8u64, 0u64, mut b.u.items.slice_mut(0u64, CHROMA_BUF), CO, CS)
     load_border(e.rec_v.view_of(), e.top_v.view_of(), e.cw, mx * 8u64, my * 8u64, 8u64, 0u64, mut b.v.items.slice_mut(0u64, CHROMA_BUF), CO, CS)
 }
@@ -49,6 +49,7 @@ priv fn record_mb(mut e: Enc, mx: u64, my: u64, mb_type: u8, qp: i32) {
     e.f.mb_type[mbi] = mb_type
     e.f.mb_qp[mbi] = qp.to_u8()
     e.f.cbp[mbi] = e.cur.cbp
+    e.f.t8[mbi] = if e.cur.t8 && mb_type != MB_P_SKIP { 1u8 } else { 0u8 }
     clear_i4(mut e.f, mx, my)
     let bw4 = e.f.mb_w * 4u64
     for k in 0u64..16u64 { e.f.nz_y[(my * 4u64 + BLK4_Y[k]) * bw4 + mx * 4u64 + BLK4_X[k]] = e.cur.nz[k] }
@@ -398,6 +399,7 @@ priv fn choose_chroma(mut e: Enc, mx: u64, my: u64, qp: i32) {
 
 // Code Intra16x16 in e.cur (luma already predicted by choose_i16); returns its cost J
 priv fn code_i16(mut e: Enc, mx: u64, my: u64, qp: i32) -> i32 {
+    e.cur.t8 = false
     choose_chroma(mut e, mx, my, qp)
     code_luma_i16(Rate { cabac: e.cfg.cabac, state: e.cabac.state, flags: e.flags.t, dc: e.sc.dc.view_of() }, mut e.cur, e.fenc.view_of(), qp)
     code_chroma(Rate { cabac: e.cfg.cabac, state: e.cabac.state, flags: e.flags.t, dc: e.sc.dc.view_of() }, e.f, mut e.cur, e.fenc.view_of(), mx, my, qp, true)
@@ -556,29 +558,35 @@ priv fn consider(mut e: Enc, mb_type: u8, j: i32) -> bool {
 priv fn consider_intra(mut e: Enc, mx: u64, my: u64, qp: i32) {
     let j16 = code_i16(mut e, mx, my, qp)
     if consider(mut e, MB_I16, j16) {
-        // The chroma just coded serves Intra4x4 too
-        load_borders(e, mut e.cur, mx, my)
-        copy_block(e.best.u.view_of(), CO, CS, mut e.cur.u.items.slice_mut(0u64, CHROMA_BUF), CO, CS, 8u64, 8u64)
-        copy_block(e.best.v.view_of(), CO, CS, mut e.cur.v.items.slice_mut(0u64, CHROMA_BUF), CO, CS, 8u64, 8u64)
-        for i in COEF_CDC..MB_COEFS { e.cur.coef[i] = e.best.coef[i] }
-        for k in 16u64..24u64 { e.cur.nz[k] = e.best.nz[k] }
-        e.cur.chroma_mode = e.best.chroma_mode
-        e.cur.cbp = e.best.cbp
+        share_chroma(mut e, mx, my)
     }
     // mb_type; coded_block_pattern and mb_qp_delta are about 3 bits
     let head = ((if e.f.is_idr { 1i32 } else if e.f.is_b { 7i32 } else { 5i32 }) + ue_bits(e.cur.chroma_mode.to_u32()) + 3i32) << 8i32
     let chroma = chroma_ssd(e.fenc.view_of(), e.cur)
     let fixed = chroma + rate_cost(head + chroma_bits(rate_of(e), e.f, e.cur, mx, my, true), qp)
-    let j4 = code_luma_i4(mut e, mx, my, qp, e.best_j - fixed)
-    if j4 == std.i32.MAX { return }
-    let j = j4 + fixed
-    if e.cfg.cabac {
-        record_intra(mut e, mx, my, MB_I4, qp)
-        let dist = mb_ssd(e.fenc.view_of(), e.cur)
-        e.cur.level_bits = -1i32
-        j = dist + rate_cost(count_mb(mut e, mx, my, bits_to_lose(e.best_j, dist, qp)), qp)
+    for t8 in [false, true] {
+        if t8 && !e.f.high { break }
+        let limit = e.best_j - fixed
+        let luma = if t8 { code_luma_i8(mut e, mx, my, qp, limit) } else { code_luma_i4(mut e, mx, my, qp, limit) }
+        if luma == std.i32.MAX { continue }
+        let j = luma + fixed
+        e.cur.t8 = t8
+        if e.cfg.cabac {
+            record_intra(mut e, mx, my, MB_I4, qp)
+            let dist = mb_ssd(e.fenc.view_of(), e.cur)
+            e.cur.level_bits = -1i32
+            j = dist + rate_cost(count_mb(mut e, mx, my, bits_to_lose(e.best_j, dist, qp)), qp)
+        }
+        if consider(mut e, MB_I4, j) && !t8 && e.f.high { share_chroma(mut e, mx, my) }
     }
-    let _ = consider(mut e, MB_I4, j)
+}
+
+// Make e.cur ready for other intra luma with the chroma of the intra macroblock in e.best
+priv fn share_chroma(mut e: Enc, mx: u64, my: u64) {
+    load_borders(e, mut e.cur, mx, my)
+    copy_block(e.best.u.view_of(), CO, CS, mut e.cur.u.items.slice_mut(0u64, CHROMA_BUF), CO, CS, 8u64, 8u64)
+    copy_block(e.best.v.view_of(), CO, CS, mut e.cur.v.items.slice_mut(0u64, CHROMA_BUF), CO, CS, 8u64, 8u64)
+    take_chroma(mut e)
 }
 
 // Write the winning candidate, of intra type, to the picture
@@ -602,6 +610,7 @@ priv fn pcm_mb(mut e: Enc, mx: u64, my: u64) {
     e.f.mb_type[mbi] = MB_PCM
     e.f.mb_qp[mbi] = 0u8
     e.f.cbp[mbi] = 0x2fu8
+    e.f.t8[mbi] = 0u8
     clear_i4(mut e.f, mx, my)
     no_motion(mut e.f, mx, my)
     for y in 0u64..4u64 {
@@ -800,6 +809,7 @@ priv fn same_motion(a: PartMotion, b: PartMotion) -> bool {
 
 // Code the residual of the inter prediction in e.cur
 priv fn code_residual(mut e: Enc, mx: u64, my: u64, qp: i32) {
+    e.cur.t8 = false
     e.cur.level_bits = -1i32
     code_luma_inter(Rate { cabac: e.cfg.cabac, state: e.cabac.state, flags: e.flags.t, dc: e.sc.dc.view_of() }, e.f, mut e.cur, e.fenc.view_of(), mx, my, qp)
     code_chroma(Rate { cabac: e.cfg.cabac, state: e.cabac.state, flags: e.flags.t, dc: e.sc.dc.view_of() }, e.f, mut e.cur, e.fenc.view_of(), mx, my, qp, false)
@@ -892,6 +902,7 @@ priv fn inter_mb(mut e: Enc, feeds: Feeds, look: LookMb, mx: u64, my: u64, qp: i
         if m.cost > low + low / 16i32 { continue }
         try_inter(mut e, mx, my, t, m, qp)
     }
+    try_inter8(mut e, mx, my, qp)
 
     // Intra when its prediction is in the running at all, then on the full cost
     load_borders(e, mut e.cur, mx, my)

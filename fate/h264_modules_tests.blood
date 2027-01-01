@@ -179,7 +179,7 @@ test "h264_enc_lf matches the decoder's filter on random P and B frames over all
         // Row by row, as a wavefront would call it.
         for row in 0u64..mb_h {
             bffmpeg.avcodec.h264_enc_lf.deblock_rows(
-                p, row, row + 1, r.qp, r.intra, r.nz, r.ref0, r.mvx0, r.mvy0, r.ref1, r.mvx1, r.mvy1,
+                p, row, row + 1, r.qp, r.intra, r.nz, [], r.ref0, r.mvx0, r.mvy0, r.ref1, r.mvx1, r.mvy1,
                 mut y.items.slice_mut(0, y.len()), mut u.items.slice_mut(0, u.len()), mut v.items.slice_mut(0, v.len()),
             )
         }
@@ -217,7 +217,7 @@ priv fn decode_with_enc_lf(stream: [u8], mut hist: [u64; 5]) -> Vec<bffmpeg.avut
             let u = narrow(dec.dpb.pool[s].u)
             let v = narrow(dec.dpb.pool[s].v)
             bffmpeg.avcodec.h264_enc_lf.deblock_frame(
-                p, r.qp, r.intra, r.nz, r.ref0, r.mvx0, r.mvy0, r.ref1, r.mvx1, r.mvy1,
+                p, r.qp, r.intra, r.nz, [], r.ref0, r.mvx0, r.mvy0, r.ref1, r.mvx1, r.mvy1,
                 mut y.items.slice_mut(0, y.len()), mut u.items.slice_mut(0, u.len()), mut v.items.slice_mut(0, v.len()),
             )
             dec.dpb.pool[s].y = widen(y)
